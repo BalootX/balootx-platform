@@ -1689,11 +1689,7 @@ def test_viewer_seat_proof_dispatch_and_nightly_use_the_same_pinned_cohort(root)
     assert shared["permissions"] == {"contents": "read"}
     assert set(shared["jobs"]) == {"proof"}
     proof = shared["jobs"]["proof"]
-    assert proof["if"] == (
-        "${{ !inputs.public-fixture || "
-        "(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') }}"
-    )
-    assert not {"needs", "permissions", "continue-on-error"} & proof.keys()
+    assert not {"if", "needs", "permissions", "continue-on-error"} & proof.keys()
     assert proof["runs-on"] == "ubuntu-24.04" and proof["timeout-minutes"] == 15
     assert proof["strategy"]["fail-fast"] is False
     assert set(proof["strategy"]["matrix"]) == {"include"}
@@ -1715,7 +1711,11 @@ def test_viewer_seat_proof_dispatch_and_nightly_use_the_same_pinned_cohort(root)
         assert row["fixture"] == f"examples/research-scenario-v4-single-winner-202611{row['clip']}.json"
     for row in direct + cohort:
         assert hashlib.sha256((root / row["fixture"]).read_bytes()).hexdigest() == row["sha256"]
-    assert proof["steps"][0]["with"] == {"persist-credentials": False}
+    guard, checkout = proof["steps"][:2]
+    assert guard["shell"] == "bash"
+    assert guard["env"] == {"PUBLIC_FIXTURE": "${{ inputs.public-fixture }}"}
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"] == {"persist-credentials": False}
     for step in proof["steps"]:
         if "uses" in step:
             assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", step["uses"])
@@ -1733,6 +1733,47 @@ def test_viewer_seat_proof_dispatch_and_nightly_use_the_same_pinned_cohort(root)
         "if-no-files-found": "error",
         "retention-days": 30,
     }
+
+
+@pytest.mark.parametrize(
+    ("workflow", "choice", "event", "ref", "protected", "expected"),
+    [
+        ("viewer-seat-proof", "research-r8-single-winner", "workflow_dispatch", "main", "true", 0),
+        ("viewer-seat-proof", "research-r8-single-winner", "workflow_dispatch", "MAIN", "true", 1),
+        ("viewer-seat-proof", "research-r8-single-winner", "workflow_dispatch", "main", "false", 1),
+        ("viewer-seat-proof", "", "workflow_dispatch", "main", "true", 1),
+        ("viewer-seat-proof", "unapproved", "workflow_dispatch", "main", "true", 1),
+        ("viewer-seat-proof", "research-r8-single-winner", "push", "main", "true", 1),
+        ("ci", "", "workflow_dispatch", "candidate", "false", 0),
+        ("nightly-candidates", "", "schedule", "main", "true", 0),
+    ],
+)
+def test_direct_viewer_seat_fixture_requires_exact_protected_main(
+    root, workflow, choice, event, ref, protected, expected,
+):
+    shared = yaml.safe_load((root / ".github/workflows/viewer-seat-proof.yml").read_bytes())
+    guard = shared["jobs"]["proof"]["steps"][0]["run"]
+    repository = "example/project"
+    source_ref = f"refs/heads/{ref}"
+    result = subprocess.run(
+        ["bash", "-c", guard],
+        env={
+            **os.environ,
+            "PUBLIC_FIXTURE": choice,
+            "GITHUB_REPOSITORY": repository,
+            "GITHUB_WORKFLOW_REF": f"{repository}/.github/workflows/{workflow}.yml@{source_ref}",
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_REF": source_ref,
+            "GITHUB_REF_PROTECTED": protected,
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == expected
+    if expected:
+        assert "dispatch this workflow on protected main" in result.stderr
 
 
 def test_nightly_candidates_serializes_runs_and_retains_failure_evidence(root):
