@@ -74,6 +74,7 @@ The Python shards share a deadline derived from each job's timeout. The full mat
 - Run tests, lint, scrubs, builds and renders through CI. On the PC, `run-locked.ps1` returns `SKIP_TO_CI`.
 - Use free GitHub-hosted runners for public repo checks. Use zero-cost server runners for private repos, deploys and jobs that use secrets.
 - If a check has no CI job, add one in the same PR.
+- Preflight compares the committed package resource mirrors with their source files before CI regenerates resources in the test shards.
 
 ### Commit identity policy
 

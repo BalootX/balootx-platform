@@ -737,6 +737,15 @@ def test_preflight_requires_an_approved_pull_request_opener(root, commit_identit
             assert result.stderr.strip() == "::error::Open this pull request through an approved GitHub App."
 
 
+def test_preflight_checks_committed_package_resources(root):
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
+    jobs = workflow["jobs"]
+    commands = "\n".join(step.get("run", "") for step in jobs["preflight"]["steps"])
+    assert "tests/test_package_resources.py::test_generated_package_resources_match_authoritative_files" in commands
+    assert "sync_package_resources.py" not in commands
+    assert "preflight" in jobs["ci-gate"]["needs"]
+
+
 @pytest.fixture
 def review_history(tmp_path, monkeypatch, root):
     def git(*args):
