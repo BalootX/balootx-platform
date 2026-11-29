@@ -16,6 +16,7 @@ import yaml
 from PIL import Image
 
 import baloot_platform.video.remotion_renderer as remotion_renderer_module
+from baloot_platform.video import media_probe
 from baloot_platform.video.render_bundle import RenderBundleV1, resolve_motion_profile
 from baloot_platform.video.remotion_renderer import _timestamp
 from scripts import (
@@ -291,7 +292,7 @@ def test_plugin_parity_verifier_uses_its_frozen_bundle(
         assert json.loads((tmp_path / "parity-evidence.json").read_text(encoding="utf-8"))["exports"]["decision_clip"]["bundleSha256"] == bundle["bundleSha256"]
 
 
-def test_plugin_parity_hashes_the_exact_png_streams_while_comparing_frames(monkeypatch):
+def test_plugin_parity_caps_both_decoders_and_preserves_stream_hashes(tmp_path, monkeypatch):
     module = verify_remotion_plugin_parity
 
     def frame(color):
@@ -302,12 +303,29 @@ def test_plugin_parity_hashes_the_exact_png_streams_while_comparing_frames(monke
 
     first, second = frame("red"), frame("green")
     approved, plugin = first * 2, first + second
+    audio = b"decoded PCM WAV"
+    profile = tmp_path / "ffmpeg-runtime.json"
+    profile.write_text(json.dumps({"threads": 3}), encoding="utf-8")
+    monkeypatch.setattr(media_probe, "_FFMPEG_RUNTIME_PATH", profile)
     monkeypatch.setattr(module, "_ffmpeg", lambda: "ffmpeg")
-    monkeypatch.setattr(module.subprocess, "Popen", lambda args, **_: SimpleNamespace(
-        stdout=io.BytesIO({"approved": approved, "plugin": plugin}[args[args.index("-i") + 1]]),
-        stderr=io.BytesIO(), poll=lambda: 0, wait=lambda **_: 0,
-    ))
+    streams = {"audio": audio, "approved": approved, "plugin": plugin}
+    decoded = []
+
+    def spawn(args, *, stdout, stderr):
+        input_index = args.index("-i")
+        assert args[input_index - 2:input_index] == ["-threads", "3"]
+        assert args[-3:] == ["-threads", "3", "pipe:1"]
+        assert args[1:5] == ["-filter_threads", "3", "-filter_complex_threads", "3"]
+        assert stdout == stderr == subprocess.PIPE
+        path = args[input_index + 1]
+        decoded.append(path)
+        return SimpleNamespace(stdout=io.BytesIO(streams[path]), stderr=io.BytesIO(),
+                               poll=lambda: 0, wait=lambda **_: 0)
+
+    monkeypatch.setattr(media_probe.subprocess, "Popen", spawn)
+    assert module._decoded_audio_sha256("audio") == hashlib.sha256(audio).hexdigest()
     parity, approved_hash, plugin_hash = module._decoded_visual_parity("approved", "plugin")
+    assert decoded == ["audio", "approved", "plugin"]
     assert parity["frames"] == 2 and parity["changedFrames"] == 1 and not parity["passed"]
     assert (approved_hash, plugin_hash) == (hashlib.sha256(approved).hexdigest(), hashlib.sha256(plugin).hexdigest())
 

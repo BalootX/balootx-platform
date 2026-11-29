@@ -22,6 +22,7 @@ if str(SOURCE) not in sys.path:
     sys.path.insert(0, str(SOURCE))
 
 from baloot_platform.filesystem import atomic_write_text  # noqa: E402
+from baloot_platform.video.media_probe import run_media_command  # noqa: E402
 from baloot_platform.video.render_bundle import RenderBundleV1  # noqa: E402
 
 OUTPUT = ROOT / "outputs/remotion-plugin-parity"
@@ -127,9 +128,10 @@ def _ffmpeg() -> str:
 
 
 def _decoded_audio_sha256(path: Path) -> str:
-    process = subprocess.Popen(
+    process = run_media_command(
         [_ffmpeg(), "-v", "error", "-i", str(path), "-map", "0:a:0", "-vn",
          "-f", "wav", "-c:a", "pcm_s16le", "pipe:1"],
+        stream=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
@@ -185,7 +187,9 @@ def _decoded_visual_parity(approved: Path, plugin: Path) -> tuple[dict[str, obje
             "-f", "image2pipe", "-c:v", "png", "pipe:1",
         ]
     processes = [
-        subprocess.Popen(command(path), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        run_media_command(
+            command(path), stream=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
         for path in (approved, plugin)
     ]
     timer, timed_out = _watch_processes(
