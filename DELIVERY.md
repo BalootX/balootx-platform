@@ -30,7 +30,7 @@ The full profile includes `identity-postgres`, which applies and replays the mig
 
 An active identity profile must declare its pagination policy. Before activating a custom bundle, validate its identity revision against the [identity profile schema](schemas/profiles/identity.schema.json). The [identity pagination release note](docs/IDENTITY_PAGINATION.md#release-note) defines the v1 compatibility contract and the v2 read scope.
 
-The address-sanitizer job requires both verifier pytest nodes to pass against its own build. The Windows job uses a [CPU fixture](ci/windows-ci-local-cpu.json) for its four-vCPU checkout and runs the inherited-limit test through the capped launcher. Both jobs require passing phase receipts for every selected node.
+The address-sanitizer job explicitly selects both [verifier pytest nodes](tests/asan_verifier_integration.py) and requires them to pass against its own build. The Windows job uses a [CPU fixture](ci/windows-ci-local-cpu.json) for its four-vCPU checkout and runs the inherited-limit test through the capped launcher. Both jobs require passing phase receipts for every selected node.
 
 In attach mode, the [Windows CPU launcher](scripts/run_local_capped.ps1) caps the root before enumerating descendants so new direct children inherit the job. It checks parent and child creation times, verifies membership and affinity through each opened process handle, and checks once for descendants created during attachment. It omits process instances that Windows confirms have gone away. Failure to open a live descendant reports the Win32 code and available process identity.
 

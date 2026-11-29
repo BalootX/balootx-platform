@@ -21,7 +21,7 @@ from ci import review_verdict_poster
 from scripts import ci_scope
 from scripts import run_required_pytest
 from scripts import verify_qa_journey
-import test_v20_asan_verifier_portability as asan_portability
+import asan_verifier_integration
 
 
 NO_QA_JOURNEY = "(!inputs.qa-journey || inputs.qa-journey == 'none')"
@@ -1636,20 +1636,35 @@ def test_address_sanitizer_requires_both_verifier_nodes_against_its_build(root):
     assert verify["if"] == "matrix.sanitizer == 'address'"
     assert "continue-on-error" not in verify
     assert 'BALOOT_ASAN_BUILD_DIR="$SANITIZER_BUILD_DIR" python -m scripts.run_required_pytest' in verify["run"]
-    assert re.findall(r"tests/\S+\.py::\w+", verify["run"]) == [
-        "tests/test_v20_asan_verifier_portability.py::test_generated_asan_ctest_invokes_sanitized_binary_without_preload",
-        "tests/test_v20_asan_verifier_portability.py::test_configured_sanitized_binary_passes_without_preload",
+    nodes = [
+        "test_generated_asan_ctest_invokes_sanitized_binary_without_preload",
+        "test_configured_sanitized_binary_passes_without_preload",
     ]
+    assert re.findall(r"tests/\S+\.py::\w+", verify["run"]) == [
+        f"tests/asan_verifier_integration.py::{node}" for node in nodes
+    ]
+    ordinary = (root / "tests/test_v20_asan_verifier_portability.py").read_text(encoding="utf-8")
+    ordinary_nodes = {
+        item.name for item in ast.parse(ordinary).body
+        if isinstance(item, ast.FunctionDef) and item.name.startswith("test_")
+    }
+    assert ordinary_nodes >= {
+        "test_asan_runtime_is_linked_once_without_ld_preload",
+        "test_bounded_sanitizer_runner_caps_repeated_output",
+        "test_preflight_lane_timeout_is_bounded_and_configurable",
+    }
+    skips = (root / "ci/expected-pytest-skips.txt").read_text(encoding="utf-8")
+    assert all(node not in ordinary_nodes and node not in skips for node in nodes)
 
 
 def test_configured_asan_build_rejects_missing_artifacts(tmp_path, monkeypatch):
     monkeypatch.setenv("BALOOT_ASAN_BUILD_DIR", str(tmp_path))
     for filename in ("CTestTestfile.cmake", "baloot_native_tests"):
         with pytest.raises(pytest.fail.Exception, match="configured ASan build is missing"):
-            asan_portability._asan_artifact(filename, "normal release verifier skip")
+            asan_verifier_integration._asan_artifact(filename, "normal release verifier skip")
         path = tmp_path / filename
         path.touch()
-        assert asan_portability._asan_artifact(filename, "normal release verifier skip") == path
+        assert asan_verifier_integration._asan_artifact(filename, "normal release verifier skip") == path
 
 
 def test_windows_job_requires_all_platform_nodes_and_the_capped_launcher(root, monkeypatch):
