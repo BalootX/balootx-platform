@@ -6,7 +6,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping, overload
 
 
 MEASUREMENT_MP4_MARKER = "balootx-layout-measurement-never-post"
@@ -26,11 +26,25 @@ def _ffmpeg_thread_count() -> str:
     return str(int(threads))
 
 
+@overload
+def run_media_command(
+    command: list[str], *, stream: Literal[False] = False, **kwargs: Any,
+) -> subprocess.CompletedProcess[Any]: ...
+
+
+@overload
+def run_media_command(
+    command: list[str], *, stream: Literal[True], **kwargs: Any,
+) -> subprocess.Popen[Any]: ...
+
+
 def run_media_command(
     command: list[str],
+    *,
+    stream: bool = False,
     **kwargs: Any,
-) -> subprocess.CompletedProcess[Any]:
-    """Run FFmpeg-family tools with the configured cap and Windows long paths."""
+) -> subprocess.CompletedProcess[Any] | subprocess.Popen[Any]:
+    """Apply the media cap and long-path policy, optionally returning a streaming process."""
     arguments = list(command)
     if not arguments:
         raise ValueError("media command cannot be empty")
@@ -59,6 +73,8 @@ def run_media_command(
             extended = f"\\\\?\\{executable}"
         arguments[0] = Path(executable).name
         kwargs["executable"] = extended
+    if stream:
+        return subprocess.Popen(arguments, **kwargs)
     return subprocess.run(arguments, **kwargs)
 
 def probe_media(path: Path, *, ffprobe: Path) -> dict[str, Any]:
