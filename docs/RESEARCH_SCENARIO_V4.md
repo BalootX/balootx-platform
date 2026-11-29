@@ -49,6 +49,11 @@ one-decimal score is for display.
 
 ### Nightly synthetic pool
 
+After a shard qualifies its first clip, it tries positions that could add a
+missing mechanism first within each deal until it covers three mechanisms.
+Legal moves guide the search order. Only the proved move of a fully qualified
+clip counts toward coverage. Each deal still contributes at most one clip.
+
 The seal considers qualified shard candidates by descending full-precision
 ENGINE-INTEREST score, with ties resolved by ascending candidate ID. It excludes
 any candidate that shares an `exactStateId`, `dealHash`, `scenarioFamily` or

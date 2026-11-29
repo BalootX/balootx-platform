@@ -26,7 +26,9 @@ def sample(rules, tmp_path_factory):
     assert prefixes == list(
         nightly.synthetic_prefixes(engine, seed, nightly.Contract.SUN)
     )
-    prefix = next(row for row in prefixes if len(row["playActions"]) == 25)
+    prefix, possible = next(
+        item for item in prefixes if len(item[0]["playActions"]) == 25
+    )
     exact = nightly.ExactStateNormalizerV1(rules).normalize(prefix)
     service = nightly.UnifiedScenarioProofServiceV1.from_repository(nightly.notice.ROOT)
     scenario_id = "synthetic-candidate"
@@ -35,6 +37,7 @@ def sample(rules, tmp_path_factory):
     )
     assert fixture["expected"]["selectedAction"] == "HA"
     assert wins == {"HK": -1, "HA": 1}
+    assert nightly.variety_inputs(exact, "HA", rules)["mechanism"] in possible
     raw = nightly.viewer.receipt_bytes(fixture)
     digest = nightly.write_json(
         tmp_path_factory.mktemp("scenario") / "fixture.json", fixture
@@ -219,8 +222,8 @@ def batch(tmp_path, monkeypatch, rules):
         nightly,
         "synthetic_prefixes",
         lambda *args: [
-            {"playActions": []},
-            {"playActions": [{}]},
+            ({"playActions": []}, {"LEAD"}),
+            ({"playActions": [{}]}, {"FOLLOW_SUIT_CAPTURE"}),
         ],
     )
 
@@ -258,6 +261,8 @@ def test_budget_stops_before_the_next_candidate(batch, monkeypatch, qualified):
         attempts.append(row["id"])
         clock += 18 * 60
         row["status"] = "passed" if qualified else "rejected"
+        if qualified:
+            row["scoreInputs"] = {"mechanism": "LEAD"}
         return qualified
 
     monkeypatch.setattr(nightly, "qualify", qualify)
@@ -267,6 +272,70 @@ def test_budget_stops_before_the_next_candidate(batch, monkeypatch, qualified):
     assert index["status"] == ("passed" if qualified else "failed")
     assert index["stopReason"] == "time_budget"
     assert index["qualified"] == (attempts if qualified else [])
+
+
+def test_search_prefers_missing_mechanisms_and_counts_only_qualified_plays(
+    tmp_path, monkeypatch
+):
+    lead, capture = "LEAD", "FOLLOW_SUIT_CAPTURE"
+    attempts = []
+    deals = iter(
+        [
+            [([], {lead}), ([{}], {capture})],
+            [([], {lead}), ([{}], {lead, capture})],
+            [([], {lead}), ([{}], {capture}), ([{}, {}], {capture})],
+            [([], {lead}), ([{}], {capture})],
+        ]
+    )
+    monkeypatch.setattr(
+        nightly,
+        "synthetic_prefixes",
+        lambda *_: (({"playActions": plays}, possible) for plays, possible in next(deals)),
+    )
+    outcomes = iter(
+        [
+            (lead, True),
+            (lead, True),
+            (capture, False),
+            (capture, False),
+            (lead, True),
+            (capture, True),
+        ]
+    )
+
+    def qualify(row, prefix, *_args, **_kwargs):
+        mechanism, passed = next(outcomes)
+        attempts.append((len(prefix["playActions"]), mechanism, passed))
+        row["scoreInputs"] = {"mechanism": mechanism}
+        return passed
+
+    monkeypatch.setattr(nightly, "qualify", qualify)
+    monkeypatch.setattr(nightly, "time", SimpleNamespace(monotonic=lambda: 0))
+    index = {
+        "runId": 1,
+        "shard": 0,
+        "roundBudget": 4,
+        "sourceCommit": "a" * 40,
+        "qualified": [],
+        "candidates": [],
+        "target": 4,
+    }
+    nightly.search(
+        tmp_path, index, 1, tmp_path / "index.json", None, None, None, None, None, None, None
+    )
+
+    assert attempts == [
+        (0, lead, True),
+        (1, lead, True),
+        (1, capture, False),
+        (2, capture, False),
+        (0, lead, True),
+        (1, capture, True),
+    ]
+    assert len(index["qualified"]) == 4
+    assert len(
+        {row["seed"] for row in index["candidates"] if row["id"] in index["qualified"]}
+    ) == 4
 
 
 def test_job_deadline_reserves_cleanup_time(monkeypatch):
