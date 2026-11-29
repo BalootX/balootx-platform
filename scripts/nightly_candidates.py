@@ -191,7 +191,19 @@ def synthetic_prefixes(engine, seed, contract):
     plays = []
     for index in range(PLAY_INDICES.stop):
         if index in PLAY_INDICES:
-            yield {**prefix, "playActions": plays.copy()}
+            current_trick = state.current_trick.public_dict()
+            legal = engine.legal_actions(state)
+            mechanisms = {
+                classify_public_mechanism_v1(
+                    rules=engine.rules,
+                    current_trick=current_trick,
+                    contract=state.contract,
+                    trump=state.trump_suit,
+                    action=card.code,
+                )
+                for card in legal
+            }
+            yield {**prefix, "playActions": plays.copy()}, mechanisms
         play = engine.play_card(state, bot.choose(state), ekka=False)
         plays.append({"actor": play.seat.name.lower(), "card": play.card.code})
 
@@ -624,12 +636,17 @@ def search(
     ffmpeg,
 ):
     rng = random.Random(f"{index['runId']}:{index['shard']}")
+    mechanisms = set()
     for trial in range(index["roundBudget"]):
         if time.monotonic() >= deadline:
             stop_search()
         seed = rng.getrandbits(64)
         contract = (Contract.SUN, Contract.HOKUM)[trial % 2]
-        for prefix in synthetic_prefixes(engine, seed, contract):
+        prefixes = synthetic_prefixes(engine, seed, contract)
+        if 0 < len(mechanisms) < MINIMUM_MECHANISMS:
+            # Stable ordering keeps the ordinary discovery path as a fallback.
+            prefixes = sorted(prefixes, key=lambda item: item[1] <= mechanisms)
+        for prefix, _ in prefixes:
             if time.monotonic() >= deadline:
                 stop_search()
             play_index = len(prefix["playActions"])
@@ -659,6 +676,7 @@ def search(
                 ffmpeg=ffmpeg,
             )
             if passed:
+                mechanisms.add(row["scoreInputs"]["mechanism"])
                 index["qualified"].append(row["id"])
             write_json(index_path, index)
             if passed:
