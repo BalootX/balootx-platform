@@ -1,4 +1,4 @@
-Follows engineering standard v1.29.10.
+Follows engineering standard v1.29.12.
 
 # BalootX delivery
 
@@ -108,6 +108,7 @@ The PostgreSQL migration runner keeps the OIDC policy transition and its filenam
 - Changes in the [critical classes](AGENTS.md#critical-paths) get one independent full-diff review in parallel with CI. The deciding reviewer posts a line `VERDICT: GO <full SHA>` or `VERDICT: NO_GO <full SHA>` through the shared App. On a PR and in the merge queue, `ci-gate` uses the base commit's [critical path configuration](ci/critical-paths.json). It requires the latest configured reviewer verdict to be a GO and every listed path in the PR diff to match in presence and content at the PR head and the reviewed commit. The same reviewer re-checks any push that changes a listed file after a GO and any fix after a NO_GO, then posts a new verdict. After posting a verdict, the reviewer uses `gh run rerun <run-id> --failed` to re-run the failed `ci-gate` job on the existing head. Verify fixes to review findings with tests.
 - The verdict script and critical-path policy must both be present at the base revision. Before enabling auto-merge on a PR that changes workflow files, verify that a configured reviewer posted a GO naming the current head. Keep this requirement until the `main` ruleset requires `review-verdict` from the designated reviewer App.
 - The reviewer-only status cutover requires a complete comment snapshot verified across the GitHub APIs. Keep the existing `ci-gate` verdict step until the designated App's `review-verdict` status is required and verified on PRs and merge groups.
+- For the cutover, the authorized reviewer route records `review-verdict-input` on the exact independently reviewed PR head using the designated reviewer App. The poster checks that input alongside the base-owned review policy and emits `review-verdict` on the PR head and its merge-group commit. The writing App and PR jobs have no access to the review input route.
 - For non-critical changes, the thread that made the change opens its own PR and enables auto-merge at once. The PR merges through the queue once the required CI checks are green, with no review.
 - Delivery owns the queue, admission gates, pipeline faults, CI health and speed, releases, deploys, rollback and alerts. Workers handle each PR.
 - Use `Closes #n` in the PR body only if merging meets the item's whole Done-when. Otherwise use `Refs #n`.

@@ -861,11 +861,20 @@ def test_critical_review_on_pull_request(review_history, monkeypatch, path, foll
         critical_review.check(*args)
     state, reason = review_verdict_poster.decision(
         repo, "main", {"number": 104, "headRefOid": head, "baseRefOid": base}, "refs/heads/main", args[3], candidate,
+        reviewer_input=(1003, "success"),
     )
     if error:
         assert state == "failure" and error in reason
     else:
         assert state == "success"
+        state, reason = review_verdict_poster.decision(
+            repo, "main", {"number": 104, "headRefOid": head, "baseRefOid": base},
+            "refs/heads/main", args[3], candidate, reviewer_input=(author["id"], "success"),
+        )
+        if path == "README.md":
+            assert state == "success"
+        else:
+            assert state == "failure" and "needs independent reviewer input" in reason
 
 
 def test_pull_request_review_uses_merge_base_and_binds_head(review_history, monkeypatch):
@@ -888,7 +897,7 @@ def test_pull_request_review_uses_merge_base_and_binds_head(review_history, monk
         critical_review.check(*args)
     state, reason = review_verdict_poster.decision(
         args[2], "main", {"number": 104, "headRefOid": head, "baseRefOid": pr["base"]["sha"]},
-        "refs/heads/main", args[3], candidate,
+        "refs/heads/main", args[3], candidate, reviewer_input=(1003, "success"),
     )
     assert state == "failure" and "needs a VERDICT" in reason
 
@@ -928,6 +937,7 @@ def test_critical_review_binds_queue_entry_to_pr_head(review_history, monkeypatc
     critical_review.check(*args)
     assert review_verdict_poster.decision(
         "test/example", "main", {"number": 104, **pr}, "refs/heads/main", ref, candidate, queue=True,
+        reviewer_input=(1003, "success"),
     )[0] == "success"
     state, reason = review_verdict_poster.decision(
         "test/example", "main", {"number": 104, **pr, "headRefOid": "f" * 40},
@@ -1031,6 +1041,9 @@ def test_poster_fails_closed_on_api_error_or_moved_snapshot(review_history, monk
     ("offset shift", "pending"),
     ("cursor drift", "pending"),
     ("missing receipt", "pending"),
+    ("independent denial", "failure"),
+    ("missing independent verdict", "failure"),
+    ("independent status read error", "pending"),
     ("identity drift", "pending"),
     ("retarget during files", "pending"),
     ("dequeue during files", "pending"),
@@ -1047,7 +1060,7 @@ def test_poster_replaces_both_successes_when_review_inputs_change(review_history
     git = critical_review.git
     merge = git("commit-tree", f"{queued}^{{tree}}", "-p", base, "-p", head, "-m", "test merge").decode().strip()
     git("update-ref", "refs/pull/104/merge", merge)
-    bot_id = 1001
+    bot_id = 1003
     pr = {"number": 104, "headRefOid": head, "baseRefOid": base, "mergeQueueEntry": {
         "id": "fixture-queue", "baseCommit": {"oid": base}, "headCommit": {"oid": queued},
     }}
@@ -1060,7 +1073,18 @@ def test_poster_replaces_both_successes_when_review_inputs_change(review_history
     cached_drift = change.endswith("cached")
     verdict_id = 101 if change == "body disagreement" else 100
     unrelated = {"id": 1002, "node_id": "fixture-user"}
-    reviewer = {"id": bot_id, "node_id": "fixture-reviewer"}
+    reviewer = {"id": 1001, "node_id": "fixture-reviewer"}
+
+    def reviewer_status(repo, sha, account):
+        assert (repo, sha, account) == ("test/example", head, bot_id)
+        if clock.now >= 30:
+            if change == "independent denial":
+                return 2, "failure"
+            if change == "missing independent verdict":
+                return None
+            if change == "independent status read error":
+                raise subprocess.CalledProcessError(1, "status history")
+        return 1, "success"
 
     def comments(rest=False):
         rows = [{"id": index, "user": unrelated, "body": "Unrelated comment"} for index in range(1, 103)]
@@ -1138,6 +1162,7 @@ def test_poster_replaces_both_successes_when_review_inputs_change(review_history
 
     monkeypatch.setattr(critical_review, "github", github)
     monkeypatch.setattr(review_verdict_poster, "github", github)
+    monkeypatch.setattr(review_verdict_poster, "reviewer_status", reviewer_status)
     monkeypatch.setattr(review_verdict_poster, "time", SimpleNamespace(
         monotonic=lambda: clock.now, sleep=lambda delay: setattr(clock, "now", clock.now + delay),
     ))
@@ -1208,7 +1233,7 @@ def test_poster_blocks_discovered_targets_on_cold_start_read_error(monkeypatch, 
 ])
 def test_status_history_error_only_allows_blocking_writes_and_retries_failed_post(monkeypatch, state, retire_queue):
     head, queued = "a" * 40, "b" * 40
-    pr = {"number": 104}
+    pr = {"number": 104, "headRefOid": head}
     found = {head: [(pr, False)], queued: [(pr, True)]}
     clock = SimpleNamespace(now=0)
     writes = []
@@ -1229,6 +1254,7 @@ def test_status_history_error_only_allows_blocking_writes_and_retries_failed_pos
     )
     monkeypatch.setattr(review_verdict_poster, "merge_refs", lambda *args: {})
     monkeypatch.setattr(review_verdict_poster, "comment_snapshot", lambda *args: [])
+    monkeypatch.setattr(review_verdict_poster, "reviewer_status", lambda *args: (1, "success"))
     monkeypatch.setattr(review_verdict_poster, "read_pr", lambda *args: pr)
     monkeypatch.setattr(review_verdict_poster, "decision", lambda *args, **kwargs: (state, "fixture result"))
     monkeypatch.setattr(review_verdict_poster, "github", github)
@@ -1266,6 +1292,26 @@ def test_poster_uses_only_its_own_previous_status(monkeypatch, previous, state, 
         "-f", "context=review-verdict", "-f", f"state={state}", "-f", "description=reason",
         "-f", f"target_url=https://github.example/{repo}/pull/104",
     )] if posts else [])
+
+
+def test_reviewer_status_ignores_writing_app_and_reads_newest_trusted_input(monkeypatch):
+    head = "a" * 40
+    endpoint = f"repos/test/example/commits/{head}/statuses?per_page=100"
+    context = review_verdict_poster.INPUT_CONTEXT
+    writing_app = {"id": 5, "context": context, "state": "success", "creator": {"id": 1001}}
+    derived = {"id": 4, "context": "review-verdict", "state": "success", "creator": {"id": 1003}}
+    denial = {"id": 3, "context": context, "state": "failure", "creator": {"id": 1003}}
+    old_go = {**denial, "id": 2, "state": "success"}
+    pages = [[writing_app, derived]]
+
+    def github(*args):
+        assert args == ("--paginate", "--slurp", endpoint)
+        return pages
+
+    monkeypatch.setattr(review_verdict_poster, "github", github)
+    assert review_verdict_poster.reviewer_status("test/example", head, 1003) is None
+    pages.append([denial, old_go])
+    assert review_verdict_poster.reviewer_status("test/example", head, 1003) == (3, "failure")
 
 
 def _assert_single_ci_check_producers(workflows):
