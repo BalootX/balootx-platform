@@ -161,7 +161,7 @@ def validate_results(event: str, results: dict) -> None:
     expected = {
         "plan": "success",
         "preflight": "success",
-        "commit-screen": "skipped" if event == "workflow_dispatch" else "success",
+        "commit-screen": "skipped" if event in ("workflow_dispatch", "schedule") else "success",
         "dependency-review": "success" if event == "pull_request" else "skipped",
         "python-version-smoke": "success" if event == "pull_request" else "skipped",
         "python-affected": "success" if tests else "skipped",
@@ -178,6 +178,33 @@ def validate_results(event: str, results: dict) -> None:
     actual = {job: details["result"] for job, details in results.items()}
     if actual != expected:
         raise ValueError(f"CI producers differ from the plan: expected={expected}, actual={actual}")
+
+
+def validate_nightly_results(results: dict) -> None:
+    head = git("rev-parse", "HEAD").decode("ascii").strip()
+    event_head = os.environ["GITHUB_SHA"]
+    result = "failure"
+    try:
+        if head != event_head:
+            raise ValueError("nightly rollup checkout does not match the event head")
+        validate_results("schedule", results)
+        result = "success"
+    finally:
+        plan_outputs = results.get("plan", {}).get("outputs")
+        receipt = {
+            "event": "schedule",
+            "ref": os.environ["GITHUB_REF"],
+            "runId": os.environ["GITHUB_RUN_ID"],
+            "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"],
+            "eventHead": event_head,
+            "head": head,
+            "tree": git("rev-parse", "HEAD^{tree}").decode("ascii").strip(),
+            "profile": "full" if isinstance(plan_outputs, dict) and plan_outputs.get("full") == "true" else None,
+            "result": result,
+            "producers": {name: job.get("result") for name, job in results.items()},
+        }
+        path = Path(os.environ["RUNNER_TEMP"], "nightly-full-result.json")
+        path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 
 def validate_coverage(receipts: Path, head: str, history: dict, event: str) -> dict:
@@ -220,12 +247,22 @@ def main() -> None:
             if (group["head_ref"] != os.environ["GITHUB_REF"] or group["head_sha"] != os.environ["GITHUB_SHA"]
                     or group["head_sha"] != checked_out):
                 raise ValueError("checkout or workflow context does not match the merge group head")
+        elif event == "schedule":
+            if os.environ["GITHUB_REF"] != "refs/heads/main" or os.environ["GITHUB_REF_PROTECTED"] != "true":
+                raise ValueError("nightly CI requires protected main")
+            if git("rev-parse", "HEAD").decode("ascii").strip() != os.environ["GITHUB_SHA"]:
+                raise ValueError("nightly checkout does not match the event head")
         outputs = current_plan(event, os.getenv("PR_BASE", ""), os.getenv("PR_HEAD", ""))
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
             for key, value in outputs.items():
                 print(f"{key}={json.dumps(value, ensure_ascii=True, separators=(',', ':'))}", file=stream)
     elif mode == "gate":
-        validate_results(os.environ["GITHUB_EVENT_NAME"], json.loads(os.environ["CI_RESULTS"]))
+        event = os.environ["GITHUB_EVENT_NAME"]
+        results = json.loads(os.environ["CI_RESULTS"])
+        if event == "schedule":
+            validate_nightly_results(results)
+        else:
+            validate_results(event, results)
     elif mode == "coverage":
         coverage = validate_coverage(Path(sys.argv[2]), os.environ["GITHUB_SHA"],
                                      json.loads(HISTORY.read_bytes()), os.environ["GITHUB_EVENT_NAME"])

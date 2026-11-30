@@ -1,6 +1,8 @@
 name: ci
 
 on:
+  schedule:
+    - cron: '0 20 * * *'
   workflow_dispatch:
     inputs:
       viewer-seat-proof:
@@ -29,7 +31,7 @@ permissions:
   contents: read
 
 concurrency:
-  # Keep one group per PR and a unique group per push, dispatch or merge queue run.
+  # Keep one group per PR and a unique group for every other run.
   group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name != 'pull_request' && github.run_id || 'pr' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -1299,13 +1301,15 @@ jobs:
           retention-days: 7
 
   commit-screen:
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' && github.event_name != 'schedule'
     uses: ./.github/workflows/commit-screen.yml
 
   ci-gate:
     outputs:
       dev-foundry-artifact-id: ${{ needs.foundry.outputs.dev-artifact-id }}
-    name: ${{ github.event_name == 'workflow_dispatch' && 'CI diagnostic result' || 'ci-gate' }}
+    name: >-
+      ${{ github.event_name == 'schedule' && 'Nightly full suite result' ||
+          github.event_name == 'workflow_dispatch' && 'CI diagnostic result' || 'ci-gate' }}
     needs: [plan, preflight, commit-screen, dependency-review, python-version-smoke, docker-constraints, identity-postgres, postgres-configuration, foundry, sdks, python-affected, python-wheelhouse, ffmpeg-packages, native-build, native-sanitizers, python-windows, python-fast-run, python-backend-run, python-heavy, python-coverage, media-inputs, remotion-checks, remotion-image-parity, media-render, media-release-smoke]
     if: ${{ always() && !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
@@ -1336,7 +1340,8 @@ jobs:
           test "$base_files" = $'ci/critical-paths.json\nci/critical_review.py'
           git show "$REVIEW_BASE:ci/critical_review.py" > "$RUNNER_TEMP/critical-review.py"
           python3 -I "$RUNNER_TEMP/critical-review.py"
-      - env:
+      - id: validate-results
+        env:
           CI_RESULTS: ${{ toJSON(needs) }}
           IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
         run: |
@@ -1345,6 +1350,14 @@ jobs:
             exit 1
           fi
           python3 -P scripts/ci_scope.py gate
+      - name: Retain the nightly rollup
+        if: ${{ !cancelled() && github.event_name == 'schedule' && steps.validate-results.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-full-result-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nightly-full-result.json
+          if-no-files-found: error
+          retention-days: 7
 
   dev-runtime:
     needs: [ci-gate]
