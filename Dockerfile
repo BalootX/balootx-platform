@@ -30,7 +30,7 @@ PY
 python -m pip install --dry-run --ignore-installed -r /tmp/verifier-requirements.txt
 SH
 
-FROM node:26-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS remotion-build
+FROM node:26-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS remotion-build
 WORKDIR /remotion
 COPY src/baloot_platform/video/remotion/package.json src/baloot_platform/video/remotion/package-lock.json ./
 RUN --mount=type=cache,id=balootx-remotion-npm,target=/root/.npm,sharing=locked sha256sum package-lock.json > .lock-sha256 && npm ci --ignore-scripts
