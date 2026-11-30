@@ -720,6 +720,42 @@ def test_release_run_preserves_failed_child_diagnostics(tmp_path: Path) -> None:
     assert receipt["stderr"]["bytes"] > 0
 
 
+@pytest.mark.parametrize(("failure", "status"), [
+    (FileNotFoundError, "launch_failed"),
+    (KeyboardInterrupt, "cancelled"),
+])
+def test_release_run_keeps_source_bound_receipt_if_launch_or_wait_is_interrupted(
+    tmp_path, monkeypatch, failure, status,
+):
+    head, tree = "a" * 40, "b" * 40
+    monkeypatch.setattr(render_release, "git", lambda *args, **kwargs: f"{head}\n{tree}")
+    receipt_file = tmp_path / "diagnostic.receipt.json"
+    terminated = []
+
+    def interrupted(*args, **kwargs):
+        raise failure()
+
+    child = SimpleNamespace(wait=interrupted, poll=lambda: -15 if terminated else None)
+
+    def launch(*args, **kwargs):
+        assert json.loads(receipt_file.read_bytes())["status"] == "started"
+        if failure is FileNotFoundError:
+            raise failure()
+        return child
+
+    monkeypatch.setattr(render_release.subprocess, "Popen", launch)
+    monkeypatch.setattr(render_release, "_terminate_process_tree", terminated.append)
+    with pytest.raises(failure):
+        render_release._run(["renderer"], stage="diagnostic", evidence_dir=tmp_path)
+
+    receipt = json.loads(receipt_file.read_bytes())
+    assert receipt["status"] == status
+    assert (receipt["sourceHead"], receipt["sourceTree"]) == (head, tree)
+    assert receipt["finishedUtc"]
+    assert receipt["stdout"]["bytes"] == receipt["stderr"]["bytes"] == 0
+    assert terminated == ([child] if failure is KeyboardInterrupt else [])
+
+
 def test_release_renderer_help_never_starts_a_render() -> None:
     result = subprocess.run(
         [render_release.sys.executable, "-P", "scripts/render_release.py", "--help"],

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from PIL import Image
 import pytest
 
-from scripts import render_kickoff, render_research_notice as notice
+from scripts import remotion_image_parity, render_kickoff, render_research_notice as notice
 
 
 @pytest.fixture
@@ -534,9 +534,10 @@ def test_public_renderer_refuses_invalid_kickoff_receipts(
 @pytest.mark.parametrize("stale", [
     None, "image", "missing image", "source", "kickoff receipt", "missing kickoff",
     "checkout", "archive", "lockfile", "dependencies", "dependency path",
+    "Python constraints", "Python dependencies",
 ])
 def test_notice_selected_main_reaches_gates_with_selected_fixture(
-    tmp_path, monkeypatch, approved_layout_bytes, kickoff_clock, stale
+    tmp_path, monkeypatch, approved_layout_bytes, kickoff_clock, stale, capsys,
 ):
     selection = notice.select_deal(notice.DEAL_SOURCES[1][0])
     expected_trace = json.loads(selection["fixture"].read_text(encoding="utf-8"))["exactTracePrefix"]
@@ -557,6 +558,14 @@ def test_notice_selected_main_reaches_gates_with_selected_fixture(
         encoding="utf-8",
     )
     (worker / "package-lock.json").write_bytes(lockfile.read_bytes())
+    pins = root / "requirements-docker.txt"
+    pins.write_bytes(b"renderer-helper==2.0.0\n")
+    worker_pins = worker / pins.name
+    worker_pins.write_bytes(b"renderer-helper==1.0.0\n" if stale == "Python constraints" else pins.read_bytes())
+    monkeypatch.setattr(remotion_image_parity, "WORKER_PYTHON_CONSTRAINTS", worker_pins)
+    monkeypatch.setattr(remotion_image_parity, "subprocess", SimpleNamespace(run=lambda *args, **kwargs: SimpleNamespace(
+        stdout="Renderer-Helper==1.0.0\n" if stale == "Python dependencies" else "Renderer-Helper==2.0.0\n",
+    )))
     if stale == "archive":
         source_head, source_tree = "a" * 40, "b" * 40
     else:
@@ -711,6 +720,7 @@ def test_notice_selected_main_reaches_gates_with_selected_fixture(
             notice.main(**inputs)
         assert events == ["design"]
         assert not output.exists()
+        assert "render-worker-admission" not in capsys.readouterr().err
         return
 
     notice.main(**inputs)
@@ -718,9 +728,15 @@ def test_notice_selected_main_reaches_gates_with_selected_fixture(
     assert events == ["design", "build", "engine", "validation", "ffprobe", "provenance"]
     receipt = json.loads((output / "owner-approval.json").read_text(encoding="utf-8"))
     provenance_receipt = json.loads((output / "provenance-notice.json").read_text(encoding="utf-8"))
-    for document in (receipt, provenance_receipt):
+    admission = json.loads(capsys.readouterr().err)
+    assert admission["kind"] == "render-worker-admission"
+    assert admission["status"] == "passed"
+    for document in (receipt, provenance_receipt, admission):
+        assert document["sourceHead"] == source_head
+        assert document["sourceTree"] == source_tree
         assert document["imageId"] == image_id
         assert document["packageLockSha256"] == lock_digest
+        assert document["pythonConstraintsSha256"] == notice._sha256(pins)
         assert document["kickoffMainHead"] == "d" * 40
         assert document["checkedAt"] == kickoff_clock.strftime("%Y-%m-%dT%H:%M:%SZ")
     assert receipt["dealIdentifier"] == selection["identifier"]

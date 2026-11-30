@@ -1563,6 +1563,66 @@ def test_foundry_archive_inventory_requires_exact_names_and_bytes(root, tmp_path
         assert "Playwright package cache inventory" in verified.stderr
 
 
+@pytest.mark.parametrize("case", ["success", "failure", "not_started", "cancelled", "stale", "missing", "invalid"])
+def test_media_render_records_and_requires_stage_diagnostics(root, tmp_path, case):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    steps = jobs["media-render"]["steps"]
+    finalize, upload = steps[-2:]
+    assert finalize["if"] == upload["if"] == "always()"
+    assert upload["with"]["if-no-files-found"] == "error"
+    assert "${{ github.run_attempt }}" in upload["with"]["name"]
+    assert finalize["env"] == {
+        "SHARD": "${{ matrix.shard }}",
+        "HOOK_OUTCOME": "${{ steps.hook-layout.outcome }}",
+        "RENDER_OUTCOME": "${{ steps.render-shard.outcome }}",
+        "TRANSITION_OUTCOME": "${{ steps.transition-layout.outcome }}",
+    }
+    assert {step.get("id") for step in steps} >= {"hook-layout", "render-shard", "transition-layout"}
+    head, tree = subprocess.check_output(
+        ["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=root, text=True, timeout=10,
+    ).splitlines()
+    output = tmp_path / "media-stage-logs"
+    child = output / "shard"
+    stage = "flagship.receipt.json"
+    outcome = {"not_started": "skipped", "cancelled": "cancelled", "failure": "failure"}.get(case, "success")
+    status = {"success": "passed", "failure": "failed", "cancelled": "cancelled", "skipped": "not_started"}[outcome]
+    if case != "not_started":
+        child.mkdir(parents=True)
+        (output / "render-shard.log").touch()
+        for stream in ("stdout", "stderr"):
+            (child / f"flagship.{stream}.log").touch()
+        value = {
+            "schemaVersion": 1, "stage": "flagship", "sourceHead": head,
+            "sourceTree": "0" * 40 if case == "stale" else tree,
+            "status": "started" if case == "cancelled" else "launch_failed" if case == "failure" else "passed",
+        }
+        if case != "missing":
+            (child / stage).write_text("{" if case == "invalid" else json.dumps(value), encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", finalize["run"]], cwd=root, capture_output=True, text=True, timeout=15,
+        env={
+            **os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_SHA": head, "GITHUB_RUN_ID": "123",
+            "GITHUB_RUN_ATTEMPT": "2", "SHARD": "flagship", "HOOK_OUTCOME": "skipped",
+            "RENDER_OUTCOME": outcome, "TRANSITION_OUTCOME": "",
+        },
+    )
+    value = json.loads((output / "status.json").read_bytes())
+    assert (value["sourceHead"], value["sourceTree"], value["runId"], value["runAttempt"]) == (head, tree, "123", "2")
+    assert {stage: row["status"] for stage, row in value["stages"].items()} == {
+        "hook-layout": "not_started", "render-shard": status, "transition-layout": "not_started",
+    }
+    if case in {"stale", "missing", "invalid"}:
+        assert result.returncode == 1
+        assert value["validationErrors"]
+    else:
+        assert result.returncode == 0, result.stderr
+        assert not value["validationErrors"]
+    if case in {"success", "failure", "cancelled"}:
+        expected = "launch_failed" if case == "failure" else status
+        assert value["childReceipts"] == {f"shard/{stage}": expected}
+
+
 def test_remotion_image_parity_builds_and_checks_the_video_worker(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     parity = jobs["remotion-image-parity"]
@@ -1570,7 +1630,7 @@ def test_remotion_image_parity_builds_and_checks_the_video_worker(root):
     assert parity["if"] == "needs.plan.outputs.video_worker == 'true'"
     assert jobs["plan"]["outputs"]["video_worker"] == "${{ steps.plan.outputs.video_worker }}"
     assert "remotion-image-parity" in jobs["media-render"]["needs"]
-    checkout, restore, build, check, check_checkout, save = parity["steps"]
+    checkout, restore, build, check_checkout, save = parity["steps"]
     assert checkout["with"]["persist-credentials"] is False
     assert restore["with"] == save["with"]
     assert all(path in restore["with"]["key"] for path in (
@@ -1580,11 +1640,6 @@ def test_remotion_image_parity_builds_and_checks_the_video_worker(root):
     assert "--target video-worker --load" in build["run"] and "--push" not in build["run"]
     assert build["env"]["MAIN_PUSH"] == "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
     assert "elif [[ \"$MAIN_PUSH\" == 'true' ]]; then\n  cache_args+=(--cache-to " in build["run"]
-    assert "docker run --rm --network none" in check["run"]
-    assert "sha256sum --check --strict /opt/baloot-remotion/.lock-sha256" in check["run"]
-    assert "python -P scripts/remotion_image_parity.py /opt/baloot-remotion/node_modules package-lock.json" in check["run"]
-    assert "target=/check/package-lock.json,readonly" in check["run"]
-    assert "target=/check/scripts/remotion_image_parity.py,readonly" in check["run"]
     assert "sudo chown -R 10001" in check_checkout["run"]
     assert "docker run --rm --network none --read-only --workdir /checkout" in check_checkout["run"]
     assert "target=/checkout,readonly" in check_checkout["run"]
@@ -1592,6 +1647,7 @@ def test_remotion_image_parity_builds_and_checks_the_video_worker(root):
     assert 'test "$(id -u)" -eq 10001' in check_checkout["run"]
     assert "notice.main(source_head=head, source_tree=tree)" in check_checkout["run"]
     assert 'run_producer("wrong", source_tree, source_tree)' in check_checkout["run"]
+    assert 'receipt["pythonConstraintsSha256"]' in check_checkout["run"]
     checkout_run = check_checkout["run"]
     assert "checkout_renderer = notice.STYLE.parents[1]" in checkout_run
     assert 'assert not (checkout_renderer / "node_modules").exists()' in checkout_run

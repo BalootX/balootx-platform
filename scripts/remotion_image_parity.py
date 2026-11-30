@@ -1,9 +1,14 @@
 """Check a production node_modules tree against an npm package lock."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import platform
+import subprocess
 import sys
+
+
+WORKER_PYTHON_CONSTRAINTS = Path("/opt/baloot-build/requirements-docker.txt")
 
 
 def npm_platform():
@@ -76,6 +81,24 @@ def check_parity(node_modules, lockfile):
             problems.append(f"version mismatch {path}: expected {version}, found {actual!r}")
     problems.extend(f"extra {path}" for path in sorted(installed.keys() - expected.keys()))
     return problems
+
+
+def verify_python_parity(constraints: Path) -> str:
+    pins = constraints.read_bytes()
+    if WORKER_PYTHON_CONSTRAINTS.read_bytes() != pins:
+        raise ValueError("public render Python constraints do not match the selected build")
+    installed = subprocess.run(
+        [
+            sys.executable, "-I", "-B", "-m", "pip", "--disable-pip-version-check",
+            "list", "--format=freeze", "--exclude", "pip", "--exclude", "baloot-platform",
+        ],
+        check=True, capture_output=True, text=True, timeout=15,
+    ).stdout.casefold().splitlines()
+    unexpected = set(installed).difference(pins.decode("utf-8").casefold().splitlines())
+    if not installed or unexpected:
+        detail = ", ".join(sorted(unexpected)) if installed else "no installed packages"
+        raise ValueError(f"public render Python dependencies do not match the selected constraints: {detail}")
+    return hashlib.sha256(pins).hexdigest()
 
 
 def main():

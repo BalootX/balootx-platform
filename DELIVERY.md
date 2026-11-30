@@ -194,7 +194,9 @@ docker run --rm --pull=never --network none --read-only --user 10001 \
     --source-head "$SOURCE_HEAD" --source-tree "$SOURCE_TREE" --output /output
 ```
 
-The producer runs the image's installed Remotion package and verifies its locked dependency tree while reading render inputs and assets from the pinned checkout. The worker disables [persistent bundle caching](https://www.remotion.dev/docs/bundle#enablecaching) to keep the installed runtime read-only. The hosted `remotion-image-parity` job exercises this public producer preflight with the image's default user.
+Before building a render bundle, the public producer verifies that the recorded build digest, image stamp and installed Remotion lockfile match the checkout. It compares the production npm dependency tree to that lockfile, compares the worker's Python constraints to the checkout and checks the installed Python package versions against those constraints. It emits a JSON admission record on stderr with the source commit and tree, image ID, lockfile and constraints digests, and kickoff identity. Completed output carries the same bindings. The worker disables [persistent bundle caching](https://www.remotion.dev/docs/bundle#enablecaching) to keep the installed runtime read-only.
+
+The hosted `remotion-image-parity` job exercises this preflight with the built image's default user and synthetic receipts. For deployed-worker qualification, capture the admission record from the approved receiving launcher with the exact public-main checkout, deployed image ID, build receipt and fresh kickoff receipt. A separate receiving launcher needs to invoke the same producer preflight and retain its receipt before starting a render.
 
 ## Rollback
 

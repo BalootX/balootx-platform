@@ -917,24 +917,6 @@ jobs:
             cache_args+=(--cache-to "type=local,dest=$cache_dir,mode=min")
           fi
           docker buildx build --target video-worker --load --tag balootx-video-worker-parity "${cache_args[@]}" .
-      - name: Check the runtime against the checkout lockfile
-        run: |
-          docker run --rm --network none --workdir /check \
-            --mount "type=bind,source=$GITHUB_WORKSPACE/src/baloot_platform/video/remotion/package-lock.json,target=/check/package-lock.json,readonly" \
-            --mount "type=bind,source=$GITHUB_WORKSPACE/requirements-docker.txt,target=/check/requirements-docker.txt,readonly" \
-            --mount "type=bind,source=$GITHUB_WORKSPACE/scripts/remotion_image_parity.py,target=/check/scripts/remotion_image_parity.py,readonly" \
-            balootx-video-worker-parity sh -ec '
-              sha256sum --check --strict /opt/baloot-remotion/.lock-sha256
-              cmp requirements-docker.txt /opt/baloot-build/requirements-docker.txt
-              python -m pip list --format=freeze --exclude pip --exclude baloot-platform > /tmp/render-pip.txt
-              if grep -Fixv -f requirements-docker.txt /tmp/render-pip.txt; then
-                echo "Unexpected Python package versions in the worker" >&2
-                exit 1
-              else
-                test "$?" -eq 1
-              fi
-              exec python -P scripts/remotion_image_parity.py /opt/baloot-remotion/node_modules package-lock.json
-            '
       - name: Verify public producer preflight inside the video worker
         timeout-minutes: 2
         run: |
@@ -974,8 +956,12 @@ jobs:
               test "$(id -u)" -eq 10001
               exec python -B - "$@"
             ' worker "$source_head" "$source_tree" <<'PY'
+          from contextlib import redirect_stderr
           from datetime import UTC, datetime
+          import io
+          import json
           import os
+          from pathlib import Path
           import subprocess
           import sys
           from unittest.mock import patch
@@ -998,12 +984,14 @@ jobs:
           assert not (checkout_renderer / "node_modules").exists()
           for asset in ("scripts/ffmpeg-runtime.json", "src/style.css", "src/playback-timing.mjs"):
               assert (WORKER_RENDERER_ROOT / asset).read_bytes() == (checkout_renderer / asset).read_bytes(), asset
+          evidence = io.StringIO()
           with (
               patch.object(render_kickoff, "utc_now", return_value=datetime(2026, 1, 1, tzinfo=UTC)),
               patch.object(notice, "build_notice_bundle", side_effect=PreflightPassed),
           ):
               try:
-                  run_producer("valid", source_head, source_tree)
+                  with redirect_stderr(evidence):
+                      run_producer("valid", source_head, source_tree)
               except PreflightPassed:
                   pass
               else:
@@ -1015,6 +1003,13 @@ jobs:
                       raise
               else:
                   raise SystemExit("public producer accepted the wrong source commit")
+          receipt = json.loads(evidence.getvalue())
+          assert receipt["status"] == "passed"
+          assert receipt["sourceHead"] == source_head and receipt["sourceTree"] == source_tree
+          assert receipt["imageId"] == os.environ["BALOOT_RENDER_IMAGE_ID"]
+          assert receipt["packageLockSha256"] == notice._sha256(checkout_renderer / "package-lock.json")
+          assert receipt["pythonConstraintsSha256"] == notice._sha256(Path("requirements-docker.txt"))
+          print(evidence.getvalue(), end="")
           subprocess.run(
               ["node", "--input-type=module", "-e",
                "import '@remotion/bundler'; import '@remotion/renderer'; "
@@ -1058,17 +1053,23 @@ jobs:
           path: outputs/professional-video-prototypes
           digest-mismatch: error
       - name: Check synthetic hook layouts
+        id: hook-layout
         if: matrix.shard == 'decision'
-        run: >-
-          node tests/hook-layout.integration.mjs ../../../../outputs/professional-video-prototypes/render-bundle-decision.json "$HOOK_FRAMES_DIR"
+        run: |
+          mkdir -p "$RUNNER_TEMP/media-stage-logs"
+          node tests/hook-layout.integration.mjs ../../../../outputs/professional-video-prototypes/render-bundle-decision.json "$HOOK_FRAMES_DIR" \
+            >"$RUNNER_TEMP/media-stage-logs/hook-layout.log" 2>&1
         env:
           HOOK_FRAMES_DIR: ${{ runner.temp }}/notice-on-hook-frames
       - name: Render the governed media shard
+        id: render-shard
         working-directory: .
         env:
           SHARD: ${{ matrix.shard }}
-          BALOOT_RENDER_EVIDENCE_DIR: ${{ runner.temp }}/media-stage-logs
+          BALOOT_RENDER_EVIDENCE_DIR: ${{ runner.temp }}/media-stage-logs/shard
         run: |
+          mkdir -p "$RUNNER_TEMP/media-stage-logs"
+          exec >"$RUNNER_TEMP/media-stage-logs/render-shard.log" 2>&1
           cpus="$(python -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:4])))')"
           taskset --cpu-list "$cpus" sh -ec '
             test "$(nproc)" -le 4
@@ -1092,9 +1093,12 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Check synthetic transition layouts
+        id: transition-layout
         if: matrix.shard == 'decision'
         working-directory: .
         run: |
+          mkdir -p "$RUNNER_TEMP/media-stage-logs"
+          exec >"$RUNNER_TEMP/media-stage-logs/transition-layout.log" 2>&1
           bundle="$RUNNER_TEMP/transition-layout-bundle.json"
           PYTHONPATH="$PWD:$PWD/src" python -P - "$bundle" <<'PY'
           import json
@@ -1114,13 +1118,99 @@ jobs:
           PY
           cd src/baloot_platform/video/remotion
           node tests/transition-layout.integration.mjs "$bundle" "$RUNNER_TEMP/media-stage-logs/transition-layout"
-      - name: Retain render stage logs
-        if: '!cancelled()'
+      - name: Record render stage status
+        if: always()
+        timeout-minutes: 1
+        working-directory: .
+        shell: python
+        env:
+          SHARD: ${{ matrix.shard }}
+          HOOK_OUTCOME: ${{ steps.hook-layout.outcome }}
+          RENDER_OUTCOME: ${{ steps.render-shard.outcome }}
+          TRANSITION_OUTCOME: ${{ steps.transition-layout.outcome }}
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          output = Path(os.environ["RUNNER_TEMP"]) / "media-stage-logs"
+          output.mkdir(parents=True, exist_ok=True)
+          commit = os.environ["GITHUB_SHA"]
+          tree = None
+          try:
+              head, checkout_tree = subprocess.check_output(
+                  ["git", "rev-parse", "HEAD", "HEAD^{tree}"], stderr=subprocess.DEVNULL,
+                  text=True, timeout=10,
+              ).splitlines()
+              if head == commit:
+                  tree = checkout_tree
+          except (OSError, ValueError, subprocess.SubprocessError):
+              pass
+          stages, children, errors = {}, {}, []
+          outcomes = {"success": "passed", "failure": "failed", "cancelled": "cancelled",
+                      "skipped": "not_started", "": "not_started"}
+          for stage, variable in (("hook-layout", "HOOK_OUTCOME"), ("render-shard", "RENDER_OUTCOME"),
+                                  ("transition-layout", "TRANSITION_OUTCOME")):
+              status = outcomes[os.environ[variable]]
+              log = output / f"{stage}.log"
+              stages[stage] = {"status": status, "log": log.name if log.is_file() else None}
+              if status != "not_started" and tree is None:
+                  errors.append(f"{stage}: checkout commit or tree unavailable")
+              if status in {"passed", "failed"} and not log.is_file():
+                  errors.append(f"{stage}: stage log unavailable")
+
+          shard = output / "shard"
+          for path in sorted(shard.rglob("*.receipt.json")):
+              name = path.relative_to(output).as_posix()
+              stage = path.name.removesuffix(".receipt.json")
+              try:
+                  receipt = json.loads(path.read_bytes())
+                  if receipt["schemaVersion"] != 1 or receipt["stage"] != stage or receipt["status"] not in {
+                      "started", "passed", "failed", "launch_failed", "timed_out", "cancelled"
+                  }:
+                      raise ValueError("unexpected receipt fields")
+              except (OSError, ValueError, TypeError, KeyError):
+                  errors.append(f"{name}: invalid stage receipt")
+                  continue
+              status = receipt["status"]
+              if status == "started":
+                  status = "cancelled" if stages["render-shard"]["status"] == "cancelled" else "interrupted"
+              children[name] = status
+              if tree is None or (receipt.get("sourceHead"), receipt.get("sourceTree")) != (commit, tree):
+                  errors.append(f"{name}: receipt source mismatch")
+              for stream in ("stdout", "stderr"):
+                  if not path.with_name(f"{stage}.{stream}.log").is_file():
+                      errors.append(f"{name}: {stream} unavailable")
+              if status == "interrupted":
+                  errors.append(f"{name}: missing terminal receipt")
+              if stages["render-shard"]["status"] == "passed" and status != "passed":
+                  errors.append(f"{name}: unsuccessful receipt in a passing shard")
+          for log in shard.rglob("*.std*.log"):
+              if not log.with_name(log.name.rsplit(".", 2)[0] + ".receipt.json").is_file():
+                  errors.append(f"{log.relative_to(output)}: missing stage receipt")
+          if stages["render-shard"]["status"] == "passed":
+              attempts = [shard, shard / "repeat"] if os.environ["SHARD"] == "companion" else [shard]
+              for attempt in attempts:
+                  if not any(attempt.glob("*.receipt.json")):
+                      errors.append(f"{attempt.relative_to(output)}: missing render receipts")
+
+          receipt = {
+              "schemaVersion": 1, "sourceHead": commit, "sourceTree": tree,
+              "runId": os.environ["GITHUB_RUN_ID"], "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "shard": os.environ["SHARD"], "stages": stages, "childReceipts": children,
+              "validationErrors": errors,
+          }
+          (output / "status.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          if errors:
+              raise SystemExit("\n".join(errors))
+      - name: Retain render stage diagnostics
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: media-stage-logs-${{ matrix.shard }}
+          name: media-stage-logs-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/media-stage-logs/
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7
 
   media-release-smoke:

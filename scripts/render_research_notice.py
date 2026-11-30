@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 
 import yaml
 from PIL import Image, ImageDraw, ImageFont
@@ -38,7 +39,7 @@ from baloot_platform.video.render_bundle import (
 )
 from baloot_platform.video.typography import FONT_BODY_BOLD
 from baloot_platform.video.visual_qa import assert_text_supported, text_bbox
-from scripts.remotion_image_parity import check_parity
+from scripts.remotion_image_parity import check_parity, verify_python_parity
 from scripts.render_kickoff import require_kickoff_receipt, verify_worker_build
 from scripts.render_release import render_timeout_seconds
 from scripts.render_research_scenario_v4_goldens import build_golden_bundle
@@ -518,6 +519,7 @@ def _verify_public_renderer(
         raise ValueError("public render dependencies do not match the selected lockfile")
     return {
         "imageId": image_id, "packageLockSha256": digest,
+        "pythonConstraintsSha256": verify_python_parity(ROOT / "requirements-docker.txt"),
         "kickoffMainHead": main_head, "checkedAt": checked_at,
     }
 
@@ -543,6 +545,14 @@ def main(
     renderer_provenance = _verify_public_renderer(
         renderer.renderer_root, source_head, source_tree
     )
+    print(json.dumps({
+        "schemaVersion": 1,
+        "kind": "render-worker-admission",
+        "status": "passed",
+        "sourceHead": source_head,
+        "sourceTree": source_tree,
+        **renderer_provenance,
+    }), file=sys.stderr, flush=True)
     bundle = build_notice_bundle(
         rules, profile, fixture=fixture, golden=golden,
     )
