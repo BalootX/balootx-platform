@@ -926,7 +926,7 @@ jobs:
           worker_checkout=$(mktemp -d "$RUNNER_TEMP/video-worker-checkout.XXXXXX")
           worker_inputs=$(mktemp -d "$RUNNER_TEMP/video-worker-receipts.XXXXXX")
           cp -a "$GITHUB_WORKSPACE/." "$worker_checkout/"
-          python3 -B - "$worker_inputs" "$source_head" "$source_tree" "$image_id" <<'PY'
+          PYTHONPATH="$PWD:$PWD/src" python3 -B -P - "$worker_inputs" "$source_head" "$source_tree" "$image_id" <<'PY'
           import hashlib
           import json
           from pathlib import Path
@@ -950,11 +950,11 @@ jobs:
           docker run --rm --network none --read-only --workdir /checkout -i \
             --mount "type=bind,source=$worker_checkout,target=/checkout,readonly" \
             --mount "type=bind,source=$worker_inputs,target=/receipts,readonly" \
-            --env PYTHONPATH=/checkout/src --env BALOOT_ROOT=/checkout \
+            --env PYTHONPATH=/checkout:/checkout/src --env BALOOT_ROOT=/checkout \
             --env "BALOOT_RENDER_IMAGE_ID=$image_id" \
             balootx-video-worker-parity sh -ec '
               test "$(id -u)" -eq 10001
-              exec python -B - "$@"
+              exec python -B -P - "$@"
             ' worker "$source_head" "$source_tree" <<'PY'
           from contextlib import redirect_stderr
           from datetime import UTC, datetime
@@ -1057,8 +1057,8 @@ jobs:
         if: matrix.shard == 'decision'
         run: |
           mkdir -p "$RUNNER_TEMP/media-stage-logs"
-          node tests/hook-layout.integration.mjs ../../../../outputs/professional-video-prototypes/render-bundle-decision.json "$HOOK_FRAMES_DIR" \
-            >"$RUNNER_TEMP/media-stage-logs/hook-layout.log" 2>&1
+          exec >"$RUNNER_TEMP/media-stage-logs/hook-layout.log" 2>&1
+          node tests/hook-layout.integration.mjs ../../../../outputs/professional-video-prototypes/render-bundle-decision.json "$HOOK_FRAMES_DIR"
         env:
           HOOK_FRAMES_DIR: ${{ runner.temp }}/notice-on-hook-frames
       - name: Render the governed media shard

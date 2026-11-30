@@ -697,7 +697,7 @@ def test_hosted_ci_contract(root):
     assert not re.search(r"^\s*exit\s+0\s*$", review_step["run"], re.MULTILINE)
     for name in (
         "plan", "ci-gate", "python-coverage", "python-fast-run", "python-backend-run", "python-heavy",
-        "media-inputs", "media-render", "media-release-smoke", "remotion-image-parity",
+        "media-inputs", "media-render", "media-release-smoke",
     ):
         commands = "\n".join(step.get("run", "") for step in jobs[name]["steps"])
         flags = re.findall(r"\bpython3? ([^;\n]*?)scripts/[\w.]+\.py\b", commands)
@@ -1645,6 +1645,9 @@ def test_remotion_image_parity_builds_and_checks_the_video_worker(root):
     assert "target=/checkout,readonly" in check_checkout["run"]
     assert "target=/receipts,readonly" in check_checkout["run"]
     assert 'test "$(id -u)" -eq 10001' in check_checkout["run"]
+    assert 'PYTHONPATH="$PWD:$PWD/src" python3 -B -P - "$worker_inputs"' in check_checkout["run"]
+    assert "--env PYTHONPATH=/checkout:/checkout/src" in check_checkout["run"]
+    assert 'exec python -B -P - "$@"' in check_checkout["run"]
     assert "notice.main(source_head=head, source_tree=tree)" in check_checkout["run"]
     assert 'run_producer("wrong", source_tree, source_tree)' in check_checkout["run"]
     assert 'receipt["pythonConstraintsSha256"]' in check_checkout["run"]
@@ -2016,7 +2019,8 @@ def test_main_ci_retains_synthetic_visual_evidence(root):
     hook = next(step for step in media_steps if step.get("name") == "Check synthetic hook layouts")
     assert hook["if"] == "matrix.shard == 'decision'"
     assert hook["env"]["HOOK_FRAMES_DIR"] == "${{ runner.temp }}/notice-on-hook-frames"
-    assert hook["run"].endswith(' "$HOOK_FRAMES_DIR"')
+    assert hook["run"].rstrip().endswith(' "$HOOK_FRAMES_DIR"')
+    assert 'exec >"$RUNNER_TEMP/media-stage-logs/hook-layout.log" 2>&1' in hook["run"]
     shard = next(step for step in media_steps if step.get("name") == "Upload shard media")
     assert shard["with"]["path"].splitlines() == [
         "${{ runner.temp }}/media-shard.tar",
