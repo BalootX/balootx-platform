@@ -275,23 +275,35 @@ def test_release_verifier_is_single_flight_and_cleans_timed_out_tree(
 
 
 def test_archive_verifier_selects_the_complete_python_scope_once(root: Path):
-    spec = importlib.util.spec_from_file_location(
-        "balootx_verify_archive",
-        root / "scripts/verify_archive.py",
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    selected = [path.name for path in module._archive_python_files(root)]
-    assert len(selected) == len(set(selected))
-    assert set(selected) == {
-        path.name
-        for path in (root / "tests").glob("test_*.py")
-        if path.name
-        not in {
-            "test_performance_evidence.py",
-            "test_security_report.py",
+    source_only_files = {
+        "tests/test_performance_evidence.py",
+        "tests/test_security_report.py",
+    }
+    repository_test_file = "tests/test_repository_structure.py"
+    source_only_nodes = {
+        f"{repository_test_file}::test_runtime_and_build_directories_are_not_tracked",
+        f"{repository_test_file}::test_workspace_root_is_the_repository_root",
+    }
+    files = [
+        path.relative_to(root).as_posix()
+        for path in sorted((root / "tests").glob("test_*.py"))
+    ]
+    nodes_by_file = {file: [f"{file}::test_fixture"] for file in files}
+    nodes_by_file[repository_test_file].extend(sorted(source_only_nodes))
+    node_ids = sorted(node for nodes in nodes_by_file.values() for node in nodes)
+    inventory = json.dumps({"nodeIds": node_ids}).encode("utf-8")
+    manifest = {
+        "files": {
+            **dict.fromkeys(files, {}),
+            "release/test-inventory.json": {"sha256": hashlib.sha256(inventory).hexdigest()},
         }
+    }
+
+    plan = verify_archive.archive_python_plan(manifest, inventory)
+
+    assert verify_archive.SOURCE_ONLY_NODES == source_only_nodes
+    assert plan == {
+        file: sorted(nodes) for file, nodes in nodes_by_file.items() if file not in source_only_files
     }
 
 
