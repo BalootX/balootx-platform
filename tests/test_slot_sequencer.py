@@ -6,6 +6,7 @@ from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from hypothesis import given, strategies as st
@@ -370,8 +371,12 @@ def test_daily_hard_fail(cli, capsys, remove, reason, failed_slot):
     assert not output.exists()
 
 
-def test_valid_plan_publishes_coverage_and_standing_gate_arguments(cli, capsys):
-    _, output, argv = cli
+def test_valid_plan_publishes_coverage_and_standing_gate_arguments(
+    cli, capsys, monkeypatch
+):
+    inventory, output, argv = cli
+    rank = Mock(wraps=sequencer.eligible_rank)
+    monkeypatch.setattr(sequencer, "eligible_rank", rank)
     assert sequencer.main(argv) == 0
     public_report = capsys.readouterr().out
     assert "synthetic-user" not in public_report and "packet-" not in public_report
@@ -399,10 +404,24 @@ def test_valid_plan_publishes_coverage_and_standing_gate_arguments(cli, capsys):
     assert plan["gatePolicySha256"] == sequencer.POLICY_SHA
     assert plan["gateScriptSha256"] == sequencer.GATE_SHA
     assert [row["slotUtc"] for row in plan["slots"]] == SLOTS
+    histories = {
+        (
+            candidate.binding["exactStateId"],
+            tuple(post["exactStateId"] for post in ledger["records"]),
+        )
+        for _, _, ledger, candidate, _ in (call.args for call in rank.call_args_list)
+    }
+    primaries = []
     for i, row in enumerate(plan["slots"]):
-        for label, j in (("primary", i % 2), ("fallback", 1 - i % 2)):
+        primary, fallback = inventory[2 * i + i % 2], inventory[2 * i + 1 - i % 2]
+        assert primary.mechanism != fallback.mechanism
+        for label, candidate, history in (
+            ("primary", primary, primaries),
+            ("fallback", fallback, primaries[:-1]),
+        ):
+            assert (candidate.binding["exactStateId"], tuple(history)) in histories
             assert row[label] == {
-                "packet": f"packet-{i}-{j}",
+                "packet": str(candidate.packet),
                 "slot": SLOTS[i],
                 "qa": "qa.json",
                 "proof": "proof.json",
@@ -411,6 +430,7 @@ def test_valid_plan_publishes_coverage_and_standing_gate_arguments(cli, capsys):
                 "evidence": "evidence",
                 "evidence-sha": "evidence-digest",
             }
+        primaries.append(primary.binding["exactStateId"])
     assert sequencer.main(argv) == 1
     assert json.loads(output.read_bytes()) == plan
 
@@ -488,8 +508,7 @@ def r7():
     return sequencer.load_gate(script, script.parents[1] / "RELEASE-GATE-POLICY.md")
 
 
-@pytest.fixture
-def r7_history(r7):
+def synthetic_caption_history(gate):
     rows = []
     for i, card in enumerate(
         (
@@ -515,7 +534,7 @@ def r7_history(r7):
             "family": f"family-{i}",
             "mechanism": MECHANISMS[1],
         }
-        opener["sha256"] = r7.opener_hash(opener)
+        opener["sha256"] = gate.opener_hash(opener)
         instant = datetime(2030, 1, 1, tzinfo=UTC) + timedelta(minutes=i)
         post_id = f"{100 + i:019d}"
         tiktok = i < 3
@@ -524,13 +543,13 @@ def r7_history(r7):
                 "id": post_id,
                 "url": f"https://www.tiktok.com/@synthetic-user/video/{post_id}",
                 "platform": "TikTok" if tiktok else "Instagram",
-                "status": r7.CONFIRMED if tiktok else "REMOVED_ON_OWNER_WORD",
+                "status": gate.CONFIRMED if tiktok else "REMOVED_ON_OWNER_WORD",
                 "postedAtUtc": instant.isoformat(),
                 "deal": f"deal-{i}",
                 "exactStateId": f"state-{i}",
-                "dealHash": r7.sha_text(f"deal-{i}"),
-                "artifactSha256": r7.sha_text(f"media-{i}"),
-                "captionSha256": r7.sha_text(f"Synthetic caption {i}."),
+                "dealHash": gate.sha_text(f"deal-{i}"),
+                "artifactSha256": gate.sha_text(f"media-{i}"),
+                "captionSha256": gate.sha_text(f"Synthetic caption {i}."),
                 "visibleOpener": opener,
                 "visibleOpenerSha256": opener["sha256"],
                 "visibleFingerprintSha256": opener["sha256"],
@@ -543,7 +562,12 @@ def r7_history(r7):
     return rows
 
 
-@pytest.mark.parametrize(
+@pytest.fixture
+def r7_history(r7):
+    return synthetic_caption_history(r7)
+
+
+caption_window_cases = pytest.mark.parametrize(
     ("index", "latest_tiktok", "eligible"),
     [(6, 2, False), (5, 2, True), (4, 2, True), (13, 2, False), (5, 5, False)],
     ids=[
@@ -554,14 +578,13 @@ def r7_history(r7):
         "latest-tiktok",
     ],
 )
-def test_r7_caption_window(r7, r7_history, tmp_path, index, latest_tiktok, eligible):
-    rows = r7_history
+
+
+def caption_window_candidate(gate, rows, fixture, index, latest_tiktok):
     caption_sha = rows[index]["captionSha256"]
-    inputs = r7.Inputs()
-    fixture = tmp_path / "fixture.json"
     fixture.write_bytes(b"{}")
     rows[2].update(platform="Instagram", status="REMOVED_ON_OWNER_WORD")
-    rows[latest_tiktok].update(platform="TikTok", status=r7.CONFIRMED)
+    rows[latest_tiktok].update(platform="TikTok", status=gate.CONFIRMED)
     previous = rows[latest_tiktok]
     opener = {
         "hand": ["SA"],
@@ -569,15 +592,15 @@ def test_r7_caption_window(r7, r7_history, tmp_path, index, latest_tiktok, eligi
         "family": "new-family",
         "mechanism": MECHANISMS[0],
     }
-    opener["sha256"] = r7.opener_hash(opener)
-    candidate = route(
+    opener["sha256"] = gate.opener_hash(opener)
+    return route(
         SLOTS[0],
         MECHANISMS[0],
         "new-state",
         {
             "deal": "new-deal",
-            "dealHash": r7.sha_text("new-deal"),
-            "mediaSha256": r7.sha_text("new-media"),
+            "dealHash": gate.sha_text("new-deal"),
+            "mediaSha256": gate.sha_text("new-media"),
             "opener": opener,
             "captionSha256": caption_sha,
             "contract": "hokum",
@@ -590,10 +613,61 @@ def test_r7_caption_window(r7, r7_history, tmp_path, index, latest_tiktok, eligi
                     "family": previous["scenarioFamily"],
                     "mechanism": previous["mechanism"],
                     "visibleOpener": previous["visibleOpener"],
-                    "fixture": {"path": str(fixture), "sha256": r7.digest(b"{}")},
+                    "fixture": {"path": str(fixture), "sha256": gate.digest(b"{}")},
                 }
             ],
         },
+    )
+
+
+@caption_window_cases
+def test_synthetic_caption_window_gate_contract(tmp_path, index, latest_tiktok, eligible):
+    def sha_text(value):
+        return sha256(value.encode()).hexdigest()
+
+    gate = SimpleNamespace(
+        digest=lambda data: sha256(data).hexdigest(),
+        sha_text=sha_text,
+        opener_hash=lambda opener: sha_text(opener["hand"][0]),
+        CONFIRMED="POSTED_ACTUAL_CAPTION_CONFIRMED",
+    )
+    rows = synthetic_caption_history(gate)
+    candidate = caption_window_candidate(
+        gate, rows, tmp_path / "fixture.json", index, latest_tiktok
+    )
+    ledger = {"schemaVersion": 1, "records": rows}
+    slot = datetime.fromisoformat(SLOTS[0])
+    inputs = SimpleNamespace(pinned=Mock())
+    known = {row["id"] for row in rows}
+    captions = [row["captionSha256"] for row in rows]
+    recent = [rows[latest_tiktok]]
+    forbidden = set()
+    chronology = [(row["id"], row["postedAtUtc"], row) for row in rows]
+    gate.history = Mock(return_value=(known, captions, recent, forbidden, chronology, []))
+    # The pinned gate owns the window decision. These rows exercise its public caller.
+    gate.check_history = Mock(
+        return_value=([] if eligible else ["CAPTION_HOLD"], Fraction(0))
+    )
+    gate.check_score = Mock(return_value=[])
+
+    rank = sequencer.eligible_rank(gate, inputs, ledger, candidate, slot)
+
+    gate.history.assert_called_once_with(ledger, candidate.binding, slot, inputs)
+    gate.check_history.assert_called_once_with(
+        known, captions, recent, forbidden, candidate.binding, chronology
+    )
+    inputs.pinned.assert_called_once_with(
+        candidate.binding["familyCases"][0]["fixture"], decode=False
+    )
+    assert (rank is not None) is eligible
+
+
+@caption_window_cases
+def test_r7_caption_window(r7, r7_history, tmp_path, index, latest_tiktok, eligible):
+    rows = r7_history
+    inputs = r7.Inputs()
+    candidate = caption_window_candidate(
+        r7, rows, tmp_path / "fixture.json", index, latest_tiktok
     )
     rank = sequencer.eligible_rank(
         r7, inputs, {"schemaVersion": 1, "records": rows}, candidate, r7.utc(SLOTS[0])
