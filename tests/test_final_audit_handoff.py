@@ -31,7 +31,7 @@ def _ref(root: Path, path: Path) -> dict[str, str]:
 
 
 def _fixture(
-    root: Path, *, true_peak_dbtp: float = -1.5
+    root: Path, *, true_peak_dbtp: float = -1.5, include_cpu_ceiling: bool = True
 ) -> tuple[dict[str, Any], dict[str, Path]]:
     root.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
@@ -220,6 +220,11 @@ def _fixture(
     archive_sha = hashlib.sha256(archive_a.read_bytes()).hexdigest()
     reports: dict[str, Path] = {}
     archive_receipts: dict[str, Path] = {}
+    launcher_diagnostics = {}
+    if include_cpu_ceiling:
+        launcher_diagnostics["cpuCeiling"] = (
+            "Verified CPU ceiling: 50%; shared CPU set: 2/4; attached tree: 1 processes."
+        )
     for index, label in enumerate(("A", "B"), start=1):
         archive = archive_a if label == "A" else archive_b
         workspace = root / f"archive-workspace-{label.lower()}"
@@ -277,6 +282,7 @@ def _fixture(
                 "workerPid": 100 + index,
                 "verifierPid": 200 + index,
                 "affinityMask": "0x3",
+                **launcher_diagnostics,
                 "nativeThreadLimit": 1,
                 "startedAt": f"2026-08-25T00:0{index}:00+03:00",
                 "finishedAt": f"2026-08-25T00:1{index}:00+03:00",
@@ -422,11 +428,12 @@ def _admit_fixture_results(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.mark.parametrize("include_cpu_ceiling", [True, False], ids=["current", "legacy"])
 def test_final_handoff_is_closed_deterministic_and_cross_bound(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, include_cpu_ceiling: bool,
 ) -> None:
     _admit_fixture_results(monkeypatch)
-    specification, _ = _fixture(tmp_path)
+    specification, _ = _fixture(tmp_path, include_cpu_ceiling=include_cpu_ceiling)
 
     first = handoff.build_final_audit_handoff(tmp_path, specification)
     second = handoff.build_final_audit_handoff(tmp_path, specification)
@@ -491,6 +498,27 @@ def test_final_handoff_can_stop_at_explicit_pending_owner_acceptance(
     assert first["status"] == "pending_owner_acceptance"
     assert first["status"] not in {"ready", "ready_for_independent_audit"}
     assert first["ownerAcceptance"] == {"status": "pending"}
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("unexpectedField", True, "archive A receipt must contain exactly"),
+        ("cpuCeiling", [], "archive A receipt cpuCeiling must be a nonempty string"),
+    ],
+)
+def test_final_handoff_rejects_invalid_launcher_receipt_fields(
+    tmp_path: Path, field: str, value: Any, error: str,
+) -> None:
+    specification, _ = _fixture(tmp_path)
+    receipt_path = tmp_path / specification["archives"]["A"]["receipt"]["path"]
+    receipt = json.loads(receipt_path.read_bytes())
+    receipt[field] = value
+    _write_json(receipt_path, receipt)
+    specification["archives"]["A"]["receipt"] = _ref(tmp_path, receipt_path)
+
+    with pytest.raises(ValueError, match=error):
+        handoff.build_final_audit_handoff(tmp_path, specification)
 
 
 def test_final_handoff_rejects_copied_archive_execution_identity(

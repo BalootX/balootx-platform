@@ -637,6 +637,11 @@ def _archive_launcher_receipt(
         "launcherError",
         "cleanupErrors",
     }
+    if "cpuCeiling" in receipt:
+        expected_fields.add("cpuCeiling")
+        cpu_ceiling = receipt["cpuCeiling"]
+        if not isinstance(cpu_ceiling, str) or not cpu_ceiling.strip():
+            raise ValueError(f"archive {label} receipt cpuCeiling must be a nonempty string")
     _closed(receipt, expected_fields, f"archive {label} receipt")
     workspace = Path(str(receipt["workspace"])).resolve()
     clean_root = Path(str(report.get("cleanRoot") or "")).resolve()
