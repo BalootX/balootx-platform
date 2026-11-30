@@ -36,10 +36,17 @@
     "**/*.lock",
     "pyproject.toml",
     "examples/**",
+    "scripts/generate_media_probe.py",
     "scripts/generate_test_inventory*.py",
+    "scripts/remotion_image_parity.py",
+    "scripts/render_release.py",
     "scripts/run_*pytest*.py",
     "scripts/run_test_lanes_*.py",
-    "scripts/verify_qa_journey.py"
+    "scripts/verify_professional_decision_clip.py",
+    "scripts/verify_professional_flagship.py",
+    "scripts/verify_professional_video_prototypes.py",
+    "scripts/verify_qa_journey.py",
+    "scripts/verify_remotion_plugin_parity.py"
   ],
   "classes": {
     "production": [
