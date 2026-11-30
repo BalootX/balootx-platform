@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,10 @@ import yaml
 from baloot_platform.audit.models import content_hash
 from baloot_platform.video.media_validation import (
     REMOTION_RENDERER_VERSION,
+    media_tool,
+    probe_media,
+    run_media_command,
+    validate_media_probe,
     validate_renderer_identity,
 )
 from baloot_platform.video.render_bundle import (
@@ -457,6 +462,100 @@ def test_render_source_v3_exposes_only_public_scenario_references() -> None:
         normalize_render_source(leaked_policy, observer="south")
 
 
+def test_synthetic_historical_format_media_is_intact_but_stale(
+    root: Path, tmp_path: Path
+) -> None:
+    profile, scenes = _inputs(root)
+    preset = "hooked_flagship"
+    bundle = build_render_bundle(
+        scenes=scenes,
+        timeline=build_export_timeline(scenes=scenes, profile=profile, export_preset=preset),
+        profile=profile,
+        export_preset=preset,
+        localizations=profile["localizations"],
+        identity={
+            "gameSerial": "SYNTHETIC-ARCHIVE",
+            "sceneId": scenes[0].scene_id,
+            "enrollmentUri": "balootx://test/synthetic-archive",
+            "players": {"north": "N", "west": "W", "south": "S", "east": "E"},
+        },
+        repository_root=root,
+    )
+    assert bundle.verify()
+    value = bundle.to_dict()
+    value["renderer"]["sourceSha256"] = "0" * 64
+    del value["bundleSha256"]
+    value["bundleSha256"] = content_hash(value)
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(value), encoding="utf-8")
+
+    render = value["render"]
+    width, height, fps = (render[key] for key in ("width", "height", "fps"))
+    frames = value["timeline"]["totalFrames"]
+    audio_rate = render["audio_rate"]
+    video = tmp_path / "synthetic.mp4"
+    # Generate transport bytes with no publication content.
+    run_media_command(
+        [
+            str(media_tool(root, "ffmpeg")), "-nostdin", "-v", "error",
+            "-f", "lavfi", "-i", f"color=black:s={width}x{height}:r={fps}",
+            "-f", "lavfi", "-i", f"anullsrc=r={audio_rate}:cl=stereo",
+            "-t", str(frames / fps), "-c:v", "libx264", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709",
+            "-color_trc", "bt709", "-c:a", "aac", str(video),
+        ],
+        check=True,
+        timeout=120,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+    probe = probe_media(video, ffprobe=media_tool(root, "ffprobe"))
+    validate_media_probe(
+        probe, width=width, height=height, fps=fps, minimum_frames=frames,
+        expected_frames=frames, audio_rate=audio_rate,
+    )
+    render_manifest = tmp_path / "render-manifest.json"
+    render_manifest.write_text(
+        json.dumps({"exportPreset": preset, "mediaProbe": probe}), encoding="utf-8"
+    )
+    entry = {
+        "exportPreset": preset,
+        "bundle": bundle_path.name,
+        "bundleFileSha256": hashlib.sha256(bundle_path.read_bytes()).hexdigest(),
+        "renderManifest": render_manifest.name,
+        "video": video.name,
+        "videoSha256": hashlib.sha256(video.read_bytes()).hexdigest(),
+    }
+    _assert_historical_golden_entry(root, tmp_path, entry)
+    for path, kind in ((bundle_path, "bundle"), (video, "video")):
+        original = path.read_bytes()
+        path.write_bytes(original + b"\n")
+        with pytest.raises(AssertionError, match=f"{kind} file digest differs"):
+            _assert_historical_golden_entry(root, tmp_path, entry)
+        path.write_bytes(original)
+
+
+def _assert_historical_golden_entry(root: Path, output: Path, entry: dict) -> None:
+    assert entry["exportPreset"] == "hooked_flagship"
+    bundle_path = output / entry["bundle"]
+    assert hashlib.sha256(bundle_path.read_bytes()).hexdigest() == entry[
+        "bundleFileSha256"
+    ], "bundle file digest differs"
+    bundle = RenderBundleV1(json.loads(bundle_path.read_text(encoding="utf-8")))
+    # Historical encoded evidence is not proof against the current renderer.
+    with pytest.raises(ValueError, match="current renderer source"):
+        validate_renderer_identity(bundle.value["renderer"], root=root)
+    assert bundle.verify() is False
+    assert bundle.value["exportPreset"] == "hooked_flagship"
+    assert bundle.value["timeline"]["totalFrames"] == 4320
+    render_manifest = json.loads((output / entry["renderManifest"]).read_text(encoding="utf-8"))
+    assert render_manifest["exportPreset"] == "hooked_flagship"
+    assert render_manifest["mediaProbe"]["durationSeconds"] == 72.0
+    video_path = output / entry["video"]
+    assert hashlib.sha256(video_path.read_bytes()).hexdigest() == entry[
+        "videoSha256"
+    ], "video file digest differs"
+
+
 def test_historical_golden_media_is_intact_but_not_currently_admissible(root: Path) -> None:
     originals = os.environ.get("BALOOTX_PRIVATE_GOLDENS_DIR")
     if not originals:
@@ -469,31 +568,7 @@ def test_historical_golden_media_is_intact_but_not_currently_admissible(root: Pa
         "examples/research-scenario-v4-ace-sacrifice-two-aces.json"
     )
     for entry in manifest["entries"]:
-        assert entry["exportPreset"] == "hooked_flagship"
-        bundle_path = output / entry["bundle"]
-        assert hashlib.sha256(bundle_path.read_bytes()).hexdigest() == entry[
-            "bundleFileSha256"
-        ]
-        bundle = RenderBundleV1(
-            json.loads(bundle_path.read_text(encoding="utf-8"))
-        )
-        # Historical encoded evidence is not proof against the current renderer.
-        with pytest.raises(ValueError, match="current renderer source"):
-            validate_renderer_identity(bundle.value["renderer"], root=root)
-        assert bundle.verify() is False
-        assert bundle.value["exportPreset"] == "hooked_flagship"
-        assert bundle.value["timeline"]["totalFrames"] == 4320
-        render_manifest = json.loads(
-            (output / entry["renderManifest"]).read_text(encoding="utf-8")
-        )
-        assert render_manifest["exportPreset"] == "hooked_flagship"
-        assert render_manifest["mediaProbe"]["durationSeconds"] == 72.0
-        video_path = output / entry["video"]
-        assert hashlib.sha256(video_path.read_bytes()).hexdigest() == entry[
-            "videoSha256"
-        ]
-
-
+        _assert_historical_golden_entry(root, output, entry)
 
 def test_bundle_with_internally_consistent_but_stale_renderer_identity_is_rejected(
     root: Path,
