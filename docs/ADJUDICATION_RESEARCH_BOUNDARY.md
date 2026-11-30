@@ -14,7 +14,7 @@ Ordinary trace: `not_an_action`. Exact input: `audit_sidecar_only`. Referee requ
 
 Available remedies: `opponent_register_with_projects`, `continue_play`.
 
-## Out of turn
+## Turn-order violation
 
 A play before turn does not mutate the legal trace and is preserved as a referee event with opponent remedy choice.
 
