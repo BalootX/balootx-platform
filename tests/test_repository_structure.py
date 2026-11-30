@@ -60,10 +60,12 @@ def test_npm_notices_check_rejects_a_hand_edited_row(root: Path, tmp_path: Path)
         shutil.copyfile(root / relative, target)
 
     notices = Path("THIRD-PARTY-NOTICES")
+    heading = "\nNPM LOCKFILE LICENCE METADATA\n"
     header = "Columns: component | version | declared licence | source\n"
-    before, rows = (root / notices).read_text(encoding="utf-8").split(header, 1)
+    before, generated = (root / notices).read_text(encoding="utf-8").split(heading, 1)
+    preamble, rows = generated.split(header, 1)
     first, remaining = rows.split("\n", 1)
-    edited = f"{before}{header}{first} (hand edited)\n{remaining}".encode("utf-8")
+    edited = f"{before}{heading}{preamble}{header}{first} (hand edited)\n{remaining}".encode("utf-8")
     target = tmp_path / notices
     target.write_bytes(edited)
 
