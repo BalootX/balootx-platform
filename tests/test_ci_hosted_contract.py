@@ -1491,11 +1491,23 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
         if step.get("name") == "Retain the tested Foundry build for dev"
     )
     assert foundry["if"] == "success() && github.event_name == 'push' && github.ref == 'refs/heads/main'"
-    checkout, download, stage, smoke, attest, bundle, publish = runtime["steps"]
+    assert jobs["foundry"]["outputs"]["dev-artifact-id"] == (
+        "${{ steps." + foundry["id"] + ".outputs.artifact-id }}"
+    )
+    assert jobs["ci-gate"]["outputs"]["dev-foundry-artifact-id"] == (
+        "${{ needs.foundry.outputs.dev-artifact-id }}"
+    )
+    checkout, require_artifact, download, stage, smoke, attest, bundle, publish = runtime["steps"]
     assert checkout["uses"].startswith("actions/checkout@")
     assert checkout["with"]["persist-credentials"] is False
-    assert download["with"]["name"] == foundry["with"]["name"]
-    assert download["with"]["path"] == "${{ runner.temp }}/dev-foundry"
+    artifact_id = "${{ needs.ci-gate.outputs.dev-foundry-artifact-id }}"
+    assert require_artifact["env"] == {"FOUNDRY_ARTIFACT_ID": artifact_id}
+    assert '[[ "$FOUNDRY_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]' in require_artifact["run"]
+    assert "exit 1" in require_artifact["run"]
+    assert download["with"] == {
+        "artifact-ids": artifact_id,
+        "path": "${{ runner.temp }}/dev-foundry",
+    }
     assert stage["shell"] == "python"
     assert "docker build --target runtime" in smoke["run"]
     assert "balootx-dev:$GITHUB_SHA" in smoke["run"]

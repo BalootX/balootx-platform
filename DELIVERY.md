@@ -100,7 +100,7 @@ The [hosted screening workflow](.github/workflows/commit-screen.yml) checks comm
 
 ## Dev build
 
-After a green protected main push, the [CI workflow](.github/workflows/ci.yml) packages the tested Foundry build in the existing API runtime image. It smoke-checks health, readiness and a served Foundry asset with disposable synthetic data, then attests and retains the exact image archive and its verification bundle. PR, merge-group and diagnostic runs publish no dev runtime. Verify the archive attestation and its exact successful source run before receiving it.
+After a green protected main push, the [CI workflow](.github/workflows/ci.yml) packages the tested Foundry build in the existing API runtime image. It downloads the exact Foundry artifact ID reported by `ci-gate`, including a successful Foundry upload carried forward from the same workflow run. It smoke-checks health, readiness and a served Foundry asset with disposable synthetic data, then attests and retains the exact image archive and its verification bundle. PR, merge-group and diagnostic runs publish no dev runtime. Verify the archive attestation and its exact successful source run before receiving it.
 
 ## Work scheduling
 
