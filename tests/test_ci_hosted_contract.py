@@ -677,8 +677,10 @@ def test_hosted_ci_contract(root):
     expected_producers = ci_scope.FULL | ci_scope.SCOPED.keys() | {
         "plan", "preflight", "commit-screen", "dependency-review", "python-version-smoke", "python-affected",
     }
-    assert set(jobs["ci-gate"]["needs"]) == expected_producers == jobs.keys() - {
-        "ci-gate", "viewer-seat-proof", "qa-journey",
+    assert set(jobs["ci-gate"]["needs"]) == expected_producers
+    # Dev publication starts after ci-gate passes.
+    assert set(jobs) == expected_producers | {
+        "ci-gate", "viewer-seat-proof", "qa-journey", "dev-runtime",
     }
     assert jobs["ci-gate"]["if"] == "${{ always() && !inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}"
     assert jobs["ci-gate"]["permissions"] == {"contents": "read", "pull-requests": "read"}
