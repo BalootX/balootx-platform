@@ -37,8 +37,14 @@ from baloot_platform.video.media_validation import validate_loudness
 
 try:
     from scripts.run_verifier_container import verify_receipt as verify_verifier_receipt
+    from scripts.verify_archive import (
+        TEST_INVENTORY, archive_python_binding, archive_python_plan, validate_archive_python_check,
+    )
 except ModuleNotFoundError:
     from run_verifier_container import verify_receipt as verify_verifier_receipt
+    from verify_archive import (
+        TEST_INVENTORY, archive_python_binding, archive_python_plan, validate_archive_python_check,
+    )
 
 
 ROOT = platform_root()
@@ -571,7 +577,7 @@ def _archive_source_manifest(
     *,
     source: Mapping[str, str],
     label: str,
-) -> tuple[str, dict[str, Any]]:
+) -> tuple[str, dict[str, Any], bytes]:
     try:
         with zipfile.ZipFile(archive_path) as archive:
             names = [
@@ -582,6 +588,8 @@ def _archive_source_manifest(
             if len(names) != 1:
                 raise ValueError(f"{label} must contain one source manifest")
             raw = archive.read(names[0])
+            prefix = names[0].removesuffix("release/source-manifest.json")
+            inventory = archive.read(prefix + TEST_INVENTORY)
     except (OSError, KeyError, zipfile.BadZipFile) as exc:
         raise ValueError(f"{label} is not a valid repository archive") from exc
     try:
@@ -593,7 +601,7 @@ def _archive_source_manifest(
     )
     if any(manifest_source.get(key) != expected for key, expected in source.items()):
         raise ValueError(f"{label} source manifest does not bind the frozen source")
-    return hashlib.sha256(raw).hexdigest(), manifest
+    return hashlib.sha256(raw).hexdigest(), manifest, inventory
 
 
 def _archive_launcher_receipt(
@@ -629,6 +637,11 @@ def _archive_launcher_receipt(
         "launcherError",
         "cleanupErrors",
     }
+    if "cpuCeiling" in receipt:
+        expected_fields.add("cpuCeiling")
+        cpu_ceiling = receipt["cpuCeiling"]
+        if not isinstance(cpu_ceiling, str) or not cpu_ceiling.strip():
+            raise ValueError(f"archive {label} receipt cpuCeiling must be a nonempty string")
     _closed(receipt, expected_fields, f"archive {label} receipt")
     workspace = Path(str(receipt["workspace"])).resolve()
     clean_root = Path(str(report.get("cleanRoot") or "")).resolve()
@@ -860,9 +873,20 @@ def build_final_audit_handoff(
             )
         ):
             raise ValueError(f"archive {label} report is stale or incomplete")
-        manifest_hash, source_manifest = _archive_source_manifest(
+        manifest_hash, source_manifest, inventory = _archive_source_manifest(
             archive_path, source=source, label=f"archive {label}"
         )
+        try:
+            python_checks = [check for check in checks if check.get("name") == "archive-python-files"]
+            if len(python_checks) != 1:
+                raise ValueError("expected one archive Python phase check")
+            validate_archive_python_check(
+                python_checks[0], archive_python_plan(source_manifest, inventory),
+                archive_python_binding(source_manifest, manifest_hash, archive_artifact["sha256"]),
+                root, report.get("cleanRoot"),
+            )
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"archive {label} Python phase evidence is invalid: {exc}") from exc
         receipt_artifact, execution = _archive_launcher_receipt(
             root,
             pair["receipt"],

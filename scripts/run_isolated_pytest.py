@@ -83,9 +83,10 @@ def job_seconds_remaining(fallback: int) -> int:
     return max(0, int(int(deadline) - time.time()))
 
 
-def validate_execution(execution: dict, expected_skips: dict | None = None) -> dict:
-    if execution["exitstatus"] not in (0, 1) or execution["deselected"] or execution["collectionIssues"]:
-        raise ValueError("pytest failed, deselected tests, or skipped/failed collection")
+def validate_execution(execution: dict, expected_skips: dict | None = None, *, expected_deselections=()) -> dict:
+    if (execution["exitstatus"] not in (0, 1) or execution["collectionIssues"]
+            or sorted(execution["deselected"]) != sorted(expected_deselections)):
+        raise ValueError("pytest failed, unexpectedly deselected tests, or skipped/failed collection")
     expected_skips = expected_skips or {}
     nodes, reports = execution["collected"], execution["reports"]
     if not nodes or len(nodes) != len(set(nodes)) or set(nodes) != set(reports):
@@ -118,9 +119,10 @@ def validate_execution(execution: dict, expected_skips: dict | None = None) -> d
             **({"knownFailures": sorted(set(known))} if known else {})}
 
 
-def expected_skip_phases(available: set[str]) -> dict[str, tuple[str, str]]:
+def expected_skip_phases(available: set[str], *, policy: Path | None = None) -> dict[str, tuple[str, str]]:
     allowed = {}
-    for line in (ROOT / "ci/expected-pytest-skips.txt").read_text(encoding="utf-8").splitlines():
+    policy = policy if policy is not None else ROOT / "ci/expected-pytest-skips.txt"
+    for line in policy.read_text(encoding="utf-8").splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         entry, separator, reason = line.partition(" # ")
