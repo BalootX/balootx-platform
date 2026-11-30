@@ -40,6 +40,15 @@ def test_configuration_revision_tables_are_owned_by_the_store(root):
     assert not offenders, f"Read configuration revisions and audit through the store: {offenders}"
 
 
+def test_npm_notices_match_lockfiles(root: Path) -> None:
+    subprocess.run(
+        [sys.executable, "scripts/generate_supply_chain.py", "--notices", "--check"],
+        cwd=root,
+        check=True,
+        timeout=10,
+    )
+
+
 @pytest.mark.parametrize(
     ("package_dir", "dependency", "first_patched"),
     [
