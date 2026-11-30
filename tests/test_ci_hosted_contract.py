@@ -769,10 +769,12 @@ REVIEW_TEST_ADDITION = "\n\ndef test_added():\n    assert (1, 2)[0] == 1\n"
 REVIEW_R8_FIXTURE = "examples/research-r8/research-scenario-v4-single-winner-r8-261218178-25.json"
 REVIEW_PACKAGE = "sdk/typescript/package.json"
 REVIEW_LOCK = "src/baloot_platform/service/foundry_dashboard/package-lock.json"
-REVIEW_MEDIA_VERIFIERS = (
+REVIEW_REQUIRED_CI_SCRIPTS = (
     "scripts/generate_media_probe.py",
+    "scripts/generate_scene_preview.py",
     "scripts/remotion_image_parity.py",
     "scripts/render_release.py",
+    "scripts/run_local_capped.ps1",
     "scripts/verify_professional_decision_clip.py",
     "scripts/verify_professional_flagship.py",
     "scripts/verify_professional_video_prototypes.py",
@@ -811,7 +813,7 @@ def review_history(tmp_path, monkeypatch, root):
         file = tmp_path / name
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(content, encoding="utf-8")
-    for name in REVIEW_MEDIA_VERIFIERS:
+    for name in REVIEW_REQUIRED_CI_SCRIPTS:
         (tmp_path / name).write_text("EXPECTED_COUNT = 2\n", encoding="utf-8")
     git("add", ".")
     git("commit", "-qm", "base")
@@ -999,7 +1001,7 @@ def test_pull_request_review_uses_merge_base_and_binds_head(review_history, monk
     ("incomplete-files", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION, "modified", True),
     ("omitted-path", REVIEW_R8_FIXTURE, '{"coverage":"changed"}\n', "modified", True),
     ("wrong-status", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION, "added", True),
-    *((Path(path).stem, path, "EXPECTED_COUNT = 1\n", "modified", True) for path in REVIEW_MEDIA_VERIFIERS),
+    *((Path(path).stem, path, "EXPECTED_COUNT = 1\n", "modified", True) for path in REVIEW_REQUIRED_CI_SCRIPTS),
 ])
 def test_review_gate_and_poster_classify_test_coverage(review_history, monkeypatch, queue, case, path, content,
                                                      status, needs_review):
