@@ -1,5 +1,6 @@
-"""Require an App-recorded review for changes to critical paths."""
+"""Require an App-recorded review for critical paths and test coverage changes."""
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -11,11 +12,13 @@ import sys
 POLICY_PATH = "ci/critical-paths.json"
 SHA = r"[0-9a-f]{40}"
 VERDICT = re.compile(rf"VERDICT: (GO|NO_GO) ({SHA})")
+PYTEST_MODULE = re.compile(rb"tests/test_[a-zA-Z0-9_]+\.py")
+FILE_STATUS = {"added", "removed", "modified", "renamed", "copied", "changed", "unchanged"}
 QUEUE_ENTRY = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      headRefOid
+      headRefOid baseRefOid
       mergeQueueEntry { baseCommit { oid } headCommit { oid } }
     }
   }
@@ -41,6 +44,21 @@ def github(*args):
     return json.loads(subprocess.run(["gh", "api", *args], check=True, capture_output=True, timeout=30).stdout)
 
 
+def path_patterns(globs, name, commit):
+    if not isinstance(globs, list) or not globs or any(
+        not isinstance(pattern, str) or not re.fullmatch(r"[\w.*-]+(?:/[\w.*-]+)*", pattern, re.ASCII)
+        or {".", ".."} & set(pattern.split("/")) for pattern in globs
+    ):
+        raise ValueError(f"Invalid critical-path globs in {name} at {commit}")
+    return [
+        re.compile(
+            re.escape(pattern).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*").replace(r"\*", "[^/]*"),
+            re.DOTALL,
+        )
+        for pattern in globs
+    ]
+
+
 def policy(commit):
     config = json.loads(git("cat-file", "blob", f"{commit}:{POLICY_PATH}"))
     if type(config["schemaVersion"]) is not int or config["schemaVersion"] != 1:
@@ -52,24 +70,13 @@ def policy(commit):
         raise ValueError(f"Invalid reviewerAccountIds at {commit}")
     if not isinstance(classes, dict) or not classes:
         raise ValueError(f"Missing critical-path classes at {commit}")
-    globs = set()
-    for name, patterns in classes.items():
-        if not name or not isinstance(patterns, list) or not patterns or any(
-            not isinstance(pattern, str) or not re.fullmatch(r"[\w.*-]+(?:/[\w.*-]+)*", pattern, re.ASCII)
-            or {".", ".."} & set(pattern.split("/")) for pattern in patterns
-        ):
-            raise ValueError(f"Invalid critical-path globs in class {name!r} at {commit}")
-        globs.update(patterns)
-    if ".github/workflows/**" not in globs:
+    if "" in classes:
+        raise ValueError(f"Unnamed critical-path class at {commit}")
+    critical = [pattern for name, globs in classes.items() for pattern in path_patterns(globs, name, commit)]
+    if not any(".github/workflows/**" in globs for globs in classes.values()):
         raise ValueError(f"Missing critical workflow paths at {commit}")
-    patterns = [
-        re.compile(
-            re.escape(pattern).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*").replace(r"\*", "[^/]*"),
-            re.DOTALL,
-        )
-        for pattern in sorted(globs)
-    ]
-    return set(reviewer_ids), patterns
+    coverage = path_patterns(config["testCoveragePaths"], "testCoveragePaths", commit)
+    return set(reviewer_ids), critical, coverage
 
 
 def queue_pr_number(group, ref, candidate):
@@ -81,23 +88,25 @@ def queue_pr_number(group, ref, candidate):
     return int(match[1])
 
 
-def queued_pr_head(repo, number, base, candidate):
+def queued_pr_identity(repo, number, base, candidate):
     owner, name = repo.split("/", 1)
     response = github(
         "graphql", "-f", f"query={QUEUE_ENTRY}", "-f", f"owner={owner}", "-f", f"name={name}",
         "-F", f"number={number}",
     )
+    if response.get("errors"):
+        raise ValueError(f"PR #{number} merge-queue identity is unavailable")
     pr = response["data"]["repository"]["pullRequest"]
     entry = pr["mergeQueueEntry"]
     if entry is None or entry["headCommit"]["oid"] != candidate or entry["baseCommit"]["oid"] != base:
         raise ValueError(f"PR #{number} no longer has the event's merge-queue entry")
-    head = pr["headRefOid"]
-    if not re.fullmatch(SHA, head):
-        raise ValueError(f"PR #{number} has no full head SHA")
-    return head
+    head, pr_base = pr["headRefOid"], pr["baseRefOid"]
+    if not all(re.fullmatch(SHA, sha) for sha in (head, pr_base)):
+        raise ValueError(f"PR #{number} has no full head or base SHA")
+    return head, pr_base
 
 
-def reviewed_sha(comments, reviewer_ids, number):
+def reviewed_sha(comments, reviewer_ids, number, coverage_changed):
     for comment in comments:
         author = comment["user"]
         if author is None or author["id"] not in reviewer_ids:
@@ -111,7 +120,8 @@ def reviewed_sha(comments, reviewer_ids, number):
         if match[1] != "GO":
             raise ValueError(f"PR #{number} has a NO_GO verdict on {match[2]}")
         return match[2]
-    raise ValueError(f"PR #{number} needs a VERDICT: GO from a configured reviewer")
+    reason = " for changes affecting test coverage" if coverage_changed else ""
+    raise ValueError(f"PR #{number} needs a VERDICT: GO from a configured reviewer{reason}")
 
 
 def pr_snapshot(endpoint, number):
@@ -124,28 +134,66 @@ def pr_snapshot(endpoint, number):
     return head, base, count
 
 
-def critical_paths(repo, number, head, patterns, expected_base=None):
+def critical_paths(repo, number, head, base, patterns, coverage_patterns):
     endpoint = f"repos/{repo}/pulls/{number}"
     snapshot = pr_snapshot(endpoint, number)
-    if snapshot[0] != head or (expected_base is not None and snapshot[1] != expected_base):
+    if snapshot[:2] != (head, base):
         raise ValueError(f"PR #{number} no longer matches the event's head or base")
     pages = github("--paginate", "--slurp", f"{endpoint}/files?per_page=100")
+    if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
+        raise ValueError(f"PR #{number} changed-file snapshot is unavailable")
     files = [item for page in pages for item in page]
-    filenames = {item["filename"] for item in files}
-    if snapshot[2] != len(files) or len(files) != len(filenames) or pr_snapshot(endpoint, number) != snapshot:
+    statuses = {item["filename"]: item["status"] for item in files}
+    if snapshot[2] != len(files) or len(files) != len(statuses) or pr_snapshot(endpoint, number) != snapshot:
         raise ValueError(f"PR #{number} changed-file snapshot is incomplete or has moved")
-
-    # Both sides of a rename are relevant when a file moves into or out of scope.
-    filenames.update(item["previous_filename"] for item in files if item["status"] == "renamed")
+    if any(status not in FILE_STATUS for status in statuses.values()):
+        raise ValueError(f"PR #{number} has an invalid changed-file status")
+    renames = [(item["previous_filename"], item["filename"]) for item in files if item["status"] == "renamed"]
+    filenames = statuses.keys() | {old for old, _ in renames}
     for path in filenames:
         if not isinstance(path, str) or "\0" in path or {"", ".", ".."} & set(path.split("/")):
             raise ValueError(f"PR #{number} has an invalid changed-file path")
-    return snapshot[1], {
-        path.encode("utf-8") for path in filenames if any(pattern.fullmatch(path) for pattern in patterns)
-    }
+    diff_base = comparison_base(repo, number, base, head)
+    before, after = critical_entries(diff_base), critical_entries(head)
+    delta = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+    critical = matching_paths(delta, patterns)
+    coverage = matching_paths(delta, coverage_patterns)
+    reported = {path.encode("utf-8") for path in filenames}
+    watched = critical | coverage
+    if matching_paths(reported, patterns + coverage_patterns) != watched:
+        raise ValueError(f"PR #{number} changed-file snapshot disagrees with the watched-path delta in Git")
+
+    # Git compares both sides of a rename as separate entries. Bind its other side to a carried verdict too.
+    for old, new in renames:
+        old, new = old.encode("utf-8"), new.encode("utf-8")
+        if not {old, new}.isdisjoint(watched):
+            if old not in before or old in after or new in before or new not in after:
+                raise ValueError(f"PR #{number} rename disagrees with the watched-path delta in Git")
+            critical.update((old, new))
+    reduced = changed_test_coverage(number, before, after, coverage, statuses)
+    critical.update(reduced)
+    return critical, {path: after[path] for path in critical & after.keys()}, bool(reduced)
 
 
-def critical_entries(commit, paths):
+def comparison_base(repo, number, base, head):
+    # An ancestor remains a proven merge base in a shallow checkout. Otherwise use the provider's exact comparison.
+    try:
+        git("merge-base", "--is-ancestor", base, head)
+    except subprocess.CalledProcessError:
+        comparison = github(f"repos/{repo}/compare/{base}...{head}?per_page=1")
+        diff_base = comparison["merge_base_commit"]["sha"]
+        if comparison["base_commit"]["sha"] != base or not re.fullmatch(SHA, diff_base):
+            raise ValueError(f"PR #{number} has no exact base for test coverage comparison")
+        return diff_base
+    return base
+
+
+def matching_paths(paths, patterns):
+    names = ((path, path.decode("utf-8")) for path in paths)
+    return {path for path, name in names if any(pattern.fullmatch(name) for pattern in patterns)}
+
+
+def critical_entries(commit, paths=None):
     try:
         kind = git("cat-file", "-t", commit)
     except subprocess.CalledProcessError:
@@ -156,9 +204,80 @@ def critical_entries(commit, paths):
     entries = {}
     for line in git("ls-tree", "-r", "-z", "--full-tree", commit).split(b"\0")[:-1]:
         identity, _, path = line.partition(b"\t")
-        if path in paths:
+        if paths is None or path in paths:
             entries[path] = identity
     return entries
+
+
+def adds_pytest_cases(before, after):
+    if not after.startswith(before):
+        return False
+    try:
+        old = ast.parse(before)
+        new = ast.parse(after)
+    except (SyntaxError, ValueError):
+        return False
+    if [ast.dump(node) for node in old.body] != [ast.dump(node) for node in new.body[:len(old.body)]]:
+        return False
+    names = {
+        node.name for node in ast.walk(old)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    names.update(node.id for node in ast.walk(old) if isinstance(node, ast.Name))
+    names.update(node.asname or node.name.split(".")[0] for node in ast.walk(old) if isinstance(node, ast.alias))
+    additions = new.body[len(old.body):]
+    for node in additions:
+        # Reading fixture state or calling helpers is outside the additive proof.
+        if (not isinstance(node, ast.FunctionDef) or not node.name.startswith("test_") or node.name in names
+                or node.decorator_list or node.returns or node.type_params
+                or any((node.args.posonlyargs, node.args.args, node.args.kwonlyargs, node.args.vararg, node.args.kwarg))
+                or any(not isinstance(item, ast.Assert) for item in node.body)
+                or any(isinstance(item, (ast.Name, ast.Call, ast.Yield, ast.YieldFrom)) for item in ast.walk(node))):
+            return False
+        names.add(node.name)
+    return bool(additions)
+
+
+def package_toolchain(blob):
+    def unique_object(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Invalid npm manifest with duplicate keys")
+        return fields
+
+    fields = json.loads(blob, object_pairs_hook=unique_object)
+    description = fields.pop("description", "")
+    keywords = fields.pop("keywords", [])
+    if not isinstance(description, str) or not isinstance(keywords, list) or not all(
+        isinstance(keyword, str) for keyword in keywords
+    ):
+        raise ValueError("Invalid npm manifest description or keywords")
+    # Conditional exports and imports depend on the order of their keys.
+    return json.dumps(fields)
+
+
+def changed_test_coverage(number, before, after, paths, statuses):
+    regular = b"100644 blob "
+    expected_presence = {"added": (False, True), "removed": (True, False), "modified": (True, True)}
+    reduced = set()
+    for path in paths:
+        status = statuses.get(path.decode("utf-8"), "renamed")
+        old, new = before.get(path, b""), after.get(path, b"")
+        if status in expected_presence and (bool(old), bool(new)) != expected_presence[status]:
+            raise ValueError(f"PR #{number} changed-file snapshot disagrees with the test coverage trees")
+
+        if status in {"added", "modified"} and new.startswith(regular) and (not old or old.startswith(regular)):
+            if PYTEST_MODULE.fullmatch(path):
+                old_source = git("cat-file", "blob", old[len(regular):].decode("ascii")) if old else b""
+                if adds_pytest_cases(old_source, git("cat-file", "blob", new[len(regular):].decode("ascii"))):
+                    continue
+            elif old and path.rsplit(b"/", 1)[-1] == b"package.json":
+                if package_toolchain(git("cat-file", "blob", old[len(regular):].decode("ascii"))) == package_toolchain(
+                    git("cat-file", "blob", new[len(regular):].decode("ascii"))
+                ):
+                    continue
+        reduced.add(path)
+    return reduced
 
 
 def evaluate(event_name, event, repo, ref, candidate, *, comments=None, expected_pr=None, reviewer_input=None):
@@ -182,15 +301,15 @@ def evaluate(event_name, event, repo, ref, candidate, *, comments=None, expected
     if type(number) is not int or number <= 0:
         raise ValueError("Missing PR number")
 
-    reviewer_ids, patterns = policy(policy_base)
+    reviewer_ids, patterns, coverage_patterns = policy(policy_base)
     expected_base = base if event_name == "pull_request" else None
     if event_name == "merge_group":
-        head = queued_pr_head(repo, number, base, candidate)
-        if expected_pr is not None:
-            expected_head, expected_base = expected_pr
-            if head != expected_head:
-                raise ValueError(f"PR #{number} no longer matches the discovered queue head")
-    pr_base, critical_changes = critical_paths(repo, number, head, patterns, expected_base)
+        head, expected_base = queued_pr_identity(repo, number, base, candidate)
+        if expected_pr is not None and (head, expected_base) != expected_pr:
+            raise ValueError(f"PR #{number} no longer matches the discovered queue head or base")
+    critical_changes, head_entries, coverage_changed = critical_paths(
+        repo, number, head, expected_base, patterns, coverage_patterns,
+    )
     if not critical_changes:
         return f"No critical paths changed (policy {policy_base[:12]})."
 
@@ -199,20 +318,11 @@ def evaluate(event_name, event, repo, ref, candidate, *, comments=None, expected
         if type(account_id) is not int or account_id <= 0 or account_id in reviewer_ids or state != "success":
             raise ValueError(f"PR #{number} needs independent reviewer input on {head}")
 
-    head_entries = critical_entries(head, critical_changes)
-    missing = critical_changes.difference(head_entries)
-    if missing:
-        unresolved = missing.difference(critical_entries(pr_base, missing))
-        if unresolved:
-            raise ValueError(
-                f"PR #{number} lists {len(unresolved)} critical changed paths absent from both the PR base and head"
-            )
-
     if comments is None:
         pages = github("--paginate", "--slurp", f"repos/{repo}/issues/{number}/comments?per_page=100")
         comments = [comment for page in pages for comment in page]
     # GitHub lists issue comments in ascending ID order across pages.
-    reviewed = reviewed_sha(reversed(comments), reviewer_ids, number)
+    reviewed = reviewed_sha(reversed(comments), reviewer_ids, number, coverage_changed)
     reviewed_entries = head_entries if reviewed == head else critical_entries(reviewed, critical_changes)
     if head_entries != reviewed_entries:
         raise ValueError(f"PR #{number} has changed or missing critical paths relative to the GO on {reviewed}")
