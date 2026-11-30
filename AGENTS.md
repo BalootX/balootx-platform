@@ -16,9 +16,18 @@
 - [Delivery](DELIVERY.md) and [design](DESIGN.md)
 - Engineering standard (version in [DELIVERY.md](DELIVERY.md)) and the project-delivery-orchestration skill
 
-## Product and current goal
+## Product, vision and current goal
 
-BalootX combines a Saudi Baloot engine, the Foundry research dashboard, and rendered clips that show card-play decisions. The goal is to turn legally replayable synthetic scenarios into verifiable observer-safe explanations and media.
+BalootX combines a Saudi Baloot rules engine, the Foundry research dashboard, and clips that explain card-play decisions for players and researchers.
+
+**Vision (two years).** Make BalootX an Arabic-first place to learn and study Saudi Baloot through reproducible games, verifiable explanations, and lessons that teams can publish across supported channels.
+
+**Built for the long run**
+- Keep one authority for legal play, replay, and proof. Derive explanations and media from that evidence within the observer and role boundaries.
+- Use versioned configuration to vary organisation and channel policy while reusing the same rules, evidence, and audit contracts.
+- Preserve Arabic-first, right-to-left and accessible experiences across the dashboard and learning material.
+
+**Current goal.** Turn legally replayable synthetic scenarios into verifiable, observer-safe explanations and media. Establish a two-day released buffer and a reliable four-post daily cadence.
 
 ## Architecture and sources of truth
 
