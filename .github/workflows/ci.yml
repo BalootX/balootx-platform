@@ -349,6 +349,14 @@ jobs:
           BALOOT_LIVE_RESULT_LATENCY_SAMPLE_OUTPUT: ${{ runner.temp }}/foundry-live-result-latency.json
           PLAYWRIGHT_JUNIT_OUTPUT_FILE: ${{ runner.temp }}/foundry-playwright.xml
           BALOOT_FOUNDRY_AUDIT_BASE_CSS: ${{ github.event_name == 'pull_request' && format('{0}/foundry-audit-base.css', runner.temp) || '' }}
+      - name: Retain the tested Foundry build for dev
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dev-foundry-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/foundry-dashboard
+          if-no-files-found: error
+          retention-days: 1
       - name: Upload Foundry test receipts
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1329,3 +1337,59 @@ jobs:
             exit 1
           fi
           python3 -P scripts/ci_scope.py gate
+
+  dev-runtime:
+    needs: [ci-gate]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: *checkout
+      - uses: *download-artifact
+        with:
+          name: dev-foundry-${{ github.run_attempt }}
+          path: src/baloot_platform/service/static/foundry
+      - name: Build and smoke-check the runtime with synthetic data
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          image="balootx-dev:$GITHUB_SHA"
+          docker build --target runtime --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$image" .
+          container=$(docker run --detach --publish 127.0.0.1::8080 \
+            --env BALOOT_ENV=development --env BALOOT_DATABASE_URL= \
+            --env BALOOT_RUNTIME=/app/.runtime --env BALOOT_OUTPUTS=/app/outputs "$image")
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          address=$(docker port "$container" 8080/tcp)
+          [[ "$address" =~ ^127[.]0[.]0[.]1:[0-9]+$ ]]
+          base="http://$address"
+          curl --fail --silent --show-error --retry 5 --retry-connrefused --retry-max-time 30 --max-time 5 \
+            "$base/healthz" | jq -e '.status == "ok"'
+          curl --fail --silent --show-error --max-time 5 "$base/readyz" | jq -e '.status == "ready"'
+          page=$(curl --fail --silent --show-error --max-time 5 "$base/foundry")
+          asset=$(sed -nE 's|.*<script[^>]*src="(/foundry-assets/assets/[[:alnum:]_.-]+[.]js)".*|\1|p' <<< "$page")
+          test -n "$asset"
+          curl --fail --silent --show-error --max-time 5 --output /dev/null "$base$asset"
+          docker save "$image" | gzip -1n > "$RUNNER_TEMP/dev-runtime.tar.gz"
+      - name: Attest the exact runtime archive
+        id: dev-attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/dev-runtime.tar.gz
+      - name: Prepare the receiver's offline attestation bundle
+        env:
+          BUNDLE_PATH: ${{ steps.dev-attestation.outputs.bundle-path }}
+        run: cp -- "$BUNDLE_PATH" "$RUNNER_TEMP/dev-runtime.intoto.jsonl"
+      - name: Publish the attested dev runtime
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dev-runtime-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/dev-runtime.tar.gz
+            ${{ runner.temp }}/dev-runtime.intoto.jsonl
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1

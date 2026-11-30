@@ -1470,6 +1470,40 @@ def test_ci_check_producer_contract_rejects_duplicate_workflow_job(root, tmp_pat
         _assert_single_ci_check_producers(tmp_path)
 
 
+def test_dev_runtime_publication_follows_the_exact_main_gate(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    runtime = jobs["dev-runtime"]
+    assert runtime["needs"] == ["ci-gate"]
+    assert runtime["if"] == (
+        "github.event_name == 'push' && github.ref == 'refs/heads/main' "
+        "&& needs.ci-gate.result == 'success'"
+    )
+    assert runtime["permissions"] == {
+        "contents": "read",
+        "id-token": "write",
+        "attestations": "write",
+    }
+    foundry = next(
+        step
+        for step in jobs["foundry"]["steps"]
+        if step.get("name") == "Retain the tested Foundry build for dev"
+    )
+    assert foundry["if"] == "success() && github.event_name == 'push' && github.ref == 'refs/heads/main'"
+    download, smoke, attest, bundle, publish = runtime["steps"][1:]
+    assert download["with"]["name"] == foundry["with"]["name"]
+    assert download["with"]["path"] == "src/baloot_platform/service/static/foundry"
+    assert "docker build --target runtime" in smoke["run"]
+    assert "balootx-dev:$GITHUB_SHA" in smoke["run"]
+    assert all(path in smoke["run"] for path in ("/healthz", "/readyz", "/foundry", "/foundry-assets/assets/"))
+    assert attest["with"]["subject-path"] == "${{ runner.temp }}/dev-runtime.tar.gz"
+    assert bundle["env"]["BUNDLE_PATH"] == "${{ steps.dev-attestation.outputs.bundle-path }}"
+    assert publish["with"]["name"] == "dev-runtime-${{ github.sha }}-${{ github.run_attempt }}"
+    assert publish["with"]["path"].splitlines() == [
+        "${{ runner.temp }}/dev-runtime.tar.gz",
+        "${{ runner.temp }}/dev-runtime.intoto.jsonl",
+    ]
+
+
 def test_workflow_only_cancels_superseded_runs_of_the_same_pr(root):
     workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
     # A PR group has its PR number and a stable suffix. Push, dispatch and merge
