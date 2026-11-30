@@ -2,19 +2,17 @@
 
 ## Project facts
 
-- Repo: [BalootX/balootx-platform](https://github.com/BalootX/balootx-platform)
-- Main branch: `main`
-- Board (private): [BalootX](https://github.com/orgs/BalootX/projects/1)
-- Release plan: [milestones page](https://github.com/BalootX/balootx-platform/milestones)
-- Leads: BalootX Master, BalootX Delivery, BalootX QA, BalootX Design
-- UI project: yes
-- Other repos: none
-- Environments used: [CI](DELIVERY.md#ci)
+- Repository and main branch: [BalootX/balootx-platform](https://github.com/BalootX/balootx-platform), `main`.
+- [Project board](https://github.com/orgs/BalootX/projects/1) and [release milestones](https://github.com/BalootX/balootx-platform/milestones).
+- Leads: BalootX Master, BalootX Delivery, BalootX QA and BalootX Design.
+- UI project: yes. Environment in use: [CI](DELIVERY.md#ci). See the [deployment environment deviation](DELIVERY.md#deviations).
 
 ## Links
 
-- [Delivery](DELIVERY.md) and [design](DESIGN.md)
-- Engineering standard (version in [DELIVERY.md](DELIVERY.md)) and the project-delivery-orchestration skill
+- [Delivery](DELIVERY.md), [design](DESIGN.md) and [UI verification](docs/UI_VERIFICATION.md).
+- Engineering standard (version in [DELIVERY.md](DELIVERY.md)) and project-delivery orchestration skill.
+
+Code and configuration govern when they disagree with this file. Correct this file in the same PR. Turn recurring mistakes into deterministic checks before adding another instruction.
 
 ## Product, vision and current goal
 
@@ -29,74 +27,37 @@ BalootX combines a Saudi Baloot rules engine, the Foundry research dashboard, an
 
 **Current goal.** Turn legally replayable synthetic scenarios into verifiable, observer-safe explanations and media. Establish a two-day released buffer and a reliable four-post daily cadence.
 
-## Architecture and sources of truth
-
-- The Python engine owns rules, transitions and replay. The [authority map](docs/architecture/authority-map.json) identifies the owner for each contract.
-- The [agent profile schema](schemas/profiles/agents.schema.json) validates both bundled and standalone lineups. Row errors give the file, JSON Pointer and correction. The shipped [v1 lineup](configs/agents/adaptive_lineup_v1.yaml) uses its own required fields and derives its search tuning from its budget.
-- The [OR-Tools Foundry guide](docs/OR_TOOLS_RESEARCH_FOUNDRY.md) covers rule and proof authority. The [Scenario V4 contract](docs/RESEARCH_SCENARIO_V4.md) covers research requests, result evidence and engine-interest criteria.
-- The FastAPI service serves the [Foundry dashboard](src/baloot_platform/service/foundry_dashboard) at `/foundry`. `/studio` redirects there. The [OpenAPI contract](api) drives generated clients.
-- The [video package](src/baloot_platform/video) projects the observer's replay into a render bundle for the Remotion compositions. See [the render design](DESIGN.md#rendered-clips) for the visual authorities.
-
 ## Commands
 
-Run the Python commands at the repository root and npm commands in the named package. Use the [CI-only PC rule](DELIVERY.md#ci-only-pc-rule) to choose where to run them.
+In hosted CI, run `python -m pytest -q tests/test_package_resources.py` from the repository root for a focused check. See the [CI-only PC rule](DELIVERY.md#ci-only-pc-rule), [hosted check profiles](DELIVERY.md#ci) and [Foundry setup and browser command](docs/UI_VERIFICATION.md).
 
-| Task | Command |
-| --- | --- |
-| Python setup (3.12 or 3.13) | `python -m pip install -e ".[dev,grpc,security]"` |
-| Foundry and Remotion setup | `npm ci --ignore-scripts --no-audit --no-fund` |
-| Python lint | `python -m ruff check --select E9,F63,F7,F82 src scripts sdk/python tests` |
-| Format edited Python files | `python -m ruff format <edited-python-files>` |
-| Typecheck | Foundry `npm run check`. Remotion `npm run typecheck`. |
-| Fast test | `python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py` |
-| Full test | Use the hosted full profile in [DELIVERY.md](DELIVERY.md#ci). |
-| Build | Python `python -m pip wheel --no-deps .`. Foundry `npm run build`. |
-| Run on a development host | Set `BALOOT_HOST=127.0.0.1` and run `baloot-api`. Open `/foundry` after building the dashboard. |
+## Project limits
+
+| Limit | Reason and what to do | Enforcement |
+| --- | --- | --- |
+| Keep tests, lint, builds, scrubs and renders off the posting PC, including focused checks. | They can starve time-sensitive work. Use the [hosted profiles](DELIVERY.md#ci) or the [approved hosted QA journey](ci/TIMINGS.md#hosted-qa-journeys) for the affected check. | The [workflow](.github/workflows/ci.yml) runs focused preflight and the selected hosted jobs. Required `ci-gate` checks their results. |
+| Keep sensitive material out of public Git, fixtures and logs. | Publication can expose real people or operations. Keep credentials, personal and customer data, account and session details, private infrastructure and instructions, live captions and publication records private. Use synthetic fixtures and local test services, with deploy credentials in the target secret store. | The project privacy guard screens files, commit metadata, the branch and PR text before a push. The [hosted commit screen](.github/workflows/commit-screen.yml) checks commit and PR opener identity. |
+| Derive public evidence from the permitted observer view. | Hidden hands, future actions and unrestricted solver evidence can invalidate a result or expose restricted information. Use the engine's observer projection and the [adjudication boundary](docs/ADJUDICATION_RESEARCH_BOUNDARY.md). | [Projection](tests/test_observer_information_projection.py) and [research observer-safety checks](tests/test_research_v4_observer_safety.py) reject out-of-scope evidence. |
+| Change rules and contracts at their owning source. | Parallel copies can disagree on legal play, proof or replay. The Python engine owns rules, transitions and replay. Use the [authority map](docs/architecture/authority-map.json) to find the owners of other contracts, then update their packaged and generated copies. | [Resource parity](tests/test_package_resources.py) and [OpenAPI drift](tests/test_openapi_drift.py) catch stale copies. |
+| Keep research candidates marked `NEVER_POST` out of publication. | A candidate may lack exact QA, account history, caption clearance or release approval. Use the [media release path](DELIVERY.md#media-release) to obtain those checks before release. | The [nightly seal and shadow-day regression checks](tests/test_nightly_candidates.py) bind candidate evidence and verify the hold on preparation outputs. |
+| Keep the Arabic UI operable and readable across its supported views. | Right-to-left layout and access are part of the product. Use the [design contract](DESIGN.md) and verify the changed flow in the running app. | The [Foundry accessibility spec](src/baloot_platform/service/foundry_dashboard/e2e/foundry_scenario_accessibility.spec.ts) exercises keyboard, focus, touch, reflow and WCAG 2.2 AA checks in CI. |
 
 ## Coding rules
 
-- Before adding code, configuration or tooling, look for something to reuse in the repo, related projects and existing work. Cite the search and current primary documentation in the PR when adding a component, file, dependency or contract. Keep temporary workarounds tied to a dated bug for the root fix. Keep one owner for each rule and value. Use validated, versioned configuration for values that vary by installation and for business rules that can be added as rows. Record who changed configuration, when and why.
-- Read callers before editing. Reproduce bugs, keep the PR to one purpose, and update the owning docs and affected tests with the change. Test changed logic with a unit or regression test, exercise external boundaries, and reserve end-to-end tests for core flows. Use a fixed clock, controlled inputs and explicit synchronization.
-- Validate API, import and configuration inputs at entry and explain rejected values. Version APIs used by independently deployed clients. Keep client-facing API versions and the previous release's schema working during rollouts. Keep applied migrations immutable. Add a forward migration for schema corrections. Ship destructive cleanup separately after callers have moved.
-- Check actor, role and ownership on the server before serving protected data or mutating it. Reject access unless explicitly allowed, and test allowed and denied requests for each affected role.
-- Store instants in UTC and local schedules with their named time zone. Give background jobs and message handlers a dedupe key. Set deadlines and bounded backoff for outbound calls. Reconcile an uncertain external write before another attempt.
-- Use structured logs with a request or trace ID. The API generates its own `x-request-id` and records the transport and outcome. Worker result events identify jobs by BalootX ID. Use the service entry points for these logs. Keep names, network addresses, raw request targets, credentials and record contents out of logs. Return safe errors with a next step. Page growing lists and check database query plans for indexing and per-row lookups.
-- Use the [design contract](DESIGN.md) for UI changes. Preserve Arabic and right-to-left layout, source visible copy from translations, and verify the changed flows against WCAG 2.2 AA.
-- Preserve the public rules and replay contracts at their owning source. Update generated views and packaged copies from that source. Use `python scripts/sync_package_resources.py` after changing mirrored resources and `python scripts/generate_openapi.py --check` to check the OpenAPI output.
-- Treat a valid replay, a bounded result and an exact proof as separate evidence. Preserve a result's scope and budget when exposing it through the API, UI or render bundle.
+- Reuse an existing component, rule or contract where it fits. When adding one, cite the search and primary sources in the PR. Use validated, versioned configuration for variable policies and keep its history attributable.
+- Read callers and reproduce the failure before editing. Include focused regression evidence, update the owning docs and test trust boundaries with controlled inputs. Re-run the fix on landed `main` and record the result.
+- Validate inputs at entry. Check actor, role and ownership on the server before providing protected data or changing state. Cover allowed and denied actions. Keep the previous client contract and schema working through rollouts and use forward migrations.
+- Record instants in UTC and schedules in their named time zone. Give background work deduplication keys, use deadlines, and reconcile an uncertain external write before another attempt.
+- Use request or trace IDs in structured logs and return safe errors. Page growing lists and check query plans for lookups. Keep a valid replay, a bounded result and exact proof distinct as described in the [Scenario V4 contract](docs/RESEARCH_SCENARIO_V4.md).
 
 ## Critical paths
 
-Apply the [independent review procedure](DELIVERY.md#merge) only when a change affects one of these controls. The [critical path configuration](ci/critical-paths.json) maps them to repository paths. All other changes merge on green required CI.
-
-- **Production** includes deploys, production configuration and production data.
-- **Secrets and credentials** include how tokens and keys are read, scoped, stored and rotated, including workflow secrets, token permissions, secret scanning and credential handling.
-- **Real people's or customer data** includes migrations, deletion, retention, audit history, backups, restore and access to personal or restricted records. Uncovered safety-critical rules also require review.
-- **Making anything public** includes the posting controller, publication ledger writer, caption and media release steps, and any transition from `NEVER_POST` to posting.
-- **Hosts, networks and firewalls** include runner and render-host configuration, network access and firewall rules.
-- **Repo settings, branch protection and release gates** include workflow files, rulesets, required checks, the privacy deny check, clip admission checks, and removing, skipping or weakening a test or the test-file guard. The clip release gate's r8 revision requires its one independent review.
-
-Once end-to-end tests cover every BalootX safety rule and this section records each rule and its test, changes to covered rules merge on green CI. A new safety rule needs one review until its test lands.
+Use [Delivery's independent review procedure](DELIVERY.md#merge) for the [critical paths](ci/critical-paths.json). Those paths cover production, credentials, personal or customer data, uncovered safety rules, publication, hosting and networks, and protection, CI and release controls. The r8 clip release gate requires its independent review. Once every project safety rule has end-to-end coverage recorded here, covered rules merge on green CI. A new safety rule needs review until its test lands.
 
 ## Data safety
 
-- Use synthetic fixtures for tests, previews and public examples, and local services for integration tests. Enforce the observer boundary for hands, future actions and solver evidence, and follow the [adjudication boundary](docs/ADJUDICATION_RESEARCH_BOUNDARY.md) for restricted evidence.
-- Preserve immutable release evidence. Follow the [rollback procedure](DELIVERY.md#rollback) when a shipped change must be reversed.
-
-The service can hold these records outside Git.
-
-| Personal data | Retention and deletion |
-| --- | --- |
-| Account and guest IDs, usernames, display names, password hashes and salts, friend links and requests | The service has no automatic expiry or account deletion flow for these rows. |
-| Session IDs, token and user-agent hashes, CSRF state, and activity timestamps | Guest and local-account sessions expire according to the [identity profile](configs/identity/optional_simple_v1.yaml). Logout revokes access. The service has no automatic row purge. |
-| Linked sign-in provider IDs and claims, which can include name and email, and passkey IDs, public keys, labels and usage metadata | The service has no automatic expiry or unlink/delete flow for these rows. Sign-in transactions, passkey challenges and WebSocket tickets expire or become unusable after consumption. Their backing rows have no automatic purge. |
-| Room memberships, player display names and live-room reconnect-token hashes, account-linked game and attempt history, review and adjudication records, consent and other actor-linked audit records | These records have no project-wide retention period or deletion procedure. Keep them out of public fixtures and artifacts. |
-| Player IDs, ability estimates and challenge response timings | Estimates are updated in place and responses are stored separately. The service has no automatic expiry or deletion flow. PostgreSQL deletes responses when their player or challenge is deleted. |
-| Reviewer IDs, role verification and reputation profiles | The current profile is updated in place. The service has no automatic expiry or deletion flow. |
-| Free-text decision feedback and optional reviewer names | The service has no automatic expiry or deletion flow. PostgreSQL deletes feedback when its decision is deleted. |
-| Request network addresses and rate-limit activity | When enabled, the limiter keeps client network addresses as keys in process memory until restart. A later request for the same key trims timestamps older than one minute. Access-log retention and deletion depend on the deployment. |
+The service holds data outside Git. Consult the [personal-data retention inventory](docs/DATA_RETENTION.md) before changing storage, deletion or exports. Preserve immutable release evidence and follow the [rollback procedure](DELIVERY.md#rollback).
 
 ## Privacy and public pushes
 
-- Pushes go through the project's privacy guard. Check the changed files, commit metadata, branch name and proposed PR text before publishing.
-- Keep credentials, real personal or customer data, account and session details, private infrastructure identifiers, private instructions, live captions and publication records out of this public repository and its issues, PRs and logs. Keep deploy credentials in the target environment's secret store. Report exposures through [private vulnerability reporting](SECURITY.md). Revoke and rotate an exposed credential immediately.
+Report an exposure through [private vulnerability reporting](SECURITY.md) and revoke and rotate any exposed credential immediately.

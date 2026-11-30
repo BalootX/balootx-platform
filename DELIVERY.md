@@ -1,4 +1,4 @@
-Follows engineering standard v1.29.12.
+Follows engineering standard v1.29.18.
 
 # BalootX delivery
 
@@ -64,14 +64,14 @@ BalootX QA owns tests at every layer, the end-to-end journey catalogue, coverage
 The Python shards share a deadline derived from each job's timeout. The full matrix requires heavy OR-Tools coverage for every Python version it selects. The Linux file runner rejects skipped collection and unexpected skip or xfail phases. [Expected skip phases](ci/expected-pytest-skips.txt) identify the exact nodes and prerequisites for checks that run outside those file lanes.
 
 - Add property and edge-case tests for code that handles untrusted or varied input, including parsers, limits, time zones and daylight saving transitions, schedules, slot sequencing and caption windows. Put long runs in the nightly profile.
-- Every bug that reached `main` adds its failing case as a regression test or a golden-case row.
+- Every bug that reached `main` adds its failing case as a regression test or a golden-case row. Retain the failing reproduction before the fix and the passing result after it. Re-run the same reproduction on landed `main` and record the result on the issue.
 
 ### CI-only PC rule
 
 - Keep PC work to Git edits and commits plus the required pre-push deny check and privacy screen. Close shells when their step ends.
 - The installed guard is the only reader of the deny inputs. Workers run it and read only its class counts. No agent opens, prints or copies the input file.
 - Required PR preflight checks the opener's account identity from the event against the commit identity policy, since GitHub uses the opener as the squash author. See [the hosted workflow](.github/workflows/ci.yml).
-- Run tests, lint, scrubs, builds and renders through CI. On the PC, `run-locked.ps1` returns `SKIP_TO_CI`.
+- Run tests, lint, scrubs, builds and renders through the [hosted CI profiles](#ci), including focused checks. Use the [hosted QA journeys](ci/TIMINGS.md#hosted-qa-journeys) for supported targeted checks.
 - Use free GitHub-hosted runners for public repo checks. Use zero-cost server runners for private repos, deploys and jobs that use secrets.
 - If a check has no CI job, add one in the same PR.
 - Preflight compares the committed package resource mirrors with their source files before CI regenerates resources in the test shards.
@@ -105,11 +105,13 @@ The PostgreSQL migration runner keeps the OIDC policy transition and its filenam
 ## Merge
 
 - The `main` merge queue is the only path to trunk and uses squash merges only. Workers push their own short-lived branches without rewriting history and open PRs under the project's App identity. Merge, split or close an open PR within two days of its first push. The ruleset requires zero human approvals.
-- Changes in the [critical classes](AGENTS.md#critical-paths) get one independent full-diff review in parallel with CI. The deciding reviewer posts a line `VERDICT: GO <full SHA>` or `VERDICT: NO_GO <full SHA>` through the shared App. On a PR and in the merge queue, `ci-gate` uses the base commit's [critical path configuration](ci/critical-paths.json). It requires the latest configured reviewer verdict to be a GO and every listed path in the PR diff to match in presence and content at the PR head and the reviewed commit. The same reviewer re-checks any push that changes a listed file after a GO and any fix after a NO_GO, then posts a new verdict. After posting a verdict, the reviewer uses `gh run rerun <run-id> --failed` to re-run the failed `ci-gate` job on the existing head. Verify fixes to review findings with tests.
-- The verdict script and critical-path policy must both be present at the base revision. Before enabling auto-merge on a PR that changes workflow files, verify that a configured reviewer posted a GO naming the current head. Keep this requirement until the `main` ruleset requires `review-verdict` from the designated reviewer App.
+- Changes in the [critical classes](AGENTS.md#critical-paths) require one independent full-diff review in parallel with CI. The deciding reviewer posts `VERDICT: GO <full SHA>` or `VERDICT: NO_GO <full SHA>` through the configured reviewer route. The same reviewer checks any push that changes a reviewed critical file and any fix after a NO_GO, then posts a new verdict. After posting new input, the reviewer re-runs a failed `ci-gate` on that head with `gh run rerun <run-id> --failed`. Verify fixes to review findings with tests.
+- For changes covered by the live verdict gate, enable auto-merge and let the gate control admission. The engineering standard's `VERDICT.md` rule gives only the automated check authority to carry a GO forward. It uses the base-owned verdict logic and [critical path configuration](ci/critical-paths.json) on PRs and merge groups, requires the latest eligible verdict to be a GO, and compares the presence and blob IDs of every changed critical path between the reviewed SHA and the current head.
+- For manual admission, including workflow edits until the App-bound cutover, require a configured reviewer's GO naming the current head before enabling auto-merge. Before pushing again, disable auto-merge and remove any queue entry. Require a GO naming the new head before re-enabling auto-merge. Apply manual review to changes that remove, skip or weaken required test coverage when the live matcher does not cover them.
 - The reviewer-only status cutover requires a complete comment snapshot verified across the GitHub APIs. Keep the existing `ci-gate` verdict step until the designated App's `review-verdict` status is required and verified on PRs and merge groups.
 - For the cutover, the authorized reviewer route records `review-verdict-input` on the exact independently reviewed PR head using the designated reviewer App. The poster checks that input alongside the base-owned review policy and emits `review-verdict` on the PR head and its merge-group commit. The writing App and PR jobs have no access to the review input route.
 - For non-critical changes, the thread that made the change opens its own PR and enables auto-merge at once. The PR merges through the queue once the required CI checks are green, with no review.
+- Main requires `ci-gate` and the CodeQL ruleset check. At verified reviewer cutover, add `review-verdict` as a required status bound to the designated reviewer App after verifying trusted statuses on PR heads and merge-group commits.
 - Delivery owns the queue, admission gates, pipeline faults, CI health and speed, releases, deploys, rollback and alerts. Workers handle each PR.
 - Use `Closes #n` in the PR body only if merging meets the item's whole Done-when. Otherwise use `Refs #n`.
 
@@ -119,6 +121,12 @@ Every listed critical changed path must exist at the PR base or head. The review
 
 - `public-switch-lock-tag` blocks creating, moving or deleting tags outside `v*`. `release-tags-create` lets only the project's App create `v*` tags. `release-tags-immutable` blocks everyone from moving or deleting them.
 - The App creates an annotated `vX.Y.Z` tag at the milestone's approved `main` commit, then publishes the GitHub Release on that tag with `gh release create --verify-tag`. Link the milestone in the release notes.
+
+## Development and staging
+
+See the [environment deviation](#deviations) for the current delivery surface. If development or staging deployment is configured, use synthetic data and promote the same attested artifact. Verify its provenance and check pending migrations for destructive changes from the target environment's current revision. Use forward migrations for schema corrections and keep applied revisions immutable.
+
+Those are the non-production deploy checks. Backups, full review checklists and production approval packets are outside that gate. If a development or staging deploy is held, record the cause and expected fix time within an hour.
 
 ## Media release
 
