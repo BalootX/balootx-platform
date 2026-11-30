@@ -1,4 +1,4 @@
-Follows engineering standard v1.29.18.
+Follows engineering standard v1.29.28.
 
 # BalootX delivery
 
@@ -12,7 +12,7 @@ Follows engineering standard v1.29.18.
 | Main push and merge group | Full profile with the Python wheelhouse, native build and sanitizers, Windows-only pytest nodes, fast, backend and heavy Python shards with exact coverage verification, SDK and Foundry checks, Remotion and video-worker parity, media rendering and release smoke. The merge group verifies its event head before running the profile. |
 | [Nightly full suite](#nightly-full-suite) | The same hosted full profile on protected main under `Nightly full suite result`. |
 | Manual dispatch | Full diagnostics under `CI diagnostic result`, the [viewer-seat proof cohort](.github/workflows/viewer-seat-proof.yml), or one [hosted QA journey](ci/TIMINGS.md#hosted-qa-journeys) with its listed coverage and retained evidence. |
-| [Nightly at 00:17 UTC or manual trigger](.github/workflows/nightly-candidates.yml) | Generates and proves synthetic deals on GitHub-hosted runners. The [pool seal](docs/RESEARCH_SCENARIO_V4.md#nightly-synthetic-pool) excludes repeated candidates, requires at least 14 admitted clips across at least three mechanisms, and retains a successful pool for three days. The [viewer-seat proof cohort](.github/workflows/viewer-seat-proof.yml) also runs and retains one receipt per pinned fixture for 30 days. Run live variety and caption checks on a server runner. |
+| [Nightly at 00:17 UTC or manual trigger](.github/workflows/nightly-candidates.yml) | Generates and proves synthetic deals on GitHub-hosted runners. The [pool seal](docs/RESEARCH_SCENARIO_V4.md#nightly-synthetic-pool) excludes repeated candidates, requires at least 14 admitted clips across at least three mechanisms, and retains a successful pool for three days. The [viewer-seat proof cohort](.github/workflows/viewer-seat-proof.yml) also runs and retains one receipt per pinned fixture for 30 days. Live variety and caption checks await qualification of the approved hosted private receiving route. |
 | Media verification | The full profile builds the governed inputs, renders shards, checks repeatability and playback parity, decodes the sample media, and generates media and supply-chain evidence. The trick-collection sample spans the frame before the first collection through the first frame of the next play in the replay. |
 
 The required **ci-gate** check compares the producer results to the plan and fails on missing, failed, cancelled or unexpectedly skipped work. See [the current limits in the workflow](.github/workflows/ci.yml) and the [historical timing samples](ci/TIMINGS.md).
@@ -79,7 +79,7 @@ The final audit handoff accepts the Windows archive launcher's CPU-ceiling diagn
 - The installed guard is the only reader of the deny inputs. Workers run it and read only its class counts. No agent opens, prints or copies the input file.
 - Required PR preflight checks the opener's account identity from the event against the commit identity policy, since GitHub uses the opener as the squash author. See [the hosted workflow](.github/workflows/ci.yml).
 - Run tests, lint, scrubs, builds and renders through the [hosted CI profiles](#ci), including focused checks. Use the [hosted QA journeys](ci/TIMINGS.md#hosted-qa-journeys) for supported targeted checks.
-- Use free GitHub-hosted runners for public repo checks. Use zero-cost server runners for private repos, deploys and jobs that use secrets.
+- Use free GitHub-hosted runners for public repository checks. Qualify private CI on GitHub-hosted runners. Hold private execution until the exact job and its storage have verified included allowance or documented zero-cost coverage.
 - If a check has no CI job, add one in the same PR.
 - Preflight compares the committed package resource mirrors with their source files before CI regenerates resources in the test shards.
 
@@ -141,18 +141,23 @@ The PostgreSQL migration runner keeps the OIDC policy transition and its filenam
 - For non-critical changes, the thread that made the change opens its own PR and enables auto-merge at once. The PR merges through the queue once the required CI checks are green, with no review.
 - Main requires `ci-gate` and the CodeQL ruleset check. At verified reviewer cutover, add `review-verdict` as a required status bound to the designated reviewer App after verifying trusted statuses on PR heads and merge-group commits.
 - Delivery owns the queue, admission gates, pipeline faults, CI health and speed, releases, deploys, rollback and alerts. Workers handle each PR.
-- Use `Closes #n` in the PR body only if merging meets the item's whole Done-when. Otherwise use `Refs #n`.
+
+### Pull request format
+
+Use an imperative, specific title of at most 70 characters. Start the body with `Closes #n` when merging meets the issue's full Done-when, `Refs #n` for partial work, or `No issue: <public-safe reason>` for a small change without a public issue.
+
+Then add `What:` for the change, `Why:` for the reason, `Test:` for the test or other verification, and `Changelog:` for one user-facing release note or `none`.
 
 ## GitHub Releases
 
 - `public-switch-lock-tag` blocks creating, moving or deleting tags outside `v*`. `release-tags-create` lets only the project's App create `v*` tags. `release-tags-immutable` blocks everyone from moving or deleting them.
-- The App creates an annotated `vX.Y.Z` tag at the milestone's approved `main` commit, then publishes the GitHub Release on that tag with `gh release create --verify-tag`. Link the milestone in the release notes.
+- The App creates an annotated `vX.Y.Z` tag at the milestone's approved `main` commit, then publishes the GitHub Release on that tag with `gh release create --verify-tag`. Link the milestone in the release notes. Use the PR changelog lines and verify older entries against the landed changes.
 
 ## Development and staging
 
-See the [environment deviation](#deviations) for the current delivery surface. If development or staging deployment is configured, use synthetic data and promote the same attested artifact. Verify its provenance and check pending migrations for destructive changes from the target environment's current revision. Use forward migrations for schema corrections and keep applied revisions immutable.
+DEV is provisioned and awaits acceptance of its unattended receiver. Once accepted, the receiver pulls the newest eligible [attested build from protected main](#dev-build), verifies provenance, rejects destructive migrations pending above the current revision and checks health after starting the build. A failed gate, deployment or health check keeps the last good build and opens a bug for Delivery.
 
-Those are the non-production deploy checks. Backups, full review checklists and production approval packets are outside that gate. If a development or staging deploy is held, record the cause and expected fix time within an hour.
+Use synthetic data in development and staging. Promote the same attested artifact wherever both are configured. Use forward migrations for schema corrections and keep applied revisions immutable. Record the cause and expected fix time for a held deployment within an hour.
 
 ## Media release
 
@@ -162,7 +167,7 @@ The [viewer-seat workflow](.github/workflows/viewer-seat-proof.yml) can run the 
 - Standalone research-notice renders use the approved public v4 producer and require [manual render kickoff](#manual-render-kickoff). The producer writes `balootx-approved-v4-public` media and evidence. Its default output directory is `outputs/approved-v4-public` on a writable checkout. See the [rendered clip design](DESIGN.md#rendered-clips) for the presentation requirements.
 - Live clip publication requires individual release approval until the clip release gate is approved. Once approved, the gate can admit clips for publication. A production deploy requires the project owner's explicit approval.
 - The `nightly-synthetic-candidates` artifact contains synthetic render evidence. Check `SHA256SUMS.txt` for the complete pool and use `candidate-index.json` to bind the exact source tree, admitted media and exclusion records. Each render uses the checkout's locked renderer and the [shared synthetic name pool](examples/synthetic-clip-identity.json). The hosted pool is marked `NEVER_POST` and carries no posting ledger or caption pool.
-- On a server runner, run `python -B -m scripts.pick_nightly_candidates` from the checkout with the package installed. Pass `--ledger`, `--caption-pool`, `--gate`, `--policy`, and `--output` from the existing private release configuration. Set `GH_TOKEN` only for this process using the repository-scoped, Actions-read App token. The picker verifies the newest successful scheduled pool from main, uses the pinned release gate against the live ledger, and writes a private two-day pick with distinct reserves. For manual evidence, pass a downloaded pool directory with `--artifact` from a current checkout with complete Git history. The picker binds the sealed tree to its source commit and applies the [render kickoff source comparison](#manual-render-kickoff). For a stale pool or source tree mismatch, generate and seal a pool from current `main`. If the check is unavailable, update the checkout and restore access to public `main` before retrying. Both paths produce `NEVER_POST` picks, which the next stage must validate against its own receiving rules.
+- Once the approved hosted private receiving route is qualified, run `python -B -m scripts.pick_nightly_candidates` from the checkout with the package installed. Pass `--ledger`, `--caption-pool`, `--gate`, `--policy`, and `--output` from the existing private release configuration. Set `GH_TOKEN` only for this process using the repository-scoped, Actions-read App token. The picker verifies the newest successful scheduled pool from main, uses the pinned release gate against the live ledger, and writes a private two-day pick with distinct reserves. For manual evidence, pass a downloaded pool directory with `--artifact` from a current checkout with complete Git history. The picker binds the sealed tree to its source commit and applies the [render kickoff source comparison](#manual-render-kickoff). For a stale pool or source tree mismatch, generate and seal a pool from current `main`. If the check is unavailable, update the checkout and restore access to public `main` before retrying. Both paths produce `NEVER_POST` picks, which the next stage must validate against its own receiving rules.
 - The picker and shadow builder use [one handoff verifier](scripts/pick_nightly_candidates.py) for the current ledger, approved caption pool, sealed candidate pool, and pick structure. The picker reports `NIGHTLY_PICK_READY` for an existing handoff, including one written by a concurrent picker, only when it also matches the newly computed two-day selection and reserves. A stale or invalid handoff holds the pick and is preserved.
 - Build a private shadow day with `python -B -m scripts.build_nightly_shadow_day`, using the resulting `--pick`, current `--ledger`, pinned `--caption-pool`, `--gate` and `--policy`, and a `--reference` slot manifest and its `--reference-sha`. Give it a new private `--output` directory. It maps the picks to the reference's four UTC slots, copies the primaries and reserves, and verifies synthetic names, the approved red notice and layout, omitted justification, exact viewer-seat proof at 90% or higher, and loudness evidence bound to each exact video. It checks captions against the last eight posts and the approved pool and retired-phrase rules, screens every clip against the canonical ledger, and records Policy C for each reachable primary, reserve and no-post branch in `SLOT-COMBINATION-CHECKS.json`. `shadow-day.json` and `SHA256SUMS.txt` record the checks. Unresolved canonical history holds the sealed day and returns a nonzero exit status. Every output is marked `NEVER_POST`.
 - The clip gate keeps its audit rows in a private evidence store. Each row records the gate and ledger hashes.
@@ -220,7 +225,7 @@ The hosted `remotion-image-parity` job exercises this preflight with the built i
 | `ci-gate` runs without a skip condition | The manual viewer-seat proof and QA journey lanes run their own proof checks. | 2026-12-22 |
 | Measured per-job limits in `.github/ci-timings.json` | BalootX Delivery needs [current per-job p95 samples](https://github.com/BalootX/balootx-platform/issues/156) before setting measured limits. | 2026-12-04 |
 | Release tags and GitHub Releases | The first release awaits the milestone's approved commit. BalootX Delivery tracks the [tag and GitHub Release](https://github.com/BalootX/balootx-platform/issues/102). Clips follow the [media release path](#media-release). | 2026-12-22 |
-| GitHub deployment environments | No GitHub environments are configured. The [clip release path](#media-release) runs outside GitHub. | 2026-12-22 |
+| DEV deployment | The [provisioned DEV target](#development-and-staging) is outside GitHub Actions deployment environments. Unattended deployment awaits receiver acceptance. | 2026-12-22 |
 | One attested artifact across environments | No single attested artifact is promoted across environments. Clip releases use individually verified media artifacts. | 2026-12-22 |
 | Committed Python lockfile and locked CI installs | There is no Python lockfile. CI resolves dependencies from the ranges in [pyproject.toml](pyproject.toml) for installs and wheel builds. | 2026-12-22 |
 | Tracked pre-commit and pre-push hooks | Hosted preflight runs lint and focused tests. Contributors run the [privacy guard](AGENTS.md#privacy-and-public-pushes) as a separate pre-push command. | 2026-12-22 |

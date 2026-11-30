@@ -5,14 +5,14 @@
 - Repository and main branch: [BalootX/balootx-platform](https://github.com/BalootX/balootx-platform), `main`.
 - [Project board](https://github.com/orgs/BalootX/projects/1) and [release milestones](https://github.com/BalootX/balootx-platform/milestones).
 - Leads: BalootX Master, BalootX Delivery, BalootX QA and BalootX Design.
-- UI project: yes. Environment in use: [CI](DELIVERY.md#ci). See the [deployment environment deviation](DELIVERY.md#deviations).
+- UI project: yes. [CI](DELIVERY.md#ci) is in use. [DEV](DELIVERY.md#development-and-staging) is provisioned and awaits acceptance.
 
 ## Links
 
 - [Delivery](DELIVERY.md), [design](DESIGN.md) and [UI verification](docs/UI_VERIFICATION.md).
 - Engineering standard (version in [DELIVERY.md](DELIVERY.md)) and project-delivery orchestration skill.
 
-Code and configuration govern when they disagree with this file. Correct this file in the same PR. Turn recurring mistakes into deterministic checks before adding another instruction.
+When this file disagrees with code or configuration, the code wins. Correct this file in the same PR. Turn recurring mistakes into deterministic checks before adding another instruction.
 
 ## Product, vision and current goal
 
@@ -60,6 +60,6 @@ The service holds data outside Git. Consult the [personal-data retention invento
 
 ## Privacy and public pushes
 
-Before pushing, run the project privacy guard on the exact candidate. It screens changed files, commit metadata, the branch name and the proposed PR title and body.
+Before pushing, run the project privacy guard on the exact candidate. It screens changed files, commit metadata, the branch name and the proposed PR title and body. Use the [pull request format](DELIVERY.md#pull-request-format).
 
 Report an exposure through [private vulnerability reporting](SECURITY.md) and revoke and rotate any exposed credential immediately.
