@@ -1,10 +1,42 @@
+import hashlib
 import json
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 from scripts import remotion_image_parity
+
+
+@pytest.mark.parametrize(("installed", "problem"), [
+    ("Boto3==2\nRenderer==1\n", None),
+    ("Renderer==1\n", "missing boto3==2"),
+    ("Renderer==1\nBoto3==1\n", "unexpected boto3==1"),
+    ("Renderer==1\nBoto3==2\nPytest==3\n", "unexpected pytest==3"),
+])
+def test_worker_python_parity_requires_the_complete_build_inventory(tmp_path, monkeypatch, installed, problem):
+    constraints = tmp_path / "checkout-constraints.txt"
+    build_constraints = tmp_path / "build-constraints.txt"
+    pins = b"boto3==2\nrenderer==1\npytest==3\n"
+    for path in (constraints, build_constraints):
+        path.write_bytes(pins)
+    inventory = tmp_path / "video-worker-python.txt"
+    monkeypatch.setattr(remotion_image_parity, "WORKER_PYTHON_CONSTRAINTS", build_constraints)
+    monkeypatch.setattr(remotion_image_parity, "WORKER_PYTHON_INVENTORY", inventory)
+    monkeypatch.setattr(remotion_image_parity, "subprocess", SimpleNamespace(
+        run=lambda *args, **kwargs: SimpleNamespace(stdout="Renderer==1\nBoto3==2\n"),
+    ))
+    remotion_image_parity.record_python_inventory()
+    assert inventory.read_bytes() == b"boto3==2\nrenderer==1\n"
+    monkeypatch.setattr(remotion_image_parity, "subprocess", SimpleNamespace(
+        run=lambda *args, **kwargs: SimpleNamespace(stdout=installed),
+    ))
+    if problem is None:
+        assert remotion_image_parity.verify_python_parity(constraints) == hashlib.sha256(pins).hexdigest()
+    else:
+        with pytest.raises(ValueError, match=problem):
+            remotion_image_parity.verify_python_parity(constraints)
 
 
 @pytest.fixture

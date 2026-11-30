@@ -24,12 +24,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
-from baloot_platform.filesystem import staged_render_output
+from baloot_platform.filesystem import atomic_write_text, staged_render_output
 from baloot_platform.video.audio_postprocess import finish_remotion_audio
 from baloot_platform.video.remotion_renderer import _process_exists, _terminate_process_tree
 from baloot_platform.video.render_bundle import RenderBundleV1
 
 from scripts.generate_professional_video_prototypes import generate
+from scripts.render_kickoff import git
 
 
 REMOTION = ROOT / "src/baloot_platform/video/remotion"
@@ -143,67 +144,77 @@ def _run(
     stdout_path = evidence_dir / f"{stage_name}.stdout.log"
     stderr_path = evidence_dir / f"{stage_name}.stderr.log"
     receipt_path = evidence_dir / f"{stage_name}.receipt.json"
-    started_utc = datetime.now(timezone.utc).isoformat()
+    source_head, source_tree = git(ROOT, "rev-parse", "HEAD", "HEAD^{tree}", timeout=10).splitlines()
     started = time.monotonic()
+    receipt = {
+        "schemaVersion": 1,
+        "stage": stage_name,
+        "status": "started",
+        "sourceHead": source_head,
+        "sourceTree": source_tree,
+        "command": command,
+        "cwd": str(cwd.resolve()),
+        "timeoutSeconds": resolved_timeout,
+        "startedUtc": datetime.now(timezone.utc).isoformat(),
+        "finishedUtc": None,
+        "durationSeconds": None,
+        "exitCode": None,
+    }
+    status = "launch_failed"
+    process = None
     with (
         stdout_path.open("w", encoding="utf-8", newline="\n") as stdout_file,
         stderr_path.open("w", encoding="utf-8", newline="\n") as stderr_file,
     ):
-        process = subprocess.Popen(
-            command,
-            cwd=cwd,
-            env=None if environment is None else {**os.environ, **environment},
-            stdout=stdout_file,
-            stderr=stderr_file,
-            text=True,
-            encoding="utf-8",
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            start_new_session=os.name != "nt",
-        )
+        atomic_write_text(receipt_path, json.dumps(receipt, sort_keys=True) + "\n")
         try:
+            process = subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=None if environment is None else {**os.environ, **environment},
+                stdout=stdout_file,
+                stderr=stderr_file,
+                text=True,
+                encoding="utf-8",
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                start_new_session=os.name != "nt",
+            )
+            status = "failed"
             return_code = process.wait(timeout=resolved_timeout)
             status = "passed" if return_code == 0 else "failed"
         except subprocess.TimeoutExpired:
-            _terminate_process_tree(process)
-            return_code = process.poll()
             status = "timed_out"
-    stdout = stdout_path.read_text(encoding="utf-8")
-    stderr = stderr_path.read_text(encoding="utf-8")
-    receipt = {
-        "schemaVersion": 1,
-        "stage": stage_name,
-        "status": status,
-        "command": command,
-        "cwd": str(cwd.resolve()),
-        "timeoutSeconds": resolved_timeout,
-        "startedUtc": started_utc,
-        "finishedUtc": datetime.now(timezone.utc).isoformat(),
-        "durationSeconds": time.monotonic() - started,
-        "exitCode": return_code,
-        "stdout": {
-            "path": str(stdout_path.resolve()),
-            "bytes": stdout_path.stat().st_size,
-            "sha256": hashlib.sha256(stdout_path.read_bytes()).hexdigest(),
-        },
-        "stderr": {
-            "path": str(stderr_path.resolve()),
-            "bytes": stderr_path.stat().st_size,
-            "sha256": hashlib.sha256(stderr_path.read_bytes()).hexdigest(),
-        },
-    }
-    receipt_path.write_text(
-        json.dumps(receipt, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+        except KeyboardInterrupt:
+            status = "cancelled"
+            raise
+        finally:
+            if process is not None and process.poll() is None:
+                _terminate_process_tree(process)
+            return_code = process.poll() if process is not None else None
+            receipt.update(
+                status=status,
+                finishedUtc=datetime.now(timezone.utc).isoformat(),
+                durationSeconds=time.monotonic() - started,
+                exitCode=return_code,
+            )
+            for name, path in (("stdout", stdout_path), ("stderr", stderr_path)):
+                with path.open("rb") as stream:
+                    receipt[name] = {
+                        "path": str(path.resolve()),
+                        "bytes": path.stat().st_size,
+                        "sha256": hashlib.file_digest(stream, "sha256").hexdigest(),
+                    }
+            atomic_write_text(receipt_path, json.dumps(receipt, indent=2, sort_keys=True) + "\n")
     if status == "timed_out":
         raise subprocess.TimeoutExpired(
             command,
             resolved_timeout,
-            output=stdout[-4000:],
-            stderr=stderr[-4000:],
+            output=stdout_path.read_text(encoding="utf-8", errors="replace")[-4000:],
+            stderr=stderr_path.read_text(encoding="utf-8", errors="replace")[-4000:],
         )
     if return_code:
+        stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
+        stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
         detail = (stderr or stdout or "child emitted no diagnostics").strip()[-4000:]
         raise RuntimeError(
             f"release render stage {stage_name!r} failed with exit code "

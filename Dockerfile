@@ -84,6 +84,7 @@ COPY --from=remotion-runtime /usr/local/bin/node /usr/local/bin/node
 COPY --from=remotion-runtime /remotion/node_modules /opt/baloot-remotion/node_modules
 COPY --from=remotion-runtime /remotion/.lock-sha256 /opt/baloot-remotion/.lock-sha256
 RUN renderer_dir="$(python -c 'from baloot_platform.video.remotion_renderer import WORKER_RENDERER_ROOT; print(WORKER_RENDERER_ROOT)')" && ln -s /opt/baloot-remotion/node_modules "$renderer_dir/node_modules" && chown -h baloot:baloot "$renderer_dir/node_modules"
+RUN PYTHONPATH=/app python -B -P -c 'from scripts.remotion_image_parity import record_python_inventory; record_python_inventory()'
 USER 10001
 HEALTHCHECK NONE
 CMD ["baloot-worker"]

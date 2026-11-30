@@ -46,6 +46,8 @@ In Actions, open the [ci workflow](../.github/workflows/ci.yml), choose **Run wo
 
 Each `qa-journey-<choice>-results` artifact retains the dispatched commit and tree and the selected test reports or logs. The SDK lane verifies fresh Go test and package outcomes from its JSON event stream. The Foundry lane requires a passing named case per project and validates the exact six PNGs retained in `qa-journey-foundry-screenshots`. Artifacts are retained for seven days. Inspect the run conclusion before treating its artifacts as passing evidence.
 
-The render host preflight checks deployed images for staleness. Compare the worker's `/opt/baloot-remotion/.lock-sha256` with the SHA-256 of the Remotion lockfile for the source being rendered. Run `python -P scripts/remotion_image_parity.py /opt/baloot-remotion/node_modules <lockfile>` with that same lockfile.
+Each `media-render` shard requires a `media-stage-logs-<shard>-attempt-<attempt>` artifact. Its `status.json` binds the workflow stages and child receipts to the checkout commit and tree, Actions run and attempt, and shard. It records failed, cancelled and never-started stages, and retains stage logs and child receipts. A cancelled job can retain partial logs when the runner reaches finalization. If GitHub stops the runner before upload, use the Actions cancellation record and treat diagnostics as unavailable.
+
+The [public producer admission preflight](../DELIVERY.md#manual-render-kickoff) runs the checksum and installed dependency comparisons inside the selected worker. Use the deployed launcher's source-bound admission record to qualify that worker.
 
 CODEOWNERS protects the CI control plane, including the gate, plan, coverage guard, launchers, and their startup and import paths. Media and release verifiers are product checks reviewed with the product. Existing ownership of verifier scripts governs review of changes to those files.

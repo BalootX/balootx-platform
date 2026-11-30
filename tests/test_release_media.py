@@ -691,7 +691,21 @@ def test_release_renderer_requires_the_hidden_windows_node_wrapper(
     )
 
 
-def test_release_run_preserves_failed_child_diagnostics(tmp_path: Path) -> None:
+@pytest.fixture
+def render_source_identity(tmp_path, monkeypatch):
+    head, tree = "a" * 40, "b" * 40
+    monkeypatch.setattr(render_release, "ROOT", tmp_path)
+
+    def git(checkout, *args, timeout):
+        assert checkout == tmp_path
+        assert args == ("rev-parse", "HEAD", "HEAD^{tree}")
+        return f"{head}\n{tree}"
+
+    monkeypatch.setattr(render_release, "git", git)
+    return head, tree
+
+
+def test_release_run_preserves_failed_child_diagnostics(tmp_path: Path, render_source_identity) -> None:
     evidence = tmp_path / "attempt"
     with pytest.raises(RuntimeError) as raised:
         render_release._run(
@@ -700,6 +714,7 @@ def test_release_run_preserves_failed_child_diagnostics(tmp_path: Path) -> None:
                 "-c",
                 "import sys; print('child-out'); print('child-error', file=sys.stderr); sys.exit(7)",
             ],
+            cwd=tmp_path,
             stage="diagnostic",
             evidence_dir=evidence,
         )
@@ -718,6 +733,41 @@ def test_release_run_preserves_failed_child_diagnostics(tmp_path: Path) -> None:
     assert receipt["status"] == "failed"
     assert receipt["exitCode"] == 7
     assert receipt["stderr"]["bytes"] > 0
+    assert (receipt["sourceHead"], receipt["sourceTree"]) == render_source_identity
+
+
+@pytest.mark.parametrize(("failure", "status"), [
+    (FileNotFoundError, "launch_failed"),
+    (KeyboardInterrupt, "cancelled"),
+])
+def test_release_run_keeps_source_bound_receipt_if_launch_or_wait_is_interrupted(
+    tmp_path, monkeypatch, failure, status, render_source_identity,
+):
+    receipt_file = tmp_path / "diagnostic.receipt.json"
+    terminated = []
+
+    def interrupted(*args, **kwargs):
+        raise failure()
+
+    child = SimpleNamespace(wait=interrupted, poll=lambda: -15 if terminated else None)
+
+    def launch(*args, **kwargs):
+        assert json.loads(receipt_file.read_bytes())["status"] == "started"
+        if failure is FileNotFoundError:
+            raise failure()
+        return child
+
+    monkeypatch.setattr(render_release.subprocess, "Popen", launch)
+    monkeypatch.setattr(render_release, "_terminate_process_tree", terminated.append)
+    with pytest.raises(failure):
+        render_release._run(["renderer"], stage="diagnostic", evidence_dir=tmp_path)
+
+    receipt = json.loads(receipt_file.read_bytes())
+    assert receipt["status"] == status
+    assert (receipt["sourceHead"], receipt["sourceTree"]) == render_source_identity
+    assert receipt["finishedUtc"]
+    assert receipt["stdout"]["bytes"] == receipt["stderr"]["bytes"] == 0
+    assert terminated == ([child] if failure is KeyboardInterrupt else [])
 
 
 def test_release_renderer_help_never_starts_a_render() -> None:
@@ -793,7 +843,7 @@ def test_process_liveness_keeps_permission_denied_processes_alive(monkeypatch):
     assert render_release._process_exists(12345)
 
 
-def test_release_run_terminates_an_owned_child_tree_on_timeout(tmp_path: Path) -> None:
+def test_release_run_terminates_an_owned_child_tree_on_timeout(tmp_path: Path, render_source_identity) -> None:
     child_pid_path = tmp_path / "child.pid"
     parent = (
         "import pathlib, subprocess, sys, time; "
@@ -806,8 +856,14 @@ def test_release_run_terminates_an_owned_child_tree_on_timeout(tmp_path: Path) -
     with pytest.raises(subprocess.TimeoutExpired):
         render_release._run(
             [render_release.sys.executable, "-c", parent],
+            cwd=tmp_path,
             timeout=1,
+            stage="timeout",
+            evidence_dir=tmp_path / "attempt",
         )
+    receipt = json.loads((tmp_path / "attempt/timeout.receipt.json").read_bytes())
+    assert receipt["status"] == "timed_out"
+    assert (receipt["sourceHead"], receipt["sourceTree"]) == render_source_identity
 
     child_pid = int(child_pid_path.read_text(encoding="utf-8"))
     deadline = time.monotonic() + 3
