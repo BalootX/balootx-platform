@@ -1348,7 +1348,10 @@ jobs:
 
   dev-runtime:
     needs: [ci-gate]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success'
+    # Override implicit success() so expected upstream skips do not suppress a green gate.
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.ci-gate.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

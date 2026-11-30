@@ -1477,7 +1477,7 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
     runtime = jobs["dev-runtime"]
     assert runtime["needs"] == ["ci-gate"]
     assert runtime["if"] == (
-        "github.event_name == 'push' && github.ref == 'refs/heads/main' "
+        "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' "
         "&& needs.ci-gate.result == 'success'"
     )
     assert runtime["permissions"] == {
