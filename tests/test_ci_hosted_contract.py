@@ -677,8 +677,10 @@ def test_hosted_ci_contract(root):
     expected_producers = ci_scope.FULL | ci_scope.SCOPED.keys() | {
         "plan", "preflight", "commit-screen", "dependency-review", "python-version-smoke", "python-affected",
     }
-    assert set(jobs["ci-gate"]["needs"]) == expected_producers == jobs.keys() - {
-        "ci-gate", "viewer-seat-proof", "qa-journey",
+    assert set(jobs["ci-gate"]["needs"]) == expected_producers
+    # Dev publication starts after ci-gate passes.
+    assert set(jobs) == expected_producers | {
+        "ci-gate", "viewer-seat-proof", "qa-journey", "dev-runtime",
     }
     assert jobs["ci-gate"]["if"] == "${{ always() && !inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}"
     assert jobs["ci-gate"]["permissions"] == {"contents": "read", "pull-requests": "read"}
@@ -1468,6 +1470,93 @@ def test_ci_check_producer_contract_rejects_duplicate_workflow_job(root, tmp_pat
     )
     with pytest.raises(AssertionError, match="ci-gate producers"):
         _assert_single_ci_check_producers(tmp_path)
+
+
+def test_dev_runtime_publication_follows_the_exact_main_gate(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    runtime = jobs["dev-runtime"]
+    assert runtime["needs"] == ["ci-gate"]
+    assert runtime["if"] == (
+        "github.event_name == 'push' && github.ref == 'refs/heads/main' "
+        "&& needs.ci-gate.result == 'success'"
+    )
+    assert runtime["permissions"] == {
+        "contents": "read",
+        "id-token": "write",
+        "attestations": "write",
+    }
+    foundry = next(
+        step
+        for step in jobs["foundry"]["steps"]
+        if step.get("name") == "Retain the tested Foundry build for dev"
+    )
+    assert foundry["if"] == "success() && github.event_name == 'push' && github.ref == 'refs/heads/main'"
+    assert jobs["foundry"]["outputs"]["dev-artifact-id"] == (
+        "${{ steps." + foundry["id"] + ".outputs.artifact-id }}"
+    )
+    assert jobs["ci-gate"]["outputs"]["dev-foundry-artifact-id"] == (
+        "${{ needs.foundry.outputs.dev-artifact-id }}"
+    )
+    checkout, require_artifact, download, stage, smoke, attest, bundle, publish = runtime["steps"]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"]["persist-credentials"] is False
+    artifact_id = "${{ needs.ci-gate.outputs.dev-foundry-artifact-id }}"
+    assert require_artifact["env"] == {"FOUNDRY_ARTIFACT_ID": artifact_id}
+    assert '[[ "$FOUNDRY_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]' in require_artifact["run"]
+    assert "exit 1" in require_artifact["run"]
+    assert download["with"] == {
+        "artifact-ids": artifact_id,
+        "path": "${{ runner.temp }}/dev-foundry",
+    }
+    assert stage["shell"] == "python"
+    assert "docker build --target runtime" in smoke["run"]
+    assert "balootx-dev:$GITHUB_SHA" in smoke["run"]
+    assert all(path in smoke["run"] for path in ("/healthz", "/readyz", "/foundry", "/foundry-assets/assets/"))
+    assert attest["with"]["subject-path"] == "${{ runner.temp }}/dev-runtime.tar.gz"
+    assert bundle["env"]["BUNDLE_PATH"] == "${{ steps.dev-attestation.outputs.bundle-path }}"
+    assert publish["with"]["name"] == "dev-runtime-${{ github.sha }}-${{ github.run_attempt }}"
+    assert publish["with"]["path"].splitlines() == [
+        "${{ runner.temp }}/dev-runtime.tar.gz",
+        "${{ runner.temp }}/dev-runtime.intoto.jsonl",
+    ]
+
+
+@pytest.mark.parametrize("has_entry_script", [True, False])
+def test_dev_runtime_replaces_packaged_foundry_only_with_a_valid_build(root, tmp_path, has_entry_script):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    stage = next(
+        step
+        for step in jobs["dev-runtime"]["steps"]
+        if step.get("name") == "Replace packaged Foundry with the tested build"
+    )
+    workspace = tmp_path / "workspace"
+    runtime = tmp_path / "run"
+    staged = runtime / "dev-foundry"
+    packaged = workspace / "src/baloot_platform/service/static/foundry"
+    (staged / "assets").mkdir(parents=True)
+    (packaged / "assets").mkdir(parents=True)
+    stale = packaged / "assets" / "previous.js"
+    stale.write_text("previous", encoding="utf-8")
+    entry = '<script type="module" src="/foundry-assets/assets/entry-fresh.js"></script>'
+    (staged / "index.html").write_text(entry, encoding="utf-8")
+    if has_entry_script:
+        (staged / "assets" / "entry-fresh.js").write_text("fresh", encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", stage["run"]],
+        env={**os.environ, "RUNNER_TEMP": str(runtime), "GITHUB_WORKSPACE": str(workspace)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if has_entry_script:
+        assert result.returncode == 0, result.stderr
+        assert sorted(p.name for p in (packaged / "assets").iterdir()) == ["entry-fresh.js"]
+        assert (packaged / "index.html").read_text(encoding="utf-8") == entry
+    else:
+        assert result.returncode != 0
+        assert "missing its entry script" in result.stderr
+        assert stale.read_text(encoding="utf-8") == "previous"
 
 
 def test_workflow_only_cancels_superseded_runs_of_the_same_pr(root):

@@ -98,6 +98,10 @@ Use the [CI-only PC rule](#ci-only-pc-rule) and [hosted profiles](#ci) for check
 
 The [hosted screening workflow](.github/workflows/commit-screen.yml) checks commit messages, authors, committers and identity-bearing trailers on every branch push, pull request and merge group. It reads the reviewed evaluator, policy and schema from the default branch for topic pushes, the pre-push tip for default-branch pushes, the merge parent for pull requests and the event base for merge groups. On pull requests it also requires a bot opener from the base policy, using the trusted event payload. Screening fails if required base files are missing. The merge-group range includes the candidate commit. `ci-gate` requires screening on CI events, and topic pushes run screening on its own.
 
+## Dev build
+
+After a green protected main push, the [CI workflow](.github/workflows/ci.yml) packages the tested Foundry build in the existing API runtime image. It downloads the exact Foundry artifact ID reported by `ci-gate`, including a successful Foundry upload carried forward from the same workflow run. It smoke-checks health, readiness and a served Foundry asset with disposable synthetic data, then attests and retains the exact image archive and its verification bundle. PR, merge-group and diagnostic runs publish no dev runtime. Verify the archive attestation and its exact successful source run before receiving it.
+
 ## Work scheduling
 
 A Due is the latest finish. Start Ready work at once and ship as soon as its checks pass. Every hold names its blocker and what clears it.
