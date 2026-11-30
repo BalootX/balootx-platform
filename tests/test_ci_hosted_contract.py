@@ -552,7 +552,7 @@ def test_commit_screen_workflow_contract(root):
     }
     jobs = caller["jobs"]
     assert jobs["commit-screen"] == {
-        "if": "github.event_name != 'workflow_dispatch'",
+        "if": "github.event_name != 'workflow_dispatch' && github.event_name != 'schedule'",
         "uses": "./.github/workflows/commit-screen.yml",
     }
     assert "commit-screen" in jobs["ci-gate"]["needs"]
@@ -626,6 +626,7 @@ def test_commit_screen_workflow_loads_only_trusted_evaluator(root, tmp_path, scr
 def test_hosted_ci_contract(root):
     workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
     triggers = workflow[True]  # PyYAML's YAML 1.1 spelling of on.
+    assert triggers["schedule"] == [{"cron": "0 20 * * *"}]
     assert triggers["push"] == {"branches": ["main"]}
     assert triggers["merge_group"] == {"types": ["checks_requested"], "branches": ["main"]}
     assert "pull_request_target" not in triggers
@@ -648,7 +649,10 @@ def test_hosted_ci_contract(root):
                     condition = step.get("if") or ""
                     assert condition.startswith(main_push) and "||" not in condition, name
             assert not step.get("continue-on-error")
-    assert jobs["ci-gate"]["name"] == "${{ github.event_name == 'workflow_dispatch' && 'CI diagnostic result' || 'ci-gate' }}"
+    assert " ".join(jobs["ci-gate"]["name"].split()) == (
+        "${{ github.event_name == 'schedule' && 'Nightly full suite result' || "
+        "github.event_name == 'workflow_dispatch' && 'CI diagnostic result' || 'ci-gate' }}"
+    )
     assert " ".join(jobs["plan"]["if"].split()) == (
         "${{ !inputs.viewer-seat-proof && " + NO_QA_JOURNEY +
         " && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}"
@@ -670,10 +674,21 @@ def test_hosted_ci_contract(root):
         if job in ci_scope.TEST_SETUP:
             predicate += " || needs.plan.outputs.tests != '[]'"
         assert jobs[job]["if"] == predicate
-    gate_step = jobs["ci-gate"]["steps"][-1]
+    gate_step, nightly_receipt = jobs["ci-gate"]["steps"][-2:]
+    assert gate_step["id"] == "validate-results"
     assert gate_step["env"]["IS_DRAFT"] == "${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}"
     draft_guard, gate_command = gate_step["run"].split("python3 -P scripts/ci_scope.py gate")
     assert "exit 1" in draft_guard and not gate_command.strip()
+    assert nightly_receipt["if"] == (
+        "${{ !cancelled() && github.event_name == 'schedule' && steps.validate-results.outcome != 'skipped' }}"
+    )
+    assert nightly_receipt["uses"].startswith("actions/upload-artifact@")
+    assert nightly_receipt["with"] == {
+        "name": "nightly-full-result-${{ github.run_attempt }}",
+        "path": "${{ runner.temp }}/nightly-full-result.json",
+        "if-no-files-found": "error",
+        "retention-days": 7,
+    }
     expected_producers = ci_scope.FULL | ci_scope.SCOPED.keys() | {
         "plan", "preflight", "commit-screen", "dependency-review", "python-version-smoke", "python-affected",
     }
@@ -1646,7 +1661,7 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
     runtime = jobs["dev-runtime"]
     assert runtime["needs"] == ["ci-gate"]
     assert runtime["if"] == (
-        "github.event_name == 'push' && github.ref == 'refs/heads/main' "
+        "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' "
         "&& needs.ci-gate.result == 'success'"
     )
     assert runtime["permissions"] == {
@@ -2240,8 +2255,7 @@ def test_main_ci_retains_synthetic_visual_evidence(root):
     ]
 
 
-@pytest.mark.parametrize("event", ["pull_request", "push", "workflow_dispatch", "merge_group"])
-def test_gate_rejects_unproven_full_producers(event):
+def full_gate_results(event):
     plan = {key: json.dumps(value) for key, value in ci_scope.current_plan().items()}
     results = {job: {"result": "success"} for job in ci_scope.FULL | ci_scope.SCOPED.keys()
                | {"plan", "preflight", "commit-screen", "dependency-review", "python-affected", "python-version-smoke"}}
@@ -2249,7 +2263,14 @@ def test_gate_rejects_unproven_full_producers(event):
     results["dependency-review"]["result"] = ("success" if event == "pull_request" else "skipped")
     results["python-affected"]["result"] = "skipped"
     results["python-version-smoke"]["result"] = results["dependency-review"]["result"]
-    results["commit-screen"]["result"] = "skipped" if event == "workflow_dispatch" else "success"
+    results["commit-screen"]["result"] = "skipped" if event in ("workflow_dispatch", "schedule") else "success"
+    return results
+
+
+@pytest.mark.parametrize("event", ["pull_request", "push", "workflow_dispatch", "merge_group", "schedule"])
+def test_gate_rejects_unproven_full_producers(event):
+    results = full_gate_results(event)
+    plan = results["plan"]["outputs"]
     ci_scope.validate_results(event, results)
     with pytest.raises(ValueError, match="its outputs are unavailable"):
         ci_scope.validate_results(event, {**results, "plan": {"result": "success"}})
@@ -2283,6 +2304,40 @@ def test_gate_rejects_unproven_full_producers(event):
     results.pop("python-heavy")
     with pytest.raises(ValueError):
         ci_scope.validate_results(event, results)
+
+
+@pytest.mark.parametrize("coverage_result", ["success", "failure", "skipped", None])
+def test_nightly_rollup_retains_exact_source_and_available_producer_results(tmp_path, monkeypatch, coverage_result):
+    head, tree = "a" * 40, "b" * 40
+    results = full_gate_results("schedule")
+    if coverage_result is None:
+        del results["python-coverage"]
+    else:
+        results["python-coverage"]["result"] = coverage_result
+    for key, value in {
+        "GITHUB_EVENT_NAME": "schedule",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_SHA": head,
+        "GITHUB_RUN_ID": "123",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "RUNNER_TEMP": str(tmp_path),
+        "CI_RESULTS": json.dumps(results),
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(ci_scope.sys, "argv", ["ci_scope.py", "gate"])
+    monkeypatch.setattr(ci_scope, "git", lambda _, ref: {"HEAD": head, "HEAD^{tree}": tree}[ref].encode("ascii"))
+    if coverage_result == "success":
+        ci_scope.main()
+    else:
+        with pytest.raises(ValueError, match="CI producers differ from the plan"):
+            ci_scope.main()
+    receipt = json.loads((tmp_path / "nightly-full-result.json").read_bytes())
+    assert receipt == {
+        "event": "schedule", "ref": "refs/heads/main", "runId": "123", "runAttempt": "1",
+        "eventHead": head, "head": head, "tree": tree, "profile": "full",
+        "result": "success" if coverage_result == "success" else "failure",
+        "producers": {name: job["result"] for name, job in results.items()},
+    }
 
 
 @pytest.mark.parametrize(("paths", "producers"), [
@@ -2513,6 +2568,31 @@ def test_merge_group_plan_binds_checkout_and_event_context(tmp_path, monkeypatch
     monkeypatch.setattr(ci_scope, "git", lambda *_: base_sha.encode("ascii"))
     with pytest.raises(ValueError, match="does not match the merge group head"):
         ci_scope.main()
+    assert not outputs.exists()
+
+
+def test_scheduled_plan_requires_protected_main_and_the_event_checkout(tmp_path, monkeypatch):
+    head = "a" * 40
+    outputs = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    monkeypatch.setenv("GITHUB_REF_PROTECTED", "true")
+    monkeypatch.setenv("GITHUB_SHA", head)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    monkeypatch.setattr(ci_scope.sys, "argv", ["ci_scope.py", "plan"])
+    monkeypatch.setattr(ci_scope, "git", lambda *_: head.encode("ascii"))
+    ci_scope.main()
+    pairs = dict(line.split("=", 1) for line in outputs.read_text(encoding="utf-8").splitlines())
+    assert {key: json.loads(value) for key, value in pairs.items()} == ci_scope.current_plan()
+    outputs.unlink()
+    for key, value, error in (
+        ("GITHUB_REF", "refs/heads/topic", "requires protected main"),
+        ("GITHUB_REF_PROTECTED", "false", "requires protected main"),
+        ("GITHUB_SHA", "b" * 40, "does not match the event head"),
+    ):
+        with monkeypatch.context() as patch, pytest.raises(ValueError, match=error):
+            patch.setenv(key, value)
+            ci_scope.main()
     assert not outputs.exists()
 
 
