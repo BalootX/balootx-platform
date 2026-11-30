@@ -76,6 +76,22 @@ The Python shards share a deadline derived from each job's timeout. The full mat
 - If a check has no CI job, add one in the same PR.
 - Preflight compares the committed package resource mirrors with their source files before CI regenerates resources in the test shards.
 
+### Contributor commands
+
+Use the [CI-only PC rule](#ci-only-pc-rule) and [hosted profiles](#ci) for checks and builds. Run Python commands from the repository root and npm commands from the [Foundry](src/baloot_platform/service/foundry_dashboard) or [Remotion](src/baloot_platform/video/remotion) package.
+
+| Task | Command |
+| --- | --- |
+| Python setup (3.12 or 3.13) | `python -m pip install -e ".[dev,grpc,security]"` |
+| Foundry and Remotion setup | `npm ci --ignore-scripts --no-audit --no-fund` |
+| Python lint | `python -m ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py` |
+| Format edited Python files | `python -m ruff format <edited-python-files>` |
+| Typecheck | Foundry `npm run check`. Remotion `npm run typecheck`. |
+| Fast test | `python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py` |
+| Full test | Use the [hosted full profile](#ci). |
+| Build | Python `python -m pip wheel --no-deps .`. Foundry `npm run build`. |
+| Run on a development host | After building the dashboard, set `BALOOT_HOST=127.0.0.1`, run `baloot-api` and open `/foundry`. For browser checks, use the [Foundry verification guide](docs/UI_VERIFICATION.md). |
+
 ### Commit identity policy
 
 [Commit identities](ci/commit-identities.json) lists approved pull request opener account IDs and exact name and address pairs for public project, bot and AI-tool attribution. A row's `use` applies to all checked fields or only the `Signed-off-by` trailer. The no-reply rule and the approved Dependabot deviation are recorded below. Preflight validates the policy against the [commit identity schema](schemas/contracts/commit-identities-v1.schema.json). Policy changes follow the [critical path review procedure](#merge).
@@ -107,7 +123,7 @@ The PostgreSQL migration runner keeps the OIDC policy transition and its filenam
 - The `main` merge queue is the only path to trunk and uses squash merges only. Workers push their own short-lived branches without rewriting history and open PRs under the project's App identity. Merge, split or close an open PR within two days of its first push. The ruleset requires zero human approvals.
 - Changes in the [critical classes](AGENTS.md#critical-paths) require one independent full-diff review in parallel with CI. The deciding reviewer posts `VERDICT: GO <full SHA>` or `VERDICT: NO_GO <full SHA>` through the configured reviewer route. The same reviewer checks any push that changes a reviewed critical file and any fix after a NO_GO, then posts a new verdict. After posting new input, the reviewer re-runs a failed `ci-gate` on that head with `gh run rerun <run-id> --failed`. Verify fixes to review findings with tests.
 - For changes covered by the live verdict gate, enable auto-merge and let the gate control admission. The engineering standard's `VERDICT.md` rule gives only the automated check authority to carry a GO forward. It uses the base-owned verdict logic and [critical path configuration](ci/critical-paths.json) on PRs and merge groups, requires the latest eligible verdict to be a GO, and compares the presence and blob IDs of every changed critical path between the reviewed SHA and the current head.
-- For manual admission, including workflow edits until the App-bound cutover, require a configured reviewer's GO naming the current head before enabling auto-merge. Before pushing again, disable auto-merge and remove any queue entry. Require a GO naming the new head before re-enabling auto-merge. Apply manual review to changes that remove, skip or weaken required test coverage when the live matcher does not cover them.
+- For manual admission, including workflow edits until the App-bound cutover, require a configured reviewer's GO naming the current head before enabling auto-merge. Before pushing again, disable auto-merge and remove any queue entry. Require a GO naming the new head before re-enabling auto-merge. Any test deletion, skip or weakening requires independent review, including changes to safety-rule tests and the test-file guard allowlist. Use manual admission when the live gate misses the change.
 - The reviewer-only status cutover requires a complete comment snapshot verified across the GitHub APIs. Keep the existing `ci-gate` verdict step until the designated App's `review-verdict` status is required and verified on PRs and merge groups.
 - For the cutover, the authorized reviewer route records `review-verdict-input` on the exact independently reviewed PR head using the designated reviewer App. The poster checks that input alongside the base-owned review policy and emits `review-verdict` on the PR head and its merge-group commit. The writing App and PR jobs have no access to the review input route.
 - For non-critical changes, the thread that made the change opens its own PR and enables auto-merge at once. The PR merges through the queue once the required CI checks are green, with no review.

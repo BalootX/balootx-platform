@@ -29,14 +29,14 @@ BalootX combines a Saudi Baloot rules engine, the Foundry research dashboard, an
 
 ## Commands
 
-In hosted CI, run `python -m pytest -q tests/test_package_resources.py` from the repository root for a focused check. See the [CI-only PC rule](DELIVERY.md#ci-only-pc-rule), [hosted check profiles](DELIVERY.md#ci) and [Foundry setup and browser command](docs/UI_VERIFICATION.md).
+In hosted CI, run `python -m pytest -q tests/test_package_resources.py` from the repository root for a focused check. See the [contributor commands](DELIVERY.md#contributor-commands) and [Foundry browser guide](docs/UI_VERIFICATION.md).
 
 ## Project limits
 
 | Limit | Reason and what to do | Enforcement |
 | --- | --- | --- |
 | Keep tests, lint, builds, scrubs and renders off the posting PC, including focused checks. | They can starve time-sensitive work. Use the [hosted profiles](DELIVERY.md#ci) or the [approved hosted QA journey](ci/TIMINGS.md#hosted-qa-journeys) for the affected check. | The [workflow](.github/workflows/ci.yml) runs focused preflight and the selected hosted jobs. Required `ci-gate` checks their results. |
-| Keep sensitive material out of public Git, fixtures and logs. | Publication can expose real people or operations. Keep credentials, personal and customer data, account and session details, private infrastructure and instructions, live captions and publication records private. Use synthetic fixtures and local test services, with deploy credentials in the target secret store. | The project privacy guard screens files, commit metadata, the branch and PR text before a push. The [hosted commit screen](.github/workflows/commit-screen.yml) checks commit and PR opener identity. |
+| Keep sensitive material out of public Git, fixtures and logs. | Publication can expose real people or operations. Keep credentials, personal and customer data, account and session details, private infrastructure and instructions, live captions and publication records private. Use synthetic fixtures and local test services, with deploy credentials in the target secret store. | Run the [pre-push privacy screen](#privacy-and-public-pushes). The [hosted commit screen](.github/workflows/commit-screen.yml) checks commit and PR opener identity. |
 | Derive public evidence from the permitted observer view. | Hidden hands, future actions and unrestricted solver evidence can invalidate a result or expose restricted information. Use the engine's observer projection and the [adjudication boundary](docs/ADJUDICATION_RESEARCH_BOUNDARY.md). | [Projection](tests/test_observer_information_projection.py) and [research observer-safety checks](tests/test_research_v4_observer_safety.py) reject out-of-scope evidence. |
 | Change rules and contracts at their owning source. | Parallel copies can disagree on legal play, proof or replay. The Python engine owns rules, transitions and replay. Use the [authority map](docs/architecture/authority-map.json) to find the owners of other contracts, then update their packaged and generated copies. | [Resource parity](tests/test_package_resources.py) and [OpenAPI drift](tests/test_openapi_drift.py) catch stale copies. |
 | Keep research candidates marked `NEVER_POST` out of publication. | A candidate may lack exact QA, account history, caption clearance or release approval. Use the [media release path](DELIVERY.md#media-release) to obtain those checks before release. | The [nightly seal and shadow-day regression checks](tests/test_nightly_candidates.py) bind candidate evidence and verify the hold on preparation outputs. |
@@ -59,5 +59,7 @@ Use [Delivery's independent review procedure](DELIVERY.md#merge) for the [critic
 The service holds data outside Git. Consult the [personal-data retention inventory](docs/DATA_RETENTION.md) before changing storage, deletion or exports. Preserve immutable release evidence and follow the [rollback procedure](DELIVERY.md#rollback).
 
 ## Privacy and public pushes
+
+Before pushing, run the project privacy guard on the exact candidate. It screens changed files, commit metadata, the branch name and the proposed PR title and body.
 
 Report an exposure through [private vulnerability reporting](SECURITY.md) and revoke and rotate any exposed credential immediately.
