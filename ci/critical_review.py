@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tomllib
 
 
 POLICY_PATH = "ci/critical-paths.json"
@@ -154,28 +153,47 @@ def critical_paths(repo, number, head, base, patterns, coverage_patterns):
     for path in filenames:
         if not isinstance(path, str) or "\0" in path or {"", ".", ".."} & set(path.split("/")):
             raise ValueError(f"PR #{number} has an invalid changed-file path")
-    critical = {
-        path.encode("utf-8") for path in filenames if any(pattern.fullmatch(path) for pattern in patterns)
-    }
-    coverage = {path for path in filenames if any(pattern.fullmatch(path) for pattern in coverage_patterns)}
-    if not coverage:
-        return base, critical, False
+    diff_base = comparison_base(repo, number, base, head)
+    before, after = critical_entries(diff_base), critical_entries(head)
+    delta = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+    critical = matching_paths(delta, patterns)
+    coverage = matching_paths(delta, coverage_patterns)
+    reported = {path.encode("utf-8") for path in filenames}
+    watched = critical | coverage
+    if matching_paths(reported, patterns + coverage_patterns) != watched:
+        raise ValueError(f"PR #{number} changed-file snapshot disagrees with the watched-path delta in Git")
 
-    # The files API reports the PR's three-dot diff. Its comparison base can precede the base ref tip.
-    comparison = github(f"repos/{repo}/compare/{base}...{head}?per_page=1")
-    diff_base = comparison["merge_base_commit"]["sha"]
-    if comparison["base_commit"]["sha"] != base or not re.fullmatch(SHA, diff_base):
-        raise ValueError(f"PR #{number} has no exact base for test coverage comparison")
-    coverage_renames = {path for pair in renames if coverage.intersection(pair) for path in pair}
-    test_changes = {
-        path.encode("utf-8"): "renamed" if path in coverage_renames else statuses[path]
-        for path in coverage | coverage_renames
-    }
-    reduced = changed_test_coverage(number, diff_base, head, test_changes)
-    return diff_base, critical | reduced, bool(reduced)
+    # Git compares both sides of a rename as separate entries. Bind its other side to a carried verdict too.
+    for old, new in renames:
+        old, new = old.encode("utf-8"), new.encode("utf-8")
+        if not {old, new}.isdisjoint(watched):
+            if old not in before or old in after or new in before or new not in after:
+                raise ValueError(f"PR #{number} rename disagrees with the watched-path delta in Git")
+            critical.update((old, new))
+    reduced = changed_test_coverage(number, before, after, coverage, statuses)
+    critical.update(reduced)
+    return critical, {path: after[path] for path in critical & after.keys()}, bool(reduced)
 
 
-def critical_entries(commit, paths):
+def comparison_base(repo, number, base, head):
+    # An ancestor remains a proven merge base in a shallow checkout. Otherwise use the provider's exact comparison.
+    try:
+        git("merge-base", "--is-ancestor", base, head)
+    except subprocess.CalledProcessError:
+        comparison = github(f"repos/{repo}/compare/{base}...{head}?per_page=1")
+        diff_base = comparison["merge_base_commit"]["sha"]
+        if comparison["base_commit"]["sha"] != base or not re.fullmatch(SHA, diff_base):
+            raise ValueError(f"PR #{number} has no exact base for test coverage comparison")
+        return diff_base
+    return base
+
+
+def matching_paths(paths, patterns):
+    names = ((path, path.decode("utf-8")) for path in paths)
+    return {path for path, name in names if any(pattern.fullmatch(name) for pattern in patterns)}
+
+
+def critical_entries(commit, paths=None):
     try:
         kind = git("cat-file", "-t", commit)
     except subprocess.CalledProcessError:
@@ -186,7 +204,7 @@ def critical_entries(commit, paths):
     entries = {}
     for line in git("ls-tree", "-r", "-z", "--full-tree", commit).split(b"\0")[:-1]:
         identity, _, path = line.partition(b"\t")
-        if path in paths:
+        if paths is None or path in paths:
             entries[path] = identity
     return entries
 
@@ -209,42 +227,43 @@ def adds_pytest_cases(before, after):
     names.update(node.asname or node.name.split(".")[0] for node in ast.walk(old) if isinstance(node, ast.alias))
     additions = new.body[len(old.body):]
     for node in additions:
-        # Allow only fresh declarations with no collection-time behavior and bodies made of ordinary assertions.
+        # Reading fixture state or calling helpers is outside the additive proof.
         if (not isinstance(node, ast.FunctionDef) or not node.name.startswith("test_") or node.name in names
-                or node.decorator_list or node.returns or node.type_params or node.args.defaults
-                or any(node.args.kw_defaults)
-                or any(isinstance(item, ast.arg) and item.annotation for item in ast.walk(node.args))
+                or node.decorator_list or node.returns or node.type_params
+                or any((node.args.posonlyargs, node.args.args, node.args.kwonlyargs, node.args.vararg, node.args.kwarg))
                 or any(not isinstance(item, ast.Assert) for item in node.body)
-                or any(isinstance(item, (ast.Call, ast.NamedExpr, ast.Yield, ast.YieldFrom)) for item in ast.walk(node))):
+                or any(isinstance(item, (ast.Name, ast.Call, ast.Yield, ast.YieldFrom)) for item in ast.walk(node))):
             return False
         names.add(node.name)
     return bool(additions)
 
 
-def same_test_settings(path, before, after):
-    if path == b"pyproject.toml":
-        def pytest_settings(blob):
-            tool = tomllib.loads(blob.decode("utf-8")).get("tool", {})
-            return tool.get("pytest")
+def package_toolchain(blob):
+    def unique_object(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Invalid npm manifest with duplicate keys")
+        return fields
 
-        return pytest_settings(before) == pytest_settings(after)
+    fields = json.loads(blob, object_pairs_hook=unique_object)
+    description = fields.pop("description", "")
+    keywords = fields.pop("keywords", [])
+    if not isinstance(description, str) or not isinstance(keywords, list) or not all(
+        isinstance(keyword, str) for keyword in keywords
+    ):
+        raise ValueError("Invalid npm manifest description or keywords")
+    # Conditional exports and imports depend on the order of their keys.
+    return json.dumps(fields)
 
-    def package_settings(blob):
-        fields = json.loads(blob)
-        keys = ("type", "scripts", "config", "imports", "exports", "workspaces", "jest", "vitest", "playwright")
-        return {key: fields.get(key) for key in keys}
 
-    return package_settings(before) == package_settings(after)
-
-
-def changed_test_coverage(number, base, head, test_changes):
-    before, after = critical_entries(base, test_changes), critical_entries(head, test_changes)
+def changed_test_coverage(number, before, after, paths, statuses):
     regular = b"100644 blob "
     expected_presence = {"added": (False, True), "removed": (True, False), "modified": (True, True)}
     reduced = set()
-    for path, status in test_changes.items():
+    for path in paths:
+        status = statuses.get(path.decode("utf-8"), "renamed")
         old, new = before.get(path, b""), after.get(path, b"")
-        if old == new or (status in expected_presence and (bool(old), bool(new)) != expected_presence[status]):
+        if status in expected_presence and (bool(old), bool(new)) != expected_presence[status]:
             raise ValueError(f"PR #{number} changed-file snapshot disagrees with the test coverage trees")
 
         if status in {"added", "modified"} and new.startswith(regular) and (not old or old.startswith(regular)):
@@ -252,9 +271,10 @@ def changed_test_coverage(number, base, head, test_changes):
                 old_source = git("cat-file", "blob", old[len(regular):].decode("ascii")) if old else b""
                 if adds_pytest_cases(old_source, git("cat-file", "blob", new[len(regular):].decode("ascii"))):
                     continue
-            elif old and (path == b"pyproject.toml" or path.rsplit(b"/", 1)[-1] == b"package.json"):
-                if same_test_settings(path, git("cat-file", "blob", old[len(regular):].decode("ascii")),
-                                      git("cat-file", "blob", new[len(regular):].decode("ascii"))):
+            elif old and path.rsplit(b"/", 1)[-1] == b"package.json":
+                if package_toolchain(git("cat-file", "blob", old[len(regular):].decode("ascii"))) == package_toolchain(
+                    git("cat-file", "blob", new[len(regular):].decode("ascii"))
+                ):
                     continue
         reduced.add(path)
     return reduced
@@ -287,7 +307,7 @@ def evaluate(event_name, event, repo, ref, candidate, *, comments=None, expected
         head, expected_base = queued_pr_identity(repo, number, base, candidate)
         if expected_pr is not None and (head, expected_base) != expected_pr:
             raise ValueError(f"PR #{number} no longer matches the discovered queue head or base")
-    pr_base, critical_changes, coverage_changed = critical_paths(
+    critical_changes, head_entries, coverage_changed = critical_paths(
         repo, number, head, expected_base, patterns, coverage_patterns,
     )
     if not critical_changes:
@@ -297,15 +317,6 @@ def evaluate(event_name, event, repo, ref, candidate, *, comments=None, expected
         account_id, state = reviewer_input
         if type(account_id) is not int or account_id <= 0 or account_id in reviewer_ids or state != "success":
             raise ValueError(f"PR #{number} needs independent reviewer input on {head}")
-
-    head_entries = critical_entries(head, critical_changes)
-    missing = critical_changes.difference(head_entries)
-    if missing:
-        unresolved = missing.difference(critical_entries(pr_base, missing))
-        if unresolved:
-            raise ValueError(
-                f"PR #{number} lists {len(unresolved)} critical changed paths absent from both the PR base and head"
-            )
 
     if comments is None:
         pages = github("--paginate", "--slurp", f"repos/{repo}/issues/{number}/comments?per_page=100")

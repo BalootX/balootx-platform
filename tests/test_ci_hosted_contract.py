@@ -748,7 +748,10 @@ def test_preflight_checks_committed_package_resources(root):
 
 REVIEW_TEST_MODULE = "tests/test_coverage_case.py"
 REVIEW_TEST_SOURCE = "def test_existing(example):\n    assert example == (1, 2)\n"
-REVIEW_TEST_ADDITION = "\n\ndef test_added(example):\n    assert example[0] == 1\n"
+REVIEW_TEST_ADDITION = "\n\ndef test_added():\n    assert (1, 2)[0] == 1\n"
+REVIEW_R8_FIXTURE = "examples/research-r8/research-scenario-v4-single-winner-r8-261218178-25.json"
+REVIEW_PACKAGE = "sdk/typescript/package.json"
+REVIEW_LOCK = "src/baloot_platform/service/foundry_dashboard/package-lock.json"
 
 
 @pytest.fixture
@@ -774,6 +777,14 @@ def review_history(tmp_path, monkeypatch, root):
     (tmp_path / REVIEW_TEST_MODULE).write_text(REVIEW_TEST_SOURCE, encoding="utf-8")
     (tmp_path / "tests/support.py").write_text("EXPECTED = (1, 2)\n", encoding="utf-8")
     (tmp_path / "pyproject.toml").write_text('[tool.pytest.ini_options]\naddopts = "-q"\n', encoding="utf-8")
+    for name, content in (
+        (REVIEW_R8_FIXTURE, '{"coverage":"original"}\n'),
+        (REVIEW_PACKAGE, '{"description":"Old text","devDependencies":{"vitest":"1.0.0"}}\n'),
+        (REVIEW_LOCK, '{"lockfileVersion":3,"packages":{"node_modules/vitest":{"version":"1.0.0"}}}\n'),
+    ):
+        file = tmp_path / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(content, encoding="utf-8")
     git("add", ".")
     git("commit", "-qm", "base")
     base = git("rev-parse", "HEAD").decode().strip()
@@ -897,7 +908,9 @@ def test_critical_review_on_pull_request(review_history, monkeypatch, path, foll
 def test_pull_request_review_uses_merge_base_and_binds_head(review_history, monkeypatch):
     path = "scripts/render_kickoff.py"
     base, _, head, candidate = review_history(path)
-    pr = {"number": 104, "base": {"sha": "f" * 40}, "head": {"sha": head}}
+    git = critical_review.git
+    provider_base = git("commit-tree", f"{base}^{{tree}}", "-p", base, "-m", "advanced base").decode().strip()
+    pr = {"number": 104, "base": {"sha": provider_base}, "head": {"sha": head}}
     endpoint = "repos/test/example/pulls/104"
 
     def github(*args):
@@ -905,6 +918,8 @@ def test_pull_request_review_uses_merge_base_and_binds_head(review_history, monk
             return {**pr, "state": "open", "changed_files": 1}
         if args == ("--paginate", "--slurp", f"{endpoint}/files?per_page=100"):
             return [[{"filename": path, "status": "modified"}]]
+        if args == (f"repos/test/example/compare/{provider_base}...{head}?per_page=1",):
+            return {"base_commit": {"sha": provider_base}, "merge_base_commit": {"sha": base}}
         assert args == ("--paginate", "--slurp", "repos/test/example/issues/104/comments?per_page=100")
         return []
 
@@ -932,19 +947,29 @@ def test_pull_request_review_uses_merge_base_and_binds_head(review_history, monk
     ("redefine", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_SOURCE, "modified", True),
     ("append", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION, "modified", False),
     ("add", "tests/test_new.py", REVIEW_TEST_ADDITION, "added", False),
-    ("append-call", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION.replace("example[0]", "helper()"),
+    ("append-call", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION.replace("(1, 2)[0]", "helper()"),
+     "modified", True),
+    ("append-fixture", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION.replace("():", "(example):"),
      "modified", True),
     ("support", "tests/support.py", "EXPECTED = (1,)\n", "modified", True),
     ("new-conftest", "tests/conftest.py", "collect_ignore = ['test_coverage_case.py']\n", "added", True),
     ("javascript-focus", "tests/frontend/case.spec.ts", "test.only('example', () => {});\n", "added", True),
     ("collection", "pyproject.toml", '[tool.pytest.ini_options]\naddopts = "-k only"\n', "modified", True),
     ("version", "pyproject.toml", '[project]\nversion = "1.0"\n[tool.pytest.ini_options]\naddopts = "-q"\n',
+     "modified", True),
+    ("fixture", REVIEW_R8_FIXTURE, '{"coverage":"changed"}\n', "modified", True),
+    ("package-dependency", REVIEW_PACKAGE, '{"description":"Old text","devDependencies":{"vitest":"2.0.0"}}\n',
+     "modified", True),
+    ("package-description", REVIEW_PACKAGE, '{"description":"New text","devDependencies":{"vitest":"1.0.0"}}\n',
      "modified", False),
-    ("rename", "examples/coverage_case.py", REVIEW_TEST_SOURCE, "renamed", True),
+    ("lockfile", REVIEW_LOCK, '{"lockfileVersion":3,"packages":{"node_modules/vitest":{"version":"2.0.0"}}}\n',
+     "modified", True),
+    ("rename", "docs/coverage_case.py", REVIEW_TEST_SOURCE, "renamed", True),
     ("wrong-base", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION, "modified", True),
     ("missing-blob", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION, "modified", True),
     ("unavailable-diff", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION, "modified", True),
     ("incomplete-files", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION, "modified", True),
+    ("omitted-path", REVIEW_R8_FIXTURE, '{"coverage":"changed"}\n', "modified", True),
     ("wrong-status", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION, "added", True),
 ])
 def test_review_gate_and_poster_classify_test_coverage(review_history, monkeypatch, queue, case, path, content,
@@ -954,6 +979,9 @@ def test_review_gate_and_poster_classify_test_coverage(review_history, monkeypat
     if status == "renamed":
         changes[REVIEW_TEST_MODULE] = None
         file["previous_filename"] = REVIEW_TEST_MODULE
+    if case == "omitted-path":
+        changes["README.md"] = "Unchanged review classification\n"
+        file = {"filename": "README.md", "status": "added"}
     base, _, head, candidate = review_history(path, squash=queue, changes=changes)
     git = critical_review.git
     provider_base = git("commit-tree", f"{head}^{{tree}}", "-p", base, "-m", "advanced base").decode().strip()
@@ -1010,6 +1038,7 @@ def test_review_gate_and_poster_classify_test_coverage(review_history, monkeypat
         "missing-blob": (subprocess.CalledProcessError, "git cat-file", "pending"),
         "unavailable-diff": (subprocess.TimeoutExpired, "compare", "pending"),
         "incomplete-files": (ValueError, "snapshot is incomplete", "failure"),
+        "omitted-path": (ValueError, "disagrees with the watched-path delta", "failure"),
         "wrong-status": (ValueError, "snapshot disagrees", "failure"),
     }
     if case in errors:
@@ -1072,10 +1101,11 @@ def test_critical_review_binds_queue_entry_to_pr_head(review_history, monkeypatc
         critical_review.check(*args)
     pr["baseRefOid"] = base
     files[0]["filename"] = "ci/fixture.json"
-    with pytest.raises(ValueError, match="absent from both the PR base and head"):
+    with pytest.raises(ValueError, match="disagrees with the watched-path delta"):
         critical_review.check(*args)
     files[0]["filename"] = "README.md"
-    critical_review.check(*args)
+    with pytest.raises(ValueError, match="disagrees with the watched-path delta"):
+        critical_review.check(*args)
     snapshot["changed_files"] = 2
     with pytest.raises(ValueError, match="snapshot is incomplete"):
         critical_review.check(*args)
@@ -1941,7 +1971,7 @@ def test_viewer_seat_proof_dispatch_and_nightly_use_the_same_pinned_cohort(root)
     direct, cohort = map(json.loads, matrix.groups())
     assert direct == [{
         "clip": "r8-261218178-25",
-        "fixture": "examples/research-r8/research-scenario-v4-single-winner-r8-261218178-25.json",
+        "fixture": REVIEW_R8_FIXTURE,
         "sha256": "77777c29c3455c998d0c980578f70cc1d3a2a391e017c6c637e3a69e3b286907",
     }]
     assert len(cohort) == 3
