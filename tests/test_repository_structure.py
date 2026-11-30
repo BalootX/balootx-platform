@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -47,6 +48,38 @@ def test_npm_notices_match_lockfiles(root: Path) -> None:
         check=True,
         timeout=10,
     )
+
+
+def test_npm_notices_check_rejects_a_hand_edited_row(root: Path, tmp_path: Path) -> None:
+    generator = Path("scripts/generate_supply_chain.py")
+    package = Path("src/baloot_platform")
+    lockfiles = [package / name / "package-lock.json" for name in (FOUNDRY_NPM, REMOTION_NPM)]
+    for relative in (generator, *lockfiles):
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / relative, target)
+
+    notices = Path("THIRD-PARTY-NOTICES")
+    heading = "\nNPM LOCKFILE LICENCE METADATA\n"
+    header = "Columns: component | version | declared licence | source\n"
+    before, generated = (root / notices).read_text(encoding="utf-8").split(heading, 1)
+    preamble, rows = generated.split(header, 1)
+    first, remaining = rows.split("\n", 1)
+    edited = f"{before}{heading}{preamble}{header}{first} (hand edited)\n{remaining}".encode("utf-8")
+    target = tmp_path / notices
+    target.write_bytes(edited)
+
+    result = subprocess.run(
+        [sys.executable, str(generator), "--notices", "--check"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert result.returncode == 1
+    assert "THIRD-PARTY-NOTICES differs from the npm locks." in result.stderr
+    assert target.read_bytes() == edited
 
 
 @pytest.mark.parametrize(
