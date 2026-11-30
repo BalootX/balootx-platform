@@ -5089,7 +5089,7 @@ def main() -> int:
             "campaign; the historical hybrid profile is rejected explicitly."
         ),
     )
-    parser.add_argument("--bundle-version", default="21.1.22")
+    parser.add_argument("--bundle-version", default="21.1.23")
     parser.add_argument("--maximum-wall-seconds", type=float, default=600.0)
     parser.add_argument("--maximum-seed-seconds", type=float, default=120.0)
     parser.add_argument("--output", type=Path, required=True)

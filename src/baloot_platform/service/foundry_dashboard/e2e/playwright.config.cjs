@@ -41,10 +41,9 @@ module.exports = defineConfig({
     },
   ],
   webServer: {
-    command: 'python -B tests/browser/serve_foundry_operator_e2e.py',
+    command: 'python -IB tests/browser/serve_foundry_operator_e2e.py',
     cwd: root,
     env: {
-      PYTHONPATH: resolve(root, 'src'),
       BALOOT_OPERATOR_E2E_FAMILY_FIXTURE: '1',
       BALOOT_API_KEY: process.env.BALOOT_OPERATOR_E2E_API_KEY,
     },

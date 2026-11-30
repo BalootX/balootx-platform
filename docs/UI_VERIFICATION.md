@@ -11,15 +11,13 @@ python -m pip install -e '.[dev,grpc,security]'
 cd src/baloot_platform/service/foundry_dashboard
 npm ci --ignore-scripts --no-audit --no-fund
 foundry_run_dir=$(mktemp -d)
-npm run build -- --outDir "$foundry_run_dir/dashboard"
 ./node_modules/.bin/playwright install --with-deps chromium
-BALOOT_OPERATOR_E2E_FOUNDRY_DIR="$foundry_run_dir/dashboard" \
 BALOOT_REUSE_OPERATOR_E2E_SERVER=0 \
 PLAYWRIGHT_JSON_OUTPUT_FILE="$foundry_run_dir/results.json" \
 npm run test:operator-e2e -- --reporter=json
 ```
 
-The [Playwright configuration](../src/baloot_platform/service/foundry_dashboard/e2e/playwright.config.cjs) starts the [fixture API](../tests/browser/serve_foundry_operator_e2e.py) on demand and waits for loopback port 8174 to report healthy. It uses a temporary local data store, synthetic family data and a generated test API key. The tests navigate to `/foundry` and use the freshly built dashboard. The config selects Chromium desktop, mobile touch, reduced motion and zoom coverage by test tag. Leave server reuse disabled for exact-source verification.
+The [Playwright configuration](../src/baloot_platform/service/foundry_dashboard/e2e/playwright.config.cjs) starts the [fixture API](../tests/browser/serve_foundry_operator_e2e.py) on demand and waits for loopback port 8174 to report healthy. It uses a temporary local data store, synthetic family data and a generated test API key. The tests navigate to `/foundry` and use the installed package's assets on the normal service route. The config selects Chromium desktop, mobile touch, reduced motion and zoom coverage by test tag. Leave server reuse disabled for exact-source verification.
 
 ## Feature map
 
@@ -29,6 +27,7 @@ The [Playwright configuration](../src/baloot_platform/service/foundry_dashboard/
 | Edit and reload a private family | The [family spec](../src/baloot_platform/service/foundry_dashboard/e2e/foundry_family_configuration.spec.ts) exercises the typed form against a disposable configuration store. | Real account and production persistence are outside the fixture. |
 | Validate, run and inspect proof or results | The [operator journey](../src/baloot_platform/service/foundry_dashboard/e2e/foundry_ortools_operator.spec.ts) and [live-result spec](../src/baloot_platform/service/foundry_dashboard/e2e/research_live_result_latency.spec.ts) exercise browser state and evidence displays with synthetic campaign responses where indicated. | Full solver execution initiated from the browser remains open. |
 | Navigate and read Arabic UI | The [accessibility spec](../src/baloot_platform/service/foundry_dashboard/e2e/foundry_scenario_accessibility.spec.ts) checks keyboard and touch navigation, focus restoration, live regions, zoom, reflow and reduced motion. The [audit-card spec](../src/baloot_platform/service/foundry_dashboard/e2e/audit_cards.spec.ts) captures the rendered card variants. | Use visual inspection and the applicable WCAG criteria for any changed state outside the existing cases. |
+| Recover from an expired Foundry request | The [timeout spec](../src/baloot_platform/service/foundry_dashboard/e2e/foundry_request_timeout.spec.ts) expires one request in the default served dashboard and checks the Arabic guidance in the status notice. | |
 | Verify served play or media surfaces | The [QA journeys](../ci/TIMINGS.md#hosted-qa-journeys) record replay, adjudication and clip-bundle scope. The [media CI jobs](../DELIVERY.md#ci) exercise rendering and playback checks. | Foundry's browser suite does not cover `/app`, `/play`, `/c` or live posting. |
 
 ## Record what ran

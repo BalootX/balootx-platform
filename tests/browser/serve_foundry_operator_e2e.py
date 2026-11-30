@@ -140,21 +140,8 @@ def main() -> None:
         if not (data_dir / "runtime" / "configuration.sqlite3").exists():
             _seed(data_dir)
         from baloot_platform.service import api
-        app = api.app
-        preview_directory = os.environ.get("BALOOT_OPERATOR_E2E_FOUNDRY_DIR")
-        if preview_directory:
-            from starlette.staticfiles import StaticFiles
-            preview = Path(preview_directory).resolve(strict=True)
-            if not (preview / "index.html").is_file():
-                raise ValueError("operator preview directory must contain index.html")
-            mounts = [route for route in app.routes if getattr(route, "name", None) == "foundry-assets"]
-            if len(mounts) != 1:
-                raise ValueError("operator preview requires one Foundry asset mount")
-            api._FOUNDRY_STATIC = preview
-            mounts[0].app = StaticFiles(directory=preview)
-
         uvicorn.run(
-            app,
+            api.app,
             host="127.0.0.1",
             port=int(os.environ.get("BALOOT_OPERATOR_E2E_PORT", "8174")),
             log_level="warning",

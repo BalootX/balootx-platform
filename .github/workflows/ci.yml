@@ -287,11 +287,28 @@ jobs:
       - name: Run Foundry Vitest suite
         run: npm run test:research -- --reporter=default --reporter=junit --outputFile.junit="$RUNNER_TEMP/foundry-vitest.xml"
       - if: ${{ !cancelled() }}
-        name: Build dashboard for browser tests
+        name: Build Foundry from the locked sources
         id: foundry-build
         run: npm run build -- --outDir "$RUNNER_TEMP/foundry-dashboard"
-      - name: Identify the locked Playwright runtime
+      - name: Verify served Foundry bundle parity
         if: ${{ !cancelled() && steps.foundry-build.outcome == 'success' }}
+        id: foundry-parity
+        run: |
+          fresh="$RUNNER_TEMP/foundry-dashboard"
+          committed="$GITHUB_WORKSPACE/src/baloot_platform/service/static/foundry"
+          installed=$(python -IB -c 'from pathlib import Path; from baloot_platform import service; print(Path(service.__file__).parent / "static/foundry")')
+          diff -qr --no-dereference -- "$fresh" "$committed"
+          diff -qr --no-dereference -- "$fresh" "$installed"
+      - name: Retain replacement bundle on pull request parity failure
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.foundry-parity.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: foundry-bundle-candidate
+          path: ${{ runner.temp }}/foundry-dashboard
+          if-no-files-found: error
+          retention-days: 7
+      - name: Identify the locked Playwright runtime
+        if: ${{ !cancelled() && steps.foundry-parity.outcome == 'success' }}
         id: playwright-runtime
         run: |
           version=$(node -p "require('./package-lock.json').packages['node_modules/playwright'].version")
@@ -349,7 +366,6 @@ jobs:
         id: foundry-playwright
         run: npm run test:operator-e2e -- --reporter=list,junit
         env:
-          BALOOT_OPERATOR_E2E_FOUNDRY_DIR: ${{ runner.temp }}/foundry-dashboard
           BALOOT_OPERATOR_E2E_OUTPUT_DIR: ${{ steps.playwright-output.outputs.path }}
           BALOOT_LIVE_RESULT_LATENCY_SAMPLE_OUTPUT: ${{ runner.temp }}/foundry-live-result-latency.json
           PLAYWRIGHT_JUNIT_OUTPUT_FILE: ${{ runner.temp }}/foundry-playwright.xml
@@ -1264,13 +1280,11 @@ jobs:
         working-directory: src/baloot_platform/service/foundry_dashboard
         env:
           BALOOT_FOUNDRY_QA_JOURNEY: '1'
-          BALOOT_OPERATOR_E2E_FOUNDRY_DIR: ${{ runner.temp }}/foundry-dashboard
           BALOOT_OPERATOR_E2E_OUTPUT_DIR: ${{ steps.playwright-output.outputs.path }}
           BALOOT_REUSE_OPERATOR_E2E_SERVER: '0'
           PLAYWRIGHT_JUNIT_OUTPUT_FILE: ${{ runner.temp }}/qa-journey/foundry.xml
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
-          npm run build -- --outDir "$BALOOT_OPERATOR_E2E_FOUNDRY_DIR"
           ./node_modules/.bin/playwright install --with-deps chromium
           npm run test:operator-e2e -- foundry_ortools_operator.spec.ts \
             --grep 'the disclosed target-wins-trick-6 alternative diagnoses its first result$' \

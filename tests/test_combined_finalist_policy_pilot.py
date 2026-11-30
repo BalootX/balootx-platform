@@ -422,7 +422,7 @@ def test_finalist_campaign_rejects_non_deep_before_fingerprint_or_container(
         maximum_seed_seconds=120.0,
         maximum_wall_seconds=600.0,
         seed_start=502,
-        bundle_version="21.1.22",
+        bundle_version="21.1.23",
         analysis_mode=analysis_mode,
     )
 
@@ -1195,7 +1195,7 @@ def test_top_level_finalist_supervisor_writes_timeout_evidence(
         attempts=1,
         seed_start=505,
         candidates_per_seed=4,
-        bundle_version="21.1.22",
+        bundle_version="21.1.23",
         maximum_wall_seconds=180.0,
         maximum_seed_seconds=120.0,
         _finalist_worker=False,
@@ -1558,7 +1558,7 @@ def test_worker_evidence_must_be_checksum_valid_complete_and_launch_bound(
     output = tmp_path / "worker-evidence.json"
     args = SimpleNamespace(
         root=root,
-        bundle_version="21.1.22",
+        bundle_version="21.1.23",
         seed_start=505,
         attempts=1,
         candidates_per_seed=4,
@@ -1734,7 +1734,7 @@ def test_parent_rebuilds_exact_control_plane_from_transient_selector_and_cas(
     )
     args = SimpleNamespace(
         root=root,
-        bundle_version="21.1.22",
+        bundle_version="21.1.23",
         seed_start=505,
         attempts=1,
         candidates_per_seed=4,
@@ -2201,7 +2201,7 @@ def test_rehashed_worker_state_authority_source_and_exit_forgeries_fail_closed(
     output = tmp_path / "worker-tamper.json"
     args = SimpleNamespace(
         root=root,
-        bundle_version="21.1.22",
+        bundle_version="21.1.23",
         seed_start=505,
         attempts=1,
         candidates_per_seed=4,
@@ -2342,7 +2342,7 @@ def test_rehashed_candidate_outcome_cohort_budget_role_and_seed_tampering_fails(
     output = tmp_path / "qualified-worker.json"
     args = SimpleNamespace(
         root=root,
-        bundle_version="21.1.22",
+        bundle_version="21.1.23",
         seed_start=505,
         attempts=1,
         candidates_per_seed=4,
@@ -2457,7 +2457,7 @@ def test_fully_rehashed_candidate_decision_binding_forgeries_fail_closed(
     output = tmp_path / "decision-binding-tamper.json"
     args = SimpleNamespace(
         root=root,
-        bundle_version="21.1.22",
+        bundle_version="21.1.23",
         seed_start=505,
         attempts=1,
         candidates_per_seed=4,
@@ -2619,7 +2619,7 @@ def test_parent_validates_then_cleans_and_finalizes_worker_evidence(
         attempts=1,
         seed_start=505,
         candidates_per_seed=4,
-        bundle_version="21.1.22",
+        bundle_version="21.1.23",
         maximum_wall_seconds=180.0,
         maximum_seed_seconds=120.0,
         _finalist_worker=False,
@@ -2728,7 +2728,7 @@ def test_supervisor_rejects_preexisting_output_without_overwriting_or_launching(
         attempts=1,
         seed_start=505,
         candidates_per_seed=4,
-        bundle_version="21.1.22",
+        bundle_version="21.1.23",
         maximum_wall_seconds=180.0,
         maximum_seed_seconds=120.0,
         _finalist_worker=False,
@@ -2826,7 +2826,7 @@ def test_finally_termination_failure_cannot_override_timeout_evidence(
         attempts=1,
         seed_start=505,
         candidates_per_seed=4,
-        bundle_version="21.1.22",
+        bundle_version="21.1.23",
         maximum_wall_seconds=180.0,
         maximum_seed_seconds=120.0,
         _finalist_worker=False,
@@ -4022,7 +4022,7 @@ def test_prelaunch_failure_is_structured_and_runtime_is_cleaned(
         maximum_seed_seconds=120.0,
         maximum_wall_seconds=600.0,
         seed_start=502,
-        bundle_version="21.1.22",
+        bundle_version="21.1.23",
         analysis_mode="deep",
     )
 
@@ -4106,7 +4106,7 @@ def test_completed_seed_disarms_deadline_before_final_evidence(
     )
     container = SimpleNamespace(
         configuration=SimpleNamespace(resolve=lambda: {
-            "bundle": {"version": "21.1.22", "revisionId": "bundle-revision"}
+            "bundle": {"version": "21.1.23", "revisionId": "bundle-revision"}
         }),
         research=research,
         shutdown=lambda: None,
@@ -4242,7 +4242,7 @@ def test_completed_seed_disarms_deadline_before_final_evidence(
         maximum_seed_seconds=120.0,
         maximum_wall_seconds=180.0,
         seed_start=517,
-        bundle_version="21.1.22",
+        bundle_version="21.1.23",
         analysis_mode="deep",
         _finalist_worker=True,
         _supervised_runtime=runtime,
@@ -4371,7 +4371,7 @@ def test_supervised_worker_leaves_parent_owned_runtime_while_progress_reader_ope
         maximum_seed_seconds=120.0,
         maximum_wall_seconds=180.0,
         seed_start=505,
-        bundle_version="21.1.22",
+        bundle_version="21.1.23",
         analysis_mode="deep",
         _finalist_worker=True,
         _supervised_runtime=runtime,

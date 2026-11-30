@@ -306,7 +306,7 @@ def test_row_runtime_bundle_hash_ignores_store_specific_provenance(
     assert first.component("challenge") == second.component("challenge")
     assert packaged_profile == {
         "id": "baloot_default",
-        "version": "21.1.22",
+        "version": "21.1.23",
         "status": "governed_candidate",
     }
     assert first.bundle_profile["profile"] == {

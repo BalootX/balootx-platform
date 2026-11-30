@@ -1573,6 +1573,18 @@ def test_workflow_only_cancels_superseded_runs_of_the_same_pr(root):
     assert all("concurrency" not in job for job in workflow["jobs"].values())
 
 
+def test_foundry_requires_checkout_and_installed_bundle_parity_before_browser_tests(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    steps = {step.get("id"): step for step in jobs["foundry"]["steps"]}
+    parity = steps["foundry-parity"]
+    assert "foundry" in jobs["ci-gate"]["needs"]
+    assert "steps.foundry-build.outcome == 'success'" in parity["if"]
+    assert 'diff -qr --no-dereference -- "$fresh" "$committed"' in parity["run"]
+    assert 'diff -qr --no-dereference -- "$fresh" "$installed"' in parity["run"]
+    assert "steps.foundry-parity.outcome == 'success'" in steps["playwright-runtime"]["if"]
+    assert "BALOOT_OPERATOR_E2E_FOUNDRY_DIR" not in steps["foundry-playwright"]["env"]
+
+
 def test_foundry_reuses_the_locked_browser_and_system_packages(root):
     job = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]["foundry"]
     assert job["timeout-minutes"] == 10
