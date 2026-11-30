@@ -335,7 +335,9 @@ def test_certification_catalog_path_is_confined_before_loading(root, tmp_path, m
         try:
             link.symlink_to(outside)
         except OSError as exc:
-            pytest.skip(f"host does not permit symlinks: {exc}")
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            pytest.skip("Windows symlink privilege is unavailable")
         target = "linked.yaml"
     else:
         target = "../outside.yaml" if escape == "traversal" else str(outside)

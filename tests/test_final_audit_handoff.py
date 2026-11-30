@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from scripts import check_release_readiness as handoff
-from scripts import run_verifier_container
+from scripts import run_verifier_container, verify_archive
 
 
 def _write_json(path: Path, value: dict[str, Any]) -> None:
@@ -37,7 +37,18 @@ def _fixture(
     subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
     tracked = root / "source.txt"
     tracked.write_text("frozen\n", encoding="utf-8", newline="\n")
-    subprocess.run(["git", "add", "source.txt"], cwd=root, check=True)
+    test_file = "tests/test_repository_structure.py"
+    node = f"{test_file}::test_pass"
+    nodes = sorted({node} | verify_archive.SOURCE_ONLY_NODES | {
+        f"{path}::test_source_only" for path in verify_archive.SOURCE_ONLY_FILES
+    })
+    test_paths = [root / path for path in sorted(verify_archive.SOURCE_ONLY_FILES | {
+        test_file, verify_archive.PYTEST_CONFIG, "ci/expected-pytest-skips.txt",
+    })]
+    for path in test_paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=root, check=True)
     subprocess.run(
         [
             "git",
@@ -179,6 +190,9 @@ def _fixture(
         paths[f"video-{index}"] = video
         frozen_variant_paths.extend((recipe, result, manifest, video))
 
+    test_inventory = root / verify_archive.TEST_INVENTORY
+    _write_json(test_inventory, {"nodeIds": nodes})
+    archived_paths = [*frozen_variant_paths, *test_paths, test_inventory]
     source_manifest = {
         "schemaVersion": 1,
         "source": source,
@@ -187,7 +201,7 @@ def _fixture(
                 "bytes": path.stat().st_size,
                 "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             }
-            for path in frozen_variant_paths
+            for path in archived_paths
         },
     }
     source_manifest_bytes = (
@@ -199,7 +213,7 @@ def _fixture(
         info = zipfile.ZipInfo("baloot-platform-1/release/source-manifest.json")
         info.date_time = (1980, 1, 1, 0, 0, 0)
         archive.writestr(info, source_manifest_bytes)
-        for path in frozen_variant_paths:
+        for path in archived_paths:
             archive.write(path, f"baloot-platform-1/{path.relative_to(root).as_posix()}")
     archive_b = root / "release/archive-b.zip"
     shutil.copyfile(archive_a, archive_b)
@@ -219,7 +233,31 @@ def _fixture(
                 "status": "passed",
                 "archive": archive.name,
                 "archiveSha256": archive_sha,
-                "checks": [{"name": "complete", "status": "passed"}],
+                "checks": [{
+                    "name": "archive-python-files",
+                    "status": "passed",
+                    "phaseReceiptsVersion": 1,
+                    "source": verify_archive.archive_python_binding(
+                        source_manifest, hashlib.sha256(source_manifest_bytes).hexdigest(), archive_sha,
+                    ),
+                    "cleanRoot": str(clean_root.resolve()),
+                    "tools": {"os": "posix", "python": "3.13.0", "pytest": "8.4.0"},
+                    "results": [{
+                        "path": test_file,
+                        "status": "passed",
+                        "returnCode": 0,
+                        "execution": {
+                            "exitstatus": 0,
+                            "collected": [node],
+                            "collectionIssues": [],
+                            "deselected": sorted(verify_archive.SOURCE_ONLY_NODES),
+                            "reports": {node: [
+                                {"phase": phase, "outcome": "passed", "xfail": False}
+                                for phase in ("setup", "call", "teardown")
+                            ]},
+                        },
+                    }],
+                }],
                 "cleanRoot": str(clean_root.resolve()),
             },
         )
@@ -468,6 +506,7 @@ def test_final_handoff_rejects_copied_archive_execution_identity(
     report_a = json.loads(report_a_path.read_text(encoding="utf-8"))
     report_b = json.loads(report_b_path.read_text(encoding="utf-8"))
     report_b["cleanRoot"] = report_a["cleanRoot"]
+    report_b["checks"][0]["cleanRoot"] = report_a["cleanRoot"]
     _write_json(report_b_path, report_b)
     receipt_a = json.loads(receipt_a_path.read_text(encoding="utf-8"))
     receipt_b = json.loads(receipt_b_path.read_text(encoding="utf-8"))
@@ -491,6 +530,32 @@ def test_final_handoff_rejects_a_copied_archive_report(
     ]
 
     with pytest.raises(ValueError, match="launcher receipt is stale or invalid"):
+        handoff.build_final_audit_handoff(tmp_path, specification)
+
+
+@pytest.mark.parametrize("bad_evidence", ["legacy", "tree", "pytestConfigSha256", "workspace", "phase", "deselection"])
+def test_final_handoff_rejects_unbound_archive_python_phases(
+    tmp_path: Path, bad_evidence: str,
+) -> None:
+    specification, _ = _fixture(tmp_path)
+    report_path = tmp_path / specification["archives"]["A"]["report"]["path"]
+    report = json.loads(report_path.read_bytes())
+    check = report["checks"][0]
+    if bad_evidence == "legacy":
+        del check["phaseReceiptsVersion"]
+    elif bad_evidence in {"tree", "pytestConfigSha256"}:
+        check["source"][bad_evidence] = "0" * 40
+    elif bad_evidence == "workspace":
+        check["cleanRoot"] = str(tmp_path)
+    else:
+        execution = check["results"][0]["execution"]
+        if bad_evidence == "phase":
+            execution["reports"][execution["collected"][0]].pop(1)
+        else:
+            execution["deselected"].pop()
+    _write_json(report_path, report)
+    specification["archives"]["A"]["report"] = _ref(tmp_path, report_path)
+    with pytest.raises(ValueError, match="Python phase evidence is invalid"):
         handoff.build_final_audit_handoff(tmp_path, specification)
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import faulthandler
+import os
 import sys
 
 import pytest
@@ -21,6 +22,10 @@ def main() -> int:
         pytest_args.pop(0)
     if not pytest_args:
         parser.error("at least one pytest argument is required")
+    for name in list(os.environ):
+        if name.startswith("PYTEST_"):
+            del os.environ[name]
+    os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     faulthandler.enable(file=sys.stderr, all_threads=True)
     faulthandler.dump_traceback_later(
         args.diagnostic_after_seconds,

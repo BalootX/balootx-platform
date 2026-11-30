@@ -63,6 +63,8 @@ BalootX QA owns tests at every layer, the end-to-end journey catalogue, coverage
 
 The Python shards share a deadline derived from each job's timeout. The full matrix requires heavy OR-Tools coverage for every Python version it selects. The Linux file runner rejects skipped collection and unexpected skip or xfail phases. [Expected skip phases](ci/expected-pytest-skips.txt) identify the exact nodes and prerequisites for checks that run outside those file lanes.
 
+The [current archive verifier](scripts/verify_archive.py) requires a fresh pytest phase receipt for every selected file. It compares the collected nodes with the packaged test inventory and requires exactly the two Git-dependent node deselections in its source-only boundary. It accepts only the declared skip phases and reasons, including the [Windows archive policy](ci/expected-archive-windows-pytest-skips.txt). The final audit handoff verifies these receipts against the archive, source manifest, pytest configuration and clean workspace, and the report records the Python and pytest versions. Run the current verifier to produce this evidence for the final handoff. The versioned archive verifiers retain their historical replay formats.
+
 - Add property and edge-case tests for code that handles untrusted or varied input, including parsers, limits, time zones and daylight saving transitions, schedules, slot sequencing and caption windows. Put long runs in the nightly profile.
 - Every bug that reached `main` adds its failing case as a regression test or a golden-case row. Retain the failing reproduction before the fix and the passing result after it. Re-run the same reproduction on landed `main` and record the result on the issue.
 

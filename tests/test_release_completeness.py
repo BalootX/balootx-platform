@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -25,6 +26,7 @@ from baloot_platform.service.api import (
     app,
 )
 from baloot_platform.service.routes.hitl import ClipRequest
+from scripts import verify_archive
 
 
 def _pid_is_running(pid: int) -> bool:
@@ -651,6 +653,66 @@ def test_archive_verifier_rebuilds_and_requires_native_backend(root: Path):
         'vswhere.exe',
     ):
         assert required in source
+
+
+@pytest.mark.parametrize(
+    ("skip_reason", "status"),
+    [(None, "passed"), ("declared compatibility", "passed"), ("unexpected skip", "failed")],
+)
+def test_archive_file_requires_fresh_expected_node_phases(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_reason: str | None, status: str,
+) -> None:
+    clean_root = tmp_path / "extracted"
+    (clean_root / "tests").mkdir(parents=True)
+    (clean_root / "scripts").mkdir()
+    (clean_root / "ci").mkdir()
+    for name in ("run_archive_pytest_file", "run_heavy_pytest", "run_isolated_pytest", "ci_known_failures"):
+        relative = f"scripts/{name}.py"
+        shutil.copyfile(root / relative, clean_root / relative)
+    (clean_root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+    relative = "tests/test_repository_structure.py"
+    node = f"{relative}::test_other"
+    (clean_root / "ci/expected-pytest-skips.txt").write_text(
+        f"setup {node} # declared compatibility\n", encoding="utf-8",
+    )
+    (clean_root / "ci/expected-archive-windows-pytest-skips.txt").write_text("", encoding="utf-8")
+    marker = f"@pytest.mark.skip(reason={skip_reason!r})\n" if skip_reason else ""
+    (clean_root / relative).write_text(
+        "import pytest\n"
+        "def test_pass(): pass\n"
+        "def test_runtime_and_build_directories_are_not_tracked(): assert False\n"
+        "def test_workspace_root_is_the_repository_root(): assert False\n"
+        f"{marker}def test_other(): pass\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k absent")
+    monkeypatch.setenv("PYTEST_PLUGINS", "unavailable_pytest_plugin")
+    plan = {relative: sorted({node, f"{relative}::test_pass"} | verify_archive.SOURCE_ONLY_NODES)}
+    binding = {"tree": "test-tree"}
+
+    check = verify_archive._run_archive_python_files(clean_root, tmp_path, tmp_path / "native", plan, binding)
+
+    assert check["status"] == status
+    result, = check["results"]
+    assert result["returnCode"] == 0
+    assert sorted(result["execution"]["deselected"]) == sorted(verify_archive.SOURCE_ONLY_NODES)
+    if status == "passed":
+        verify_archive.validate_archive_python_check(check, plan, binding, clean_root, str(clean_root))
+    else:
+        assert "unexpected pytest skip" in result["receiptError"]
+
+
+def test_archive_file_cannot_pass_without_a_new_execution_receipt(tmp_path, monkeypatch):
+    monkeypatch.setattr(verify_archive, "_archive_skip_phases", lambda *_args: {})
+    monkeypatch.setattr(verify_archive, "_run_complete", lambda *_args, **_kwargs: {
+        "status": "passed", "returnCode": 0,
+    })
+    plan = {"tests/test_fixture.py": ["tests/test_fixture.py::test_pass"]}
+
+    check = verify_archive._run_archive_python_files(tmp_path, tmp_path, tmp_path / "native", plan, {})
+
+    assert check["status"] == "failed"
+    assert "execution.json" in check["results"][0]["receiptError"]
 
 
 def test_release_zip_cannot_include_local_browser_or_runtime_state(

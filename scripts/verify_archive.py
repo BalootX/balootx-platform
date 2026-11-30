@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+from importlib.metadata import version
 import json
 import os
+import platform
 import signal
 import shutil
 import stat
@@ -18,12 +20,24 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+try:
+    from scripts.run_isolated_pytest import expected_skip_phases, validate_execution
+except ModuleNotFoundError:
+    from run_isolated_pytest import expected_skip_phases, validate_execution
+
 
 MAX_UNCOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
 ARCHIVE_PYTHON_FILE_TIMEOUT_SECONDS = 1200
 ARCHIVE_LONG_PYTHON_FILE_TIMEOUT_SECONDS = 3600
 ARCHIVE_NODE_TIMEOUT_SECONDS = 600
 ARCHIVE_NATIVE_TIMEOUT_SECONDS = 600
+SOURCE_ONLY_FILES = {"tests/test_performance_evidence.py", "tests/test_security_report.py"}
+SOURCE_ONLY_NODES = {
+    "tests/test_repository_structure.py::test_runtime_and_build_directories_are_not_tracked",
+    "tests/test_repository_structure.py::test_workspace_root_is_the_repository_root",
+}
+TEST_INVENTORY = "release/test-inventory.json"
+PYTEST_CONFIG = "pyproject.toml"
 ARCHIVE_LONG_PYTHON_FILES = {
     "test_research_audit_trace_service.py",
     "test_research_audit_trace_service_conflict.py",
@@ -311,27 +325,109 @@ def _run_complete(
         }
 
 
-def _archive_python_files(clean_root: Path) -> tuple[Path, ...]:
-    excluded = {
-        "test_performance_evidence.py",
-        "test_security_report.py",
+def archive_python_plan(manifest: dict, inventory_bytes: bytes) -> dict[str, list[str]]:
+    if hashlib.sha256(inventory_bytes).hexdigest() != manifest["files"][TEST_INVENTORY]["sha256"]:
+        raise ValueError("archive test inventory digest differs from its source manifest")
+    inventory = json.loads(inventory_bytes)
+    files = {
+        name for name in manifest["files"]
+        if PurePosixPath(name).parent == PurePosixPath("tests")
+        and PurePosixPath(name).match("test_*.py")
     }
-    return tuple(
-        path
-        for path in sorted((clean_root / "tests").glob("test_*.py"))
-        if path.name not in excluded
-    )
+    nodes = inventory["nodeIds"]
+    if not isinstance(nodes, list) or not nodes or any(not isinstance(node, str) for node in nodes):
+        raise ValueError("archive test inventory must contain node IDs")
+    plan: dict[str, list[str]] = {path: [] for path in sorted(files)}
+    for node in nodes:
+        file, _, test = node.partition("::")
+        if file not in plan or not test:
+            raise ValueError(f"unexpected node in archive test inventory: {node}")
+        plan[file].append(node)
+    if (
+        nodes != sorted(set(nodes))
+        or not SOURCE_ONLY_NODES <= set(nodes)
+        or not SOURCE_ONLY_FILES <= files
+        or any(not file_nodes for file_nodes in plan.values())
+    ):
+        raise ValueError("archive test inventory does not cover the exact test files and nodes")
+    return {file: nodes for file, nodes in plan.items() if file not in SOURCE_ONLY_FILES}
+
+
+def archive_python_binding(manifest: dict, manifest_sha: str, archive_sha: str) -> dict:
+    return {
+        "archiveSha256": archive_sha,
+        "sourceManifestSha256": manifest_sha,
+        "revision": manifest["source"]["revision"],
+        "tree": manifest["source"]["tree"],
+        "pytestConfigSha256": manifest["files"][PYTEST_CONFIG]["sha256"],
+    }
+
+
+def _archive_skip_phases(root: Path, files: set[str], system: str) -> dict:
+    available = files | SOURCE_ONLY_FILES
+    allowed = expected_skip_phases(available, policy=root / "ci/expected-pytest-skips.txt")
+    if system == "nt":
+        allowed.update(expected_skip_phases(
+            available, policy=root / "ci/expected-archive-windows-pytest-skips.txt",
+        ))
+    return allowed
+
+
+def _validate_archive_file(result: dict, nodes: list[str], allowed: dict) -> None:
+    if result.get("returnCode") != 0:
+        raise ValueError("archive pytest process did not exit successfully")
+    execution = result["execution"]
+    deselected = SOURCE_ONLY_NODES.intersection(nodes)
+    selected = set(nodes) - deselected
+    if (execution["exitstatus"] != 0 or not selected
+            or sorted(execution["collected"]) != sorted(selected)):
+        raise ValueError("archive pytest collection differs from the packaged inventory")
+    validate_execution(execution, allowed, expected_deselections=deselected)
+
+
+def validate_archive_python_check(
+    check: dict, plan: dict[str, list[str]], binding: dict, root: Path, clean_root: str | None,
+) -> None:
+    if (
+        check.get("phaseReceiptsVersion") != 1
+        or check.get("source") != binding
+        or check.get("status") != "passed"
+        or not clean_root
+        or check.get("cleanRoot") != clean_root
+    ):
+        raise ValueError("archive Python phase evidence is stale or missing")
+    tools = check.get("tools")
+    if (
+        not isinstance(tools, dict)
+        or tools.get("os") not in {"posix", "nt"}
+        or any(not isinstance(tools.get(name), str) or not tools[name] for name in ("python", "pytest"))
+    ):
+        raise ValueError("archive Python tool versions are missing")
+    results = check["results"]
+    if [result["path"] for result in results] != list(plan):
+        raise ValueError("archive Python phase receipts do not cover the selected files")
+    allowed = _archive_skip_phases(root, set(plan), tools["os"])
+    for result in results:
+        if result.get("status") != "passed":
+            raise ValueError(f"archive Python file did not pass: {result['path']}")
+        _validate_archive_file(result, plan[result["path"]], allowed)
 
 
 def _run_archive_python_files(
     clean_root: Path,
     parent: Path,
     native_library: Path,
+    plan: dict[str, list[str]],
+    binding: dict,
 ) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     started = time.perf_counter()
-    for index, test_file in enumerate(_archive_python_files(clean_root)):
-        relative_test = str(Path("tests") / test_file.name)
+    allowed = _archive_skip_phases(clean_root, set(plan), os.name)
+    for index, (relative_test, nodes) in enumerate(plan.items()):
+        test_file = Path(relative_test)
+        runtime = parent / "python-file-runtimes" / f"{index:03d}-{test_file.stem}"
+        runtime.mkdir(parents=True, exist_ok=False)
+        receipt = runtime / "execution.json"
         timeout = (
             ARCHIVE_LONG_PYTHON_FILE_TIMEOUT_SECONDS
             if test_file.name in ARCHIVE_LONG_PYTHON_FILES
@@ -345,17 +441,16 @@ def _run_archive_python_files(
             str(max(1, timeout - 30)),
             "--",
             "-q",
+            "-c",
+            PYTEST_CONFIG,
             "--override-ini=addopts=",
+            "-p",
+            "scripts.run_heavy_pytest",
+            "-p",
+            "no:cacheprovider",
             relative_test,
+            *(f"--deselect={node}" for node in sorted(SOURCE_ONLY_NODES.intersection(nodes))),
         ]
-        if test_file.name == "test_repository_structure.py":
-            command.extend(
-                [
-                    "--deselect=tests/test_repository_structure.py::test_runtime_and_build_directories_are_not_tracked",
-                    "--deselect=tests/test_repository_structure.py::test_workspace_root_is_the_repository_root",
-                ]
-            )
-        runtime = parent / "python-file-runtimes" / f"{index:03d}-{test_file.stem}"
         environment = {
             "PYTHONPATH": os.pathsep.join(
                 (
@@ -368,7 +463,8 @@ def _run_archive_python_files(
             "BALOOT_DATA_DIR": str(runtime),
             "BALOOT_RUNTIME": str(runtime),
             "BALOOT_OUTPUTS": str(runtime / "outputs"),
-            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "BALOOT_CI_NODE_RECEIPT": str(receipt),
+            "BALOOT_PYTEST_FILE_BUDGET": "0",
             "SOURCE_DATE_EPOCH": "315532800",
             "OMP_NUM_THREADS": "1",
             "OPENBLAS_NUM_THREADS": "1",
@@ -386,11 +482,22 @@ def _run_archive_python_files(
             environment=environment,
             timeout=timeout,
         )
+        result["path"] = relative_test
+        if result["status"] == "passed":
+            try:
+                result["execution"] = json.loads(receipt.read_bytes())
+                _validate_archive_file(result, nodes, allowed)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                result.update(status="failed", receiptError=str(exc))
         results.append(result)
     passed = sum(result["status"] == "passed" for result in results)
     return {
         "name": "archive-python-files",
         "status": "passed" if passed == len(results) else "failed",
+        "phaseReceiptsVersion": 1,
+        "source": binding,
+        "cleanRoot": str(clean_root),
+        "tools": {"python": platform.python_version(), "pytest": version("pytest"), "os": os.name},
         "testFiles": len(results),
         "passedTestFiles": passed,
         "failedTestFiles": len(results) - passed,
@@ -462,16 +569,27 @@ def main() -> None:
     checks: list[dict[str, Any]] = []
     clean_root: Path | None = None
     native_build: Path | None = None
+    archive_sha: str | None = None
     try:
-        with zipfile.ZipFile(archive_path) as archive:
-            extract_safely(archive, parent)
+        with archive_path.open("rb") as archive_stream:
+            archive_sha = hashlib.file_digest(archive_stream, "sha256").hexdigest()
+            archive_stream.seek(0)
+            with zipfile.ZipFile(archive_stream) as archive:
+                extract_safely(archive, parent)
         roots = [path for path in parent.iterdir() if path.is_dir()]
         if len(roots) != 1:
             raise ArchiveVerificationError("archive must contain one repository root")
         clean_root = roots[0]
-        manifest = json.loads(
-            (clean_root / "release/source-manifest.json").read_text(encoding="utf-8")
-        )
+        manifest_path = clean_root / "release/source-manifest.json"
+        manifest_bytes = manifest_path.read_bytes()
+        manifest = json.loads(manifest_bytes)
+        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+        extracted_files = {
+            path.relative_to(clean_root).as_posix()
+            for path in clean_root.rglob("*") if path.is_file() and path != manifest_path
+        }
+        if extracted_files != manifest["files"].keys():
+            raise ArchiveVerificationError("archive files differ from the source manifest")
         for relative, metadata in manifest["files"].items():
             path = clean_root / relative
             if (
@@ -485,6 +603,8 @@ def main() -> None:
         )
         checks.append(_verify_packaged_security(clean_root, manifest))
         checks.append(_verify_packaged_wheel(clean_root, manifest))
+        python_plan = archive_python_plan(manifest, (clean_root / TEST_INVENTORY).read_bytes())
+        python_binding = archive_python_binding(manifest, manifest_sha, archive_sha)
         native_build_parent = (
             Path(os.environ["LOCALAPPDATA"]) / "BalootPlatform/native-verification"
             if os.name == "nt" and os.environ.get("LOCALAPPDATA")
@@ -644,17 +764,11 @@ def main() -> None:
                 "archive Node checks failed: "
                 + json.dumps(node_failures, ensure_ascii=False, sort_keys=True)
             )
-        source_only_tests = (
-            "tests/test_performance_evidence.py",
-            "tests/test_security_report.py",
-            "tests/test_repository_structure.py::test_runtime_and_build_directories_are_not_tracked",
-            "tests/test_repository_structure.py::test_workspace_root_is_the_repository_root",
-        )
         checks.append(
             {
                 "name": "source-only-test-boundary",
                 "status": "passed",
-                "excluded": list(source_only_tests),
+                "excluded": sorted(SOURCE_ONLY_FILES | SOURCE_ONLY_NODES),
                 "reason": "These checks require Git history, which is intentionally excluded from the deterministic source archive and passed in the source-tree release gate.",
             }
         )
@@ -662,6 +776,8 @@ def main() -> None:
             clean_root,
             parent,
             native_library,
+            python_plan,
+            python_binding,
         )
         checks.append(python_files)
         if python_files["status"] != "passed":
@@ -691,13 +807,15 @@ def main() -> None:
                 "files": manifest["fileCount"],
             }
         )
+        if sha256(manifest_path) != manifest_sha or sha256(archive_path) != archive_sha:
+            raise ArchiveVerificationError("archive or source manifest changed during verification")
         report = {
             "schemaVersion": 1,
             "project": "baloot-platform",
             "version": manifest["version"],
             "status": "passed",
             "archive": archive_path.name,
-            "archiveSha256": sha256(archive_path),
+            "archiveSha256": archive_sha,
             "checks": checks,
             "cleanRoot": str(clean_root) if args.keep else None,
         }
@@ -707,7 +825,7 @@ def main() -> None:
             "project": "baloot-platform",
             "status": "failed",
             "archive": archive_path.name,
-            "archiveSha256": sha256(archive_path) if archive_path.is_file() else None,
+            "archiveSha256": archive_sha,
             "checks": checks,
             "error": {"type": type(exc).__name__, "message": str(exc)[:20000]},
             "cleanRoot": str(clean_root) if args.keep and clean_root else None,
