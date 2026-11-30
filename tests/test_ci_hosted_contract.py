@@ -2032,6 +2032,19 @@ def test_full_ci_installs_pinned_ffmpeg_once_per_consumer(root):
     assert jobs["media-render"]["timeout-minutes"] == 25
 
 
+def test_foundry_audit_base_stylesheet_is_staged_before_playwright(root):
+    steps = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]["foundry"]["steps"]
+    stage = next(step for step in steps if step.get("id") == "foundry-audit-base-css")
+    playwright = next(step for step in steps if step.get("id") == "foundry-playwright")
+    ready = "!cancelled() && steps.playwright-install.outcome == 'success'"
+    assert stage["if"] == "${{ " + ready + " && github.event_name == 'pull_request' }}"
+    assert " ".join(playwright["if"].split()) == (
+        "${{ " + ready + " && "
+        "(github.event_name != 'pull_request' || steps.foundry-audit-base-css.outcome == 'success') }}"
+    )
+    assert steps.index(stage) < steps.index(playwright)
+
+
 def test_main_ci_retains_synthetic_visual_evidence(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main'"

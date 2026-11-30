@@ -339,10 +339,13 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: *playwright-cache
       - name: Stage the PR base stylesheet for audit screenshots
-        if: ${{ github.event_name == 'pull_request' && steps.playwright-install.outcome == 'success' }}
+        id: foundry-audit-base-css
+        if: ${{ !cancelled() && steps.playwright-install.outcome == 'success' && github.event_name == 'pull_request' }}
         run: git show HEAD^1:src/baloot_platform/service/foundry_dashboard/src/styles.css > "$RUNNER_TEMP/foundry-audit-base.css"
       - name: Run Foundry Playwright suite
-        if: ${{ !cancelled() && steps.playwright-install.outcome == 'success' }}
+        if: >-
+          ${{ !cancelled() && steps.playwright-install.outcome == 'success' &&
+              (github.event_name != 'pull_request' || steps.foundry-audit-base-css.outcome == 'success') }}
         id: foundry-playwright
         run: npm run test:operator-e2e -- --reporter=list,junit
         env:
