@@ -1348,11 +1348,31 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: *checkout
+      - *checkout
       - uses: *download-artifact
         with:
           name: dev-foundry-${{ github.run_attempt }}
-          path: src/baloot_platform/service/static/foundry
+          path: ${{ runner.temp }}/dev-foundry
+      - name: Replace packaged Foundry with the tested build
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+
+          staged = Path(os.environ["RUNNER_TEMP"]) / "dev-foundry"
+          workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          packaged = workspace / "src/baloot_platform/service/static/foundry"
+          page = (staged / "index.html").read_text(encoding="utf-8")
+          script = re.search(r'<script[^>]*src="/foundry-assets/(assets/[A-Za-z0-9_.-]+[.]js)"', page)
+          if script is None or not (staged / script[1]).is_file():
+              raise SystemExit("The tested Foundry build is missing its entry script.")
+          if not packaged.resolve().is_relative_to(workspace):
+              raise SystemExit("The packaged Foundry directory is outside the checkout.")
+          if packaged.exists():
+              shutil.rmtree(packaged)
+          shutil.move(staged, packaged)
       - name: Build and smoke-check the runtime with synthetic data
         shell: bash
         run: |

@@ -1489,9 +1489,12 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
         if step.get("name") == "Retain the tested Foundry build for dev"
     )
     assert foundry["if"] == "success() && github.event_name == 'push' && github.ref == 'refs/heads/main'"
-    download, smoke, attest, bundle, publish = runtime["steps"][1:]
+    checkout, download, stage, smoke, attest, bundle, publish = runtime["steps"]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"]["persist-credentials"] is False
     assert download["with"]["name"] == foundry["with"]["name"]
-    assert download["with"]["path"] == "src/baloot_platform/service/static/foundry"
+    assert download["with"]["path"] == "${{ runner.temp }}/dev-foundry"
+    assert stage["shell"] == "python"
     assert "docker build --target runtime" in smoke["run"]
     assert "balootx-dev:$GITHUB_SHA" in smoke["run"]
     assert all(path in smoke["run"] for path in ("/healthz", "/readyz", "/foundry", "/foundry-assets/assets/"))
@@ -1502,6 +1505,44 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
         "${{ runner.temp }}/dev-runtime.tar.gz",
         "${{ runner.temp }}/dev-runtime.intoto.jsonl",
     ]
+
+
+@pytest.mark.parametrize("has_entry_script", [True, False])
+def test_dev_runtime_replaces_packaged_foundry_only_with_a_valid_build(root, tmp_path, has_entry_script):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    stage = next(
+        step
+        for step in jobs["dev-runtime"]["steps"]
+        if step.get("name") == "Replace packaged Foundry with the tested build"
+    )
+    workspace = tmp_path / "workspace"
+    runtime = tmp_path / "run"
+    staged = runtime / "dev-foundry"
+    packaged = workspace / "src/baloot_platform/service/static/foundry"
+    (staged / "assets").mkdir(parents=True)
+    (packaged / "assets").mkdir(parents=True)
+    stale = packaged / "assets" / "previous.js"
+    stale.write_text("previous", encoding="utf-8")
+    entry = '<script type="module" src="/foundry-assets/assets/entry-fresh.js"></script>'
+    (staged / "index.html").write_text(entry, encoding="utf-8")
+    if has_entry_script:
+        (staged / "assets" / "entry-fresh.js").write_text("fresh", encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", stage["run"]],
+        env={**os.environ, "RUNNER_TEMP": str(runtime), "GITHUB_WORKSPACE": str(workspace)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if has_entry_script:
+        assert result.returncode == 0, result.stderr
+        assert sorted(p.name for p in (packaged / "assets").iterdir()) == ["entry-fresh.js"]
+        assert (packaged / "index.html").read_text(encoding="utf-8") == entry
+    else:
+        assert result.returncode != 0
+        assert "missing its entry script" in result.stderr
+        assert stale.read_text(encoding="utf-8") == "previous"
 
 
 def test_workflow_only_cancels_superseded_runs_of_the_same_pr(root):
