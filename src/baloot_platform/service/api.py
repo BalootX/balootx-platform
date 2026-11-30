@@ -7485,6 +7485,14 @@ def foundry_dashboard():
         raise HTTPException(503, "Foundry dashboard assets are not built")
     template = (_FOUNDRY_STATIC / "index.html").read_text(encoding="utf-8")
     profile = dict(ACTIVE_BUNDLE.component("product")["foundry_copy"])
+    groups = profile["groups"]
+    profile["groups"] = {
+        **groups,
+        "helpers": {
+            "request_timeout": ACTIVE_BUNDLE.video["challenge_copy"]["request_timeout"],
+            **groups["helpers"],
+        },
+    }
     serialized = (
         json.dumps(
             profile,

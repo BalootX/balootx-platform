@@ -22,6 +22,7 @@
 ## Browser requests
 
 - The served pages and Foundry dashboard call the API through the [shared request deadlines](src/baloot_platform/service/static/shared/request.js). Interactive calls use the request deadline. Synchronous Research calls that run a solver or prepare a candidate use the long-call deadline, which exceeds the longest covered server budget by a stated margin. A request that reaches its deadline ends once, with no retry. It shows the profile's `request_timeout` message, which asks the person to refresh and check the result before trying again.
+- Foundry uses the active bundle's shared timeout copy from the video profile when its product profile predates that message.
 - The served pages load the request module through the [request loader](src/baloot_platform/service/static/shared/request-loader.js). A failed load shows the profile's `request_unavailable` message, which asks the person to try again and to refresh if it persists. The next request loads the module again.
 
 ## Served pages

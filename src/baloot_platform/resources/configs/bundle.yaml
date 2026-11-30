@@ -1,7 +1,7 @@
 schema_version: 1
 profile:
   id: baloot_default
-  version: 21.1.23
+  version: 21.1.22
   status: governed_candidate
 components:
   rules: rules/saudi_common_v1.yaml
@@ -9,7 +9,7 @@ components:
   analysis: analysis/deep.yaml
   video: video/premium.yaml
   game: game/authoritative_server_v1.yaml
-  product: product/studio_default.yaml
+  product: product/studio_v1.yaml
   security: security/local_secure_v1.yaml
   runtime: runtime/docker_v1.yaml
   strategy: strategies/balanced_v1.yaml

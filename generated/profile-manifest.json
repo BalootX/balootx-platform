@@ -197,10 +197,10 @@
         "product": {
           "family": "product",
           "id": "studio_v1",
-          "path": "configs/product/studio_default.yaml",
-          "sha256": "b29df7ca7c06898b6b4d4eba1e83b749cc026262df619fb212e13c447b1eeb13",
+          "path": "configs/product/studio_v1.yaml",
+          "sha256": "125d3224464ce8ca3fd54a240b76cbd391d81a71d781cb66864307c345acc459",
           "status": "production_candidate",
-          "version": "1.1.38"
+          "version": "1.1.21"
         },
         "rules": {
           "id": "saudi_common_v1",
@@ -261,9 +261,9 @@
       "profile": {
         "id": "baloot_default",
         "status": "governed_candidate",
-        "version": "21.1.23"
+        "version": "21.1.22"
       },
-      "sha256": "fda979da9768a009a58ecdf83f6e3c399a9b428e07c5c604819c53f82f70ecf4"
+      "sha256": "583010a9a735174069fcb61676aa939e0e9a0ba04c0f4c656659700d5581c028"
     },
     "hokum_only": {
       "components": {
@@ -462,10 +462,10 @@
         "product": {
           "family": "product",
           "id": "studio_v1",
-          "path": "configs/product/studio_default.yaml",
-          "sha256": "b29df7ca7c06898b6b4d4eba1e83b749cc026262df619fb212e13c447b1eeb13",
+          "path": "configs/product/studio_v1.yaml",
+          "sha256": "125d3224464ce8ca3fd54a240b76cbd391d81a71d781cb66864307c345acc459",
           "status": "production_candidate",
-          "version": "1.1.38"
+          "version": "1.1.21"
         },
         "rules": {
           "id": "hokum_only_v1",
@@ -526,9 +526,9 @@
       "profile": {
         "id": "baloot_default",
         "status": "governed_candidate",
-        "version": "21.1.23"
+        "version": "21.1.22"
       },
-      "sha256": "0a233b9ade7d634b46dd8ce65a3823bb0749072d48d75a52e3d026c938997dd6"
+      "sha256": "c66d83b521015eb35bc118fbe2bfcd327d5b8d4fad05caddbadd756dc6344628"
     },
     "sun_only": {
       "components": {
@@ -727,10 +727,10 @@
         "product": {
           "family": "product",
           "id": "studio_v1",
-          "path": "configs/product/studio_default.yaml",
-          "sha256": "b29df7ca7c06898b6b4d4eba1e83b749cc026262df619fb212e13c447b1eeb13",
+          "path": "configs/product/studio_v1.yaml",
+          "sha256": "125d3224464ce8ca3fd54a240b76cbd391d81a71d781cb66864307c345acc459",
           "status": "production_candidate",
-          "version": "1.1.38"
+          "version": "1.1.21"
         },
         "rules": {
           "id": "sun_only_v1",
@@ -791,9 +791,9 @@
       "profile": {
         "id": "baloot_default",
         "status": "governed_candidate",
-        "version": "21.1.23"
+        "version": "21.1.22"
       },
-      "sha256": "ef6c15d02aef405431cf54d096b25436e4b71c83b853875045a20e19b89ffd8d"
+      "sha256": "55958fc3e318a237e65286142844964aefbb00f4bd27832dc6f4e91c799c5a92"
     }
   },
   "schemaVersion": 1

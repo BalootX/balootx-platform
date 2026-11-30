@@ -909,10 +909,6 @@ def main() -> None:
             data = yaml.safe_load(path.read_text(encoding="utf-8"))
             variant = infer(data)
             apply_release_constraints(family, variant, data)
-            if family == "product" and variant_relative == relative:
-                # The frozen default product predates the timeout message.
-                helpers = variant["properties"]["foundry_copy"]["properties"]["groups"]["properties"]["helpers"]
-                helpers["required"] = [key for key in helpers["required"] if key != "request_timeout"]
             if family == "product" and variant_relative == "product/studio_ortools.yaml":
                 # Frozen published revisions predate this optional authoring control.
                 fields = variant["properties"]["foundry_copy"]["properties"]["groups"]["properties"]["configuration_fields"]

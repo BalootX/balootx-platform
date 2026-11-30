@@ -3722,9 +3722,6 @@
                     "m_fd4ee4b4001a": {
                       "type": "string"
                     },
-                    "request_timeout": {
-                      "type": "string"
-                    },
                     "thrill_breadth_example": {
                       "type": "string"
                     },

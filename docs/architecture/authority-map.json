@@ -85,7 +85,7 @@
       "owner": "published video and product localization profiles",
       "configurationInputs": [
         "configs/video/premium.yaml",
-        "configs/product/studio_default.yaml"
+        "configs/product/studio_v1.yaml"
       ],
       "consumers": [
         "Foundry",
