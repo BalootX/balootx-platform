@@ -1517,14 +1517,30 @@ jobs:
           image="balootx-dev:$GITHUB_SHA"
           docker build --target runtime --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$image" .
           container=$(docker run --detach --publish 127.0.0.1::8080 \
+            --health-interval=1s --health-start-period=30s \
             --env BALOOT_ENV=development --env BALOOT_DATABASE_URL= \
             --env BALOOT_RUNTIME=/app/.runtime --env BALOOT_OUTPUTS=/app/outputs "$image")
-          trap 'docker rm -f "$container" >/dev/null' EXIT
+          trap '
+            if (( $? )); then
+              docker logs --tail 80 "$container" >&2 || true
+            fi
+            docker rm -f "$container" >/dev/null
+          ' EXIT
+          # The published socket can accept TCP before the application is listening.
+          timeout 30s bash -euc '
+            while :; do
+              state=$(docker inspect --format "{{.State.Status}} {{.State.Health.Status}}" "$1")
+              case "$state" in
+                "running healthy") exit 0 ;;
+                "running starting") sleep 1 ;;
+                *) printf "Runtime stopped or failed startup health checks: %s\n" "$state" >&2; exit 1 ;;
+              esac
+            done
+          ' -- "$container"
           address=$(docker port "$container" 8080/tcp)
           [[ "$address" =~ ^127[.]0[.]0[.]1:[0-9]+$ ]]
           base="http://$address"
-          curl --fail --silent --show-error --retry 5 --retry-connrefused --retry-max-time 30 --max-time 5 \
-            "$base/healthz" | jq -e '.status == "ok"'
+          curl --fail --silent --show-error --max-time 5 "$base/healthz" | jq -e '.status == "ok"'
           curl --fail --silent --show-error --max-time 5 "$base/readyz" | jq -e '.status == "ready"'
           page=$(curl --fail --silent --show-error --max-time 5 "$base/foundry")
           asset=$(sed -nE 's|.*<script[^>]*src="(/foundry-assets/assets/[[:alnum:]_.-]+[.]js)".*|\1|p' <<< "$page")

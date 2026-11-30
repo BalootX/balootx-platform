@@ -1707,6 +1707,82 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
     ]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="hosted producer uses Linux Bash and Docker")
+@pytest.mark.parametrize("final_state", ["running healthy", "exited starting"])
+def test_dev_runtime_waits_for_startup_before_using_the_published_port(root, tmp_path, final_state):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    smoke = next(
+        step["run"]
+        for step in jobs["dev-runtime"]["steps"]
+        if step.get("name") == "Build and smoke-check the runtime with synthetic data"
+    )
+    fake = r'''#!/usr/bin/env bash
+set -eu
+tool=${0##*/}
+printf '%s %s\n' "$tool" "${1:-}" >>"$RUNNER_TEMP/calls"
+case "$tool:${1:-}" in
+  docker:run) printf 'container\n' ;;
+  docker:inspect)
+    if [[ ! -e "$RUNNER_TEMP/inspected" ]]; then
+      touch "$RUNNER_TEMP/inspected"
+      printf 'running starting\n'
+    else
+      printf '%s\n' "$FINAL_STATE"
+      [[ "$FINAL_STATE" != 'running healthy' ]] || touch "$RUNNER_TEMP/healthy"
+    fi ;;
+  docker:port)
+    test -e "$RUNNER_TEMP/healthy"
+    printf '127.0.0.1:18080\n' ;;
+  docker:save) printf 'runtime image\n' ;;
+  docker:logs) printf 'startup diagnostic\n' ;;
+  docker:build|docker:rm|sleep:1) ;;
+  curl:*)
+    test -e "$RUNNER_TEMP/healthy"
+    case "${@: -1}" in
+      */healthz) printf '{"status":"ok"}\n' ;;
+      */readyz) printf '{"status":"ready"}\n' ;;
+      */foundry) printf '<script src="/foundry-assets/assets/entry.js"></script>\n' ;;
+      */foundry-assets/assets/entry.js) ;;
+      *) exit 2 ;;
+    esac ;;
+  *) exit 2 ;;
+esac
+'''
+    for name in ("curl", "docker", "sleep"):
+        tool = tmp_path / name
+        tool.write_text(fake, encoding="utf-8")
+        tool.chmod(0o755)
+
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", smoke],
+        cwd=root,
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_SHA": head,
+            "FINAL_STATE": final_state,
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    calls = (tmp_path / "calls").read_text(encoding="utf-8").splitlines()
+    assert calls[:5] == ["docker build", "docker run", "docker inspect", "sleep 1", "docker inspect"]
+    assert calls[-1] == "docker rm"
+    archive = tmp_path / "dev-runtime.tar.gz"
+    if final_state == "running healthy":
+        assert result.returncode == 0, result.stderr
+        assert calls[5:-1] == ["docker port"] + ["curl --fail"] * 4 + ["docker save"]
+        assert archive.is_file()
+    else:
+        assert result.returncode != 0
+        assert calls[5:-1] == ["docker logs"]
+        assert "startup diagnostic" in result.stderr
+        assert not archive.exists()
+
+
 @pytest.mark.parametrize("has_entry_script", [True, False])
 def test_dev_runtime_replaces_packaged_foundry_only_with_a_valid_build(root, tmp_path, has_entry_script):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
