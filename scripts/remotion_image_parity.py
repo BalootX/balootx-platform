@@ -9,6 +9,7 @@ import sys
 
 
 WORKER_PYTHON_CONSTRAINTS = Path("/opt/baloot-build/requirements-docker.txt")
+WORKER_PYTHON_INVENTORY = WORKER_PYTHON_CONSTRAINTS.with_name("video-worker-python.txt")
 
 
 def npm_platform():
@@ -83,21 +84,38 @@ def check_parity(node_modules, lockfile):
     return problems
 
 
-def verify_python_parity(constraints: Path) -> str:
-    pins = constraints.read_bytes()
-    if WORKER_PYTHON_CONSTRAINTS.read_bytes() != pins:
-        raise ValueError("public render Python constraints do not match the selected build")
+def python_inventory() -> set[str]:
     installed = subprocess.run(
         [
-            sys.executable, "-I", "-B", "-m", "pip", "--disable-pip-version-check",
+            sys.executable, "-I", "-B", "-m", "pip", "--isolated", "--disable-pip-version-check",
             "list", "--format=freeze", "--exclude", "pip", "--exclude", "baloot-platform",
         ],
         check=True, capture_output=True, text=True, timeout=15,
     ).stdout.casefold().splitlines()
-    unexpected = set(installed).difference(pins.decode("utf-8").casefold().splitlines())
-    if not installed or unexpected:
-        detail = ", ".join(sorted(unexpected)) if installed else "no installed packages"
-        raise ValueError(f"public render Python dependencies do not match the selected constraints: {detail}")
+    if not installed:
+        raise ValueError("cannot determine the video worker's installed Python dependencies")
+    return set(installed)
+
+
+def record_python_inventory() -> None:
+    WORKER_PYTHON_INVENTORY.write_text("\n".join(sorted(python_inventory())) + "\n", encoding="utf-8")
+
+
+def verify_python_parity(constraints: Path) -> str:
+    pins = constraints.read_bytes()
+    if WORKER_PYTHON_CONSTRAINTS.read_bytes() != pins:
+        raise ValueError("public render Python constraints do not match the selected build")
+    expected = set(WORKER_PYTHON_INVENTORY.read_text(encoding="utf-8").splitlines())
+    if not expected:
+        raise ValueError("public render requires the video worker's build-time Python inventory")
+    installed = python_inventory()
+    missing = expected - installed
+    pinned = set(pins.decode("utf-8").casefold().splitlines())
+    unexpected = installed - (expected & pinned)
+    if missing or unexpected:
+        details = [f"missing {pin}" for pin in sorted(missing)]
+        details.extend(f"unexpected {pin}" for pin in sorted(unexpected))
+        raise ValueError("public render Python dependencies do not match the selected build: " + ", ".join(details))
     return hashlib.sha256(pins).hexdigest()
 
 

@@ -1563,7 +1563,9 @@ def test_foundry_archive_inventory_requires_exact_names_and_bytes(root, tmp_path
         assert "Playwright package cache inventory" in verified.stderr
 
 
-@pytest.mark.parametrize("case", ["success", "failure", "not_started", "cancelled", "stale", "missing", "invalid"])
+@pytest.mark.parametrize("case", [
+    "success", "failure", "not_started", "cancelled", "stale", "missing", "invalid", "no_checkout",
+])
 def test_media_render_records_and_requires_stage_diagnostics(root, tmp_path, case):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     steps = jobs["media-render"]["steps"]
@@ -1578,9 +1580,19 @@ def test_media_render_records_and_requires_stage_diagnostics(root, tmp_path, cas
         "TRANSITION_OUTCOME": "${{ steps.transition-layout.outcome }}",
     }
     assert {step.get("id") for step in steps} >= {"hook-layout", "render-shard", "transition-layout"}
-    head, tree = subprocess.check_output(
-        ["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=root, text=True, timeout=10,
-    ).splitlines()
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(GIT_CEILING_DIRECTORIES=str(tmp_path), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    head, tree = "a" * 40, None
+    if case != "no_checkout":
+        git = ["git", "-c", "user.name=CI fixture", "-c", "user.email=fixture@example.invalid",
+               "-c", "commit.gpgsign=false"]
+        for args in (["init", "-q"], ["commit", "--allow-empty", "-qm", "source"]):
+            subprocess.run([*git, *args], cwd=checkout, env=env, check=True, timeout=10)
+        head, tree = subprocess.check_output(
+            [*git, "rev-parse", "HEAD", "HEAD^{tree}"], cwd=checkout, env=env, text=True, timeout=10,
+        ).splitlines()
     output = tmp_path / "media-stage-logs"
     child = output / "shard"
     stage = "flagship.receipt.json"
@@ -1600,9 +1612,9 @@ def test_media_render_records_and_requires_stage_diagnostics(root, tmp_path, cas
             (child / stage).write_text("{" if case == "invalid" else json.dumps(value), encoding="utf-8")
 
     result = subprocess.run(
-        [sys.executable, "-I", "-c", finalize["run"]], cwd=root, capture_output=True, text=True, timeout=15,
+        [sys.executable, "-I", "-c", finalize["run"]], cwd=checkout, capture_output=True, text=True, timeout=15,
         env={
-            **os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_SHA": head, "GITHUB_RUN_ID": "123",
+            **env, "RUNNER_TEMP": str(tmp_path), "GITHUB_SHA": head, "GITHUB_RUN_ID": "123",
             "GITHUB_RUN_ATTEMPT": "2", "SHARD": "flagship", "HOOK_OUTCOME": "skipped",
             "RENDER_OUTCOME": outcome, "TRANSITION_OUTCOME": "",
         },
@@ -1612,9 +1624,11 @@ def test_media_render_records_and_requires_stage_diagnostics(root, tmp_path, cas
     assert {stage: row["status"] for stage, row in value["stages"].items()} == {
         "hook-layout": "not_started", "render-shard": status, "transition-layout": "not_started",
     }
-    if case in {"stale", "missing", "invalid"}:
+    if case in {"stale", "missing", "invalid", "no_checkout"}:
         assert result.returncode == 1
         assert value["validationErrors"]
+        if case == "no_checkout":
+            assert "render-shard: checkout commit or tree unavailable" in value["validationErrors"]
     else:
         assert result.returncode == 0, result.stderr
         assert not value["validationErrors"]
@@ -1668,6 +1682,8 @@ def test_remotion_image_parity_builds_and_checks_the_video_worker(root):
     assert '"3.13"' in jobs["python-wheelhouse"]["strategy"]["matrix"]["python"]
     assert "sha256sum package-lock.json > .lock-sha256" in dockerfile
     assert "COPY --from=remotion-runtime /remotion/.lock-sha256 /opt/baloot-remotion/.lock-sha256" in dockerfile
+    worker = dockerfile.split("FROM production-runtime AS video-worker\n", 1)[1].split("\nFROM ", 1)[0]
+    assert "from scripts.remotion_image_parity import record_python_inventory; record_python_inventory()" in worker
 
 
 def test_render_image_inputs_are_pinned(root):

@@ -534,7 +534,7 @@ def test_public_renderer_refuses_invalid_kickoff_receipts(
 @pytest.mark.parametrize("stale", [
     None, "image", "missing image", "source", "kickoff receipt", "missing kickoff",
     "checkout", "archive", "lockfile", "dependencies", "dependency path",
-    "Python constraints", "Python dependencies",
+    "Python constraints", "Python dependencies", "Python inventory",
 ])
 def test_notice_selected_main_reaches_gates_with_selected_fixture(
     tmp_path, monkeypatch, approved_layout_bytes, kickoff_clock, stale, capsys,
@@ -559,12 +559,18 @@ def test_notice_selected_main_reaches_gates_with_selected_fixture(
     )
     (worker / "package-lock.json").write_bytes(lockfile.read_bytes())
     pins = root / "requirements-docker.txt"
-    pins.write_bytes(b"renderer-helper==2.0.0\n")
+    pins.write_bytes(b"boto3==2.0.0\nrenderer-helper==2.0.0\n")
     worker_pins = worker / pins.name
     worker_pins.write_bytes(b"renderer-helper==1.0.0\n" if stale == "Python constraints" else pins.read_bytes())
+    inventory = worker / "video-worker-python.txt"
+    inventory.write_bytes(pins.read_bytes())
     monkeypatch.setattr(remotion_image_parity, "WORKER_PYTHON_CONSTRAINTS", worker_pins)
+    monkeypatch.setattr(remotion_image_parity, "WORKER_PYTHON_INVENTORY", inventory)
+    installed = "Renderer-Helper==1.0.0\n" if stale == "Python dependencies" else "Renderer-Helper==2.0.0\n"
+    if stale != "Python inventory":
+        installed += "Boto3==2.0.0\n"
     monkeypatch.setattr(remotion_image_parity, "subprocess", SimpleNamespace(run=lambda *args, **kwargs: SimpleNamespace(
-        stdout="Renderer-Helper==1.0.0\n" if stale == "Python dependencies" else "Renderer-Helper==2.0.0\n",
+        stdout=installed,
     )))
     if stale == "archive":
         source_head, source_tree = "a" * 40, "b" * 40
@@ -715,6 +721,7 @@ def test_notice_selected_main_reaches_gates_with_selected_fixture(
             "checkout": "checkout does not match the pinned source",
             "archive": "cannot verify render source with git rev-parse",
             "dependency path": "dependencies do not match",
+            "Python inventory": "missing boto3==2.0.0",
         }.get(stale, rf"public render (build )?{stale} .*\b(does|do) not match")
         with pytest.raises(ValueError, match=mismatch):
             notice.main(**inputs)
