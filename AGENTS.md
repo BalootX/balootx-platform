@@ -60,6 +60,6 @@ The service holds data outside Git. Consult the [personal-data retention invento
 
 ## Privacy and public pushes
 
-Before pushing, run the project privacy guard on the exact candidate. It screens changed files, commit metadata, the branch name and the proposed PR title and body.
+Before pushing, run the project privacy guard on the exact candidate. It screens changed files, commit metadata, the branch name and the proposed PR title and body. Use the [pull request format](DELIVERY.md#pull-request-format).
 
 Report an exposure through [private vulnerability reporting](SECURITY.md) and revoke and rotate any exposed credential immediately.

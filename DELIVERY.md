@@ -141,12 +141,17 @@ The PostgreSQL migration runner keeps the OIDC policy transition and its filenam
 - For non-critical changes, the thread that made the change opens its own PR and enables auto-merge at once. The PR merges through the queue once the required CI checks are green, with no review.
 - Main requires `ci-gate` and the CodeQL ruleset check. At verified reviewer cutover, add `review-verdict` as a required status bound to the designated reviewer App after verifying trusted statuses on PR heads and merge-group commits.
 - Delivery owns the queue, admission gates, pipeline faults, CI health and speed, releases, deploys, rollback and alerts. Workers handle each PR.
-- Use `Closes #n` in the PR body only if merging meets the item's whole Done-when. Otherwise use `Refs #n`.
+
+### Pull request format
+
+Use an imperative, specific title of at most 70 characters. Start the body with `Closes #n` when merging meets the issue's full Done-when, `Refs #n` for partial work, or `No issue: <public-safe reason>` for a small change without a public issue.
+
+Then add `What:` for the change, `Why:` for the reason, `Test:` for the test or other verification, and `Changelog:` for one user-facing release note or `none`.
 
 ## GitHub Releases
 
 - `public-switch-lock-tag` blocks creating, moving or deleting tags outside `v*`. `release-tags-create` lets only the project's App create `v*` tags. `release-tags-immutable` blocks everyone from moving or deleting them.
-- The App creates an annotated `vX.Y.Z` tag at the milestone's approved `main` commit, then publishes the GitHub Release on that tag with `gh release create --verify-tag`. Link the milestone in the release notes.
+- The App creates an annotated `vX.Y.Z` tag at the milestone's approved `main` commit, then publishes the GitHub Release on that tag with `gh release create --verify-tag`. Link the milestone in the release notes. Use the PR changelog lines and verify older entries against the landed changes.
 
 ## Development and staging
 
