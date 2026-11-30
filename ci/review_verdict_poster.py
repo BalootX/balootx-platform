@@ -8,6 +8,7 @@ from functools import partial
 
 
 CONTEXT = "review-verdict"
+INPUT_CONTEXT = "review-verdict-input"
 TARGET_FIELDS = """
 fragment ReviewTarget on PullRequest {
   number headRefOid baseRefOid
@@ -68,7 +69,7 @@ def load_review(base):
     return scope["evaluate"]
 
 
-def decision(repo, branch, pr, main_ref, ref, candidate, queue=False, *, comments=None):
+def decision(repo, branch, pr, main_ref, ref, candidate, queue=False, *, comments=None, reviewer_input=(None, None)):
     number = pr["number"]
     try:
         head = pr["headRefOid"]
@@ -99,6 +100,7 @@ def decision(repo, branch, pr, main_ref, ref, candidate, queue=False, *, comment
         expected_pr = (head, pr["baseRefOid"]) if queue else None
         return "success", load_review(base)(
             event_name, event, repo, ref, candidate, comments=comments, expected_pr=expected_pr,
+            reviewer_input=reviewer_input,
         )
     except json.JSONDecodeError as exc:
         return "pending", f"Verdict not re-checked: {type(exc).__name__}"
@@ -159,6 +161,34 @@ def read_pr(repo, branch, pr, query, cursor=None):
         raise
     except Exception as exc:
         raise IdentityUnavailable(problem) from exc
+
+
+def reviewer_status(repo, head, bot_id):
+    pages = github("--paginate", "--slurp", f"repos/{repo}/commits/{head}/statuses?per_page=100")
+    if not isinstance(pages, list) or not pages or any(not isinstance(page, list) for page in pages):
+        raise ValueError("Independent reviewer status history is unavailable")
+    # GitHub returns commit statuses newest first. A newer denial must supersede an older GO.
+    for page in pages:
+        for status in page:
+            if status["context"].casefold() != INPUT_CONTEXT or (status["creator"] or {}).get("id") != bot_id:
+                continue
+            state = status["state"]
+            if type(status["id"]) is not int or status["id"] <= 0 or state not in {
+                "error", "failure", "pending", "success",
+            }:
+                raise ValueError("Independent reviewer status is invalid")
+            return status["id"], state
+    return None
+
+
+def validate_target(repo, branch, pr, bot_id, input_status):
+    read_pr(repo, branch, pr, IDENTITY)
+    try:
+        current = reviewer_status(repo, pr["headRefOid"], bot_id)
+    except Exception as exc:
+        raise IdentityUnavailable(f"PR #{pr['number']} independent reviewer status is unavailable") from exc
+    if current != input_status:
+        raise IdentityUnavailable(f"PR #{pr['number']} independent reviewer status has moved")
 
 
 def comment_snapshot(repo, branch, pr):
@@ -301,9 +331,11 @@ def poll(repo, branch, public_url, bot_id, seconds):
                     pr, queue = entries[0]
                     if number not in snapshots:
                         try:
-                            snapshots[number] = comment_snapshot(repo, branch, pr)
+                            snapshots[number] = (
+                                comment_snapshot(repo, branch, pr), reviewer_status(repo, pr["headRefOid"], bot_id),
+                            )
                         except Exception as exc:
-                            block_pr(number, f"Comment snapshot unavailable: {type(exc).__name__}")
+                            block_pr(number, f"Review input snapshot unavailable: {type(exc).__name__}")
                             continue
                     if queue:
                         prefix = f"refs/heads/gh-readonly-queue/{branch}/pr-{number}-"
@@ -312,15 +344,20 @@ def poll(repo, branch, public_url, bot_id, seconds):
                     else:
                         ref = f"refs/pull/{number}/merge"
                     candidate = refs.get(ref)
-                    comments = snapshots[number]
-                    key = (entries, ref, candidate, comments)
-                    validate = partial(read_pr, repo, branch, pr, IDENTITY)
+                    comments, input_status = snapshots[number]
+                    key = (entries, ref, candidate, comments, input_status)
+                    validate = partial(validate_target, repo, branch, pr, bot_id, input_status)
                     cached = seen.get(sha)
                     if cached is not None and cached[0] == key:
                         if cached[1] == "success":
                             validate()
                         continue
-                    state, reason = decision(repo, branch, pr, main_ref, ref, candidate, queue=queue, comments=comments)
+                    state, reason = decision(
+                        repo, branch, pr, main_ref, ref, candidate, queue=queue, comments=comments,
+                        reviewer_input=(bot_id, input_status[1] if input_status is not None else None),
+                    )
+                    if state == "success" and input_status is not None:
+                        reason = f"Review input {input_status[0]}: {reason}"
                 if report(sha, number, state, reason, validate) and key is not None and state != "pending":
                     seen[sha] = (key, state)
                     continue
