@@ -613,6 +613,12 @@ def test_built_dashboard_is_arabic_first_and_served_from_the_api(root):
         assert 'dir="rtl"' in response.text
         assert "{{foundry_copy_json}}" not in response.text
         assert copy_profile["page_title"] in response.text
+        copy_script = re.search(r'<script id="foundry-copy" type="application/json">(.*?)</script>', response.text)
+        assert copy_script is not None
+        served_helpers = json.loads(copy_script[1])["groups"]["helpers"]
+        assert served_helpers["request_timeout"] == copy_profile["groups"]["helpers"].get(
+            "request_timeout", api.ACTIVE_BUNDLE.video["challenge_copy"]["request_timeout"]
+        )
         copy_response = client.get("/api/v1/foundry-copy")
         assert copy_response.status_code == 200
         assert copy_response.json()["copy"] == copy_profile

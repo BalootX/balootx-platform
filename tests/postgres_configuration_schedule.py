@@ -807,7 +807,11 @@ with TestClient(app) as client:
     ready = client.get('/readyz')
     if not diagnostic:
         assert ready.status_code == 200, ready.text
-        assert FOUNDRY_PROFILE['runtimeBundleRevisionId'] == expected
+        actual = FOUNDRY_PROFILE['runtimeBundleRevisionId']
+        assert actual == expected, (
+            f"Startup from {Path(source_path).name}: expected {expected}, "
+            f"selected {actual} ({FOUNDRY_PROFILE['runtimeBundleVersion']})"
+        )
         assert client.get('/api/v1/options').status_code == 200
         _, research = RESEARCH.execution_context_factory.resolve_bundle_revision(expected)
         assert research.bundle_revision_id == expected
