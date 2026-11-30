@@ -746,6 +746,11 @@ def test_preflight_checks_committed_package_resources(root):
     assert "preflight" in jobs["ci-gate"]["needs"]
 
 
+REVIEW_TEST_MODULE = "tests/test_coverage_case.py"
+REVIEW_TEST_SOURCE = "def test_existing(example):\n    assert example == (1, 2)\n"
+REVIEW_TEST_ADDITION = "\n\ndef test_added(example):\n    assert example[0] == 1\n"
+
+
 @pytest.fixture
 def review_history(tmp_path, monkeypatch, root):
     def git(*args):
@@ -765,6 +770,10 @@ def review_history(tmp_path, monkeypatch, root):
     kickoff = tmp_path / "scripts/render_kickoff.py"
     kickoff.parent.mkdir()
     kickoff.write_text("base content\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / REVIEW_TEST_MODULE).write_text(REVIEW_TEST_SOURCE, encoding="utf-8")
+    (tmp_path / "tests/support.py").write_text("EXPECTED = (1, 2)\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text('[tool.pytest.ini_options]\naddopts = "-q"\n', encoding="utf-8")
     git("add", ".")
     git("commit", "-qm", "base")
     base = git("rev-parse", "HEAD").decode().strip()
@@ -774,16 +783,23 @@ def review_history(tmp_path, monkeypatch, root):
 
     def load_fixture_review(base):
         evaluate = load_review(base)
-        evaluate.__globals__.update(git=git, github=critical_review.github)
+        evaluate.__globals__.update(git=critical_review.git, github=critical_review.github)
         return evaluate
 
     monkeypatch.setattr(review_verdict_poster, "load_review", load_fixture_review)
 
-    def commit(path, followup=None, remove=False, squash=False):
+    def commit(path, followup=None, remove=False, squash=False, *, changes=None):
         git("switch", "-qc", "topic")
         target = tmp_path / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("synthetic change\n", encoding="utf-8")
+        if changes is None:
+            changes = {path: "synthetic change\n"}
+        for filename, content in changes.items():
+            file = tmp_path / filename
+            if content is None:
+                file.unlink()
+            else:
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(content, encoding="utf-8")
         git("add", ".")
         git("commit", "-qm", "change")
         reviewed = git("rev-parse", "HEAD").decode().strip()
@@ -824,11 +840,12 @@ def review_history(tmp_path, monkeypatch, root):
     ("scripts/render-kickoff.schema.json", None, False, (), False, "needs a VERDICT"),
     ("ci/critical-paths.json", None, False, (), False, "needs a VERDICT"),
     ("ci/critical_review.py", None, False, (), False, "needs a VERDICT"),
+    ("ci/expected-pytest-skips.txt", None, False, (), False, "needs a VERDICT"),
     ("README.md", None, False, (), False, None),
 ])
 def test_critical_review_on_pull_request(review_history, monkeypatch, path, followup, remove, records, other_verdict, error):
     base, reviewed, head, candidate = review_history(path, followup=followup, remove=remove)
-    reviewer_ids, _ = critical_review.policy(base)
+    reviewer_ids, *_ = critical_review.policy(base)
     author = {"id": next(iter(reviewer_ids))}
     repo = "test/example"
     event = {"pull_request": {"number": 104, "base": {"sha": base}, "head": {"sha": head}}}
@@ -906,9 +923,115 @@ def test_pull_request_review_uses_merge_base_and_binds_head(review_history, monk
         critical_review.check(*args)
 
 
+@pytest.mark.parametrize("queue", [False, True], ids=["pull_request", "merge_group"])
+@pytest.mark.parametrize(("case", "path", "content", "status", "needs_review"), [
+    ("delete", REVIEW_TEST_MODULE, None, "removed", True),
+    ("weaken", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE.replace("(1, 2)", "example"), "modified", True),
+    ("skip", REVIEW_TEST_MODULE, "import pytest\n\n@pytest.mark.skip\n" + REVIEW_TEST_SOURCE, "modified", True),
+    ("disable", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE.replace("test_existing", "disabled_existing"), "modified", True),
+    ("redefine", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_SOURCE, "modified", True),
+    ("append", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION, "modified", False),
+    ("add", "tests/test_new.py", REVIEW_TEST_ADDITION, "added", False),
+    ("append-call", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION.replace("example[0]", "helper()"),
+     "modified", True),
+    ("support", "tests/support.py", "EXPECTED = (1,)\n", "modified", True),
+    ("new-conftest", "tests/conftest.py", "collect_ignore = ['test_coverage_case.py']\n", "added", True),
+    ("javascript-focus", "tests/frontend/case.spec.ts", "test.only('example', () => {});\n", "added", True),
+    ("collection", "pyproject.toml", '[tool.pytest.ini_options]\naddopts = "-k only"\n', "modified", True),
+    ("version", "pyproject.toml", '[project]\nversion = "1.0"\n[tool.pytest.ini_options]\naddopts = "-q"\n',
+     "modified", False),
+    ("rename", "examples/coverage_case.py", REVIEW_TEST_SOURCE, "renamed", True),
+    ("wrong-base", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION, "modified", True),
+    ("missing-blob", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION, "modified", True),
+    ("unavailable-diff", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION, "modified", True),
+    ("incomplete-files", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION, "modified", True),
+    ("wrong-status", REVIEW_TEST_MODULE, REVIEW_TEST_SOURCE + REVIEW_TEST_ADDITION, "added", True),
+])
+def test_review_gate_and_poster_classify_test_coverage(review_history, monkeypatch, queue, case, path, content,
+                                                     status, needs_review):
+    changes = {path: content}
+    file = {"filename": path, "status": status}
+    if status == "renamed":
+        changes[REVIEW_TEST_MODULE] = None
+        file["previous_filename"] = REVIEW_TEST_MODULE
+    base, _, head, candidate = review_history(path, squash=queue, changes=changes)
+    git = critical_review.git
+    provider_base = git("commit-tree", f"{head}^{{tree}}", "-p", base, "-m", "advanced base").decode().strip()
+    ref = f"refs/heads/gh-readonly-queue/main/pr-104-{base}" if queue else "refs/pull/104/merge"
+    pr = {"number": 104, "headRefOid": head, "baseRefOid": provider_base, "mergeQueueEntry": {
+        "baseCommit": {"oid": base}, "headCommit": {"oid": candidate},
+    }}
+    snapshot = {"number": 104, "state": "open", "head": {"sha": head}, "base": {"sha": provider_base},
+                "changed_files": 2 if case == "incomplete-files" else 1}
+    if queue:
+        event_name = "merge_group"
+        event = {"merge_group": {"base_ref": "refs/heads/main", "base_sha": base, "head_ref": ref,
+                                 "head_sha": candidate}}
+    else:
+        event_name = "pull_request"
+        event = {"pull_request": snapshot}
+    comments = []
+    repo = "test/example"
+    endpoint = f"repos/{repo}"
+    def read_git(*args):
+        if case == "missing-blob" and args[:2] == ("cat-file", "blob") and re.fullmatch(critical_review.SHA, args[2]):
+            raise subprocess.CalledProcessError(128, "git cat-file")
+        return git(*args)
+
+    def github(*args):
+        if args[0] == "graphql":
+            return {"data": {"repository": {"pullRequest": pr}}}
+        if args == (f"{endpoint}/pulls/104",):
+            return snapshot
+        if args == ("--paginate", "--slurp", f"{endpoint}/pulls/104/files?per_page=100"):
+            return [[file]]
+        if args == (f"{endpoint}/compare/{provider_base}...{head}?per_page=1",):
+            if case == "unavailable-diff":
+                raise subprocess.TimeoutExpired("compare", 30)
+            return {"base_commit": {"sha": base if case == "wrong-base" else provider_base},
+                    "merge_base_commit": {"sha": base}}
+        assert args == ("--paginate", "--slurp", f"{endpoint}/issues/104/comments?per_page=100")
+        assert needs_review, "An additive change must not read reviewer comments"
+        return [comments]
+
+    monkeypatch.setattr(critical_review, "git", read_git)
+    monkeypatch.setattr(critical_review, "github", github)
+    args = (event_name, event, repo, ref, candidate)
+    poster_args = (repo, "main", pr, "refs/heads/main", ref, candidate)
+    poster_options = {"queue": queue, "reviewer_input": (1003, "success")}
+
+    if not needs_review:
+        assert critical_review.evaluate(*args).startswith("No critical paths")
+        assert review_verdict_poster.decision(*poster_args, **poster_options)[0] == "success"
+        return
+
+    errors = {
+        "wrong-base": (ValueError, "no exact base", "failure"),
+        "missing-blob": (subprocess.CalledProcessError, "git cat-file", "pending"),
+        "unavailable-diff": (subprocess.TimeoutExpired, "compare", "pending"),
+        "incomplete-files": (ValueError, "snapshot is incomplete", "failure"),
+        "wrong-status": (ValueError, "snapshot disagrees", "failure"),
+    }
+    if case in errors:
+        error, message, poster_state = errors[case]
+        comments.append({"id": 1, "user": {"id": 1001}, "body": f"VERDICT: GO {head}"})
+        with pytest.raises(error, match=message):
+            critical_review.evaluate(*args)
+        assert review_verdict_poster.decision(*poster_args, **poster_options)[0] == poster_state
+        return
+
+    with pytest.raises(ValueError, match="needs a VERDICT.*test coverage"):
+        critical_review.evaluate(*args)
+    state, reason = review_verdict_poster.decision(*poster_args, **poster_options)
+    assert state == "failure" and "test coverage" in reason
+    comments.append({"id": 1, "user": {"id": 1001}, "body": f"VERDICT: GO {head}"})
+    assert f"GO on {head}" in critical_review.evaluate(*args)
+    assert review_verdict_poster.decision(*poster_args, **poster_options)[0] == "success"
+
+
 def test_critical_review_binds_queue_entry_to_pr_head(review_history, monkeypatch):
     base, _, head, candidate = review_history("scripts/render-kickoff.json", squash=True)
-    reviewer_ids, _ = critical_review.policy(base)
+    reviewer_ids, *_ = critical_review.policy(base)
     ref = f"refs/heads/gh-readonly-queue/main/pr-104-{base}"
     event = {"merge_group": {"base_ref": "refs/heads/main", "base_sha": base, "head_ref": ref, "head_sha": candidate}}
     entry = {"baseCommit": {"oid": base}, "headCommit": {"oid": candidate}}
@@ -944,6 +1067,10 @@ def test_critical_review_binds_queue_entry_to_pr_head(review_history, monkeypatc
         "refs/heads/main", ref, candidate, queue=True,
     )
     assert state == "failure" and "discovered queue head" in reason
+    pr["baseRefOid"] = "f" * 40
+    with pytest.raises(ValueError, match="matches the event's head or base"):
+        critical_review.check(*args)
+    pr["baseRefOid"] = base
     files[0]["filename"] = "ci/fixture.json"
     with pytest.raises(ValueError, match="absent from both the PR base and head"):
         critical_review.check(*args)
