@@ -753,33 +753,46 @@ def _validate_frozen_legacy_manifest(path: Path) -> None:
         primitive_ids.add(primitive_id)
 
 
-def _write_manifest(rendered: bytes, new_product_hash: str, destination_root: Path) -> None:
-    writes = {}
-    for path in (OUTPUT, PACKAGED_OUTPUT):
-        if path.exists():
-            previous_bytes = path.read_bytes()
-            previous = json.loads(previous_bytes.decode("utf-8"))
-            previous_core = dict(previous)
-            previous_hash = previous_core.pop("sha256", None)
-            product_hash = str(previous.get("productHash") or "")
-            if previous_hash != canonical_sha256(previous_core) or not re.fullmatch(
-                r"[0-9a-f]{64}", product_hash
-            ):
-                raise ValueError(f"invalid localization history source: {path}")
-            if product_hash != new_product_hash:
-                history = path.parent / "localization-history" / f"{product_hash}.json"
-                if history.exists():
-                    if history.read_bytes() != previous_bytes:
-                        raise ValueError(f"conflicting immutable localization receipt: {history}")
-                else:
-                    writes[history] = previous_bytes
-        writes[path] = rendered
+def _write_manifest(
+    rendered: bytes, new_product_hash: str, repair_dir: Path | None = None
+) -> None:
+    active_paths = (OUTPUT, PACKAGED_OUTPUT)
+    previous_by_product: dict[str, bytes] = {}
+    for path in active_paths:
+        if not path.exists():
+            continue
+        previous_bytes = path.read_bytes()
+        previous = json.loads(previous_bytes.decode("utf-8"))
+        previous_core = dict(previous)
+        previous_hash = previous_core.pop("sha256", None)
+        product_hash = str(previous.get("productHash") or "")
+        if previous_hash != canonical_sha256(previous_core) or not re.fullmatch(
+            r"[0-9a-f]{64}", product_hash
+        ):
+            raise ValueError(f"invalid localization history source: {path}")
+        if previous_by_product.setdefault(product_hash, previous_bytes) != previous_bytes:
+            raise ValueError(f"ambiguous localization history source for {product_hash}: {path}")
 
+    writes: dict[Path, bytes] = {}
+    for product_hash, previous_bytes in previous_by_product.items():
+        if product_hash == new_product_hash:
+            continue
+        for path in active_paths:
+            history = path.parent / "localization-history" / f"{product_hash}.json"
+            if not history.exists():
+                writes[history] = previous_bytes
+            elif history.read_bytes() != previous_bytes:
+                raise ValueError(f"conflicting immutable localization receipt: {history}")
+
+    writes.update(dict.fromkeys(active_paths, rendered))
+    if repair_dir is not None:
+        repair_dir.mkdir()
+    destination_root = ROOT if repair_dir is None else repair_dir
     for path, content in writes.items():
         destination = destination_root / path.relative_to(ROOT)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(content)
-    for path in (OUTPUT, PACKAGED_OUTPUT):
+    for path in active_paths:
         print(path.relative_to(ROOT))
 
 
@@ -808,11 +821,10 @@ def main() -> int:
                 if args.repair_dir is None:
                     raise SystemExit(message)
                 print(message, file=sys.stderr)
-                args.repair_dir.mkdir()
                 _write_manifest(rendered, manifest["productHash"], args.repair_dir)
                 return REPAIR_STAGED
         return 0
-    _write_manifest(rendered, manifest["productHash"], ROOT)
+    _write_manifest(rendered, manifest["productHash"])
     return 0
 
 
