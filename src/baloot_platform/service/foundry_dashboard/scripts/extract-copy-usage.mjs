@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// Hosted localization manifest drift proof.
 import fs from 'node:fs';
 import path from 'node:path';
 import { parse } from '@babel/parser';
