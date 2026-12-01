@@ -1,4 +1,4 @@
-Follows engineering standard v1.29.31.
+Follows engineering standard v1.29.35.
 
 # BalootX delivery
 
@@ -17,7 +17,7 @@ Follows engineering standard v1.29.31.
 
 The required **ci-gate** check compares the producer results to the plan and fails on missing, failed, cancelled or unexpectedly skipped work. See [the current limits in the workflow](.github/workflows/ci.yml) and the [historical timing samples](ci/TIMINGS.md).
 
-The `python-fast-run (3.13, 2)` job adds `coverage.xml` to its existing shard artifact. It reports line and branch coverage of the product source exercised by that shard, with no percentage threshold. Test-file execution receipts still qualify the full Python inventory across all required shards.
+The `python-fast-run (3.13, 2)` job adds `coverage.xml` to its existing shard artifact. It reports line and branch coverage from the timed fast files eligible under the [timing profile](.github/python-test-durations.json). Timing-sensitive and higher-cost files run without tracing. The job lists the measured files and applies no percentage threshold. Test-file execution receipts still qualify the full Python inventory across all required shards.
 
 On a PR, `ci-gate` loads the verdict script and policy from the first parent of the checked-out merge commit and requires its second parent to match the event's PR head. In the merge queue, it loads both from the merge group's base SHA.
 
@@ -173,7 +173,7 @@ Then add `What:` for the change, `Why:` for the reason, `Test:` for the test or 
 
 ## Development and staging
 
-BalootX currently has no deployed development, staging or production environment. [Hosted CI](#ci) runs the build and verification jobs.
+Staging: none. Development and production currently have no active deployment. [Hosted CI](#ci) runs the build and verification jobs.
 
 Use synthetic data in development and staging. Promote the same attested artifact wherever both are configured. Use forward migrations for schema corrections and keep applied revisions immutable. Record the cause and expected fix time for a held deployment within an hour.
 

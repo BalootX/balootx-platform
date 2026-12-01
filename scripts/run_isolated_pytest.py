@@ -221,8 +221,21 @@ def run(
     coverage_report = output / "coverage.xml"
     merged_coverage = output / ".coverage"
     if report_code_coverage:
-        coverage_files = {path: output / f".coverage.{Path(path).stem}" for path in files}
+        max_seconds = history.get("coverageReportMaxFileSeconds")
+        if type(max_seconds) is not int or max_seconds <= 0:
+            raise ValueError("coverageReportMaxFileSeconds must be a positive integer")
+        seconds = history["seconds"]
+        weights = history.get("shardSeconds", seconds)
+        coverage_files = {
+            path: output / f".coverage.{Path(path).stem}"
+            for path, heavy in planned
+            if not heavy and path not in serial
+            and 0 < max(seconds.get(path, 0), weights.get(path, 0)) <= max_seconds
+        }
+        if not coverage_files:
+            raise ValueError("No timed fast files eligible for code coverage")
         clear_outputs(coverage_report, merged_coverage, *coverage_files.values())
+        print("Code coverage sample: " + ", ".join(sorted(coverage_files)), flush=True)
     resources["beforeTests"] = resource_snapshot()
     (output / "resources.json").write_text(json.dumps(resources, indent=2) + "\n", encoding="utf-8")
     print("Resource scope: " + json.dumps(resources), flush=True)
