@@ -35,7 +35,8 @@ from baloot_platform.config import build_bundle, data_root, platform_root
 from baloot_platform.configuration.models import TRANSITION_REASON_MAX_LENGTH, TRANSITION_REASON_MIN_LENGTH
 from baloot_platform.core.enums import Seat
 from baloot_platform.core.serialization import continue_trusted_context, replay_trusted_context
-from baloot_platform.observability import configure_event_logging, log_event
+from baloot_platform.observability import RequestLoggingMiddleware, configure_service_logging, log_event
+from baloot_platform.service.http_server import serve_http
 from baloot_platform.version import __version__
 from baloot_platform.security import Scope, SignedAccessTokenService
 
@@ -1831,6 +1832,7 @@ def create_http_app() -> FastAPI:
         if item.strip()
     ]
     app = FastAPI(title="Baloot Platform MCP", version=SERVER_VERSION, docs_url=None, redoc_url=None)
+    app.add_middleware(RequestLoggingMiddleware)
     sessions: dict[str, float] = {}
 
     @app.get("/healthz")
@@ -1892,17 +1894,20 @@ def create_http_app() -> FastAPI:
 
 
 def main() -> None:
-    configure_event_logging()
     transport = os.environ.get("BALOOT_MCP_TRANSPORT", "stdio").lower()
     if transport == "stdio":
+        configure_service_logging()
         run_stdio()
         return
     if transport in {"streamable-http", "http"}:
-        import uvicorn
-
         bind = os.environ.get("BALOOT_MCP_BIND", "127.0.0.1:8000")
         host, port_text = bind.rsplit(":", 1)
-        uvicorn.run(create_http_app(), host=host, port=int(port_text), log_level=os.environ.get("BALOOT_LOG_LEVEL", "info"))
+        serve_http(
+            create_http_app(),
+            host=host,
+            port=int(port_text),
+            log_level=os.environ.get("BALOOT_LOG_LEVEL", "info"),
+        )
         return
     raise SystemExit(f"unsupported MCP transport: {transport}")
 

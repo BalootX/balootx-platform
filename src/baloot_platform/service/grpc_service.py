@@ -21,7 +21,7 @@ from baloot_platform.config import data_root, platform_root
 from baloot_platform.configuration.models import configuration_tenant_visible
 from baloot_platform.configuration.schedule import ConfigurationIntegrityError, ConfigurationScheduleConflict
 from baloot_platform.identity.ownership import SERVICE_SUBJECT_OWNER, owns_subject
-from baloot_platform.observability import configure_event_logging
+from baloot_platform.observability import configure_service_logging
 from baloot_platform.security import Scope
 from baloot_platform.service.authorization import (
     DEFAULT_TENANT, RPC_SERVICE_KEY_METHODS, Credentials, claims_identity, configuration_read_tenant,
@@ -1828,7 +1828,7 @@ async def serve() -> None:  # pragma: no cover - optional runtime
 
 
 def main() -> None:  # pragma: no cover
-    configure_event_logging()
+    configure_service_logging()
     try:
         asyncio.run(serve())
     except ConfigurationIntegrityError:

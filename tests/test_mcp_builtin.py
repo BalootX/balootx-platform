@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import sqlite3
 import subprocess
@@ -307,6 +308,7 @@ def test_mcp_starts_without_oidc_provider_secrets(monkeypatch):
 def test_mcp_protocol_errors_have_safe_diagnostics(monkeypatch, caplog, transport):
     monkeypatch.setenv("BALOOT_MCP_AUTH_TOKEN", "synthetic-mcp-key")
     monkeypatch.setattr(EVENT_LOGGER, "propagate", True)
+    caplog.set_level(logging.ERROR, logger=EVENT_LOGGER.name)
     client = TestClient(create_http_app())
     caller_id = "synthetic-caller-id"
     request = {"jsonrpc": "2.0", "id": caller_id, "method": "resources/read"}

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import argparse
+import io
 import json
 import logging
 import os
 import subprocess
 import sys
 import uuid
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -142,23 +145,42 @@ def test_websocket_handshake_logs_are_safe(monkeypatch, caplog, query, status, c
     }
 
 
-def test_api_entrypoint_disables_raw_access_and_redacts_server_errors(monkeypatch):
-    from baloot_platform.service import api
+@pytest.fixture
+def service_logs(monkeypatch, capsys):
+    root = logging.getLogger()
+    root_level, event_level = root.level, EVENT_LOGGER.level
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(EVENT_LOGGER, "handlers", [])
+    monkeypatch.setattr(EVENT_LOGGER, "propagate", True)
+    try:
+        yield capsys
+    finally:
+        root.setLevel(root_level)
+        EVENT_LOGGER.setLevel(event_level)
 
-    settings = {}
-    monkeypatch.setattr(api, "configure_event_logging", lambda: None)
-    monkeypatch.setattr(api.uvicorn, "run", lambda _app, **kwargs: settings.update(kwargs))
-    api.main()
 
-    assert settings["access_log"] is False
-    assert settings["log_level"] == "warning"
-    formatter = settings["log_config"]["formatters"]["default"]["()"]()
-    error = ValueError("private-body")
-    record = logging.LogRecord(
-        "uvicorn.error", logging.ERROR, "h11_impl.py", 10, "bad path %s",
-        ("private-path",), (type(error), error, None), "run_asgi",
-    )
-    event = json.loads(formatter.format(record))
+def test_api_entrypoint_disables_raw_access_and_redacts_server_errors(monkeypatch, service_logs):
+    from baloot_platform.service import http_server
+
+    def run(app, **settings):
+        assert app == "baloot_platform.service.api:app"
+        assert settings["access_log"] is False
+        assert settings["log_level"] == "warning"
+        assert settings["log_config"] is None
+        logger = logging.getLogger("uvicorn.error")
+        error = ValueError("synthetic-request-body")
+        logger.handle(logging.LogRecord(
+            logger.name, logging.ERROR, "h11_impl.py", 10, "bad path %s from %s",
+            ("/synthetic-request-path", "192.0.2.21"), (type(error), error, None), "run_asgi",
+        ))
+
+    monkeypatch.setattr(http_server.uvicorn, "run", run)
+    http_server.main()
+
+    output = service_logs.readouterr()
+    assert output.out == ""
+    assert all(value not in output.err for value in ("192.0.2.21", "synthetic-request"))
+    event = json.loads(output.err)
     assert uuid.UUID(event.pop("trace_id")).version == 4
     assert event == {
         "event": "server.diagnostic",
@@ -168,15 +190,128 @@ def test_api_entrypoint_disables_raw_access_and_redacts_server_errors(monkeypatc
     }
 
 
-@pytest.fixture
-def worker_logs(monkeypatch, caplog, capsys):
-    monkeypatch.setattr(EVENT_LOGGER, "handlers", [])
-    monkeypatch.setattr(EVENT_LOGGER, "propagate", True)
-    caplog.set_level(logging.INFO, logger=EVENT_LOGGER.name)
-    return capsys
+@pytest.mark.parametrize("transport", ["streamable-http", "http"])
+def test_mcp_http_entrypoint_emits_only_safe_request_events(monkeypatch, service_logs, transport):
+    from baloot_platform.service import http_server, mcp_server
+
+    monkeypatch.setenv("BALOOT_MCP_TRANSPORT", transport)
+    monkeypatch.setenv("BALOOT_ENV", "test")
+    monkeypatch.setenv("BALOOT_MCP_AUTH_TOKEN", "synthetic-mcp-auth")
+    monkeypatch.setenv("BALOOT_LOG_LEVEL", "debug")
+    monkeypatch.delenv("BALOOT_ACCESS_TOKEN_SECRET", raising=False)
+    address = "192.0.2.22"
+    expected_events = []
+
+    def run(app, **settings):
+        assert settings["access_log"] is False
+        assert settings["log_config"] is None
+        assert settings["log_level"] == "debug"
+        headers = {"x-request-id": "synthetic-inbound-id", "MCP-Session-Id": "synthetic-session-id"}
+        auth = {**headers, "Authorization": "Bearer synthetic-mcp-auth"}
+        path = "/mcp?fixture=synthetic-query"
+        with TestClient(app, client=(address, 41000)) as client:
+            denied = client.post(path, headers=headers)
+            accepted = client.post(path, headers=auth, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+            malformed = client.post(path, headers=auth, content=b"synthetic-request-body")
+
+        for response, status in zip((denied, accepted, malformed), (401, 202, 400), strict=True):
+            assert response.status_code == status
+            request_id = response.headers["x-request-id"]
+            assert uuid.UUID(request_id).version == 4
+            if response is malformed:
+                expected_events.append({
+                    "event": "mcp.request_failed",
+                    "request_id": malformed.json()["error"]["data"]["requestId"],
+                    "operation": "parse",
+                    "error_type": "JSONDecodeError",
+                })
+            expected_events.append({
+                "event": "request.response", "request_id": request_id, "transport": "http", "status_code": status,
+            })
+
+    monkeypatch.setattr(http_server.uvicorn, "run", run)
+    mcp_server.main()
+
+    output = service_logs.readouterr()
+    assert output.out == ""
+    assert address not in output.err and "synthetic-" not in output.err
+    assert [json.loads(line) for line in output.err.splitlines()] == expected_events
 
 
-def test_video_worker_logs_safe_result_and_exits_on_fatal_error(monkeypatch, worker_logs):
+def test_mcp_stdio_keeps_diagnostics_off_the_protocol_stream(monkeypatch, service_logs):
+    from baloot_platform.service import mcp_server
+
+    monkeypatch.setenv("BALOOT_MCP_TRANSPORT", "stdio")
+    messages = [
+        {"jsonrpc": "2.0", "id": 0, "method": "initialize"},
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_current_bundle"}},
+    ]
+    monkeypatch.setattr(sys, "stdin", io.StringIO("".join(json.dumps(message) + "\n" for message in messages)))
+
+    def call(_name, _arguments):
+        logging.getLogger("httpx").warning("upstream request failed: %s", "synthetic-upstream-request")
+        return {"ok": True}
+
+    monkeypatch.setattr(mcp_server, "_call_tool", call)
+    mcp_server.main()
+
+    output = service_logs.readouterr()
+    initialized, result = map(json.loads, output.out.splitlines())
+    assert initialized["id"] == 0
+    assert result["id"] == 1 and result["result"]["structuredContent"] == {"ok": True}
+    assert "synthetic-upstream-request" not in output.err
+    assert json.loads(output.err)["event"] == "server.diagnostic"
+
+
+@pytest.mark.parametrize("module_name", ["baloot_platform.cli", "baloot_platform.security.oidc_migration"])
+def test_command_launcher_redacts_library_diagnostics(monkeypatch, service_logs, module_name):
+    launcher = import_module(module_name)
+    monkeypatch.setattr(sys, "argv", ["baloot"])
+
+    def parse(_parser):
+        logging.getLogger("httpx").warning("upstream address: %s", "synthetic-command-address")
+        raise SystemExit(0)
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", parse)
+    with pytest.raises(SystemExit) as stopped:
+        launcher.main()
+    assert stopped.value.code == 0
+
+    output = service_logs.readouterr()
+    assert output.out == ""
+    assert "synthetic-command-address" not in output.err
+    event = json.loads(output.err)
+    assert uuid.UUID(event.pop("trace_id")).version == 4
+    assert event.pop("source").startswith("test_v20_protocol_ui_performance.parse:")
+    assert event == {"event": "server.diagnostic", "level": "WARNING"}
+
+
+@pytest.mark.parametrize("module_name", ["foundry_simulation_worker", "foundry_analysis_worker", "grpc_service"])
+def test_service_launcher_redacts_library_diagnostics(monkeypatch, service_logs, module_name):
+    launcher = import_module(f"baloot_platform.service.{module_name}")
+
+    def run():
+        logging.getLogger("psycopg.pool").warning("connection to %s failed", "192.0.2.24")
+
+    if module_name == "grpc_service":
+        async def serve():
+            run()
+
+        monkeypatch.setattr(launcher, "serve", serve)
+    else:
+        monkeypatch.setattr(launcher, "_run", run)
+    launcher.main()
+
+    output = service_logs.readouterr()
+    assert output.out == ""
+    assert "192.0.2.24" not in output.err
+    event = json.loads(output.err)
+    assert uuid.UUID(event.pop("trace_id")).version == 4
+    assert event.pop("source").startswith("test_v20_protocol_ui_performance.run:")
+    assert event == {"event": "server.diagnostic", "level": "WARNING"}
+
+
+def test_video_worker_logs_safe_result_and_exits_on_fatal_error(monkeypatch, service_logs):
     from baloot_platform.service import worker
 
     job_id = "0123456789abcdef"
@@ -186,6 +321,7 @@ def test_video_worker_logs_safe_result_and_exits_on_fatal_error(monkeypatch, wor
     def claim(*_args, **_kwargs):
         job = next(jobs, None)
         if job is None:
+            logging.getLogger("psycopg.pool").warning("connection to %s failed", "192.0.2.23")
             raise OSError("private-storage-error")
         return job
 
@@ -202,17 +338,20 @@ def test_video_worker_logs_safe_result_and_exits_on_fatal_error(monkeypatch, wor
     assert exit_error.value.code == 1
     assert updates[0]["status"] == "failed"
     assert "private-job-input" in updates[0]["error"]
-    output = worker_logs.readouterr()
+    output = service_logs.readouterr()
     assert output.out == ""
+    assert "192.0.2.23" not in output.err
     events = [json.loads(line) for line in output.err.splitlines()]
     assert all(uuid.UUID(event.pop("trace_id")).version == 4 for event in events)
+    assert events[1].pop("source").startswith("test_v20_protocol_ui_performance.claim:")
     assert events == [
         {"event": "worker.job_result", "worker": "video", "job_id": job_id, "status": "failed"},
+        {"event": "server.diagnostic", "level": "WARNING"},
         {"event": "worker.failed", "worker": "video", "error_type": "OSError"},
     ]
 
 
-def test_foundry_fleet_fatal_log_excludes_worker_identities(monkeypatch, worker_logs):
+def test_foundry_fleet_fatal_log_excludes_worker_identities(monkeypatch, service_logs):
     from baloot_platform.service import foundry_simulation_fleet as fleet
 
     monkeypatch.setenv("BALOOT_FOUNDRY_CAMPAIGN_HASH", "a" * 64)
@@ -229,7 +368,7 @@ def test_foundry_fleet_fatal_log_excludes_worker_identities(monkeypatch, worker_
         fleet.main()
 
     assert exit_error.value.code == 1
-    output = worker_logs.readouterr()
+    output = service_logs.readouterr()
     assert output.out == ""
     event = json.loads(output.err)
     assert uuid.UUID(event.pop("trace_id")).version == 4

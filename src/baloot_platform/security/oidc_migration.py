@@ -10,6 +10,7 @@ import httpx
 
 from baloot_platform.config import build_bundle, platform_root
 from baloot_platform.configuration import PostgresConfigurationStore, VersionedConfigurationService
+from baloot_platform.observability import configure_service_logging
 from baloot_platform.storage.request_context import (
     CURRENT_DATABASE_IDENTITY,
     DatabaseIdentityContext,
@@ -221,6 +222,7 @@ def finalize_legacy_oidc(
 
 
 def main() -> None:
+    configure_service_logging()
     parser = argparse.ArgumentParser(description="Migrate or roll back a legacy OIDC provider")
     parser.add_argument("--actor", required=True)
     parser.add_argument("--reason", required=True)
