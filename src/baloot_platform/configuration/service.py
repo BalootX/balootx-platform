@@ -579,9 +579,14 @@ class VersionedConfigurationService:
         if visible_to_tenant is None:
             return history
         events = history["items"]
-        # Verification covers the original stored events, including any protected links.
+        # Verification covers the stored events before tenant projection.
         payloads = self.project_revision_links(kind, [event["payload"] for event in events], visible_to_tenant)
-        return {**history, "items": [{**event, "payload": payload} for event, payload in zip(events, payloads, strict=True)]}
+        items = []
+        for event, payload in zip(events, payloads, strict=True):
+            if kind == "profile" and event["eventType"] in {"created", "published"} and "reason" in payload:
+                payload = {key: value for key, value in payload.items() if key != "reason"}
+            items.append({**event, "payload": payload})
+        return {**history, "items": items}
 
     def resolve_profile(
         self,
