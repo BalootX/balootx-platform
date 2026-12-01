@@ -29,6 +29,8 @@ NO_QA_JOURNEY = "(!inputs.qa-journey || inputs.qa-journey == 'none')"
 
 
 SYNTHETIC_ENDPOINT = "https://service.source-literal-fixture.internal/v1"
+SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
+ATTESTATION_TYPE = "https://in-toto.io/Statement/v1"
 # RFC 2544 and RFC 5180 reserve these ranges for benchmarking.
 SYNTHETIC_IP = str(IPv4Address(bytes((198, 18, 0, 17))))
 SYNTHETIC_IPV6 = str(IPv6Address(bytes.fromhex("2001 0002 0000 0000 0000 0000 0000 0017")))
@@ -44,8 +46,6 @@ samples = [
     "https://a.example", "https://a.test", "https://a.invalid",
     "http:///no-host", "/relative/path", "custom://fixture.internal",
     "file://fixture.internal/home",
-    {"$id": "https://fixture.internal/schema", "$schema": "https://fixture.internal/meta",
-     "$ref": "https://fixture.internal/reference"},
 ]
 '''),
     ("src/client.py", f'value = "urn:ip:{SYNTHETIC_IP}"\n'),
@@ -56,8 +56,18 @@ samples = [
     ("src/client.ts", '''
 // https://fixture.internal/line
 /* https://fixture.internal/block */
-const p = {"_type": "https://fixture.internal/statement", "predicateType": "https://fixture.internal/type"};
 '''),
+    ("schemas/probe.schema.json", json.dumps({
+        "$id": SYNTHETIC_ENDPOINT,
+        "$schema": SCHEMA_DIALECT,
+        "$defs": {"item": {"$ref": SYNTHETIC_ENDPOINT}},
+    })),
+    ("src/statement.json", json.dumps({
+        "_type": ATTESTATION_TYPE,
+        "subject": [{"name": "sample", "digest": {"sha256": "0" * 64}}],
+        "predicateType": SYNTHETIC_ENDPOINT,
+        "predicate": {},
+    })),
     ("migrations/001.sql", """
 -- https://fixture.internal/comment
 /* https://fixture.internal/block */
@@ -69,8 +79,8 @@ def test_source_literal_standard_exclusions(path, source):
 
 
 @pytest.mark.parametrize(("path", "source", "expected"), [
-    ("src/client.py", f'url = "{SYNTHETIC_ENDPOINT}"  # ignored\nip = "{SYNTHETIC_IP}"\n',
-     [(1, SYNTHETIC_ENDPOINT), (2, SYNTHETIC_IP)]),
+    ("src/client.py", f'url = "{SYNTHETIC_ENDPOINT}"  # ignored\nip = "{SYNTHETIC_IP}"\nport = "{SYNTHETIC_IP}:8443"\n',
+     [(1, SYNTHETIC_ENDPOINT), (2, SYNTHETIC_IP), (3, SYNTHETIC_IP)]),
     ("src/client.ts", 'const endpoint = "wss://service.source-literal-fixture.internal/v1";\n',
      [(1, "wss://service.source-literal-fixture.internal/v1")]),
     ("src/client.js", 'const endpoint = "//service.source-literal-fixture.internal/v1";\n',
@@ -81,6 +91,32 @@ def test_source_literal_standard_exclusions(path, source):
 ])
 def test_source_literal_reports_network_values_in_source(path, source, expected):
     assert list(source_literals.find_literals(path, source)) == expected
+
+
+@pytest.mark.parametrize(("path", "source", "match_count"), [
+    ("src/client.py", f'entry = {{"$ref": "{SYNTHETIC_ENDPOINT}", "predicateType": "{SYNTHETIC_ENDPOINT}"}}\n', 2),
+    ("src/application.json", json.dumps({
+        key: SYNTHETIC_ENDPOINT for key in ("$id", "$schema", "$ref", "_type", "predicateType")
+    }), 5),
+    ("schemas/probe.schema.json", json.dumps({
+        "$schema": SCHEMA_DIALECT,
+        "$defs": {"item": {"$ref": SYNTHETIC_ENDPOINT}},
+        "examples": [{"$ref": SYNTHETIC_ENDPOINT}],
+    }), 1),
+    ("src/statement.json", json.dumps({
+        "_type": ATTESTATION_TYPE,
+        "subject": [{"name": "sample", "digest": {"sha256": "0" * 64}}],
+        "predicateType": SYNTHETIC_ENDPOINT,
+        "predicate": {"predicateType": SYNTHETIC_ENDPOINT},
+    }), 1),
+    ("src/view.html", (
+        f'<script>const s = "<svg xmlns=\'{SYNTHETIC_ENDPOINT}\'/>";</script>'
+        f'<div data-note="xmlns=\'{SYNTHETIC_ENDPOINT}\'"></div>'
+        f'<div xmlns="{SYNTHETIC_ENDPOINT}"></div><svg xmlns="{SYNTHETIC_ENDPOINT}"></svg>'
+    ), 3),
+])
+def test_source_literal_requires_real_identifier_context(path, source, match_count):
+    assert list(source_literals.find_literals(path, source)) == [(1, SYNTHETIC_ENDPOINT)] * match_count
 
 
 @pytest.mark.parametrize("rows", [
@@ -122,6 +158,43 @@ def test_source_literal_rejects_malformed_attribute_triples(monkeypatch, attribu
     monkeypatch.setattr(source_literals, "git", git)
     with pytest.raises(ValueError):
         list(source_literals.source_blobs("2" * 40, "3" * 40))
+
+
+@pytest.mark.parametrize(("fault", "diagnostic"), [
+    ("ls-tree", "unterminated source tree record"),
+    ("cat-file", "unexpected trailing source blob data"),
+])
+def test_source_literal_rejects_malformed_git_framing(monkeypatch, fault, diagnostic):
+    oid = b"1" * 40
+    path = b"src/client.py"
+    payload = b"value = None\n"
+    responses = {
+        "ls-tree": b"100644 blob " + oid + b"\t" + path + b"\0",
+        "-c": path + b"\0linguist-generated\0unspecified\0",
+        "cat-file": oid + b" blob " + str(len(payload)).encode() + b"\n" + payload + b"\n",
+    }
+    if fault == "ls-tree":
+        responses[fault] = responses[fault][:-1]
+    else:
+        responses[fault] += b"trailing"
+
+    monkeypatch.setattr(source_literals, "git", lambda command, *args, input=None: responses[command])
+    with pytest.raises(source_literals.ScreenError, match=diagnostic):
+        list(source_literals.source_blobs("2" * 40, "3" * 40))
+
+
+def test_source_literal_rejects_duplicate_event_keys(tmp_path, monkeypatch):
+    payload = tmp_path / "event.json"
+    payload.write_text('{"pull_request":{"base":{"sha":"first","sha":"second"}}}', encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(payload))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_SHA", "3" * 40)
+    monkeypatch.setattr(source_literals, "screen", lambda *args: pytest.fail("Screened an ambiguous event"))
+
+    with pytest.raises(SystemExit, match="could not read or verify the Git event inputs") as error:
+        source_literals.main()
+    assert "first" not in str(error.value)
+    assert "second" not in str(error.value)
 
 
 @pytest.mark.parametrize("event_name", ["pull_request", "merge_group"])

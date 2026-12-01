@@ -1,6 +1,7 @@
 """Screen committed source for URL and IP literals outside the policy exclusions."""
 
 from functools import lru_cache
+from html.parser import HTMLParser
 import io
 import ipaddress
 import json
@@ -13,6 +14,7 @@ from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
+from referencing.jsonschema import specification_with
 
 
 POLICY_PATH = "ci/source-literal-allowlist.json"
@@ -44,25 +46,27 @@ LITERAL = re.compile(
         (?<=["'\x60(])//[^\s"'\x60<>\\{}()]+
     ) | (?P<ip>
         (?<![\w.:])
-        (?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-f.]*:[0-9a-f.]*:[0-9a-f:.]*)
-        (?![\w:]|\.[\w.])
+        (?:
+            (?:[0-9]{1,3}\.){3}[0-9]{1,3}(?=(?::[0-9]+)?(?![\w:]|\.[\w.])) |
+            [0-9a-f.]*:[0-9a-f.]*:[0-9a-f:.]*(?![\w:]|\.[\w.])
+        )
     )""",
     re.ASCII | re.IGNORECASE | re.VERBOSE,
 )
-IDENTIFIER = re.compile(
-    r"""(?:
-        (?:["'](?:\$(?:id|schema|ref)|_type|predicateType)["']|\$(?:id|schema|ref))\s*:\s* |
-        (?<![\w.:-])xmlns(?::[\w.-]+)?\s*=\s*
-    )(?P<quote>["'])[a-zA-Z][a-zA-Z0-9+.-]*:[^\s"']+(?P=quote)""",
-    re.VERBOSE,
-)
+SCHEMA_IDENTIFIERS = frozenset(("$id", "$ref", "$schema"))
+ATTESTATION_IDENTIFIERS = frozenset(("_type", "predicateType"))
+JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
+IDENTIFIER_TEXT = re.compile(r"""[^\s<>"']+""")
+MARKUP_SUFFIXES = {".html", ".svg", ".xml"}
+MARKUP_ATTRIBUTE = re.compile(r"""\s+(?P<name>[^\s/="'<>]+)(?:\s*=\s*(?P<value>"[^"]*"|'[^']*'|[^\s>]+))?""")
+XML_NAMESPACE = re.compile(r"xmlns(?::[A-Za-z_][\w.-]*)?")
 QUOTED = r"""'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*"|`(?:\\.|[^`\\])*`"""
 SLASH_COMMENTS = r"//[^\r\n]*|/\*[\s\S]*?\*/"
 COMMENTS = {
     **dict.fromkeys(".c .cc .cjs .cpp .go .h .hpp .js .jsx .mjs .mts .proto .ts .tsx .wit".split(), SLASH_COMMENTS),
     ".css": r"/\*[\s\S]*?\*/",
     ".sql": r"--[^\r\n]*|/\*[\s\S]*?\*/",
-    **dict.fromkeys((".html", ".svg", ".xml"), r"<!--[\s\S]*?-->"),
+    **dict.fromkeys(MARKUP_SUFFIXES, r"<!--[\s\S]*?-->"),
     **dict.fromkeys((".bash", ".sh", ".txt", "Dockerfile", "Dockerfile.buildkit", "Makefile"),
                     r"(?<![^\s;|&()])#[^\r\n]*"),
     ".ps1": r"<#[\s\S]*?#>|(?<!\S)#[^\r\n]*",
@@ -189,9 +193,107 @@ def without_comments(path, source):
     return source
 
 
+def json_identifier_fields(document):
+    dialect = document.get("$schema")
+    if isinstance(dialect, str):
+        specification = specification_with(dialect, default=None)
+        if specification is not None:
+            fields = {}
+            schemas = [document]
+            while schemas:
+                schema = schemas.pop()
+                if isinstance(schema, dict):
+                    fields[id(schema)] = SCHEMA_IDENTIFIERS
+                    schemas.extend(specification.subresources_of(schema))
+            return fields
+
+    statement = document.get("_type")
+    if isinstance(statement, str) and isinstance(document.get("subject"), list):
+        parts = urlsplit(statement)
+        if (
+            parts.scheme == "https" and parts.netloc == "in-toto.io"
+            and parts.path in {"/Statement/v0.1", "/Statement/v1"} and not (parts.query or parts.fragment)
+        ):
+            return {id(document): ATTESTATION_IDENTIFIERS}
+    return {}
+
+
+def json_string_flags(value, fields):
+    if isinstance(value, dict):
+        names = fields.get(id(value), ())
+        for key, child in value.items():
+            yield False
+            if isinstance(child, str):
+                yield key in names and IDENTIFIER_TEXT.fullmatch(child) is not None
+            else:
+                yield from json_string_flags(child, fields)
+    elif isinstance(value, list):
+        for child in value:
+            yield from json_string_flags(child, fields)
+    elif isinstance(value, str):
+        yield False
+
+
+def json_identifier_spans(source):
+    try:
+        document = json.loads(source, object_pairs_hook=unique_keys)
+        if not isinstance(document, dict):
+            return []
+        fields = json_identifier_fields(document)
+    except (AttributeError, TypeError, ValueError):
+        return []
+    if not fields:
+        return []
+    return [
+        match.span() for match, is_identifier in zip(
+            JSON_STRING.finditer(source), json_string_flags(document, fields), strict=True
+        ) if is_identifier
+    ]
+
+
+class NamespaceSpans(HTMLParser):
+    def __init__(self, source, *, html):
+        super().__init__(convert_charrefs=False)
+        self.html = html
+        self.spans = []
+        self.line_starts = [0, *(line.end() for line in re.finditer("\n", source))]
+        self.feed(source)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if self.html and tag not in {"svg", "math"}:
+            return
+        line, column = self.getpos()
+        offset = self.line_starts[line - 1] + column
+        for match in MARKUP_ATTRIBUTE.finditer(self.get_starttag_text()):
+            value = match["value"]
+            if (
+                value and value[0] in {'"', "'"}
+                and XML_NAMESPACE.fullmatch(match["name"]) and IDENTIFIER_TEXT.fullmatch(value[1:-1])
+            ):
+                start, end = match.span("value")
+                self.spans.append((offset + start, offset + end))
+
+
+def without_identifiers(path, source):
+    suffix = PurePosixPath(path).suffix
+    if suffix == ".json" and ('"$schema"' in source or '"_type"' in source):
+        spans = json_identifier_spans(source)
+    elif suffix in MARKUP_SUFFIXES and "xmlns" in source:
+        spans = NamespaceSpans(source, html=suffix == ".html").spans
+    else:
+        return source
+    sections = []
+    end = 0
+    for start, stop in spans:
+        sections.extend((source[end:start], blank(source[start:stop])))
+        end = stop
+    sections.append(source[end:])
+    return "".join(sections)
+
+
 def find_literals(path, source):
-    source = without_comments(path, source)
-    source = IDENTIFIER.sub(lambda match: blank(match[0]), source)
+    source = without_identifiers(path, without_comments(path, source))
     line, offset = 1, 0
     for match in LITERAL.finditer(source):
         if is_screened_literal(match):
@@ -232,14 +334,17 @@ def load_allowlist(base, candidate):
 
 def source_blobs(base, candidate):
     blobs = {}
-    for record in git("ls-tree", "-r", "-z", "--full-tree", candidate).split(b"\0")[:-1]:
+    *records, terminator = git("ls-tree", "-r", "-z", "--full-tree", candidate).split(b"\0")
+    if terminator:
+        raise ScreenError("Git returned an unterminated source tree record.")
+    for record in records:
         meta, path = record.split(b"\t", 1)
         mode, _, oid = meta.split()
         if mode in {b"100644", b"100755"} and is_source(path.decode("utf-8")):
             blobs[path] = oid
     if not blobs:
         return
-    # A candidate cannot exempt its own source by marking it generated.
+    # CI must use fresh Git metadata so local attributes cannot override the base tree.
     *attrs, terminator = git(
         "-c", f"core.attributesFile={os.devnull}", "check-attr", f"--source={base}",
         "-z", "--stdin", "linguist-generated", input=b"\0".join(blobs) + b"\0",
@@ -260,10 +365,14 @@ def source_blobs(base, candidate):
         end = batch.index(b"\n", offset)
         actual, kind, size = batch[offset:end].split()
         start = end + 1
+        if actual != blobs[path] or kind != b"blob" or not size.isdigit():
+            raise ScreenError("Git returned an invalid source blob.")
         offset = start + int(size) + 1
-        if actual != blobs[path] or kind != b"blob" or batch[offset - 1:offset] != b"\n":
+        if batch[offset - 1:offset] != b"\n":
             raise ScreenError("Git returned an invalid source blob.")
         yield path.decode("utf-8"), batch[start:offset - 1].decode("utf-8")
+    if offset != len(batch):
+        raise ScreenError("Git returned unexpected trailing source blob data.")
 
 
 def screen(event_name, event, candidate):
@@ -278,8 +387,8 @@ def screen(event_name, event, candidate):
                     label = json.dumps(location, ensure_ascii=True)
                     print(f"Network literal in {label}:{line}.")
                     found = True
-        except (SyntaxError, tokenize.TokenError) as exc:
-            raise ScreenError("Could not tokenize a committed source file.") from exc
+        except (AssertionError, SyntaxError, tokenize.TokenError) as exc:
+            raise ScreenError("Could not parse a committed source file.") from exc
     if found:
         raise ScreenError("Move source network literals to configuration or record a reviewed exception.")
     print(f"Source literal screening passed for commit {candidate}.")
@@ -287,11 +396,11 @@ def screen(event_name, event, candidate):
 
 def main():
     try:
-        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes(), object_pairs_hook=unique_keys)
         screen(os.environ["GITHUB_EVENT_NAME"], event, os.environ["GITHUB_SHA"])
     except ScreenError as exc:
         raise SystemExit(str(exc)) from None
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError):
         raise SystemExit("Source literal screening could not read or verify the Git event inputs.") from None
 
 
