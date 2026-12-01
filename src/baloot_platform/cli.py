@@ -10,12 +10,17 @@ from .config import build_bundle, platform_root
 from .core.enums import Contract, Suit
 from .core.match import simulate_match
 from .core.scenario import ScenarioRequest, generate_episode
-from .observability import configure_service_logging
+from .observability import configure_service_logging, service_startup
 from .video.remotion_renderer import RemotionProfessionalRenderer
 
 
 def main() -> None:
     configure_service_logging()
+    with service_startup("cli"):
+        _run()
+
+
+def _run() -> None:
     if sys.argv[1:2] == ['generate']:
         from .research.outcome_cli import main as generate
         generate(sys.argv[2:])

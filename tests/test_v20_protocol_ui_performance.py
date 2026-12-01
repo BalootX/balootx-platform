@@ -10,7 +10,8 @@ import sys
 import uuid
 from importlib import import_module
 from pathlib import Path
-from types import SimpleNamespace
+from textwrap import dedent
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -159,35 +160,108 @@ def service_logs(monkeypatch, capsys):
         EVENT_LOGGER.setLevel(event_level)
 
 
-def test_api_entrypoint_disables_raw_access_and_redacts_server_errors(monkeypatch, service_logs):
-    from baloot_platform.service import http_server
+def _launcher_process(root, *arguments, **environment):
+    env = {**os.environ, "PYTHONPATH": str(root / "src"), "BALOOT_ROOT": str(root), **environment}
+    return subprocess.run(
+        [sys.executable, *arguments], cwd=root, env=env, capture_output=True, text=True, timeout=40,
+    )
 
-    def run(app, **settings):
-        assert app == "baloot_platform.service.api:app"
-        assert settings["access_log"] is False
-        assert settings["log_level"] == "warning"
-        assert settings["log_config"] is None
-        logger = logging.getLogger("uvicorn.error")
-        error = ValueError("synthetic-request-body")
-        logger.handle(logging.LogRecord(
-            logger.name, logging.ERROR, "h11_impl.py", 10, "bad path %s from %s",
-            ("/synthetic-request-path", "192.0.2.21"), (type(error), error, None), "run_asgi",
-        ))
 
-    monkeypatch.setattr(http_server.uvicorn, "run", run)
-    http_server.main()
-
-    output = service_logs.readouterr()
-    assert output.out == ""
-    assert all(value not in output.err for value in ("192.0.2.21", "synthetic-request"))
-    event = json.loads(output.err)
+def _assert_startup_failure(stderr, service, error_type):
+    event = json.loads(stderr)
     assert uuid.UUID(event.pop("trace_id")).version == 4
-    assert event == {
-        "event": "server.diagnostic",
-        "level": "ERROR",
-        "source": "h11_impl.run_asgi:10",
-        "error_type": "ValueError",
-    }
+    assert event == {"event": "service.startup_failed", "service": service, "error_type": error_type}
+
+
+def test_api_entrypoint_installs_logging_in_uvicorn_parent_and_spawned_worker(root, tmp_path):
+    probe = tmp_path / "logging_probe.py"
+    probe.write_text(dedent("""\
+        import logging
+        import uuid
+
+        import uvicorn
+        from uvicorn._subprocess import get_subprocess
+        from baloot_platform.observability import log_event
+        from baloot_platform.service.http_server import main
+
+        upstream_logger = "httpx" if __name__ == "__main__" else "probe.child_library"
+        for name in ("uvicorn.error", "uvicorn.access", upstream_logger, "baloot_platform.events"):
+            logger = logging.getLogger(name)
+            logger.handlers = [logging.StreamHandler()]
+            logger.propagate = False
+            logger.setLevel(logging.INFO)
+
+        def emit(*, sockets):
+            assert not sockets
+            try:
+                raise ValueError("synthetic-request-body")
+            except ValueError:
+                logging.getLogger("uvicorn.error").exception(
+                    "bad path %s from %s", "/synthetic-request-path", "192.0.2.21",
+                )
+            access = logging.getLogger("uvicorn.access")
+            assert not access.hasHandlers()
+            access.warning("synthetic-access-fallback")
+            logging.getLogger(upstream_logger).warning("synthetic-upstream-request")
+            log_event("request.response", request_id=uuid.uuid4().hex, transport="http", status_code=503)
+
+        def run(app, **settings):
+            assert app == "baloot_platform.service.http_server:create_api_app"
+            assert settings["factory"] is True
+            assert settings["access_log"] is False
+            assert settings["log_level"] == "warning"
+            config = uvicorn.Config(app, **settings)
+            assert config.workers == 2
+            emit(sockets=[])
+            process = get_subprocess(config=config, target=emit, sockets=[])
+            process.start()
+            try:
+                process.join(15)
+                assert process.exitcode == 0
+            finally:
+                if process.is_alive():
+                    process.terminate()
+                    process.join()
+
+        if __name__ == "__main__":
+            uvicorn.run = run
+            main()
+        """), encoding="utf-8")
+    completed = _launcher_process(root, str(probe), WEB_CONCURRENCY="2")
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == ""
+    assert "192.0.2.21" not in completed.stderr and "synthetic-" not in completed.stderr
+    rows = [json.loads(line) for line in completed.stderr.splitlines()]
+    assert len(rows) == 8
+    for offset in (0, 4):
+        error, access_fallback, warning, response = rows[offset:offset + 4]
+        assert uuid.UUID(error.pop("trace_id")).version == 4
+        assert error.pop("source").startswith("logging_probe.emit:")
+        assert error == {"event": "server.diagnostic", "level": "ERROR", "error_type": "ValueError"}
+        for event in (access_fallback, warning):
+            assert uuid.UUID(event.pop("trace_id")).version == 4
+            assert event.pop("source").startswith("logging_probe.emit:")
+            assert event == {"event": "server.diagnostic", "level": "WARNING"}
+        assert uuid.UUID(response.pop("request_id")).version == 4
+        assert response == {"event": "request.response", "transport": "http", "status_code": 503}
+
+
+def test_api_factory_redacts_bundle_failure_during_uvicorn_load(root, tmp_path):
+    completed = _launcher_process(root, "-c", dedent("""\
+        from unittest.mock import patch
+        import uvicorn
+        from baloot_platform.service import container, http_server
+
+        def load(app, **settings):
+            uvicorn.Config(app, **settings).load()
+
+        with patch.object(container, "build_bundle", side_effect=ValueError("synthetic API bundle")):
+            with patch.object(uvicorn, "run", load):
+                http_server.main()
+        """), BALOOT_DATA_DIR=str(tmp_path), BALOOT_DATABASE_URL="")
+    assert completed.returncode == 1
+    assert completed.stdout == ""
+    _assert_startup_failure(completed.stderr, "api", "ValueError")
 
 
 @pytest.mark.parametrize("transport", ["streamable-http", "http"])
@@ -204,7 +278,7 @@ def test_mcp_http_entrypoint_emits_only_safe_request_events(monkeypatch, service
 
     def run(app, **settings):
         assert settings["access_log"] is False
-        assert settings["log_config"] is None
+        assert settings["log_config"]["loggers"]["uvicorn.access"]["propagate"] is False
         assert settings["log_level"] == "debug"
         headers = {"x-request-id": "synthetic-inbound-id", "MCP-Session-Id": "synthetic-session-id"}
         auth = {**headers, "Authorization": "Bearer synthetic-mcp-auth"}
@@ -236,6 +310,56 @@ def test_mcp_http_entrypoint_emits_only_safe_request_events(monkeypatch, service
     assert output.out == ""
     assert address not in output.err and "synthetic-" not in output.err
     assert [json.loads(line) for line in output.err.splitlines()] == expected_events
+
+
+def test_mcp_unexpected_http_failure_correlates_response_and_log(monkeypatch, caplog):
+    from baloot_platform.service import mcp_server
+
+    def fail(_authorization):
+        raise RuntimeError("synthetic MCP authorization failure")
+
+    monkeypatch.setattr(mcp_server, "_authorization_context", fail)
+    monkeypatch.setattr(EVENT_LOGGER, "propagate", True)
+    caplog.set_level(logging.INFO, logger=EVENT_LOGGER.name)
+    with TestClient(create_http_app(), raise_server_exceptions=False) as client:
+        response = client.post("/mcp", headers={"x-request-id": "synthetic-inbound-id"})
+    assert response.status_code == 500 and response.text == "Internal Server Error"
+    request_id = response.headers["x-request-id"]
+    assert uuid.UUID(request_id).version == 4
+    assert _events(caplog) == [
+        {"event": "request.response", "transport": "http", "request_id": request_id, "status_code": 500},
+        {"event": "request.failed", "transport": "http", "request_id": request_id, "error_type": "RuntimeError"},
+    ]
+
+
+@pytest.mark.parametrize("transport", ["stdio", "streamable-http"])
+def test_mcp_launcher_redacts_task_store_open_before_transport_start(root, tmp_path, transport):
+    data = tmp_path / "synthetic-mcp-store"
+    data.mkdir()
+    (data / "mcp").write_text("fixture", encoding="utf-8")
+    arguments = (
+        ("-m", "baloot_platform.service.mcp_server") if transport == "stdio"
+        else ("-c", "from baloot_platform.service.mcp_launcher import main; main()")
+    )
+    completed = _launcher_process(
+        root, *arguments, BALOOT_DATA_DIR=str(data), BALOOT_MCP_TRANSPORT=transport,
+    )
+    assert completed.returncode == 1 and completed.stdout == ""
+    _assert_startup_failure(completed.stderr, "mcp", "FileExistsError")
+
+
+@pytest.mark.parametrize("transport", ["http", "streamable-http"])
+def test_mcp_http_selector_redacts_invalid_bind(monkeypatch, service_logs, transport):
+    from baloot_platform.service.mcp_launcher import main
+
+    monkeypatch.setenv("BALOOT_MCP_TRANSPORT", transport)
+    monkeypatch.setenv("BALOOT_MCP_BIND", "synthetic-host:synthetic-port")
+    with pytest.raises(SystemExit) as stopped:
+        main()
+    assert stopped.value.code == 1
+    output = service_logs.readouterr()
+    assert output.out == ""
+    _assert_startup_failure(output.err, "mcp", "ValueError")
 
 
 def test_mcp_stdio_keeps_diagnostics_off_the_protocol_stream(monkeypatch, service_logs):
@@ -284,6 +408,95 @@ def test_command_launcher_redacts_library_diagnostics(monkeypatch, service_logs,
     assert uuid.UUID(event.pop("trace_id")).version == 4
     assert event.pop("source").startswith("test_v20_protocol_ui_performance.parse:")
     assert event == {"event": "server.diagnostic", "level": "WARNING"}
+
+
+@pytest.mark.parametrize("service", ["api", "cli"])
+def test_command_launcher_redacts_configuration_failure(monkeypatch, service_logs, service):
+    from baloot_platform import cli
+    from baloot_platform.service import http_server
+
+    def reject_bundle(_root):
+        raise ValueError("synthetic bundle source")
+
+    if service == "api":
+        monkeypatch.setenv("BALOOT_PORT", "synthetic-api-port")
+        launch = http_server.main
+    else:
+        monkeypatch.setattr(sys, "argv", ["baloot", "round"])
+        monkeypatch.setattr(cli, "build_bundle", reject_bundle)
+        launch = cli.main
+    with pytest.raises(SystemExit) as stopped:
+        launch()
+    assert stopped.value.code == 1
+    output = service_logs.readouterr()
+    assert output.out == ""
+    _assert_startup_failure(output.err, service, "ValueError")
+
+
+def test_grpc_launcher_redacts_unreadable_tls_path(monkeypatch, service_logs, tmp_path):
+    import grpc
+    from baloot_platform.service import api, grpc_service
+
+    monkeypatch.setattr(api, "require_verified_configuration", lambda: None)
+    monkeypatch.setenv("BALOOT_GRPC_TLS_CERT", str(tmp_path / "synthetic-certificate.pem"))
+    monkeypatch.setenv("BALOOT_GRPC_TLS_KEY", str(tmp_path / "synthetic-key.pem"))
+    monkeypatch.setattr(grpc.aio, "server", lambda **_: pytest.fail("TLS failure reached server construction"))
+    with pytest.raises(SystemExit) as stopped:
+        grpc_service.main()
+    assert stopped.value.code == 1
+    output = service_logs.readouterr()
+    assert output.out == ""
+    _assert_startup_failure(output.err, "grpc", "FileNotFoundError")
+
+
+@pytest.mark.parametrize("algorithm", ["synthetic-invalid", "RS256"])
+def test_oidc_migration_launcher_redacts_provider_values(monkeypatch, service_logs, algorithm):
+    from baloot_platform.security import oidc_migration
+    from baloot_platform.security.oidc import OIDC_CREDENTIAL_BINDINGS_ENV
+
+    class DatabaseError(Exception):
+        pass
+
+    driver = ModuleType("psycopg")
+    driver.Error = DatabaseError
+    driver.connect = lambda *_args, **_kwargs: pytest.fail("Database connection was reached")
+    rows = ModuleType("psycopg.rows")
+    rows.dict_row = object()
+    monkeypatch.setitem(sys.modules, "psycopg", driver)
+    monkeypatch.setitem(sys.modules, "psycopg.rows", rows)
+
+    settings = {
+        "BALOOT_DATABASE_URL": "postgresql://synthetic.invalid/fixture",
+        "BALOOT_OIDC_PROVIDERS_PROFILE": "fixture",
+        "BALOOT_OIDC_PROVIDER_ID": "synthetic-provider",
+        "BALOOT_OIDC_ISSUER": "https://issuer.example",
+        "BALOOT_OIDC_AUTHORIZATION_ENDPOINT": "https://issuer.example/authorize",
+        "BALOOT_OIDC_TOKEN_ENDPOINT": "https://issuer.example/token",
+        "BALOOT_OIDC_CLIENT_ID": "synthetic-client",
+        "BALOOT_OIDC_REDIRECT_URI": "https://service.example/callback",
+        "BALOOT_OIDC_CLIENT_SECRET": "synthetic-fixture",
+        OIDC_CREDENTIAL_BINDINGS_ENV: "[]",
+    }
+    for key, value in settings.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(sys, "argv", [
+        "baloot-migrate-oidc", "--actor", "fixture", "--reason", "fixture",
+        "--version", "1.0.0", "--algorithm", algorithm,
+    ])
+    monkeypatch.setattr(
+        oidc_migration, "discover_oidc_issuer", lambda *_args, **_kwargs: pytest.fail("Discovery was reached"),
+    )
+    with pytest.raises(SystemExit) as stopped:
+        oidc_migration.main()
+    output = service_logs.readouterr()
+    assert output.out == ""
+    if algorithm == "RS256":
+        assert "approve its confidential registration" in str(stopped.value.code)
+        assert "synthetic-provider" not in str(stopped.value.code)
+        assert output.err == ""
+    else:
+        assert stopped.value.code == 1
+        _assert_startup_failure(output.err, "oidc_migration", "ValueError")
 
 
 @pytest.mark.parametrize("module_name", ["foundry_simulation_worker", "foundry_analysis_worker", "grpc_service"])

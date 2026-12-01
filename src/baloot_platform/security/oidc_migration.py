@@ -10,7 +10,7 @@ import httpx
 
 from baloot_platform.config import build_bundle, platform_root
 from baloot_platform.configuration import PostgresConfigurationStore, VersionedConfigurationService
-from baloot_platform.observability import configure_service_logging
+from baloot_platform.observability import configure_service_logging, service_startup
 from baloot_platform.storage.request_context import (
     CURRENT_DATABASE_IDENTITY,
     DatabaseIdentityContext,
@@ -23,11 +23,16 @@ from .oidc import (
     LEGACY_OIDC_CLIENT_SECRET_ENV,
     OIDC_PROFILE_ENV,
     OIDC_PROVIDER_FAMILY,
+    OidcCredentialConfigurationError,
     discover_oidc_issuer,
     resolve_oidc_client_secrets,
     validate_oidc_provider_profile,
 )
 from .state_v20 import oidc_identity_rls_active
+
+
+class _OIDCMigrationRefusal(ValueError):
+    """An intentional migration refusal with a safe operator message."""
 
 
 def legacy_oidc_profile(
@@ -36,7 +41,7 @@ def legacy_oidc_profile(
     fields = ("issuer", "authorization_endpoint", "token_endpoint", "client_id", "redirect_uri")
     provider = {field: os.environ.get(f"BALOOT_OIDC_{field.upper()}") for field in fields}
     if any(not value for value in provider.values()):
-        raise ValueError("complete legacy OIDC provider metadata is required")
+        raise _OIDCMigrationRefusal("complete legacy OIDC provider metadata is required")
     legacy_issuer = provider["issuer"]
     assert legacy_issuer is not None
     provider_id = os.environ.get("BALOOT_OIDC_PROVIDER_ID", LEGACY_DEFAULT_PROVIDER_ID)
@@ -53,7 +58,7 @@ def legacy_oidc_profile(
         logging.getLogger(__name__).warning("The legacy JWKS override is ignored; OIDC Discovery is required")
     issuer, _ = discover_oidc_issuer(client, legacy_issuer, timeout=DEFAULT_OIDC_HTTP_TIMEOUT)
     if issuer.rstrip("/") != legacy_issuer.rstrip("/"):
-        raise ValueError("discovered issuer differs from legacy issuer beyond a trailing slash")
+        raise _OIDCMigrationRefusal("discovered issuer differs from legacy issuer beyond a trailing slash")
     payload["providers"][provider_id]["issuer"] = issuer
     resolve_oidc_client_secrets(validate_oidc_provider_profile(payload))
     return legacy_issuer, payload
@@ -75,7 +80,7 @@ def migrate_legacy_oidc(
     profile_id = payload["profile"]["id"]
     issuer = provider["issuer"]
     if issuer.rstrip("/") != legacy_issuer.rstrip("/"):
-        raise ValueError("issuer migration must preserve the legacy issuer identity")
+        raise _OIDCMigrationRefusal("issuer migration must preserve the legacy issuer identity")
     resolve_oidc_client_secrets(validate_oidc_provider_profile(payload))
     _lock_migration(conn)
     prior = conn.execute(
@@ -85,7 +90,7 @@ def migrate_legacy_oidc(
     ).fetchall()
     if prior:
         if len(prior) != 1:
-            raise ValueError("provider and profile are bound to different migrations")
+            raise _OIDCMigrationRefusal("provider and profile are bound to different migrations")
         transition = prior[0]
         revision = configuration.store.get_profile(transition["revision_id"])
         if (
@@ -93,20 +98,20 @@ def migrate_legacy_oidc(
             or revision.payload != {**payload, "change_reason": revision.payload["change_reason"]}
             or transition["legacy_issuer"] != legacy_issuer
         ):
-            raise ValueError("existing OIDC migration has a different binding")
+            raise _OIDCMigrationRefusal("existing OIDC migration has a different binding")
         return {"revisionId": revision.revision_id, "status": "already-applied"}
     try:
         configuration.resolve_profile(family=OIDC_PROVIDER_FAMILY, profile_id=profile_id)
     except KeyError:
         pass
     else:
-        raise ValueError("OIDC profile already has a published revision")
+        raise _OIDCMigrationRefusal("OIDC profile already has a published revision")
 
     if issuer != legacy_issuer and conn.execute(
         "SELECT 1 FROM security.external_identities WHERE provider_id = %s AND issuer = %s LIMIT 1",
         (provider_id, issuer),
     ).fetchone():
-        raise ValueError("discovered issuer already has identity links for this provider")
+        raise _OIDCMigrationRefusal("discovered issuer already has identity links for this provider")
 
     revision = configuration.create_profile(
         family=OIDC_PROVIDER_FAMILY, payload=payload, created_by=actor, publish=True
@@ -117,7 +122,7 @@ def migrate_legacy_oidc(
             revision_id, expected_etag=revision["etag"], actor_id=actor
         )
     if revision["status"] != "published":
-        raise ValueError("migration requires a new profile version")
+        raise _OIDCMigrationRefusal("migration requires a new profile version")
     conn.execute(
         "INSERT INTO security.oidc_issuer_transitions "
         "(revision_id, profile_id, provider_id, legacy_issuer, issuer) VALUES (%s,%s,%s,%s,%s)",
@@ -150,7 +155,7 @@ def _migration_transition(conn: Any, profile_id: str, revision_id: str) -> dict[
         (profile_id, revision_id),
     ).fetchone()
     if transition is None:
-        raise ValueError("OIDC migration was not found for the selected profile and revision")
+        raise _OIDCMigrationRefusal("OIDC migration was not found for the selected profile and revision")
     return transition
 
 
@@ -169,7 +174,7 @@ def rollback_legacy_oidc(
     if transition["rolled_back_at"] is not None:
         return {"revisionId": revision_id, "status": "already-rolled-back"}
     if transition["finalized_at"] is not None:
-        raise ValueError("the OIDC migration rollback window has closed")
+        raise _OIDCMigrationRefusal("the OIDC migration rollback window has closed")
     try:
         active = configuration.resolve_profile(family=OIDC_PROVIDER_FAMILY, profile_id=profile_id)
     except KeyError:
@@ -206,7 +211,7 @@ def finalize_legacy_oidc(
 ) -> dict[str, Any]:
     transition = _migration_transition(conn, profile_id, revision_id)
     if transition["rolled_back_at"] is not None:
-        raise ValueError("the OIDC migration was rolled back")
+        raise _OIDCMigrationRefusal("the OIDC migration was rolled back")
     if transition["finalized_at"] is not None:
         return {"revisionId": revision_id, "status": "already-finalized"}
     conn.execute(
@@ -223,6 +228,11 @@ def finalize_legacy_oidc(
 
 def main() -> None:
     configure_service_logging()
+    with service_startup("oidc_migration"):
+        _run()
+
+
+def _run() -> None:
     parser = argparse.ArgumentParser(description="Migrate or roll back a legacy OIDC provider")
     parser.add_argument("--actor", required=True)
     parser.add_argument("--reason", required=True)
@@ -267,7 +277,7 @@ def main() -> None:
                     "AND has_table_privilege(session_user, 'security.oidc_issuer_transitions', 'UPDATE') AS allowed"
                 ).fetchone()
                 if not access["allowed"] or not oidc_identity_rls_active(conn):
-                    raise RuntimeError(
+                    raise _OIDCMigrationRefusal(
                         "OIDC issuer migration requires a dedicated login subject to row-level security "
                         "and the current identity policies"
                     )
@@ -286,8 +296,10 @@ def main() -> None:
                     )
         finally:
             CURRENT_DATABASE_IDENTITY.reset(identity_token)
-    except (KeyError, ValueError, RuntimeError) as exc:
+    except _OIDCMigrationRefusal as exc:
         raise SystemExit(str(exc)) from None
+    except OidcCredentialConfigurationError as exc:
+        raise SystemExit(exc.safe_message) from None
     except psycopg.Error as exc:
         # Database errors can include account identifiers and connection details.
         raise SystemExit(f"OIDC database transaction failed ({exc.sqlstate or 'connection error'})") from None

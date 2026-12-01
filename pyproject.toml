@@ -40,7 +40,7 @@ all = ["grpcio>=1.74", "protobuf>=5.29", "psycopg[binary,pool]>=3.2", "boto3>=1.
 [project.scripts]
 baloot = "baloot_platform.cli:main"
 baloot-api = "baloot_platform.service.http_server:main"
-baloot-mcp = "baloot_platform.service.mcp_server:main"
+baloot-mcp = "baloot_platform.service.mcp_launcher:main"
 baloot-grpc = "baloot_platform.service.grpc_service:main"
 baloot-migrate-oidc = "baloot_platform.security.oidc_migration:main"
 baloot-worker = "baloot_platform.service.worker:main"
