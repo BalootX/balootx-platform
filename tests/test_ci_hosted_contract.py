@@ -1,6 +1,7 @@
 """Hosted workflow policy and its fail-closed producer contract."""
 import ast
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
+from ipaddress import IPv4Address, IPv6Address
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ import pytest
 import yaml
 from jsonschema import Draft202012Validator, ValidationError
 
-from ci import commit_screen, critical_review
+from ci import commit_screen, critical_review, source_literals
 from ci import review_verdict_poster
 from scripts import ci_scope
 from scripts import run_required_pytest
@@ -25,6 +26,167 @@ import asan_verifier_integration
 
 
 NO_QA_JOURNEY = "(!inputs.qa-journey || inputs.qa-journey == 'none')"
+
+
+SYNTHETIC_ENDPOINT = "https://service.source-literal-fixture.internal/v1"
+# RFC 2544 and RFC 5180 reserve these ranges for benchmarking.
+SYNTHETIC_IP = str(IPv4Address(bytes((198, 18, 0, 17))))
+SYNTHETIC_IPV6 = str(IPv6Address(bytes.fromhex("2001 0002 0000 0000 0000 0000 0000 0017")))
+
+
+@pytest.mark.parametrize(("path", "source"), [
+    ("src/client.py", '''
+# https://service.source-literal-fixture.internal/comments
+samples = [
+    "http://127.0.0.1:5000", "https://a.localhost.", "http://[::1]", "http://0.0.0.0",
+    "::", "::ffff:127.0.0.1", "192.0.2.1", "198.51.100.2", "203.0.113.3", "2001:db8::5",
+    "https://docs.example.com", "https://example.net", "https://a.example.org",
+    "https://a.example", "https://a.test", "https://a.invalid",
+    "http:///no-host", "/relative/path", "custom://fixture.internal",
+    "file://fixture.internal/home",
+    {"$id": "https://fixture.internal/schema", "$schema": "https://fixture.internal/meta",
+     "$ref": "https://fixture.internal/reference"},
+]
+'''),
+    ("src/client.py", f'value = "urn:ip:{SYNTHETIC_IP}"\n'),
+    ("src/view.svg", '''
+<!-- https://fixture.internal/comment -->
+<svg xmlns="https://fixture.internal/svg" xmlns:xlink="https://fixture.internal/xlink"/>
+'''),
+    ("src/client.ts", '''
+// https://fixture.internal/line
+/* https://fixture.internal/block */
+const p = {"_type": "https://fixture.internal/statement", "predicateType": "https://fixture.internal/type"};
+'''),
+    ("migrations/001.sql", """
+-- https://fixture.internal/comment
+/* https://fixture.internal/block */
+SELECT 'https://fixture.example';
+"""),
+])
+def test_source_literal_standard_exclusions(path, source):
+    assert list(source_literals.find_literals(path, source)) == []
+
+
+@pytest.mark.parametrize(("path", "source", "expected"), [
+    ("src/client.py", f'url = "{SYNTHETIC_ENDPOINT}"  # ignored\nip = "{SYNTHETIC_IP}"\n',
+     [(1, SYNTHETIC_ENDPOINT), (2, SYNTHETIC_IP)]),
+    ("src/client.ts", 'const endpoint = "wss://service.source-literal-fixture.internal/v1";\n',
+     [(1, "wss://service.source-literal-fixture.internal/v1")]),
+    ("src/client.js", 'const endpoint = "//service.source-literal-fixture.internal/v1";\n',
+     [(1, "//service.source-literal-fixture.internal/v1")]),
+    ("migrations/001.sql", f"SELECT '[{SYNTHETIC_IPV6}]'::text;\n", [(1, SYNTHETIC_IPV6)]),
+    ("src/view.html", f'<a href="{SYNTHETIC_ENDPOINT}">service</a>\n', [(1, SYNTHETIC_ENDPOINT)]),
+    ("src/record.json", f'{{"endpoint": "{SYNTHETIC_ENDPOINT}"}}\n', [(1, SYNTHETIC_ENDPOINT)]),
+])
+def test_source_literal_reports_network_values_in_source(path, source, expected):
+    assert list(source_literals.find_literals(path, source)) == expected
+
+
+@pytest.mark.parametrize("rows", [
+    [{"path": "src/client.py", "literal": SYNTHETIC_ENDPOINT}],
+    [{"path": "src/client.py", "literal": SYNTHETIC_ENDPOINT, "reason": " \t"}],
+    [{"path": "../src/client.py", "literal": SYNTHETIC_ENDPOINT, "reason": "Synthetic reason"}],
+    [{"path": "src/client.py", "literal": SYNTHETIC_ENDPOINT, "reason": reason}
+     for reason in ("First reason", "Second reason")],
+])
+def test_source_literal_requires_valid_exact_allowlist_rows(root, monkeypatch, rows):
+    base, candidate = "1" * 40, "2" * 40
+    committed = {
+        f"{base}:{source_literals.SCHEMA_PATH}": (root / source_literals.SCHEMA_PATH).read_bytes(),
+        f"{candidate}:{source_literals.POLICY_PATH}": json.dumps({"schemaVersion": 1, "allowlist": rows}).encode(),
+    }
+
+    def git(command, path):
+        assert command == "show"
+        return committed[path]
+
+    monkeypatch.setattr(source_literals, "git", git)
+    with pytest.raises(source_literals.ScreenError, match="allowlist or its base schema is invalid") as error:
+        source_literals.load_allowlist(base, candidate)
+    assert SYNTHETIC_ENDPOINT not in str(error.value)
+
+
+@pytest.mark.parametrize("attributes", [
+    b"src/client.py\0linguist-generated\0set",
+    b"src/client.py\0linguist-generated\0",
+    b"src/client.py\0linguist-generated\0set\0extra\0",
+])
+def test_source_literal_rejects_malformed_attribute_triples(monkeypatch, attributes):
+    def git(*args, input=None):
+        if args[0] == "ls-tree":
+            return b"100644 blob " + b"1" * 40 + b"\tsrc/client.py\0"
+        assert args[2] == "check-attr"
+        return attributes
+
+    monkeypatch.setattr(source_literals, "git", git)
+    with pytest.raises(ValueError):
+        list(source_literals.source_blobs("2" * 40, "3" * 40))
+
+
+@pytest.mark.parametrize("event_name", ["pull_request", "merge_group"])
+def test_source_literal_checks_the_event_tree_with_base_exclusions(root, tmp_path, monkeypatch, capsys, event_name):
+    def git(*args, input=None):
+        return subprocess.run(
+            ["git", "--no-replace-objects", *args],
+            cwd=tmp_path, input=input, check=True, capture_output=True, timeout=10,
+        ).stdout
+
+    def write(path, content):
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(content, encoding="utf-8")
+
+    def commit(message):
+        git("add", "--all")
+        git("commit", "-qm", message)
+        return git("rev-parse", "HEAD").decode("ascii").strip()
+
+    git("init", "-qb", "main", "--template=")
+    git("config", "user.name", "Synthetic CI")
+    git("config", "user.email", "ci@example.com")
+    git("config", "commit.gpgsign", "false")
+    git("config", "core.hooksPath", str(tmp_path / "unused-hooks"))
+    attributes = "src/generated.js linguist-generated\nsrc/source.js linguist-generated=false\n"
+    write(".gitattributes", attributes)
+    write(source_literals.SCHEMA_PATH, (root / source_literals.SCHEMA_PATH).read_text(encoding="utf-8"))
+    write(source_literals.POLICY_PATH, (root / source_literals.POLICY_PATH).read_text(encoding="utf-8"))
+    base = commit("Install screening policy")
+    git("switch", "-qc", "topic")
+
+    literal_source = f'value = "{SYNTHETIC_ENDPOINT}"\n'
+    write(".gitattributes", attributes + "src/client.py linguist-generated\n")
+    write(source_literals.SCHEMA_PATH, "{}")
+    write(source_literals.POLICY_PATH, json.dumps({"schemaVersion": 1, "allowlist": [{
+        "path": "src/approved.py", "literal": SYNTHETIC_ENDPOINT, "reason": "Synthetic reviewer-approved endpoint",
+    }]}))
+    for path in (
+        "src/client.py", "src/approved.py", "src/generated.js", "configs/sample.json",
+        "src/baloot_platform/resources/configs/sample.json", "tests/probe.py", "sdk/go/client_test.go",
+        "src/dashboard/e2e/flows.spec.ts", "src/dashboard/tsconfig.tests.json",
+    ):
+        write(path, literal_source)
+    write("src/source.js", f'const ip = "{SYNTHETIC_IP}";\n')
+    head = commit("Add synthetic source literals")
+    if event_name == "pull_request":
+        git("switch", "-q", "main")
+        git("merge", "--no-ff", "--no-edit", "topic")
+        candidate = git("rev-parse", "HEAD").decode("ascii").strip()
+        event = {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
+    else:
+        candidate = head
+        event = {"merge_group": {"base_sha": base, "head_sha": head}}
+    write("src/client.py", "value = None\n")
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(source_literals.ScreenError, match="Move source network literals"):
+        source_literals.screen(event_name, event, candidate)
+    output = capsys.readouterr().out
+    assert output.splitlines() == ['Network literal in "src/client.py":1.', 'Network literal in "src/source.js":1.']
+    assert SYNTHETIC_ENDPOINT not in output
+    assert SYNTHETIC_IP not in output
+    with pytest.raises(source_literals.ScreenError, match="checkout must match the event commit"):
+        source_literals.screen(event_name, event, base)
 
 
 @pytest.fixture
