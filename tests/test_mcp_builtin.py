@@ -404,14 +404,18 @@ def test_mcp_task_rejected_by_tool_validation_reaches_failed_state(monkeypatch, 
     assert task["error"] == "The tool could not complete the request."
 
 
-def test_mcp_tool_upstream_refusal_exposes_only_standard_status(monkeypatch):
+@pytest.mark.parametrize(("status", "message"), [(404, "404 Not Found"), (409, "409 Conflict")])
+def test_mcp_tool_upstream_refusal_exposes_only_standard_status(monkeypatch, status, message):
     base = "https://mcp-upstream.example"
     monkeypatch.setenv("BALOOT_API_URL", base)
     transport = httpx.MockTransport(
-        lambda _request: httpx.Response(404, text="synthetic upstream details")
+        lambda _request: httpx.Response(status, text="synthetic upstream details")
     )
     with httpx.Client(base_url=base, transport=transport) as client:
         monkeypatch.setitem(mcp._API_CLIENTS, base, client)
+        with pytest.raises(httpx.HTTPStatusError) as direct:
+            mcp._api("GET", "/api/v1/games/fixture")
+        assert direct.value.response.status_code == status
         protocol = MCPProtocol(initialized=True)
         response = protocol.process({
             "jsonrpc": "2.0",
@@ -421,7 +425,7 @@ def test_mcp_tool_upstream_refusal_exposes_only_standard_status(monkeypatch):
         })
     assert response["result"] == {
         "isError": True,
-        "content": [{"type": "text", "text": "404 Not Found"}],
+        "content": [{"type": "text", "text": message}],
     }
 
 

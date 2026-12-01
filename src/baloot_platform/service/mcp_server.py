@@ -151,9 +151,6 @@ def _api(
             detail = None
         if isinstance(detail, dict) and detail.get("reason") == "time_censored":
             raise SearchTimeBudgetExceeded(str(detail.get("message") or "time-censored evidence"))
-    if 400 <= response.status_code < 500:
-        phrase = httpx.codes.get_reason_phrase(response.status_code)
-        raise _MCPToolRefusal(f"{response.status_code} {phrase}".rstrip())
     response.raise_for_status()
     return response.json()
 
@@ -1606,6 +1603,9 @@ class MCPProtocol:
                     result["content"][0]["text"] = json.dumps(detail, ensure_ascii=False)
                 elif isinstance(exc, _MCPToolRefusal):
                     result["content"][0]["text"] = exc.message
+                elif isinstance(exc, httpx.HTTPStatusError) and exc.response.is_client_error:
+                    status = exc.response.status_code
+                    result["content"][0]["text"] = f"{status} {httpx.codes.get_reason_phrase(status)}".rstrip()
                 else:
                     result["_meta"] = {"requestId": _record_failure("tools/call", exc)}
                 if task_record is not None:
