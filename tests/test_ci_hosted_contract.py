@@ -1,6 +1,7 @@
 """Hosted workflow policy and its fail-closed producer contract."""
 import ast
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
+from ipaddress import IPv4Address, IPv6Address
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ import pytest
 import yaml
 from jsonschema import Draft202012Validator, ValidationError
 
-from ci import commit_screen, critical_review
+from ci import commit_screen, critical_review, source_literals
 from ci import review_verdict_poster
 from scripts import ci_scope
 from scripts import run_required_pytest
@@ -25,6 +26,294 @@ import asan_verifier_integration
 
 
 NO_QA_JOURNEY = "(!inputs.qa-journey || inputs.qa-journey == 'none')"
+
+
+SYNTHETIC_ENDPOINT = "https://service.source-literal-fixture.internal/v1"
+SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
+ATTESTATION_TYPE = "https://in-toto.io/Statement/v1"
+# RFC 2544 and RFC 5180 reserve these ranges for benchmarking.
+SYNTHETIC_IP = str(IPv4Address(bytes((198, 18, 0, 17))))
+SYNTHETIC_IPV6 = str(IPv6Address(bytes.fromhex("2001 0002 0000 0000 0000 0000 0000 0017")))
+
+
+@pytest.mark.parametrize(("path", "source"), [
+    ("src/client.py", '''
+# https://service.source-literal-fixture.internal/comments
+samples = [
+    "http://127.0.0.1:5000", "https://a.localhost.", "http://[::1]", "http://0.0.0.0",
+    "::", "::ffff:127.0.0.1", "192.0.2.1", "198.51.100.2", "203.0.113.3", "2001:db8::5",
+    "https://docs.example.com", "https://example.net", "https://a.example.org",
+    "https://a.example", "https://a.test", "https://a.invalid",
+    "http:///no-host", "/relative/path", "custom://fixture.internal",
+    "file://fixture.internal/home",
+]
+'''),
+    ("src/client.py", f'value = "urn:ip:{SYNTHETIC_IP}"\n'),
+    ("src/view.svg", '''
+<!-- https://fixture.internal/comment -->
+<svg xmlns="https://fixture.internal/svg" xmlns:xlink="https://fixture.internal/xlink"/>
+'''),
+    ("src/client.ts", '''
+// https://fixture.internal/line
+/* https://fixture.internal/block */
+'''),
+    ("schemas/probe.schema.json", json.dumps({
+        "$id": SYNTHETIC_ENDPOINT,
+        "$schema": SCHEMA_DIALECT,
+        "$defs": {"item": {"$ref": SYNTHETIC_ENDPOINT}},
+    })),
+    ("src/statement.json", json.dumps({
+        "_type": ATTESTATION_TYPE,
+        "subject": [{"name": "sample", "digest": {"sha256": "0" * 64}}],
+        "predicateType": SYNTHETIC_ENDPOINT,
+        "predicate": {},
+    })),
+    ("migrations/001.sql", """
+-- https://fixture.internal/comment
+/* https://fixture.internal/block */
+SELECT 'https://fixture.example';
+"""),
+])
+def test_source_literal_standard_exclusions(path, source):
+    assert list(source_literals.find_literals(path, source)) == []
+
+
+@pytest.mark.parametrize(("path", "source", "expected"), [
+    ("src/client.py", f'url = "{SYNTHETIC_ENDPOINT}"  # ignored\nip = "{SYNTHETIC_IP}"\nport = "{SYNTHETIC_IP}:8443"\n',
+     [(1, SYNTHETIC_ENDPOINT), (2, SYNTHETIC_IP), (3, SYNTHETIC_IP)]),
+    ("src/client.ts", 'const endpoint = "wss://service.source-literal-fixture.internal/v1";\n',
+     [(1, "wss://service.source-literal-fixture.internal/v1")]),
+    ("src/client.js", 'const endpoint = "//service.source-literal-fixture.internal/v1";\n',
+     [(1, "//service.source-literal-fixture.internal/v1")]),
+    ("migrations/001.sql", f"SELECT '[{SYNTHETIC_IPV6}]'::text;\n", [(1, SYNTHETIC_IPV6)]),
+    ("src/view.html", f'<a href="{SYNTHETIC_ENDPOINT}">service</a>\n', [(1, SYNTHETIC_ENDPOINT)]),
+    ("src/record.json", f'{{"endpoint": "{SYNTHETIC_ENDPOINT}"}}\n', [(1, SYNTHETIC_ENDPOINT)]),
+])
+def test_source_literal_reports_network_values_in_source(path, source, expected):
+    assert list(source_literals.find_literals(path, source)) == expected
+
+
+@pytest.mark.parametrize(("path", "source", "match_count"), [
+    ("src/client.py", f'entry = {{"$ref": "{SYNTHETIC_ENDPOINT}", "predicateType": "{SYNTHETIC_ENDPOINT}"}}\n', 2),
+    ("src/application.json", json.dumps({
+        key: SYNTHETIC_ENDPOINT for key in ("$id", "$schema", "$ref", "_type", "predicateType")
+    }), 5),
+    ("schemas/probe.schema.json", json.dumps({
+        "$schema": SCHEMA_DIALECT,
+        "$defs": {"item": {"$ref": SYNTHETIC_ENDPOINT}},
+        "examples": [{"$ref": SYNTHETIC_ENDPOINT}],
+    }), 1),
+    ("src/statement.json", json.dumps({
+        "_type": ATTESTATION_TYPE,
+        "subject": [{"name": "sample", "digest": {"sha256": "0" * 64}}],
+        "predicateType": SYNTHETIC_ENDPOINT,
+        "predicate": {"predicateType": SYNTHETIC_ENDPOINT},
+    }), 1),
+    ("src/view.html", (
+        f'<script>const s = "<svg xmlns=\'{SYNTHETIC_ENDPOINT}\'/>";</script>'
+        f'<div data-note="xmlns=\'{SYNTHETIC_ENDPOINT}\'"></div>'
+        f'<div xmlns="{SYNTHETIC_ENDPOINT}"></div><svg xmlns="{SYNTHETIC_ENDPOINT}"></svg>'
+    ), 3),
+])
+def test_source_literal_requires_real_identifier_context(path, source, match_count):
+    assert list(source_literals.find_literals(path, source)) == [(1, SYNTHETIC_ENDPOINT)] * match_count
+
+
+@pytest.mark.parametrize(("path", "source", "expected"), [
+    ("schemas/probe.schema.json", json.dumps({
+        "$schema": SCHEMA_DIALECT,
+        "$id": SYNTHETIC_IP,
+        "$defs": {"valid": {"$ref": SYNTHETIC_ENDPOINT}, "invalid": {"$ref": f"{SYNTHETIC_ENDPOINT}%zz"}},
+    }), [SYNTHETIC_IP, f"{SYNTHETIC_ENDPOINT}%zz"]),
+    ("schemas/probe.schema.json", json.dumps({
+        "$schema": SCHEMA_DIALECT,
+        "$defs": {
+            "ipvfuture": {"$ref": "https://[v1.fixture:part!]/%41"},
+            "uppercase": {"$ref": "https://[Vf.fixture:part!]/schema"},
+            "ipv6": {"$ref": f"https://[{SYNTHETIC_IPV6}]/schema"},
+            "invalid": {"$ref": "https://[v1.fixture%41]/schema"},
+        },
+    }), ["https://[v1.fixture%41]/schema"]),
+    ("src/statement.json", json.dumps({
+        "_type": ATTESTATION_TYPE,
+        "subject": [{"name": "sample", "digest": {"sha256": "0" * 64}}],
+        "predicateType": SYNTHETIC_IPV6,
+    }), [SYNTHETIC_IPV6]),
+    ("src/view.svg", f'<svg xmlns="{SYNTHETIC_IP}" xmlns:valid="{SYNTHETIC_ENDPOINT}"/>', [SYNTHETIC_IP]),
+])
+def test_source_literal_requires_valid_identifier_uri(path, source, expected):
+    assert list(source_literals.find_literals(path, source)) == [(1, literal) for literal in expected]
+
+
+@pytest.mark.parametrize("rows", [
+    [{"path": "src/client.py", "literal": SYNTHETIC_ENDPOINT}],
+    [{"path": "src/client.py", "literal": SYNTHETIC_ENDPOINT, "reason": " \t"}],
+    [{"path": "../src/client.py", "literal": SYNTHETIC_ENDPOINT, "reason": "Synthetic reason"}],
+    [{"path": "src/client.py", "literal": SYNTHETIC_ENDPOINT, "reason": reason}
+     for reason in ("First reason", "Second reason")],
+])
+def test_source_literal_requires_valid_exact_allowlist_rows(root, monkeypatch, rows):
+    base, candidate = "1" * 40, "2" * 40
+    committed = {
+        f"{base}:{source_literals.SCHEMA_PATH}": (root / source_literals.SCHEMA_PATH).read_bytes(),
+        f"{candidate}:{source_literals.POLICY_PATH}": json.dumps({"schemaVersion": 1, "allowlist": rows}).encode(),
+    }
+
+    def git(command, path):
+        assert command == "show"
+        return committed[path]
+
+    monkeypatch.setattr(source_literals, "git", git)
+    with pytest.raises(source_literals.ScreenError, match="allowlist or its base schema is invalid") as error:
+        source_literals.load_allowlist(base, candidate)
+    assert SYNTHETIC_ENDPOINT not in str(error.value)
+
+
+@pytest.mark.parametrize("attributes", [
+    b"src/client.py\0linguist-generated\0set",
+    b"src/client.py\0linguist-generated\0",
+    b"src/client.py\0linguist-generated\0set\0extra\0",
+])
+def test_source_literal_rejects_malformed_attribute_triples(monkeypatch, attributes):
+    def git(*args, input=None):
+        if args[0] == "ls-tree":
+            return b"100644 blob " + b"1" * 40 + b"\tsrc/client.py\0"
+        assert args[2] == "check-attr"
+        return attributes
+
+    monkeypatch.setattr(source_literals, "git", git)
+    with pytest.raises(ValueError):
+        list(source_literals.source_blobs("2" * 40, "3" * 40))
+
+
+@pytest.mark.parametrize(("fault", "diagnostic"), [
+    ("ls-tree", "unterminated source tree record"),
+    ("cat-file", "unexpected trailing source blob data"),
+])
+def test_source_literal_rejects_malformed_git_framing(monkeypatch, fault, diagnostic):
+    oid = b"1" * 40
+    path = b"src/client.py"
+    payload = b"value = None\n"
+    responses = {
+        "ls-tree": b"100644 blob " + oid + b"\t" + path + b"\0",
+        "-c": path + b"\0linguist-generated\0unspecified\0",
+        "cat-file": oid + b" blob " + str(len(payload)).encode() + b"\n" + payload + b"\n",
+    }
+    if fault == "ls-tree":
+        responses[fault] = responses[fault][:-1]
+    else:
+        responses[fault] += b"trailing"
+
+    monkeypatch.setattr(source_literals, "git", lambda command, *args, input=None: responses[command])
+    with pytest.raises(source_literals.ScreenError, match=diagnostic):
+        list(source_literals.source_blobs("2" * 40, "3" * 40))
+
+
+@pytest.mark.parametrize("metadata", [
+    b"100664 blob " + b"1" * 40,
+    b"100644 commit " + b"1" * 40,
+    b"100644  blob " + b"1" * 40,
+    b"100644 blob " + b"1" * 39,
+    b"100644 blob " + b"z" * 40,
+    b"100644 blob " + b"0" * 40,
+])
+def test_source_literal_validates_excluded_tree_records(monkeypatch, metadata):
+    def git(command, *args, input=None):
+        assert command == "ls-tree"
+        return metadata + b"\tdocs/guide.md\0"
+
+    monkeypatch.setattr(source_literals, "git", git)
+    with pytest.raises(source_literals.ScreenError, match="invalid source tree record"):
+        list(source_literals.source_blobs("2" * 40, "3" * 40))
+
+
+def test_source_literal_rejects_duplicate_tree_paths_before_source_filtering(monkeypatch):
+    def git(command, *args, input=None):
+        assert command == "ls-tree"
+        return b"120000 blob " + b"1" * 40 + b"\tdocs/guide.md\0" + b"100644 blob " + b"2" * 40 + b"\tdocs/guide.md\0"
+
+    monkeypatch.setattr(source_literals, "git", git)
+    with pytest.raises(source_literals.ScreenError, match="duplicate source tree path"):
+        list(source_literals.source_blobs("2" * 40, "3" * 40))
+
+
+def test_source_literal_rejects_duplicate_event_keys(tmp_path, monkeypatch):
+    payload = tmp_path / "event.json"
+    payload.write_text('{"pull_request":{"base":{"sha":"first","sha":"second"}}}', encoding="utf-8")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(payload))
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_SHA", "3" * 40)
+    monkeypatch.setattr(source_literals, "screen", lambda *args: pytest.fail("Screened an ambiguous event"))
+
+    with pytest.raises(SystemExit, match="could not read or verify the Git event inputs") as error:
+        source_literals.main()
+    assert "first" not in str(error.value)
+    assert "second" not in str(error.value)
+
+
+@pytest.mark.parametrize("event_name", ["pull_request", "merge_group"])
+def test_source_literal_checks_the_event_tree_with_base_exclusions(root, tmp_path, monkeypatch, capsys, event_name):
+    def git(*args, input=None):
+        return subprocess.run(
+            ["git", "--no-replace-objects", *args],
+            cwd=tmp_path, input=input, check=True, capture_output=True, timeout=10,
+        ).stdout
+
+    def write(path, content):
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(content, encoding="utf-8")
+
+    def commit(message):
+        git("add", "--all")
+        git("commit", "-qm", message)
+        return git("rev-parse", "HEAD").decode("ascii").strip()
+
+    git("init", "-qb", "main", "--template=")
+    git("config", "user.name", "Synthetic CI")
+    git("config", "user.email", "ci@example.com")
+    git("config", "commit.gpgsign", "false")
+    git("config", "core.hooksPath", str(tmp_path / "unused-hooks"))
+    attributes = "src/generated.js linguist-generated\nsrc/source.js linguist-generated=false\n"
+    write(".gitattributes", attributes)
+    write(source_literals.SCHEMA_PATH, (root / source_literals.SCHEMA_PATH).read_text(encoding="utf-8"))
+    write(source_literals.POLICY_PATH, (root / source_literals.POLICY_PATH).read_text(encoding="utf-8"))
+    base = commit("Install screening policy")
+    git("switch", "-qc", "topic")
+
+    literal_source = f'value = "{SYNTHETIC_ENDPOINT}"\n'
+    write(".gitattributes", attributes + "src/client.py linguist-generated\n")
+    write(source_literals.SCHEMA_PATH, "{}")
+    write(source_literals.POLICY_PATH, json.dumps({"schemaVersion": 1, "allowlist": [{
+        "path": "src/approved.py", "literal": SYNTHETIC_ENDPOINT, "reason": "Synthetic reviewer-approved endpoint",
+    }]}))
+    for path in (
+        "src/client.py", "src/approved.py", "src/generated.js", "configs/sample.json",
+        "src/baloot_platform/resources/configs/sample.json", "tests/probe.py", "sdk/go/client_test.go",
+        "src/dashboard/e2e/flows.spec.ts", "src/dashboard/tsconfig.tests.json",
+    ):
+        write(path, literal_source)
+    write("src/source.js", f'const ip = "{SYNTHETIC_IP}";\n')
+    head = commit("Add synthetic source literals")
+    if event_name == "pull_request":
+        git("switch", "-q", "main")
+        git("merge", "--no-ff", "--no-edit", "topic")
+        candidate = git("rev-parse", "HEAD").decode("ascii").strip()
+        event = {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
+    else:
+        candidate = head
+        event = {"merge_group": {"base_sha": base, "head_sha": head}}
+    write("src/client.py", "value = None\n")
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(source_literals.ScreenError, match="Move source network literals"):
+        source_literals.screen(event_name, event, candidate)
+    output = capsys.readouterr().out
+    assert output.splitlines() == ['Network literal in "src/client.py":1.', 'Network literal in "src/source.js":1.']
+    assert SYNTHETIC_ENDPOINT not in output
+    assert SYNTHETIC_IP not in output
+    with pytest.raises(source_literals.ScreenError, match="checkout must match the event commit"):
+        source_literals.screen(event_name, event, base)
 
 
 @pytest.fixture
