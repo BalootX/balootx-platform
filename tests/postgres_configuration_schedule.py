@@ -7,15 +7,18 @@ import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
+from uuid import uuid4
 
 import psycopg
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from baloot_platform.config import build_bundle
@@ -29,6 +32,7 @@ from baloot_platform.configuration import (
 )
 from baloot_platform.configuration.schedule import ConfigurationIntegrityError, ConfigurationScheduleConflict
 from baloot_platform.identity import IdentityService, SQLiteIdentityStore
+from baloot_platform.research import postgres_store
 from baloot_platform.security import AuthorizationPolicy
 from baloot_platform.service.container import _PACKAGED_RESEARCH_BUNDLES
 from baloot_platform.service.routes.configuration import (
@@ -43,9 +47,11 @@ from baloot_platform.storage.request_context import (
 from scripts.migrate_postgres import apply_migrations, migration_batches
 from scripts.verify_live_postgres_research import (
     _assert_schema_contract,
+    _create_shards,
     _migration_schema_contract,
     _prove_configuration_schedule,
     _prove_configuration_v25_schema,
+    _put_recipe_and_run,
     _synthetic_runtime_environment,
 )
 
@@ -160,6 +166,68 @@ def migrated_postgres(root: Path, tmp_path_factory: pytest.TempPathFactory) -> t
 
     apply_migrations(migrator_dsn, migration.parent)
     return migrator_dsn, make_conninfo(dsn, user="configuration_app")
+
+
+def test_concurrent_research_shards_have_isolated_databases(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    admin_dsn = os.environ["BALOOT_TEST_POSTGRES_URL"]
+    prefix = f"ci_research_{uuid4().hex}"
+    databases = [f"{prefix}_{index}" for index in (1, 2)]
+    ready = Barrier(len(databases))
+    clock = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    normalize = postgres_store.normalize_lease_moment
+    monkeypatch.setattr(
+        postgres_store, "normalize_lease_moment", lambda now: normalize(clock if now is None else now),
+    )
+
+    def run_shard(database: str) -> tuple[str, str]:
+        dsn = make_conninfo(admin_dsn, dbname=database, connect_timeout=5)
+        try:
+            apply_migrations(dsn, root / "migrations")
+            with closing(postgres_store.PostgresResearchStoreV1(dsn)) as store:
+                with store.pool.connection() as connection:
+                    assert connection.execute("SELECT current_database() AS name").fetchone()["name"] == database
+                # Fixed keys make shared data fail instead of silently separating the workers.
+                recipe, run = _put_recipe_and_run(store, suffix="ci-shard-isolation")
+                run_code = run["runCode"]
+                _create_shards(store, recipe=recipe, run=run, count=1)
+                lease = store.claim_shard(run_code, worker_id=database, lease_seconds=30)
+                assert lease is not None and lease["fencingToken"] == 1
+                ready.wait(timeout=30)
+                assert store.claim_shard(run_code, worker_id="competing-worker", lease_seconds=30) is None
+                with pytest.raises(RuntimeError, match="stale research shard completion"):
+                    store.complete_shard(
+                        lease["shardId"], worker_id="competing-worker",
+                        fencing_token=lease["fencingToken"], result={},
+                    )
+                store.complete_shard(
+                    lease["shardId"], worker_id=database,
+                    fencing_token=lease["fencingToken"], result={"ciShard": database},
+                )
+            return dsn, run_code
+        except Exception:
+            ready.abort()
+            raise
+
+    with psycopg.connect(admin_dsn, autocommit=True) as admin, ExitStack() as cleanup:
+        for database in databases:
+            identifier = sql.Identifier(database)
+            admin.execute(sql.SQL("CREATE DATABASE {}").format(identifier))
+            cleanup.callback(admin.execute, sql.SQL("DROP DATABASE {}").format(identifier))
+        with ThreadPoolExecutor(max_workers=len(databases)) as workers:
+            completed = list(workers.map(run_shard, databases))
+
+        shards = []
+        for database, (dsn, run_code) in zip(databases, completed, strict=True):
+            with closing(postgres_store.PostgresResearchStoreV1(dsn)) as reopened:
+                (saved,) = reopened.list_shards(run_code)
+            assert saved["status"] == "completed"
+            assert saved["attemptCount"] == saved["fencingToken"] == 1
+            assert saved["result"] == {"ciShard": database}
+            shards.append({"database": database, "shardId": saved["shardId"], "result": saved["result"]})
+
+    assert shards[0]["shardId"] == shards[1]["shardId"]
+    receipt = {"head": os.environ["GITHUB_SHA"], "shards": shards}
+    Path(os.environ["BALOOT_POSTGRES_SHARD_RECEIPT"]).write_text(json.dumps(receipt) + "\n", encoding="utf-8")
 
 
 def test_profile_audit_replays_previous_release_and_appends_reasoned_events(
