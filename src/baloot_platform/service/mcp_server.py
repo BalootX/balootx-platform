@@ -3,17 +3,20 @@
 The local stdio transport is implemented directly over newline-delimited JSON-RPC.
 A stateless Streamable HTTP transport is also provided through FastAPI.  Both
 transports delegate to the authoritative platform services and contain no
-Baloot rule implementation.
+Baloot rule implementation. Unexpected failures return a server-generated
+diagnostic reference that matches the structured service event.
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import secrets
 import sqlite3
 import sys
 import threading
+import uuid
 from urllib.parse import urlencode
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -32,6 +35,7 @@ from baloot_platform.config import build_bundle, data_root, platform_root
 from baloot_platform.configuration.models import TRANSITION_REASON_MAX_LENGTH, TRANSITION_REASON_MIN_LENGTH
 from baloot_platform.core.enums import Seat
 from baloot_platform.core.serialization import continue_trusted_context, replay_trusted_context
+from baloot_platform.observability import configure_event_logging, log_event
 from baloot_platform.version import __version__
 from baloot_platform.security import Scope, SignedAccessTokenService
 
@@ -52,6 +56,7 @@ _REQUEST_SUBJECT: ContextVar[str] = ContextVar("baloot_mcp_subject", default="")
 _REQUEST_TENANT: ContextVar[str] = ContextVar("baloot_mcp_tenant", default="")
 _API_CLIENTS: dict[str, httpx.Client] = {}
 _API_CLIENT_LOCK = threading.RLock()
+_TOOL_FAILURE = "The tool could not complete the request."
 
 
 class MCPError(Exception):
@@ -62,23 +67,43 @@ class MCPError(Exception):
         self.data = data
 
 
+class _MCPToolRefusal(Exception):
+    """A tool refusal with an intentional client-facing message."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+def _record_failure(operation: str, exc: Exception) -> str:
+    request_id = uuid.uuid4().hex
+    log_event(
+        "mcp.request_failed",
+        level=logging.ERROR,
+        operation=operation,
+        request_id=request_id,
+        error_type=type(exc).__name__,
+    )
+    return request_id
+
+
 def _truthy(name: str, default: str = "false") -> bool:
     return os.environ.get(name, default).lower() in {"1", "true", "yes", "on"}
 
 
 def _require_mutations() -> None:
     if not _truthy("BALOOT_MCP_ALLOW_MUTATIONS"):
-        raise PermissionError("MCP mutation tools are disabled")
+        raise _MCPToolRefusal("MCP mutation tools are disabled")
     scopes = _REQUEST_SCOPES.get()
     if Scope.PLAY.value not in scopes and Scope.CONFIG_ADMIN.value not in scopes:
-        raise PermissionError("MCP access token is missing baloot.play")
+        raise _MCPToolRefusal("MCP access token is missing baloot.play")
 
 
 def _require_config_admin() -> None:
     if not _truthy("BALOOT_MCP_ALLOW_MUTATIONS"):
-        raise PermissionError("MCP mutation tools are disabled")
+        raise _MCPToolRefusal("MCP mutation tools are disabled")
     if Scope.CONFIG_ADMIN.value not in _REQUEST_SCOPES.get():
-        raise PermissionError("MCP access token is missing baloot.config.admin")
+        raise _MCPToolRefusal("MCP access token is missing baloot.config.admin")
 
 
 def _require_trusted() -> None:
@@ -87,7 +112,7 @@ def _require_trusted() -> None:
         return
     if os.environ.get("BALOOT_ENV", "development").lower() in {"development", "test"}:
         return
-    raise PermissionError("MCP trusted hidden-information tools require baloot.hidden.read")
+    raise _MCPToolRefusal("MCP trusted hidden-information tools require baloot.hidden.read")
 
 
 def _api(
@@ -891,7 +916,7 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         complete = replay_trusted_context(_require_argument(arguments, "state"), bundle.rules)
         seat = Seat.parse(str(arguments.get("observer", "south")))
         if complete.current_player != seat:
-            raise ValueError("observer must be the current player")
+            raise _MCPToolRefusal("observer must be the current player")
         information = InformationState.from_complete(complete, seat)
         conventions = json.loads(json.dumps(bundle.convention))
         conventions["apply_to_probability"] = bool(arguments.get("experimental_conventions", False))
@@ -1450,12 +1475,13 @@ class MCPTaskStore:
             conn.execute("INSERT INTO mcp_tasks VALUES(?,?,?,?,?,?,?)", (task_id,"working",json.dumps(request,ensure_ascii=False),None,None,now,now))
         return self.get(task_id)
 
-    def finish(self, task_id: str, *, result: Any | None = None, error: str | None = None) -> dict[str, Any]:
+    def finish(self, task_id: str, *, result: Any | None = None, failed: bool = False) -> dict[str, Any]:
         from datetime import datetime, timezone
-        status = "failed" if error else "completed"; now = datetime.now(timezone.utc).isoformat()
+        status = "failed" if failed else "completed"; now = datetime.now(timezone.utc).isoformat()
         with self._lock, sqlite3.connect(self.path) as conn:
             conn.execute("UPDATE mcp_tasks SET status=?,result_json=?,error=?,updated_at=? WHERE task_id=?",
-                         (status, json.dumps(result,ensure_ascii=False) if result is not None else None, error, now, task_id))
+                         (status, json.dumps(result,ensure_ascii=False) if result is not None else None,
+                          _TOOL_FAILURE if failed else None, now, task_id))
         return self.get(task_id)
 
     def cancel(self, task_id: str) -> dict[str, Any]:
@@ -1467,9 +1493,11 @@ class MCPTaskStore:
 
     def get(self, task_id: str) -> dict[str, Any]:
         with sqlite3.connect(self.path) as conn:
-            row=conn.execute("SELECT task_id,status,request_json,result_json,error,created_at,updated_at FROM mcp_tasks WHERE task_id=?",(task_id,)).fetchone()
+            row=conn.execute("SELECT task_id,status,request_json,result_json,created_at,updated_at FROM mcp_tasks WHERE task_id=?",(task_id,)).fetchone()
         if row is None: raise KeyError(task_id)
-        return {"taskId":row[0],"status":row[1],"request":json.loads(row[2]),"result":json.loads(row[3]) if row[3] else None,"error":row[4],"createdAt":row[5],"updatedAt":row[6]}
+        # Older rows may contain exception text in the stored error column.
+        return {"taskId":row[0],"status":row[1],"request":json.loads(row[2]),"result":json.loads(row[3]) if row[3] else None,
+                "error":_TOOL_FAILURE if row[1] == "failed" else None,"createdAt":row[4],"updatedAt":row[5]}
 
     def list(self, limit: int = 100) -> list[dict[str, Any]]:
         with sqlite3.connect(self.path) as conn:
@@ -1560,18 +1588,26 @@ class MCPProtocol:
                 }
                 if task_record is not None:
                     result["task"] = task_record
-            except MCPError:
-                raise
             except Exception as exc:  # tool failures are ordinary MCP tool errors
                 if task_record is not None:
-                    task_record = _MCP_TASKS.finish(task_record["taskId"], error=str(exc))
+                    task_record = _MCP_TASKS.finish(task_record["taskId"], failed=True)
+                if isinstance(exc, MCPError):
+                    raise
                 result = {
-                    "content": [{"type": "text", "text": str(exc)}],
+                    "content": [{"type": "text", "text": _TOOL_FAILURE}],
                     "isError": True,
                 }
                 if isinstance(exc, SearchTimeBudgetExceeded):
-                    result["structuredContent"] = exc.to_detail()
-                    result["content"][0]["text"] = json.dumps(exc.to_detail(), ensure_ascii=False)
+                    detail = exc.to_detail()
+                    result["structuredContent"] = detail
+                    result["content"][0]["text"] = json.dumps(detail, ensure_ascii=False)
+                elif isinstance(exc, _MCPToolRefusal):
+                    result["content"][0]["text"] = exc.message
+                elif isinstance(exc, httpx.HTTPStatusError) and exc.response.is_client_error:
+                    status = exc.response.status_code
+                    result["content"][0]["text"] = f"{status} {httpx.codes.get_reason_phrase(status)}".rstrip()
+                else:
+                    result["_meta"] = {"requestId": _record_failure("tools/call", exc)}
                 if task_record is not None:
                     result["task"] = task_record
             return None if is_notification else self._result(request_id, result)
@@ -1688,28 +1724,42 @@ class MCPProtocol:
         return {"jsonrpc": "2.0", "id": request_id, "error": payload}
 
 
+def _decode_error(exc: Exception) -> dict[str, Any]:
+    if not isinstance(exc, (ValueError, RecursionError)):
+        return _internal_error(None, exc)
+    reference = _record_failure("parse", exc)
+    return MCPProtocol.error_response(None, MCPError(-32700, "parse error", {"requestId": reference}))
+
+
+def _internal_error(request_id: Any, exc: Exception) -> dict[str, Any]:
+    reference = _record_failure("process", exc)
+    return MCPProtocol.error_response(request_id, MCPError(-32603, "internal error", {"requestId": reference}))
+
+
+def _process_request(protocol: MCPProtocol, message: Any) -> dict[str, Any] | None:
+    request_id = message.get("id") if isinstance(message, dict) else None
+    try:
+        return protocol.process(message)
+    except MCPError as exc:
+        return MCPProtocol.error_response(request_id, exc)
+    except SearchTimeBudgetExceeded as exc:
+        return MCPProtocol.error_response(request_id, MCPError(-32000, "time-censored evidence", exc.to_detail()))
+    except Exception as exc:
+        return _internal_error(request_id, exc)
+
+
 def run_stdio() -> None:
     protocol = MCPProtocol()
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
             continue
-        request_id: Any = None
         try:
             message = json.loads(line)
-            if isinstance(message, dict):
-                request_id = message.get("id")
-            response = protocol.process(message)
-        except json.JSONDecodeError as exc:
-            response = MCPProtocol.error_response(None, MCPError(-32700, "parse error", str(exc)))
-        except MCPError as exc:
-            response = MCPProtocol.error_response(request_id, exc)
-        except SearchTimeBudgetExceeded as exc:
-            response = MCPProtocol.error_response(
-                request_id, MCPError(-32000, "time-censored evidence", exc.to_detail())
-            )
-        except Exception as exc:  # defensive protocol boundary
-            response = MCPProtocol.error_response(request_id, MCPError(-32603, "internal error", str(exc)))
+        except Exception as exc:
+            response = _decode_error(exc)
+        else:
+            response = _process_request(protocol, message)
         if response is not None:
             sys.stdout.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n")
             sys.stdout.flush()
@@ -1820,8 +1870,10 @@ def create_http_app() -> FastAPI:
             return JSONResponse(status_code=401, content={"error": "unauthorized"}, headers={"WWW-Authenticate": f'Bearer resource_metadata="{metadata_url}"'})
         if mcp_protocol_version and mcp_protocol_version not in SUPPORTED_PROTOCOL_VERSIONS:
             return JSONResponse(status_code=400, content={"error": "unsupported MCP protocol version"})
-        try: message = await request.json()
-        except Exception as exc: return JSONResponse(status_code=400, content=MCPProtocol.error_response(None, MCPError(-32700, "parse error", str(exc))))
+        try:
+            message = await request.json()
+        except Exception as exc:
+            return JSONResponse(status_code=400, content=_decode_error(exc))
         session_id = mcp_session_id or secrets.token_urlsafe(18); sessions[session_id] = __import__("time").time()
         tokens = (
             _REQUEST_SCOPES.set(context["scopes"]), _REQUEST_AUTHORIZATION.set(context["authorization"]),
@@ -1830,14 +1882,7 @@ def create_http_app() -> FastAPI:
         try:
             protocol = MCPProtocol(initialized=True, negotiated_version=mcp_protocol_version or LATEST_PROTOCOL_VERSION)
             if isinstance(message, dict) and message.get("method") == "initialize": protocol.initialized = False
-            request_id = message.get("id") if isinstance(message, dict) else None
-            try: response = protocol.process(message)
-            except MCPError as exc: response = MCPProtocol.error_response(request_id, exc)
-            except SearchTimeBudgetExceeded as exc:
-                response = MCPProtocol.error_response(
-                    request_id, MCPError(-32000, "time-censored evidence", exc.to_detail())
-                )
-            except Exception as exc: response = MCPProtocol.error_response(request_id, MCPError(-32603, "internal error", str(exc)))
+            response = _process_request(protocol, message)
             if response is None: return Response(status_code=202, headers={"MCP-Session-Id": session_id})
             return JSONResponse(status_code=200, content=response, media_type="application/json", headers={"MCP-Session-Id": session_id})
         finally:
@@ -1847,6 +1892,7 @@ def create_http_app() -> FastAPI:
 
 
 def main() -> None:
+    configure_event_logging()
     transport = os.environ.get("BALOOT_MCP_TRANSPORT", "stdio").lower()
     if transport == "stdio":
         run_stdio()
