@@ -148,6 +148,13 @@ def test_localization_usage_manifest_is_deterministic_complete_and_packaged():
             "localization.profile.status",
         }
     )
+    settings = generator.load_foundry_settings_copy(ROOT)
+    settings_receipts = checked_in["servedSettingsReceipts"]
+    assert {item["primitiveId"] for item in settings_receipts} == {
+        f"localization.foundry_copy.groups.settings.{key}" for key in settings
+    }
+    copy_path = generator.FOUNDRY_SETTINGS_COPY_PATH
+    assert checked_in["sources"][copy_path.as_posix()] == generator._file_hash(ROOT / copy_path)
     receipts = {item["primitiveId"] for item in checked_in["receipts"]}
     assert receipts == expected
     assert checked_in["receiptCount"] == len(receipts)
@@ -166,7 +173,9 @@ def test_localization_usage_manifest_is_deterministic_complete_and_packaged():
         for value in node_usage["catalogConsumers"]
     }
     assert catalog_consumers
-    receipts_by_id = {item["primitiveId"]: item for item in checked_in["receipts"]}
+    receipts_by_id = {
+        item["primitiveId"]: item for item in (*checked_in["receipts"], *settings_receipts)
+    }
     for key in ('research_lesson_tag_template_predicate_id', 'research_lesson_tag_template_arguments'):
         assert receipts_by_id[f'localization.foundry_copy.groups.workflow.{key}'][
             'proofKind'] == 'registered_catalog_dynamic_vocabulary'
@@ -414,6 +423,7 @@ def test_localization_receipts_are_compiler_qualification_evidence():
         row.primitive_id: row for row in compiled.compiled.domain_ir.primitive_instances
     }
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    assert {receipt["primitiveId"] for receipt in manifest["servedSettingsReceipts"]}.isdisjoint(rows)
     for receipt in manifest["receipts"]:
         row = rows[receipt["primitiveId"]]
         assert row.behavioral_or_invariant_status == receipt["status"]

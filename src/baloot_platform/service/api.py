@@ -51,6 +51,7 @@ from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from baloot_platform.config import build_bundle
+from baloot_platform.service.foundry_copy import load_foundry_settings_copy
 from baloot_platform.configuration.schedule import (
     ConfigurationIntegrityError,
     ConfigurationScheduleConflict,
@@ -7488,6 +7489,7 @@ def foundry_dashboard():
     groups = profile["groups"]
     profile["groups"] = {
         **groups,
+        "settings": {**groups["settings"], **load_foundry_settings_copy(ROOT)},
         "helpers": {
             "request_timeout": ACTIVE_BUNDLE.video["challenge_copy"]["request_timeout"],
             **groups["helpers"],

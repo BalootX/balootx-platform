@@ -53,6 +53,7 @@ import {ResearchRecipeLedger} from './features/research/recipeLedger';
 import {ResearchRecipeController} from './features/research/recipes';
 import {researchRecipeErrorMessage} from './features/research/errorCopy';
 import {researchRecipeApi} from './api/research';
+import type {LocalSchedule, ProfileCreateRequest, StoredLocalSchedule} from './api/generated/types.gen';
 import {ResearchPerformanceSummary, ResearchStudio} from './features/research/workspace';
 import {copyJson, isSeatName, type JsonObject, type JsonValue, type SeatName} from './shared/json';
 import {date, number, hasFoundryCopy, requestTimeoutMessage, t, tCatalog, tVariant, useResearchWorkflowCopyRevision} from './shared/localization';
@@ -346,13 +347,19 @@ type ConfigProfile = {
   version: string;
   scope: string;
   scopeKey: string;
+  tenantId?: string | null;
+  environment?: string | null;
   status: string;
   payloadSha256: string;
   sequence: number;
   etag: number;
   updatedAt: string;
+  localSchedule?: StoredLocalSchedule;
   payload?: JsonObject;
 };
+const blankProfileSchedule = {effectiveFrom: '', effectiveUntil: '', timeZone: ''};
+type ProfileScheduleField = keyof typeof blankProfileSchedule;
+type ProfileScheduleError = {field?: ProfileScheduleField; message: string};
 type JsonSchema = JsonObject & {
   type?: string | string[];
   title?: string;
@@ -926,6 +933,12 @@ const thrillFieldAr: Record<string, string> = {
   narrativeArc:t("configuration_fields.label_thrill_narrative_arc"),
 };
 
+class ApiResponseError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 async function api<T>(path: string, init?: RequestInit, request: typeof fetch = fetchWithDeadline): Promise<T> {
   try {
     const response = await request(path, {
@@ -935,7 +948,7 @@ async function api<T>(path: string, init?: RequestInit, request: typeof fetch = 
     if (!response.ok) {
       let message = (t("helpers.m_dc85c66d7c4d") + response.status + ")");
       try { const body = await response.json(); message = body.detail || message; } catch (error) { if (isDeadlineError(error)) throw error; /* response is not JSON */ }
-      throw new Error(message);
+      throw new ApiResponseError(response.status, message);
     }
     return await response.json() as T;
   } catch (error) {
@@ -954,6 +967,29 @@ function configurationErrorCopy(error: unknown): string {
   return message.includes('missing required scope: baloot.config.admin')
     ? t("settings.m_16f5c65b587c")
     : message;
+}
+
+function profileScheduleError(error: unknown): ProfileScheduleError {
+  if (error instanceof ApiResponseError) {
+    if (error.status === 401 || error.status === 403) {
+      return {message: t("settings.m_16f5c65b587c")};
+    }
+    if (error.status === 422) {
+      if (error.message === 'localSchedule.timeZone requires a valid IANA time zone') {
+        return {field: 'timeZone', message: t("settings.profile_schedule_zone_error")};
+      }
+      if (error.message === 'effectiveUntil must be later than effectiveFrom') {
+        return {field: 'effectiveUntil', message: t("settings.profile_schedule_order_error")};
+      }
+      const bound = /^localSchedule\.(effectiveFrom|effectiveUntil) (?:does not exist in this time zone\.|is ambiguous in this time zone\.|must be a valid local ISO date-time without an offset$)/.exec(error.message)?.[1];
+      if (bound === 'effectiveFrom' || bound === 'effectiveUntil') {
+        return {field: bound, message: t("settings.profile_schedule_time_error")};
+      }
+    }
+  } else if (error instanceof Error && error.message === requestTimeoutMessage()) {
+    return {message: requestTimeoutMessage()};
+  }
+  return {message: t("settings.profile_schedule_create_error")};
 }
 
 function shortAudit(value?: string) { return value ? `${value.slice(0, 6)}…${value.slice(-4)}` : '—'; }
@@ -2518,7 +2554,7 @@ function ArchivedLaffaDetails({item,renders,busy,onPrepare}:{item:ArchivedLaffa;
   </>;
 }
 
-function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawer, setMessage}: {runtimeProfile:FoundryProfile|null; openHelp:string|null; setOpenHelp:(value:string|null)=>void; setDrawer:(value:DrawerState)=>void; setMessage:(value:string)=>void}) {
+function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawer, setMessage}: {runtimeProfile:FoundryProfile|null; openHelp:string|null; setOpenHelp:(value:string|null)=>void; setDrawer:(value:DrawerState)=>void; setMessage:(value:SetStateAction<string>)=>void}) {
   const [profiles, setProfiles] = useState<ConfigProfile[]>([]);
   const [bundles, setBundles] = useState<ConfigBundle[]>([]);
   const [compilerCoverage, setCompilerCoverage] = useState<CompilerCoverageSummary | null>(null);
@@ -2534,6 +2570,25 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   // A mutation's follow-up read keeps the intent that started the mutation.
   const profileIntent = useRef(0);
   const [saving, setSaving] = useState(false);
+  const clonePending = useRef(false);
+  const scheduleForm = useRef<HTMLFormElement>(null);
+  const [schedule, setSchedule] = useState(blankProfileSchedule);
+  const [scheduleError, setScheduleError] = useState<ProfileScheduleError | null>(null);
+  const scheduleHasBounds = Boolean(schedule.effectiveFrom || schedule.effectiveUntil);
+  useEffect(() => {
+    const form = scheduleForm.current;
+    if (!form || !scheduleError) return;
+    let target: HTMLElement | null;
+    if (scheduleError.field) {
+      const disclosure = form.querySelector('details');
+      if (disclosure) disclosure.open = true;
+      target = form.querySelector(`input[name="${scheduleError.field}"]`);
+    } else {
+      target = form.querySelector('[data-profile-create-error]');
+    }
+    target?.focus({preventScroll:true});
+    target?.scrollIntoView({block:'center', behavior:'instant'});
+  }, [scheduleError]);
   const [query, setQuery] = useState('');
   const [adminKey, setAdminKey] = useState('');
   const [compareRevision, setCompareRevision] = useState('');
@@ -2565,15 +2620,17 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
     ++profileIntent.current;
     setFamily(nextFamily); setSelected(null); setDraft(null);
   };
+  const applyProfile = useCallback((full: ConfigProfile, nextDraft: JsonObject) => {
+    setSelected(full); setDraft(nextDraft); setProfileValidation(null); setProfileCompilation(null); setProfileCompilationError(''); setPreviewBundle(null);
+    setSchedule(blankProfileSchedule); setScheduleError(null);
+  }, []);
   const openProfile = useCallback((item: ConfigProfile, intent?: number) => openConfigurationRevision(
     profileIntent,
     () => api<ConfigProfile>(`/api/v1/configuration-registry/profiles/${item.revisionId}`),
-    (full, nextDraft) => {
-      setSelected(full); setDraft(nextDraft); setProfileValidation(null); setProfileCompilation(null); setProfileCompilationError(''); setPreviewBundle(null);
-    },
+    applyProfile,
     setMessage,
     intent,
-  ), [setMessage]);
+  ), [applyProfile, setMessage]);
   useEffect(() => { if (latest && !selected) openProfile(latest); }, [latest, selected, openProfile]);
   const siblingRevisions = useMemo(() => profiles.filter((item) => selected && item.family === selected.family && item.profileId === selected.profileId && item.revisionId !== selected.revisionId).sort((a,b) => b.sequence - a.sequence), [profiles, selected]);
   const visibleSiblingRevisions = showAllRevisions ? siblingRevisions : siblingRevisions.slice(0, 12);
@@ -2600,16 +2657,89 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   };
   const adminHeaders = () => ({'x-baloot-role':'admin', ...(adminKey ? {'x-api-key':adminKey} : {})});
   const cloneDraft = async () => {
-    if (!selected?.payload) return; setSaving(true);
+    if (!selected?.payload || saving || clonePending.current) return;
+    const badBound = scheduleForm.current?.querySelector<HTMLInputElement>('input[type="datetime-local"]:invalid');
+    if (badBound?.name === 'effectiveFrom' || badBound?.name === 'effectiveUntil') {
+      setScheduleError({field: badBound.name, message: t("settings.profile_schedule_time_error")});
+      return;
+    }
+    const timeZone = schedule.timeZone.trim();
+    if (scheduleHasBounds && !timeZone) {
+      setScheduleError({field: 'timeZone', message: t("settings.profile_schedule_zone_error")});
+      return;
+    }
+    const localSchedule: LocalSchedule | undefined = scheduleHasBounds ? {
+      timeZone,
+      ...(schedule.effectiveFrom ? {effectiveFrom: schedule.effectiveFrom} : {}),
+      ...(schedule.effectiveUntil ? {effectiveUntil: schedule.effectiveUntil} : {}),
+    } : undefined;
+    clonePending.current = true;
+    setSaving(true);
+    setScheduleError(null);
+    const pendingMessage = t("settings.profile_schedule_pending");
+    setMessage(pendingMessage);
     const intent = ++profileIntent.current;
     try {
       const payload=copyJson(selected.payload); const profile=payload.profile as JsonObject | undefined;
       // Revision identity changes independently; cloning cannot invent support for a new contract version.
       if(profile) profile.status='draft';
-      const result=await api<ConfigProfile>('/api/v2/configuration/profiles', {method:'POST', headers:adminHeaders(), body:JSON.stringify({family:selected.family,payload,scope:selected.scope,scopeKey:selected.scopeKey==='*'?null:selected.scopeKey,rolloutPercentage:100,rolloutSeed:'default',supersedesRevisionId:selected.revisionId,publish:false})});
-      if (intent === profileIntent.current) setMessage(t("settings.rules_clone_ready"));
-      await load(); await openProfile(result, intent);
-    } catch(error) { if (intent === profileIntent.current) setMessage((error as Error).message); } finally { setSaving(false); }
+      const body: ProfileCreateRequest = {
+        family: selected.family,
+        payload,
+        scope: selected.scope,
+        scopeKey: selected.scopeKey,
+        tenantId: selected.tenantId,
+        environment: selected.environment,
+        rolloutPercentage: 100,
+        rolloutSeed: 'default',
+        supersedesRevisionId: selected.revisionId,
+        publish: false,
+        localSchedule,
+      };
+      const result = await api<ConfigProfile>('/api/v2/configuration/profiles', {
+        method: 'POST', headers: adminHeaders(), body: JSON.stringify(body),
+      });
+      if (result.status !== 'draft') {
+        if (intent === profileIntent.current) {
+          setScheduleError({message: t("settings.profile_schedule_existing_revision_error")});
+        }
+        return;
+      }
+      setProfiles(current => [result, ...current.filter(item => item.revisionId !== result.revisionId)]);
+      if (intent === profileIntent.current) {
+        setMessage(result.localSchedule ? t("settings.profile_schedule_created") : t("settings.rules_clone_ready"));
+        applyProfile(result, copyJson(result.payload || {}));
+      }
+    } catch (error) {
+      if (intent === profileIntent.current) {
+        setMessage('');
+        setScheduleError(profileScheduleError(error));
+      }
+    } finally {
+      setMessage(message => message === pendingMessage ? '' : message);
+      clonePending.current = false;
+      setSaving(false);
+    }
+  };
+  const scheduleField = (field: ProfileScheduleField, label: string) => {
+    const id = `profile-schedule-${field}`;
+    const error = scheduleError?.field === field ? scheduleError.message : '';
+    const zone = field === 'timeZone';
+    const description = [zone && 'profile-schedule-zone-help', error && `${id}-error`].filter(Boolean).join(' ');
+    return <div className="field-label">
+      <label htmlFor={id}>{label}</label>
+      <input id={id} name={field} dir="ltr" type={zone ? 'text' : 'datetime-local'}
+        required={zone && scheduleHasBounds} disabled={saving}
+        autoComplete={zone ? 'off' : undefined} spellCheck={zone ? false : undefined}
+        value={schedule[field]} aria-invalid={Boolean(error)} aria-describedby={description || undefined}
+        onChange={event => {
+          const value = event.target.value;
+          setSchedule(current => ({...current, [field]: value}));
+          setScheduleError(null);
+        }} />
+      {zone && <small id="profile-schedule-zone-help">{t("settings.profile_schedule_zone_help")}</small>}
+      {error && <small className="profile-schedule-error" id={`${id}-error`}>{error}</small>}
+    </div>;
   };
   const validateDraft = async () => {
     if (!selected || selected.status !== 'draft' || changed.length) return; setSaving(true);
@@ -2752,7 +2882,27 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
         {selected && <div className="config-governance">
           <label className="revision-picker"><span>{t("settings.rules_revision_picker")}</span><select value={selected.revisionId} onChange={(event)=>{const item=profiles.find((profile)=>profile.revisionId===event.target.value);if(item) openProfile(item);}}>{profiles.filter((item)=>item.family===family&&item.profileId===selected.profileId).sort((left,right)=>right.sequence-left.sequence).map((item)=><option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {statusLabel[item.status]||item.status}</option>)}</select></label>
           <div className="config-compare"><label><span>{t("settings.m_6dd224c3be6a")}</span><select value={compareRevision} onChange={(event)=>setCompareRevision(event.target.value)}><option value="">{t("settings.m_b8dbfafadb8e")}</option>{visibleSiblingRevisions.map((item) => <option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {date.format(new Date(item.updatedAt))} · {statusLabel[item.status] || item.status}</option>)}</select></label><button className="quiet" disabled={!compareRevision} onClick={compareProfile}>{t("settings.m_f40dce86288e")}</button>{siblingRevisions.length > 12 && <button className="quiet" type="button" onClick={() => setShowAllRevisions((current) => !current)}>{showAllRevisions ? t("workflow.revision_history_recent") : t("workflow.revision_history_all")}</button>}</div>
-          {selected.status !== 'draft'&&<div className="governance-actions"><button className="primary" type="button" disabled={saving} onClick={cloneDraft}>{t("settings.rules_clone_draft")}</button><InfoBadge id="clone-profile-draft" text={t("settings.rules_clone_help")} example={t("settings.rules_clone_example")} openHelp={openHelp} setOpenHelp={setOpenHelp}/></div>}
+          {selected.localSchedule && <dl className="profile-schedule-fields profile-schedule-saved" aria-label={t("settings.profile_schedule_saved")}>
+            {selected.localSchedule.effectiveFrom && <div><dt>{t("settings.profile_schedule_start")}</dt><dd><bdi dir="ltr">{selected.localSchedule.effectiveFrom}</bdi></dd></div>}
+            {selected.localSchedule.effectiveUntil && <div><dt>{t("settings.profile_schedule_end")}</dt><dd><bdi dir="ltr">{selected.localSchedule.effectiveUntil}</bdi></dd></div>}
+            <div><dt>{t("settings.profile_schedule_zone")}</dt><dd><bdi dir="ltr">{selected.localSchedule.timeZone}</bdi></dd></div>
+          </dl>}
+          {selected.status !== 'draft' && <form key={selected.revisionId} ref={scheduleForm} className="profile-schedule-form"
+            aria-busy={saving} noValidate onSubmit={event => {event.preventDefault(); void cloneDraft();}}>
+            <details>
+              <summary>{t("settings.profile_schedule_optional")}</summary>
+              <div className="profile-schedule-fields">
+                {scheduleField('effectiveFrom', t("settings.profile_schedule_start"))}
+                {scheduleField('effectiveUntil', t("settings.profile_schedule_end"))}
+                {scheduleField('timeZone', t("settings.profile_schedule_zone"))}
+              </div>
+            </details>
+            {scheduleError && !scheduleError.field && <p data-profile-create-error tabIndex={-1} className="profile-schedule-error">{scheduleError.message}</p>}
+            <div className="governance-actions">
+              <button className="primary" type="submit" disabled={saving || !selected.payload}>{t("settings.rules_clone_draft")}</button>
+              <InfoBadge id="clone-profile-draft" text={t("settings.rules_clone_help")} example={t("settings.rules_clone_example")} openHelp={openHelp} setOpenHelp={setOpenHelp}/>
+            </div>
+          </form>}
           {['draft','published'].includes(selected.status)&&<div className="config-compare"><label><span>{t("settings.rules_preview_bundle")} · {t("workflow.research_bundle_label")}</span><select value={previewBaseRevision} disabled={saving} onChange={(event)=>{setPreviewBaseRevision(event.target.value);setPreviewBundle(null);setProfileCompilation(null);setProfileCompilationError('');}}><option value="">{t("settings.m_b8dbfafadb8e")}</option>{bundles.filter((item)=>item.status==='published'&&item.componentRevisions[selected.family]).map((item)=><option key={item.revisionId} value={item.revisionId}>{item.bundleId} · {item.version}</option>)}</select></label>{selected.status==='published'&&<button className="secondary" type="button" disabled={saving||!previewBaseRevision} onClick={compileDraftPreview}>{t("settings.rules_compile_preview")}</button>}{selected.status==='published'&&previewBundle&&<><span className={`status ${profileCompilation?.publishable?'completed':'failed'}`}>{profileCompilation?.publishable?t("settings.rules_compile_ready"):t("settings.rules_compile_blocked")} · {previewBundle.version}</span><button className="secondary" type="button" onClick={()=>setDrawer({kind:'bundle-preview',title:t("settings.rules_preview_bundle"),subtitle:previewBundle.version,content:<ConfigBundleDetails bundle={previewBundle} profiles={profiles}/>,audit:previewBundle as unknown as JsonObject})}>{t("settings.m_2ea791312e84")}</button></>}{selected.status==='published'&&profileCompilationError&&<span role="alert">{profileCompilationError}</span>}</div>}
           {selected.status === 'draft' && <><div className="draft-proof-flow"><button className="secondary" type="button" disabled={saving||changed.length>0} onClick={validateDraft}>{t("settings.rules_validate_draft")}</button><button className="secondary" type="button" disabled={saving||changed.length>0||!profileValidation?.valid} onClick={compileDraftPreview}>{t("settings.rules_compile_preview")}</button><span className={`status ${profileCompilation?.publishable?'completed':profileCompilation||profileCompilationError?'failed':'neutral'}`}>{profileCompilation?.publishable?t("settings.rules_compile_ready"):profileCompilation||profileCompilationError?t("settings.rules_compile_blocked"):profileValidation?.valid?t("settings.rules_validation_ready"):t("settings.rules_proof_pending")}</span>{previewBundle&&<small>{t("settings.rules_preview_bundle")} · {previewBundle.version}</small>}</div>{profileCompilation&&<button className="quiet" type="button" onClick={()=>setDrawer({kind:'draft-compilation',title:t("settings.rules_compile_preview"),subtitle:profileCompilation.publishable?t("settings.rules_compile_ready"):t("settings.rules_compile_blocked"),content:<CompilerCoverageDetails coverage={profileCompilation.coverage}/>,audit:profileCompilation as unknown as JsonObject})}>{t("settings.compiler_coverage_open")}</button>}{profileCompilationError&&<div className="configuration-incompatibility"><b>{t("settings.rules_incompatibility")}</b><span>{profileCompilationError}</span></div>}<FieldLabel label={t("settings.m_a2be30bd7d1c")} help={t("settings.m_3dc485743d27")} example={t("settings.m_3cb10aa6d449")} id="transition-reason" openHelp={openHelp} setOpenHelp={setOpenHelp}><input value={transitionReason} onChange={(event)=>setTransitionReason(event.target.value)} placeholder={t("settings.m_6c54871e618e")} /></FieldLabel><div className="governance-actions"><button className="primary" disabled={saving || changed.length > 0 || !profileValidation?.valid || !profileCompilation?.publishable} onClick={() => transitionProfile('publish')}>{t("settings.m_43b17359752d")}</button><button className="quiet danger" disabled={saving || transitionReason.trim().length < 2} onClick={() => transitionProfile('reject')}>{t("settings.m_2f943c821c00")}</button></div>{!profileCompilation?.publishable&&<small>{t("settings.rules_publish_requires_compile")}</small>}</>}
           {selected.status==='published'&&previewBundle&&<button className="primary" type="button" disabled={saving||!profileCompilation?.publishable} onClick={()=>publishBundle(previewBundle)}>{t("settings.m_f266e8ad7bb8")} · {previewBundle.version}</button>}
