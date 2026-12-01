@@ -92,14 +92,6 @@
       "src/baloot_platform/video/captions.py",
       "src/baloot_platform/video/render_projection.py"
     ],
-    "hosts-networks-and-firewalls": [
-      ".github/workflows/**",
-      "Dockerfile",
-      "configs/runtime/docker_v1.yaml",
-      "configs/security/local_secure_v1.yaml",
-      "src/baloot_platform/resources/configs/runtime/docker_v1.yaml",
-      "src/baloot_platform/resources/configs/security/local_secure_v1.yaml"
-    ],
     "repo-settings-branch-protection-and-release-gates": [
       ".github/**",
       "ci/**",
