@@ -289,6 +289,7 @@ class VersionedConfigurationService:
         supersedes_revision_id: str | None = None,
         publish: bool = False,
         require_matching_schedule: bool = True,
+        reason: str | None = None,
     ) -> dict[str, Any]:
         validated = self.validate_profile(str(family), payload)
         profile_id, version = self._profile_identity(validated)
@@ -320,6 +321,7 @@ class VersionedConfigurationService:
             rollout_seed=str(rollout_seed or "default"),
             supersedes_revision_id=supersedes_revision_id,
             require_matching_schedule=require_matching_schedule,
+            reason=reason,
         )
         self._invalidate_cache()
         return revision.to_dict()
@@ -369,7 +371,7 @@ class VersionedConfigurationService:
         }
 
     def publish_profile(
-        self, revision_id: str, *, expected_etag: int, actor_id: str
+        self, revision_id: str, *, expected_etag: int, actor_id: str, reason: str | None = None
     ) -> dict[str, Any]:
         current = self.store.get_profile(revision_id)
         if current is None:
@@ -379,6 +381,7 @@ class VersionedConfigurationService:
             revision_id,
             expected_etag=expected_etag,
             actor_id=actor_id,
+            reason=reason,
         )
         self._invalidate_cache()
         return result.to_dict()
@@ -576,9 +579,14 @@ class VersionedConfigurationService:
         if visible_to_tenant is None:
             return history
         events = history["items"]
-        # Verification covers the original stored events, including any protected links.
+        # Verification covers the stored events before tenant projection.
         payloads = self.project_revision_links(kind, [event["payload"] for event in events], visible_to_tenant)
-        return {**history, "items": [{**event, "payload": payload} for event, payload in zip(events, payloads, strict=True)]}
+        items = []
+        for event, payload in zip(events, payloads, strict=True):
+            if kind == "profile" and event["eventType"] in {"created", "published"} and "reason" in payload:
+                payload = {key: value for key, value in payload.items() if key != "reason"}
+            items.append({**event, "payload": payload})
+        return {**history, "items": items}
 
     def resolve_profile(
         self,

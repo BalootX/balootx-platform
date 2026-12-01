@@ -8567,6 +8567,20 @@
             "title": "Publish",
             "type": "boolean"
           },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "minLength": 2,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Audit reason for creating the profile and for publishing it in the same request.",
+            "title": "Reason"
+          },
           "rolloutPercentage": {
             "default": 100.0,
             "exclusiveMinimum": 0.0,
@@ -8643,6 +8657,34 @@
           "expectedEtag"
         ],
         "title": "ProfilePatchRequest",
+        "type": "object"
+      },
+      "ProfilePublishRequest": {
+        "properties": {
+          "expectedEtag": {
+            "minimum": 1.0,
+            "title": "Expectedetag",
+            "type": "integer"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "minLength": 2,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Audit reason for publishing the profile draft.",
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "expectedEtag"
+        ],
+        "title": "ProfilePublishRequest",
         "type": "object"
       },
       "PublicationTransitionV2": {
@@ -30764,7 +30806,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PublishRequest"
+                "$ref": "#/components/schemas/ProfilePublishRequest"
               }
             }
           },
@@ -39716,7 +39758,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PublishRequest"
+                "$ref": "#/components/schemas/ProfilePublishRequest"
               }
             }
           },

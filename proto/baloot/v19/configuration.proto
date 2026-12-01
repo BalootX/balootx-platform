@@ -2,7 +2,10 @@ syntax = "proto3";
 package baloot.v19;
 
 message Empty {}
-message Identifier { string value = 1; uint64 expected_etag = 2; }
+message Identifier {
+  string value = 1; uint64 expected_etag = 2;
+  optional string reason = 3; // Audit reason for PublishProfile.
+}
 message TransitionRequest { string value = 1; uint64 expected_etag = 2; string reason = 3; }
 message ProfileQuery {
   string family = 1; string profile_id = 2; string status = 3; uint32 limit = 4;
@@ -11,6 +14,7 @@ message ProfileQuery {
 message ProfileDraft {
   string family = 1; bytes canonical_json = 2; string scope = 3; string tenant_id = 4;
   string supersedes_revision_id = 5; bool publish = 6;
+  optional string reason = 7; // Also applies to publication when publish is true.
 }
 message ProfileResolution { string family = 1; string profile_id = 2; string tenant_id = 3; }
 message ProfileCompare { string left = 1; string right = 2; }

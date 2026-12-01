@@ -9,6 +9,10 @@ from enum import StrEnum
 from typing import Any, Mapping
 
 
+TRANSITION_REASON_MIN_LENGTH = 2
+TRANSITION_REASON_MAX_LENGTH = 2000
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 

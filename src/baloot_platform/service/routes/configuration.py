@@ -8,7 +8,11 @@ from pydantic import BaseModel, Field, field_validator, model_serializer
 from pydantic.json_schema import SkipJsonSchema
 
 from baloot_platform.configuration import VersionedConfigurationService
-from baloot_platform.configuration.models import configuration_tenant_visible
+from baloot_platform.configuration.models import (
+    TRANSITION_REASON_MAX_LENGTH,
+    TRANSITION_REASON_MIN_LENGTH,
+    configuration_tenant_visible,
+)
 from baloot_platform.configuration.schedule import (
     ConfigurationIntegrityError,
     ConfigurationScheduleConflict,
@@ -88,10 +92,21 @@ class ProfileCreateRequest(ScheduleRequest):
     rolloutSeed: str = "default"
     supersedesRevisionId: str | None = None
     publish: bool = False
+    reason: str | None = Field(
+        default=None, min_length=TRANSITION_REASON_MIN_LENGTH, max_length=TRANSITION_REASON_MAX_LENGTH,
+        description="Audit reason for creating the profile and for publishing it in the same request.",
+    )
 
 
 class PublishRequest(BaseModel):
     expectedEtag: int = Field(ge=1)
+
+
+class ProfilePublishRequest(PublishRequest):
+    reason: str | None = Field(
+        default=None, min_length=TRANSITION_REASON_MIN_LENGTH, max_length=TRANSITION_REASON_MAX_LENGTH,
+        description="Audit reason for publishing the profile draft.",
+    )
 
 
 class ProfilePatchRequest(BaseModel):
@@ -101,7 +116,7 @@ class ProfilePatchRequest(BaseModel):
 
 class TransitionRequest(BaseModel):
     expectedEtag: int = Field(ge=1)
-    reason: str = Field(min_length=2, max_length=2000)
+    reason: str = Field(min_length=TRANSITION_REASON_MIN_LENGTH, max_length=TRANSITION_REASON_MAX_LENGTH)
 
 
 class BundleCreateRequest(ScheduleRequest):
@@ -343,6 +358,7 @@ def build_configuration_router(service: VersionedConfigurationService, identitie
                 local_schedule=body.localSchedule.model_dump(exclude_none=True) if body.localSchedule is not None else None,
                 rollout_percentage=body.rolloutPercentage, rollout_seed=body.rolloutSeed,
                 supersedes_revision_id=body.supersedesRevisionId, publish=body.publish,
+                reason=body.reason,
             )
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -388,11 +404,13 @@ def build_configuration_router(service: VersionedConfigurationService, identitie
             raise HTTPException(422, str(exc)) from exc
 
     @router.post("/profiles/{revision_id}:publish")
-    def publish_profile(revision_id: str, body: PublishRequest, request: Request):
+    def publish_profile(revision_id: str, body: ProfilePublishRequest, request: Request):
         identity, _ = require_identity(request, identities)
         _admin(request, policy)
         try:
-            return service.publish_profile(revision_id, expected_etag=body.expectedEtag, actor_id=identity.subject_id)
+            return service.publish_profile(
+                revision_id, expected_etag=body.expectedEtag, actor_id=identity.subject_id, reason=body.reason,
+            )
         except KeyError as exc:
             raise HTTPException(404, "configuration profile revision not found") from exc
         except RuntimeError as exc:

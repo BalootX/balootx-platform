@@ -24,6 +24,7 @@ from baloot_platform.configuration import (
     PostgresConfigurationStore,
     SQLiteConfigurationStore,
     VersionedConfigurationService,
+    store as configuration_store,
 )
 from baloot_platform.configuration.models import (
     BundleRevision,
@@ -467,6 +468,113 @@ def _configuration_client(service: VersionedConfigurationService, tmp_path: Path
     return TestClient(app)
 
 
+@pytest.mark.parametrize("prefix", ["/api/v1/configuration-registry", "/api/v2/configuration"])
+def test_profile_audit_records_the_reason_for_each_operation(root, tmp_path, monkeypatch, prefix):
+    service = _service(root, tmp_path)
+    payload = copy.deepcopy(service.resolve()["profiles"]["performance"])
+    payload["profile"].update(id="audit_reason_test", version="99.0.1")
+    registry = "/api/v1/configuration-registry"
+    headers = {"x-api-key": "test", "x-baloot-role": "admin", "x-baloot-subject-id": "FIXTURE-CREATOR"}
+    publisher = {**headers, "x-baloot-subject-id": "FIXTURE-PUBLISHER"}
+    create_time = "2026-07-01T12:00:00+00:00"
+    publish_time = "2026-07-02T12:00:00+00:00"
+    monkeypatch.setattr(configuration_store, "utc_now", lambda: create_time)
+
+    with _configuration_client(service, tmp_path) as client:
+        body = {"family": "performance", "payload": payload}
+        for invalid in (" ", "  ", "x" * 2001, "bad\0value", 123):
+            denied = client.post(f"{prefix}/profiles", headers=headers, json={**body, "reason": invalid})
+            assert denied.status_code == 422
+        assert service.store.list_profiles(profile_id="audit_reason_test") == []
+
+        created = client.post(f"{prefix}/profiles", headers=headers, json={**body, "reason": "  Evaluate candidate  "})
+        assert created.status_code == 201, created.text
+        revision_id = created.json()["revisionId"]
+        history_url = f"{registry}/profiles/{revision_id}/events"
+        before = client.get(history_url, headers=headers).json()
+        assert before["verification"]["valid"]
+        assert len(before["items"]) == 1
+
+        publish_url = f"{prefix}/profiles/{revision_id}:publish"
+        monkeypatch.setattr(configuration_store, "utc_now", lambda: publish_time)
+        denied = client.post(publish_url, headers=publisher, json={"expectedEtag": 1, "reason": "  "})
+        assert denied.status_code == 422
+        assert client.get(history_url, headers=headers).json() == before
+        published = client.post(
+            publish_url, headers=publisher, json={"expectedEtag": 1, "reason": "Approve measured result"},
+        )
+        assert published.status_code == 200, published.text
+        history = client.get(history_url, headers=headers).json()
+
+        payload["profile"]["version"] = "99.0.2"
+        immediate = client.post(
+            f"{prefix}/profiles", headers=headers,
+            json={**body, "publish": True, "reason": "Initialize synthetic configuration"},
+        )
+        assert immediate.status_code == 201, immediate.text
+        immediate_history = service.store.events_with_verification("profile", immediate.json()["revisionId"])
+        assert immediate_history["verification"]["valid"]
+        assert [
+            (event["eventType"], event["actorId"], event["createdAt"], event["payload"]["reason"])
+            for event in immediate_history["items"]
+        ] == [
+            (kind, "FIXTURE-CREATOR", publish_time, "Initialize synthetic configuration")
+            for kind in ("created", "published")
+        ]
+
+    created_event, published_event = history["items"]
+    assert created_event == before["items"][0]
+    assert [
+        (event["eventType"], event["actorId"], event["createdAt"], event["payload"]["reason"])
+        for event in history["items"]
+    ] == [
+        ("created", "FIXTURE-CREATOR", create_time, "Evaluate candidate"),
+        ("published", "FIXTURE-PUBLISHER", publish_time, "Approve measured result"),
+    ]
+    assert published_event["previousHash"] == created_event["eventHash"]
+    assert history["verification"]["valid"]
+
+
+def test_mcp_profile_tools_forward_optional_audit_reasons(root, tmp_path, monkeypatch):
+    from baloot_platform.security import Scope
+    from baloot_platform.service import mcp_server
+
+    service = _service(root, tmp_path)
+    payload = copy.deepcopy(service.resolve()["profiles"]["performance"])
+    payload["profile"].update(id="mcp_audit_reason_test", version="99.0.1")
+    headers = {"x-api-key": "test", "x-baloot-role": "admin", "x-baloot-subject-id": "FIXTURE-MCP"}
+    create_tool, publish_tool = "create_configuration_profile", "publish_configuration_profile"
+    for tool in mcp_server.V19_TOOL_DEFINITIONS:
+        if tool["name"] in (create_tool, publish_tool):
+            assert "reason" in tool["inputSchema"]["properties"]
+            assert "reason" not in tool["inputSchema"]["required"]
+
+    with _configuration_client(service, tmp_path) as client:
+        def api(method, url, data):
+            response = client.request(method, url, headers=headers, json=data)
+            assert response.is_success, response.text
+            return response.json()
+
+        monkeypatch.setattr(mcp_server, "_api", api)
+        monkeypatch.setenv("BALOOT_MCP_ALLOW_MUTATIONS", "true")
+        token = mcp_server._REQUEST_SCOPES.set(frozenset({Scope.CONFIG_ADMIN.value}))
+        try:
+            revision = mcp_server._call_tool(create_tool, {
+                "family": "performance", "payload": payload, "reason": "Compare synthetic cases",
+            })
+            mcp_server._call_tool(publish_tool, {
+                "row_id": revision["revisionId"], "expected_etag": revision["etag"],
+                "reason": "Accept the comparison",
+            })
+        finally:
+            mcp_server._REQUEST_SCOPES.reset(token)
+    history = service.store.events_with_verification("profile", revision["revisionId"])
+    created, published = history["items"]
+    assert created["payload"]["reason"] == "Compare synthetic cases"
+    assert published["payload"]["reason"] == "Accept the comparison"
+    assert history["verification"]["valid"]
+
+
 def test_v1_and_v2_profile_routes_share_the_draft_update_contract(
     root: Path, tmp_path: Path
 ) -> None:
@@ -759,6 +867,39 @@ def test_grpc_keeps_existing_scheduled_content_and_maps_schedule_errors(
                 assert port
                 async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
                     client = ConfigurationControlStub(channel)
+                    audit_payload = copy.deepcopy(payload)
+                    audit_payload["profile"].update(id="grpc_audit_reason_test")
+                    audit_request = proto.ProfileDraft(
+                        family="performance", canonical_json=json.dumps(audit_payload).encode(),
+                        reason="Try a synthetic profile",
+                    )
+                    created = await client.CreateProfile(audit_request, metadata=metadata, timeout=5)
+                    revision_id = json.loads(created.canonical_json)["revisionId"]
+                    empty_reason = proto.Identifier(value=revision_id, expected_etag=1, reason="")
+                    with pytest.raises(grpc.aio.AioRpcError) as failure:
+                        await client.PublishProfile(empty_reason, metadata=metadata, timeout=5)
+                    assert failure.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+                    legacy = proto.Identifier(value=revision_id, expected_etag=1)
+                    await client.PublishProfile(legacy, metadata=metadata, timeout=5)
+                    history = service.store.events_with_verification("profile", revision_id)
+                    assert history["verification"]["valid"]
+                    assert [event["payload"].get("reason") for event in history["items"]] == [
+                        "Try a synthetic profile", None,
+                    ]
+
+                    audit_payload["profile"]["version"] = "99.0.5"
+                    audit_request.canonical_json = json.dumps(audit_payload).encode()
+                    audit_request.ClearField("reason")
+                    legacy_create = await client.CreateProfile(audit_request, metadata=metadata, timeout=5)
+                    revision_id = json.loads(legacy_create.canonical_json)["revisionId"]
+                    with_reason = proto.Identifier(value=revision_id, expected_etag=1, reason="Accept the result")
+                    await client.PublishProfile(with_reason, metadata=metadata, timeout=5)
+                    history = service.store.events_with_verification("profile", revision_id)
+                    assert history["verification"]["valid"]
+                    assert [event["payload"].get("reason") for event in history["items"]] == [
+                        None, "Accept the result",
+                    ]
+
                     for call, request, revision in (
                         (client.CreateProfile, create_profile, profile),
                         (client.CreateBundle, create_bundle, bundle),

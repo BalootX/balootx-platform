@@ -4804,6 +4804,12 @@ export type ProfileCreateRequest = {
      */
     publish?: boolean;
     /**
+     * Reason
+     *
+     * Audit reason for creating the profile and for publishing it in the same request.
+     */
+    reason?: string | null;
+    /**
      * Rolloutpercentage
      */
     rolloutPercentage?: number;
@@ -4843,6 +4849,22 @@ export type ProfilePatchRequest = {
     payload: {
         [key: string]: unknown;
     };
+};
+
+/**
+ * ProfilePublishRequest
+ */
+export type ProfilePublishRequest = {
+    /**
+     * Expectedetag
+     */
+    expectedEtag: number;
+    /**
+     * Reason
+     *
+     * Audit reason for publishing the profile draft.
+     */
+    reason?: string | null;
 };
 
 /**
@@ -16184,7 +16206,7 @@ export type ProfileEventsApiV1ConfigurationRegistryProfilesRevisionIdEventsGetRe
 };
 
 export type PublishProfileApiV1ConfigurationRegistryProfilesRevisionIdPublishPostData = {
-    body: PublishRequest;
+    body: ProfilePublishRequest;
     path: {
         /**
          * Revision Id
@@ -21728,7 +21750,7 @@ export type V2UpdateConfigurationProfileApiV2ConfigurationProfilesRevisionIdPatc
 };
 
 export type V2PublishConfigurationProfileApiV2ConfigurationProfilesRevisionIdPublishPostData = {
-    body: PublishRequest;
+    body: ProfilePublishRequest;
     path: {
         /**
          * Revision Id

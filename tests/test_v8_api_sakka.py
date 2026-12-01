@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -238,6 +239,79 @@ def test_http_oidc_registry_key_only_changes_record_the_service_actor(monkeypatc
         assert [(event["eventType"], event["actorId"]) for event in audit["items"]] == [
             ("created", _KEY_SERVICE), ("published", _KEY_SERVICE),
         ]
+
+
+def test_http_profile_event_views_preserve_verified_audit_and_legacy_shape(monkeypatch):
+    from baloot_platform.security import Scope
+    from baloot_platform.service import api
+    from baloot_platform.service.authorization import DEFAULT_TENANT
+
+    monkeypatch.setenv("BALOOT_RATE_LIMIT_PER_MINUTE", "0")
+    profiles = "/api/v1/configuration-registry/profiles"
+    store = api.CONFIGURATION.store
+    template = api.CONFIGURATION.resolve()["profiles"]["performance"]
+    tenant = "fixture-audit-tenant"
+
+    def credential(role, tenant_id, *scopes):
+        token = api.ACCESS_TOKENS.issue(
+            subject_id=f"fixture-audit-{role}", role=role, tenant_id=tenant_id, scopes=scopes,
+        )
+        return {"authorization": f"Bearer {token}"}
+
+    operator = credential("admin", DEFAULT_TENANT, Scope.READ, Scope.CONFIG_ADMIN)
+    tenant_reader = credential("player", tenant, Scope.READ)
+    tenant_readonly_admin = credential("admin", tenant, Scope.READ)
+    default_readonly_admin = credential("admin", DEFAULT_TENANT, Scope.READ)
+
+    with TestClient(app) as client:
+        def revision(name, created=None, published=None):
+            payload = deepcopy(template)
+            payload["profile"].update(id=name, version="99.0.1")
+            body = {"family": "performance", "payload": payload}
+            if created is not None:
+                body["reason"] = created
+            draft = client.post(profiles, headers=operator, json=body)
+            assert draft.status_code == 201, draft.text
+            revision_id = draft.json()["revisionId"]
+            request = {"expectedEtag": draft.json()["etag"]}
+            if published is not None:
+                request["reason"] = published
+            result = client.post(f"{profiles}/{revision_id}:publish", headers=operator, json=request)
+            assert result.status_code == 200, result.text
+            return result.json()
+
+        reasoned = revision("fixture_audit_projection", "Compare the candidate", "Approve the result")["revisionId"]
+        legacy = revision("fixture_legacy_audit_projection")
+        legacy_id = legacy["revisionId"]
+        legacy_url = f"{profiles}/{legacy_id}"
+        retired = client.post(
+            f"{legacy_url}:retire", headers=operator,
+            json={"expectedEtag": legacy["etag"], "reason": "End the synthetic trial"},
+        )
+        assert retired.status_code == 200, retired.text
+
+        original = store.events_with_verification("profile", reasoned)
+        legacy_history = store.events_with_verification("profile", legacy_id)
+        assert original["verification"]["valid"] and legacy_history["verification"]["valid"]
+        assert [(event["eventType"], event["payload"]["reason"]) for event in original["items"]] == [
+            ("created", "Compare the candidate"), ("published", "Approve the result"),
+        ]
+        assert ["reason" in event["payload"] for event in legacy_history["items"][:2]] == [False, False]
+        assert legacy_history["items"][-1]["eventType"] == "retirement_reason"
+        assert legacy_history["items"][-1]["payload"]["reason"] == "End the synthetic trial"
+
+        event_url = f"{profiles}/{reasoned}/events"
+        assert client.get(event_url, headers=operator).json() == original
+        projection = deepcopy(original)
+        for event in projection["items"]:
+            del event["payload"]["reason"]
+        _guest(client, "Fixture audit reader")
+        for reader in (tenant_reader, tenant_readonly_admin, default_readonly_admin, {}):
+            response = client.get(event_url, headers=reader)
+            assert response.status_code == 200, response.text
+            assert response.json() == projection
+            assert client.get(f"{legacy_url}/events", headers=reader).json() == legacy_history
+        assert store.events_with_verification("profile", reasoned) == original
 
 
 def test_http_configuration_revision_readers_share_sqlite_visibility(monkeypatch):

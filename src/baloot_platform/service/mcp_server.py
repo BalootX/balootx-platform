@@ -29,6 +29,7 @@ from baloot_platform.analysis.belief_v7 import BeliefPolicy
 from baloot_platform.analysis.models import InformationState
 from baloot_platform.analysis.search_errors import SearchTimeBudgetExceeded
 from baloot_platform.config import build_bundle, data_root, platform_root
+from baloot_platform.configuration.models import TRANSITION_REASON_MAX_LENGTH, TRANSITION_REASON_MIN_LENGTH
 from baloot_platform.core.enums import Seat
 from baloot_platform.core.serialization import continue_trusted_context, replay_trusted_context
 from baloot_platform.version import __version__
@@ -747,13 +748,20 @@ V18_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {"name":"render_hitl_review_clip","description":"Render an observer-safe review clip with no recommendation or crowd consensus before submission.","inputSchema":_schema({"case_id":{"type":"string"},"width":{"type":"integer","minimum":320},"height":{"type":"integer","minimum":320},"fps":{"type":"integer"}},["case_id"])},
 )
 
+_PROFILE_REASON_SCHEMA = {
+    "type": ["string", "null"],
+    "minLength": TRANSITION_REASON_MIN_LENGTH,
+    "maxLength": TRANSITION_REASON_MAX_LENGTH,
+}
+
+
 V19_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {"name":"health_check","description":"Read platform health and active version.","inputSchema":_schema()},
     {"name":"list_platform_capabilities","description":"List the canonical REST/gRPC/MCP capability matrix.","inputSchema":_schema()},
     {"name":"get_configuration_capabilities","description":"Read the row-versioned configuration control-plane contract.","inputSchema":_schema()},
     {"name":"list_configuration_profiles","description":"List tenant-aware versioned configuration profiles.","inputSchema":_schema({"family":{"type":["string","null"]},"profile_id":{"type":["string","null"]},"status":{"type":["string","null"]},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":200}})},
-    {"name":"create_configuration_profile","description":"Create an immutable configuration profile draft.","inputSchema":_schema({"family":{"type":"string"},"payload":{"type":"object"},"scope":{"type":"string","default":"global"},"tenant_id":{"type":["string","null"]}},["family","payload"])},
-    {"name":"publish_configuration_profile","description":"Publish a validated configuration profile draft.","inputSchema":_schema({"row_id":{"type":"string"},"expected_etag":{"type":"integer","minimum":1}},["row_id","expected_etag"])},
+    {"name":"create_configuration_profile","description":"Create an immutable configuration profile draft.","inputSchema":_schema({"family":{"type":"string"},"payload":{"type":"object"},"scope":{"type":"string","default":"global"},"tenant_id":{"type":["string","null"]},"reason":_PROFILE_REASON_SCHEMA},["family","payload"])},
+    {"name":"publish_configuration_profile","description":"Publish a validated configuration profile draft.","inputSchema":_schema({"row_id":{"type":"string"},"expected_etag":{"type":"integer","minimum":1},"reason":_PROFILE_REASON_SCHEMA},["row_id","expected_etag"])},
     {"name":"reject_configuration_profile","description":"Reject a configuration profile draft with an auditable reason.","inputSchema":_schema({"row_id":{"type":"string"},"expected_etag":{"type":"integer","minimum":1},"reason":{"type":"string"}},["row_id","expected_etag","reason"])},
     {"name":"retire_configuration_profile","description":"Retire a published configuration profile with an auditable reason.","inputSchema":_schema({"row_id":{"type":"string"},"expected_etag":{"type":"integer","minimum":1},"reason":{"type":"string"}},["row_id","expected_etag","reason"])},
     {"name":"resolve_configuration_profile","description":"Resolve tenant then global published configuration.","inputSchema":_schema({"family":{"type":"string"},"profile_id":{"type":"string"}},["family","profile_id"])},
@@ -813,9 +821,9 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return _api("GET", "/api/v1/configuration-registry/profiles" + (("?"+"&".join(query)) if query else ""))
     if name == "create_configuration_profile":
         _require_config_admin()
-        return _api("POST", "/api/v1/configuration-registry/profiles", {"family":arguments["family"],"payload":arguments["payload"],"scope":arguments.get("scope","global"),"tenantId":arguments.get("tenant_id")})
+        return _api("POST", "/api/v1/configuration-registry/profiles", {"family":arguments["family"],"payload":arguments["payload"],"scope":arguments.get("scope","global"),"tenantId":arguments.get("tenant_id"),"reason":arguments.get("reason")})
     if name == "publish_configuration_profile":
-        _require_config_admin(); return _api("POST", f"/api/v1/configuration-registry/profiles/{arguments['row_id']}:publish", {"expectedEtag":arguments["expected_etag"]})
+        _require_config_admin(); return _api("POST", f"/api/v1/configuration-registry/profiles/{arguments['row_id']}:publish", {"expectedEtag":arguments["expected_etag"],"reason":arguments.get("reason")})
     if name == "reject_configuration_profile":
         _require_config_admin(); return _api("POST", f"/api/v1/configuration-registry/profiles/{arguments['row_id']}:reject", {"expectedEtag":arguments["expected_etag"],"reason":arguments["reason"]})
     if name == "retire_configuration_profile":
