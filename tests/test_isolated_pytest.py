@@ -323,7 +323,9 @@ def test_timing_sensitive_files_wait_for_pool_join_and_keep_coverage_and_limits(
         target.touch()
     (tmp_path / ".github").mkdir()
     (tmp_path / ".github/python-test-durations.json").write_text(json.dumps({
-        "seconds": {serial[0]: 900.305}, "incompleteFiles": [serial[0]], "serialFiles": serial,
+        "seconds": {serial[0]: 900.305, serial[1]: 1, **dict.fromkeys(parallel[:2], 1)},
+        "shardSeconds": {parallel[2]: 21} if parallel else {},
+        "incompleteFiles": [serial[0]], "serialFiles": serial, "coverageReportMaxFileSeconds": 20,
     }))
     (tmp_path / "ci").mkdir()
     (tmp_path / "ci/expected-pytest-skips.txt").write_text("")
@@ -347,6 +349,11 @@ def test_timing_sensitive_files_wait_for_pool_join_and_keep_coverage_and_limits(
     def execute(command, **kwargs):
         path = command[-1]
         assert kwargs['start_new_session'] is True
+        if path in parallel[:2]:
+            assert command[5:10] == ["-m", "coverage", "run", "--branch", "--source=src/baloot_platform"]
+            assert Path(kwargs["env"]["COVERAGE_FILE"]).name == f".coverage.{Path(path).stem}"
+        else:
+            assert command[5:7] == ["-m", "pytest"]
         with lock:
             if path in serial:
                 assert joined == [True] and not active
@@ -370,7 +377,7 @@ def test_timing_sensitive_files_wait_for_pool_join_and_keep_coverage_and_limits(
 
     monkeypatch.setattr(lane.subprocess, "run", execute)
     output = tmp_path / "results"
-    assert lane.run(files, output, workers=workers) == 1
+    assert lane.run(files, output, workers=workers, report_code_coverage=bool(parallel)) == 1
     results = json.loads((output / "results.json").read_text())
     assert [row["file"] for row in results] == sorted(files)
     assert len(calls) == len(files) and completed[-2:] == serial
@@ -608,9 +615,10 @@ def test_cli_partitions_inventory_between_fast_and_node_sharded_lanes(tmp_path, 
     assert set(expected).isdisjoint(excluded | versioned) and set(expected) | excluded | versioned == inventory
     assert lane.node_sharded_files({"nodeShardedFiles": ["estimated"], "seconds": {"over": 3601, "at_limit": 3600}}) == {"estimated", "over"}
 
-    def execute(files, output, workers, timeout):
+    def execute(files, output, workers, timeout, *, report_code_coverage):
         assert files == expected and len(files) == len(set(files))
         assert output == tmp_path and (workers, timeout) == (4, 900)
+        assert report_code_coverage is False
         return 0
 
     monkeypatch.setattr(lane, "run", execute)
@@ -733,9 +741,14 @@ def test_cli_executes_exact_timing_shard(tmp_path, monkeypatch):
     groups = lane.split_files(files, history)
     assert sorted(path for group in groups for path in group) == files
     for index, group in enumerate(groups, 1):
-        monkeypatch.setattr(sys, "argv", ["run_isolated_pytest.py", "--output", str(tmp_path), "--shard", str(index)])
-        def execute(selected, output, workers, timeout):
+        argv = ["run_isolated_pytest.py", "--output", str(tmp_path), "--shard", str(index)]
+        if index == 2:
+            argv.append("--report-code-coverage")
+        monkeypatch.setattr(sys, "argv", argv)
+
+        def execute(selected, output, workers, timeout, *, report_code_coverage):
             assert selected == group and (workers, timeout) == (4, 900)
+            assert report_code_coverage is (index == 2)
             return 0
         monkeypatch.setattr(lane, "run", execute)
         assert lane.main() == 0

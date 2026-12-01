@@ -338,6 +338,175 @@ def test_search_prefers_missing_mechanisms_and_counts_only_qualified_plays(
     ) == 4
 
 
+@pytest.mark.parametrize(
+    "outcome", ["qualified", "no_target", "priority_deadline", "same_deal", "earlier_prefix"]
+)
+def test_complementary_search_reserves_room_and_fills_without_reproof(
+    tmp_path, monkeypatch, rules, outcome
+):
+    from baloot_platform.core.cards import Card, cards_to_mask
+    from baloot_platform.core.enums import GamePhase, Suit
+    from baloot_platform.core.models import PlayedCard, Trick
+
+    engine = nightly.BalootEngine(rules)
+    lead, ruff = "LEAD", "TRUMP_RUFF"
+    target = nightly.COMPLEMENTARY_MECHANISM
+    states = {}
+    selected = {}
+    round_values = {}
+
+    def position(name, deal, play_index, cards, action, *, led="H"):
+        contract = (nightly.Contract.SUN, nightly.Contract.HOKUM)[deal % 2]
+        north, west, south = nightly.Seat.NORTH, nightly.Seat.WEST, nightly.Seat.SOUTH
+        trick_index = play_index // 4
+        assert len(cards) == 8 - trick_index
+        state = engine.create_round(seed=deal, dealer=west)
+        engine.shuffle_and_initial_deal(state, cut_position=1)
+        state.phase = GamePhase.PLAYING
+        state.contract = contract
+        state.trump_suit = Suit.SPADES if contract == nightly.Contract.HOKUM else None
+        state.current_player = south
+        state.hands[south] = cards_to_mask(map(Card.parse, cards))
+        plays = [
+            PlayedCard(north, Card.parse(f"{led}A"), trick_index, 0),
+            PlayedCard(west, Card.parse(f"{led}K"), trick_index, 1),
+        ] if led else []
+        state.current_trick = Trick(trick_index, north if led else south, plays)
+        current_trick = state.current_trick.public_dict()
+        legal = {card.code for card in engine.legal_actions(state)}
+        assert legal == set(cards) and action in legal
+        states[name] = SimpleNamespace(
+            exact_state_id=name, round_state=state,
+            state={"currentTrick": current_trick, "trumpSuit": state.trump_suit},
+        )
+        selected[name] = action
+        hints = {
+            nightly.classify_public_mechanism_v1(
+                rules=rules, current_trick=current_trick, contract=contract,
+                trump=state.trump_suit, action=card,
+            )
+            for card in legal
+        }
+        return {"playActions": [{}] * play_index, "case": name}, hints
+
+    rejected = position("score", 0, 22, ("D7", "C7", "S7"), "D7")
+    # North's ace lets its void Hokum partner either ruff or discard.
+    only_ruff = position("ruff", 1, 22, ("S7", "D7", "D8"), "S7")
+    assert only_ruff[1] == {ruff, target}
+    deals = [
+        [rejected],
+        [only_ruff],
+        [position("lead", 2, 20, ("D8", "C8", "H8"), "D8", led=None)],
+        [position("other_lead", 3, 20, ("S8", "D9", "H9"), "D9", led=None)],
+        [position("later_lead", 4, 20, ("C9", "D10", "S10"), "C9", led=None)],
+        [],
+    ]
+    if outcome == "same_deal":
+        deals[1].append(position("discard", 1, 26, ("S7", "D7"), "D7", led="C"))
+    elif outcome in {"qualified", "earlier_prefix"}:
+        deals[5].append(position("discard", 5, 22, ("S8", "C8", "C9"), "C8"))
+    if outcome == "earlier_prefix":
+        deals[1].insert(0, position("earlier_lead", 1, 20, ("S7", "D7", "D8"), "D8", led=None))
+    deals = iter(deals)
+    normalized, round_proofs, viewer_proofs = [], [], []
+    clock = 0
+
+    def normalize(prefix):
+        name = prefix["case"]
+        normalized.append(name)
+        return states[name]
+
+    def winning_fixture(exact, prefix, _service, _profile, _candidate_id):
+        name = prefix["case"]
+        assert exact is states[name]
+        round_proofs.append(name)
+        round_values[name] = {selected[name]: 1}
+        return {"case": name, "expected": {"selectedAction": selected[name]}}, round_values[name]
+
+    def viewer_proof(raw, **_):
+        fixture = json.loads(raw)
+        name = fixture["case"]
+        viewer_proofs.append(name)
+        return {
+            "case": name, "selectedAction": selected[name], "status": "exact_complete",
+            "rulesSha256": rules.sha256, "scorerInputs": {},
+        }
+
+    def score(exact, proof, _inputs, _sha, round_win, *_):
+        nonlocal clock
+        name = proof["case"]
+        assert exact is states[name] and round_win is round_values[name]
+        if outcome == "priority_deadline" and name == "score":
+            clock = 1
+        return {"gateReasons": ["score_below_minimum"] if name == "score" else []}, {}
+
+    def media(_bundle, _renderer, scratch, _ffmpeg):
+        video = scratch / "candidate.mp4"
+        video.write_bytes(b"synthetic media")
+        return video, [], {"status": "passed"}
+
+    monkeypatch.setattr(nightly, "synthetic_prefixes", lambda *_: iter(next(deals)))
+    monkeypatch.setattr(nightly, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(nightly, "ExactStateNormalizerV1", lambda _: SimpleNamespace(normalize=normalize))
+    monkeypatch.setattr(nightly, "winning_fixture", winning_fixture)
+    monkeypatch.setattr(nightly.viewer, "prove_fixture", viewer_proof)
+    monkeypatch.setattr(nightly, "candidate_score", score)
+    monkeypatch.setattr(nightly.notice, "engine_round_result", lambda *_: {"roundScore": {"awardedPoints": [1, 0]}})
+    monkeypatch.setattr(
+        nightly.notice, "build_notice_bundle",
+        lambda *_, **__: SimpleNamespace(
+            value={"identity": {}}, to_dict=lambda: {}, bundle_sha256="a" * 64,
+        ),
+    )
+    monkeypatch.setattr(nightly.notice, "validate_notice_bundle", lambda *_, **__: None)
+    monkeypatch.setattr(nightly, "check_names", lambda *_: None)
+    monkeypatch.setattr(nightly, "check_hook", lambda *_: None)
+    monkeypatch.setattr(nightly, "render_candidate", media)
+    index = {
+        "runId": 1,
+        "shard": nightly.COMPLEMENTARY_SHARD,
+        "roundBudget": 24,
+        "sourceCommit": "a" * 40,
+        "qualified": [],
+        "candidates": [],
+        "target": 2,
+    }
+    nightly.search(
+        tmp_path, index, 4, tmp_path / "index.json", None, engine, None, {}, None, None, None
+    )
+
+    expected_round = {
+        "qualified": ["score", "ruff", "discard"],
+        "no_target": ["score", "ruff", "lead"],
+        "priority_deadline": ["score", "ruff", "lead"],
+        "same_deal": ["score", "ruff", "discard", "lead"],
+        "earlier_prefix": ["score", "ruff", "discard", "earlier_lead"],
+    }[outcome]
+    expected_viewer = {
+        "qualified": ["score", "discard", "ruff"],
+        "same_deal": ["score", "discard", "lead"],
+        "earlier_prefix": ["score", "discard", "earlier_lead"],
+    }.get(outcome, ["score", "ruff", "lead"])
+    assert normalized == round_proofs == expected_round
+    assert viewer_proofs == expected_viewer
+    rows = {row["id"]: row for row in index["candidates"]}
+    qualified = [rows[key] for key in index["qualified"]]
+    assert len({row["seed"] for row in qualified}) == len(qualified) == index["target"]
+    assert len({row["scoreInputs"]["visibleOpenerSha256"] for row in qualified}) == 2
+    assert [row["exactStateId"] for row in qualified] == expected_viewer[1:]
+    assert len(rows) == len(round_proofs) == len(index["candidates"])
+    assert index["candidates"][0]["reasons"] == ["score_below_minimum"]
+    counts = json.loads((tmp_path / "index.json").read_bytes())["mechanismCounts"]
+    assert counts["hinted"][target] == 2 + ("discard" in round_proofs)
+    assert counts["proved"] == {
+        target: 1 + ("discard" in round_proofs), ruff: 1,
+        **({lead: 1} if outcome != "qualified" else {}),
+    }
+    assert counts["rejected"] == {target: 1}
+    if outcome in {"same_deal", "earlier_prefix"}:
+        assert index["candidates"][1]["status"] == "deferred"
+
+
 def test_job_deadline_reserves_cleanup_time(monkeypatch):
     monkeypatch.setenv("BALOOT_NIGHTLY_BUDGET_SECONDS", "20")
     monkeypatch.setenv("BALOOT_NIGHTLY_JOB_DEADLINE", "130")

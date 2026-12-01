@@ -1,4 +1,4 @@
-Follows engineering standard v1.29.35.
+Follows engineering standard v1.29.36.
 
 # BalootX delivery
 
@@ -18,6 +18,8 @@ Follows engineering standard v1.29.35.
 Repository workflows share four job-level concurrency groups across PRs, the merge queue, main, screening and nightly work. Each group queues jobs with `queue: max` and GitHub cancels arrivals beyond its 100-waiting-job limit. Reusable workflows take a slot in the job that runs. GitHub-managed CodeQL and dependency jobs run separately from these groups. Use the hosted job intervals to verify the controlled peak and measure managed bursts separately.
 
 The required **ci-gate** check compares the producer results to the plan and fails on missing, failed, cancelled or unexpectedly skipped work. See [the current limits in the workflow](.github/workflows/ci.yml) and the [historical timing samples](ci/TIMINGS.md).
+
+The `python-fast-run (3.13, 2)` job adds `coverage.xml` to its existing shard artifact. It reports line and branch coverage from the timed fast files eligible under the [timing profile](.github/python-test-durations.json). Timing-sensitive and higher-cost files run without tracing. The job lists the measured files and applies no percentage threshold. Test-file execution receipts still qualify the full Python inventory across all required shards.
 
 On a PR, `ci-gate` loads the verdict script and policy from the first parent of the checked-out merge commit and requires its second parent to match the event's PR head. In the merge queue, it loads both from the merge group's base SHA.
 
@@ -125,6 +127,12 @@ After a green protected main push, the [CI workflow](.github/workflows/ci.yml) p
 
 A Due is the latest finish. Start Ready work at once and ship as soon as its checks pass. Every hold names its blocker and what clears it.
 
+## Service logging
+
+Use `baloot-api` for HTTP API traffic and `baloot-mcp` with `BALOOT_MCP_TRANSPORT=streamable-http` for MCP HTTP traffic. Their request logs carry a server-generated request ID and response status. Uvicorn applies the same logging policy in the parent and in spawned workers. The packaged service and worker commands write structured diagnostics to stderr. MCP stdio keeps stdout for JSON-RPC. Python library diagnostics keep severity, source, a trace ID and the exception type when available. Unexpected startup failures exit with status 1 and log a trace ID and exception type.
+
+The gRPC launcher disables native diagnostic output and reports startup failures through the structured service log. Command parsers report malformed arguments with status 2 and a `--help` hint while keeping argument values private.
+
 ## Service credentials
 
 [The service authorization policy](src/baloot_platform/service/authorization.py) defines an explicit rule for each HTTP route and gRPC method. HTTP requests without a policy entry require operator authorization. gRPC requires a policy entry before dispatch. Protected requests use a Baloot session, a scoped Baloot access token, or the configured service API key. Give the Foundry operator UI a same-origin authenticated gateway for its API, event, and media requests. Keep the service credential on the gateway.
@@ -167,7 +175,7 @@ Then add `What:` for the change, `Why:` for the reason, `Test:` for the test or 
 
 ## Development and staging
 
-BalootX currently has no deployed development, staging or production environment. [Hosted CI](#ci) runs the build and verification jobs.
+The project sets `staging: none`. Development and production currently have no active deployment. [Hosted CI](#ci) runs the build and verification jobs.
 
 Use synthetic data in development and staging. Promote the same attested artifact wherever both are configured. Use forward migrations for schema corrections and keep applied revisions immutable. Record the cause and expected fix time for a held deployment within an hour.
 

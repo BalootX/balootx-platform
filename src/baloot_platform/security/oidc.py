@@ -286,6 +286,13 @@ def _resolve_revision(configuration: VersionedConfigurationService, profile_id: 
     return revision
 
 
+class OidcCredentialConfigurationError(ValueError):
+    def __init__(self, message: str, *, provider: str, secret_env: str | None = None) -> None:
+        self.safe_message = f"OIDC provider: {message}"
+        detail = f"OIDC provider {provider!r}: {message}"
+        super().__init__(f"{detail} {secret_env}" if secret_env is not None else detail)
+
+
 def resolve_oidc_client_secrets(
     profile: OidcProviderProfile, *, legacy_discovery: bool = False,
 ) -> dict[str, str]:
@@ -312,21 +319,27 @@ def resolve_oidc_client_secrets(
             secret_ref = LEGACY_OIDC_CLIENT_SECRET_ENV
         if secret_ref is None:
             if confidential:
-                raise ValueError(f"OIDC provider {key!r}: include its approved confidential credential reference")
+                raise OidcCredentialConfigurationError(
+                    "include its approved confidential credential reference", provider=key,
+                )
             continue
         binding = _OidcCredentialBinding(
             provider_id=key, issuer=row.issuer, client_id=row.client_id,
             token_endpoint=row.token_endpoint, client_secret_env=secret_ref,
         )
         if binding_key(binding) not in approved:
-            raise ValueError(f"OIDC provider {key!r}: approve its confidential registration in {OIDC_CREDENTIAL_BINDINGS_ENV}")
+            raise OidcCredentialConfigurationError(
+                f"approve its confidential registration in {OIDC_CREDENTIAL_BINDINGS_ENV}", provider=key,
+            )
         requested[key] = binding
 
     resolved: dict[str, str] = {}
     for key, binding in requested.items():
         secret = os.environ.get(binding.client_secret_env)
         if not secret or not secret.strip():
-            raise ValueError(f"OIDC provider {key!r}: missing deployment secret {binding.client_secret_env}")
+            raise OidcCredentialConfigurationError(
+                "missing deployment secret", provider=key, secret_env=binding.client_secret_env,
+            )
         resolved[key] = secret
     return resolved
 

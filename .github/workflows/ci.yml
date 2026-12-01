@@ -812,9 +812,14 @@ jobs:
         if: '!cancelled()'
         env:
           SHARD: ${{ matrix.shard }}
+          REPORT_CODE_COVERAGE: ${{ github.job == 'python-fast-run' && matrix.python == '3.13' && matrix.shard == 2 }}
         run: |
+          coverage_args=()
+          if [[ "$REPORT_CODE_COVERAGE" == "true" ]]; then
+            coverage_args+=(--report-code-coverage)
+          fi
           case "$GITHUB_JOB" in
-            python-fast-run) python -P scripts/run_isolated_pytest.py --workers 4 --shard "$SHARD" --output "$RUNNER_TEMP/python-receipts" ;;
+            python-fast-run) python -P scripts/run_isolated_pytest.py --workers 4 --shard "$SHARD" --output "$RUNNER_TEMP/python-receipts" "${coverage_args[@]}" ;;
             python-backend-run) python -P scripts/run_heavy_pytest.py run --versioned --workers 4 --shard "$SHARD" --output "$RUNNER_TEMP/python-receipts" ;;
             python-heavy) python -P scripts/run_heavy_pytest.py run --workers 4 --shard "$SHARD" --output "$RUNNER_TEMP/python-receipts" ;;
             *) exit 1 ;;

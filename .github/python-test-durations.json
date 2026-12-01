@@ -1,6 +1,7 @@
 {
   "sourceRun": 39404309301,
   "partial": true,
+  "coverageReportMaxFileSeconds": 20,
   "nodeShardedFiles": [
     "tests/test_ortools_scenario_model.py"
   ],
