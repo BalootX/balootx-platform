@@ -30,6 +30,10 @@ from baloot_platform.guide import (  # noqa: E402
     build_engine_guide,
 )
 from baloot_platform.research.contracts import canonical_sha256  # noqa: E402
+from baloot_platform.service.foundry_copy import (  # noqa: E402
+    FOUNDRY_SETTINGS_COPY_PATH,
+    load_foundry_settings_copy,
+)
 from baloot_platform.research.recipe_v4 import (  # noqa: E402
     research_recipe_v4_authoring_catalog,
 )
@@ -562,6 +566,10 @@ def build_manifest(*, product: Mapping[str, Any] | None = None) -> dict[str, Any
         for group, values in dict(product["foundry_copy"]["groups"]).items()
         for key, value in dict(values).items()
     }
+    settings_messages = {f"settings.{key}": value for key, value in load_foundry_settings_copy(ROOT).items()}
+    if messages.keys() & settings_messages.keys():
+        raise ValueError("Foundry Settings copy duplicates a product profile message")
+    messages.update(settings_messages)
     node_usage = _node_usage(foundry_sources)
     frontend = set(node_usage["staticKeys"]) | set(node_usage["dynamicKeys"])
     frontend_consumers = _frontend_key_consumers(node_usage)
@@ -682,6 +690,7 @@ def build_manifest(*, product: Mapping[str, Any] | None = None) -> dict[str, Any
         path.relative_to(ROOT).as_posix(): _file_hash(path)
         for path in (
             *foundry_sources,
+            ROOT / FOUNDRY_SETTINGS_COPY_PATH,
             FOUNDRY_EXTRACTOR,
             RESEARCH_SERVICE,
             GUIDE_SOURCE,

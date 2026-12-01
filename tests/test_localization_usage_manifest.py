@@ -148,6 +148,10 @@ def test_localization_usage_manifest_is_deterministic_complete_and_packaged():
             "localization.profile.status",
         }
     )
+    settings = generator.load_foundry_settings_copy(ROOT)
+    expected.update(f"localization.foundry_copy.groups.settings.{key}" for key in settings)
+    copy_path = generator.FOUNDRY_SETTINGS_COPY_PATH
+    assert checked_in["sources"][copy_path.as_posix()] == generator._file_hash(ROOT / copy_path)
     receipts = {item["primitiveId"] for item in checked_in["receipts"]}
     assert receipts == expected
     assert checked_in["receiptCount"] == len(receipts)

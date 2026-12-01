@@ -1,0 +1,14 @@
+schema_version: 1
+settings:
+  profile_schedule_create_error: "تعذّر إنشاء المسودة. راجع الحقول وقائمة النسخ قبل المحاولة مرة ثانية."
+  profile_schedule_created: "انحفظت المسودة بجدول سريان. ما تغيّر التشغيل الحالي."
+  profile_schedule_end: "ينتهي السريان"
+  profile_schedule_optional: "جدولة السريان (اختياري)"
+  profile_schedule_order_error: "خلّ وقت النهاية بعد وقت البداية."
+  profile_schedule_pending: "جاري إنشاء المسودة…"
+  profile_schedule_saved: "جدول السريان المحفوظ"
+  profile_schedule_start: "يبدأ السريان"
+  profile_schedule_time_error: "اختر وقتًا محليًا موجودًا وغير مكرر في المنطقة الزمنية المحددة."
+  profile_schedule_zone: "المنطقة الزمنية"
+  profile_schedule_zone_error: "أدخل منطقة زمنية صحيحة، مثل \u2066Asia/Riyadh\u2069."
+  profile_schedule_zone_help: "إذا حددت وقت بداية أو نهاية، أدخل اسم منطقة زمنية مثل \u2066Asia/Riyadh\u2069."

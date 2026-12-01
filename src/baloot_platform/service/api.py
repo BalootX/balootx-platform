@@ -19,7 +19,6 @@ from datetime import datetime
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from functools import cache
 from pathlib import Path
 from typing import Annotated, Any, Literal, Mapping
 
@@ -51,7 +50,8 @@ from pydantic.json_schema import SkipJsonSchema
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from baloot_platform.config import build_bundle, load_profile_payload
+from baloot_platform.config import build_bundle
+from baloot_platform.service.foundry_copy import load_foundry_settings_copy
 from baloot_platform.configuration.schedule import (
     ConfigurationIntegrityError,
     ConfigurationScheduleConflict,
@@ -7480,13 +7480,6 @@ def studio():
     return RedirectResponse("/foundry", status_code=307)
 
 
-@cache
-def _packaged_profile_schedule_copy() -> dict[str, str]:
-    profile = load_profile_payload("product", "configs/product/studio_ortools.yaml", root=ROOT)
-    settings = profile["foundry_copy"]["groups"]["settings"]
-    return {key: value for key, value in settings.items() if key.startswith("profile_schedule_")}
-
-
 @app.get("/foundry", include_in_schema=False)
 def foundry_dashboard():
     if not _FOUNDRY_STATIC.exists():
@@ -7496,7 +7489,7 @@ def foundry_dashboard():
     groups = profile["groups"]
     profile["groups"] = {
         **groups,
-        "settings": {**_packaged_profile_schedule_copy(), **groups["settings"]},
+        "settings": {**groups["settings"], **load_foundry_settings_copy(ROOT)},
         "helpers": {
             "request_timeout": ACTIVE_BUNDLE.video["challenge_copy"]["request_timeout"],
             **groups["helpers"],
