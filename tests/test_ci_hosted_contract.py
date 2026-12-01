@@ -119,6 +119,23 @@ def test_source_literal_requires_real_identifier_context(path, source, match_cou
     assert list(source_literals.find_literals(path, source)) == [(1, SYNTHETIC_ENDPOINT)] * match_count
 
 
+@pytest.mark.parametrize(("path", "source", "expected"), [
+    ("schemas/probe.schema.json", json.dumps({
+        "$schema": SCHEMA_DIALECT,
+        "$id": SYNTHETIC_IP,
+        "$defs": {"valid": {"$ref": SYNTHETIC_ENDPOINT}, "invalid": {"$ref": f"{SYNTHETIC_ENDPOINT}%zz"}},
+    }), [SYNTHETIC_IP, f"{SYNTHETIC_ENDPOINT}%zz"]),
+    ("src/statement.json", json.dumps({
+        "_type": ATTESTATION_TYPE,
+        "subject": [{"name": "sample", "digest": {"sha256": "0" * 64}}],
+        "predicateType": SYNTHETIC_IPV6,
+    }), [SYNTHETIC_IPV6]),
+    ("src/view.svg", f'<svg xmlns="{SYNTHETIC_IP}" xmlns:valid="{SYNTHETIC_ENDPOINT}"/>', [SYNTHETIC_IP]),
+])
+def test_source_literal_requires_valid_identifier_uri(path, source, expected):
+    assert list(source_literals.find_literals(path, source)) == [(1, literal) for literal in expected]
+
+
 @pytest.mark.parametrize("rows", [
     [{"path": "src/client.py", "literal": SYNTHETIC_ENDPOINT}],
     [{"path": "src/client.py", "literal": SYNTHETIC_ENDPOINT, "reason": " \t"}],
@@ -180,6 +197,34 @@ def test_source_literal_rejects_malformed_git_framing(monkeypatch, fault, diagno
 
     monkeypatch.setattr(source_literals, "git", lambda command, *args, input=None: responses[command])
     with pytest.raises(source_literals.ScreenError, match=diagnostic):
+        list(source_literals.source_blobs("2" * 40, "3" * 40))
+
+
+@pytest.mark.parametrize("metadata", [
+    b"100664 blob " + b"1" * 40,
+    b"100644 commit " + b"1" * 40,
+    b"100644  blob " + b"1" * 40,
+    b"100644 blob " + b"1" * 39,
+    b"100644 blob " + b"z" * 40,
+    b"100644 blob " + b"0" * 40,
+])
+def test_source_literal_validates_excluded_tree_records(monkeypatch, metadata):
+    def git(command, *args, input=None):
+        assert command == "ls-tree"
+        return metadata + b"\tdocs/guide.md\0"
+
+    monkeypatch.setattr(source_literals, "git", git)
+    with pytest.raises(source_literals.ScreenError, match="invalid source tree record"):
+        list(source_literals.source_blobs("2" * 40, "3" * 40))
+
+
+def test_source_literal_rejects_duplicate_tree_paths_before_source_filtering(monkeypatch):
+    def git(command, *args, input=None):
+        assert command == "ls-tree"
+        return b"120000 blob " + b"1" * 40 + b"\tdocs/guide.md\0" + b"100644 blob " + b"2" * 40 + b"\tdocs/guide.md\0"
+
+    monkeypatch.setattr(source_literals, "git", git)
+    with pytest.raises(source_literals.ScreenError, match="duplicate source tree path"):
         list(source_literals.source_blobs("2" * 40, "3" * 40))
 
 

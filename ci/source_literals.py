@@ -20,6 +20,7 @@ from referencing.jsonschema import specification_with
 POLICY_PATH = "ci/source-literal-allowlist.json"
 SCHEMA_PATH = "ci/source-literal-allowlist.schema.json"
 SHA = re.compile(r"[0-9a-f]{40}")
+TREE_RECORD = re.compile(rb"(100644 blob|100755 blob|120000 blob|160000 commit) ([0-9a-f]{40})")
 SOURCE_SUFFIXES = frozenset(
     ".bash .c .cc .cjs .cpp .css .go .h .hpp .html .js .json .jsx .mjs .mts .proto "
     ".ps1 .py .sh .sql .svg .ts .tsx .wit .xml".split()
@@ -56,7 +57,14 @@ LITERAL = re.compile(
 SCHEMA_IDENTIFIERS = frozenset(("$id", "$ref", "$schema"))
 ATTESTATION_IDENTIFIERS = frozenset(("_type", "predicateType"))
 JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
-IDENTIFIER_TEXT = re.compile(r"""[^\s<>"']+""")
+URI_ATOM = r"(?:[a-z0-9._~!$&'()*+,;=-]|%[a-f0-9]{2})"
+URI_PATH_CHAR = rf"(?:{URI_ATOM}|[:@])"
+IDENTIFIER_URI = re.compile(
+    rf"[a-z][a-z0-9+.-]*://(?:(?:{URI_ATOM}|:)*@)?"
+    rf"(?:{URI_ATOM}+|\[(?:{URI_ATOM}|:)+\])(?::[0-9]*)?"
+    rf"(?:/{URI_PATH_CHAR}*)*(?:\?(?:{URI_PATH_CHAR}|[/?])*)?(?:#(?:{URI_PATH_CHAR}|[/?])*)?",
+    re.ASCII | re.IGNORECASE,
+)
 MARKUP_SUFFIXES = {".html", ".svg", ".xml"}
 MARKUP_ATTRIBUTE = re.compile(r"""\s+(?P<name>[^\s/="'<>]+)(?:\s*=\s*(?P<value>"[^"]*"|'[^']*'|[^\s>]+))?""")
 XML_NAMESPACE = re.compile(r"xmlns(?::[A-Za-z_][\w.-]*)?")
@@ -193,6 +201,16 @@ def without_comments(path, source):
     return source
 
 
+def is_identifier_uri(value):
+    # Only absolute URIs with an authority need masking to exclude a network literal.
+    if IDENTIFIER_URI.fullmatch(value) is None:
+        return False
+    try:
+        return bool(urlsplit(value).hostname)
+    except ValueError:
+        return False
+
+
 def json_identifier_fields(document):
     dialect = document.get("$schema")
     if isinstance(dialect, str):
@@ -224,7 +242,7 @@ def json_string_flags(value, fields):
         for key, child in value.items():
             yield False
             if isinstance(child, str):
-                yield key in names and IDENTIFIER_TEXT.fullmatch(child) is not None
+                yield key in names and is_identifier_uri(child)
             else:
                 yield from json_string_flags(child, fields)
     elif isinstance(value, list):
@@ -269,7 +287,7 @@ class NamespaceSpans(HTMLParser):
             value = match["value"]
             if (
                 value and value[0] in {'"', "'"}
-                and XML_NAMESPACE.fullmatch(match["name"]) and IDENTIFIER_TEXT.fullmatch(value[1:-1])
+                and XML_NAMESPACE.fullmatch(match["name"]) and is_identifier_uri(value[1:-1])
             ):
                 start, end = match.span("value")
                 self.spans.append((offset + start, offset + end))
@@ -333,15 +351,22 @@ def load_allowlist(base, candidate):
 
 
 def source_blobs(base, candidate):
-    blobs = {}
     *records, terminator = git("ls-tree", "-r", "-z", "--full-tree", candidate).split(b"\0")
     if terminator:
         raise ScreenError("Git returned an unterminated source tree record.")
+    entries = {}
     for record in records:
-        meta, path = record.split(b"\t", 1)
-        mode, _, oid = meta.split()
-        if mode in {b"100644", b"100755"} and is_source(path.decode("utf-8")):
-            blobs[path] = oid
+        meta, _, path = record.partition(b"\t")
+        entry = TREE_RECORD.fullmatch(meta)
+        if not path or entry is None or entry[2] == b"0" * 40:
+            raise ScreenError("Git returned an invalid source tree record.")
+        if path in entries:
+            raise ScreenError("Git returned a duplicate source tree path.")
+        entries[path] = entry.groups()
+    blobs = {
+        path: oid for path, (kind, oid) in entries.items()
+        if kind in {b"100644 blob", b"100755 blob"} and is_source(path.decode("utf-8"))
+    }
     if not blobs:
         return
     # CI must use fresh Git metadata so local attributes cannot override the base tree.
