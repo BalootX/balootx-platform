@@ -5,7 +5,7 @@
 - Repository and main branch: [BalootX/balootx-platform](https://github.com/BalootX/balootx-platform), `main`.
 - [Project board](https://github.com/orgs/BalootX/projects/1) and [release milestones](https://github.com/BalootX/balootx-platform/milestones).
 - Leads: BalootX Master, BalootX Delivery, BalootX QA and BalootX Design.
-- UI project: yes. [CI](DELIVERY.md#ci) is in use. [DEV](DELIVERY.md#development-and-staging) is provisioned and awaits acceptance.
+- UI project: yes. [CI](DELIVERY.md#ci) is in use. [Application environments](DELIVERY.md#development-and-staging) are paused.
 
 ## Links
 
