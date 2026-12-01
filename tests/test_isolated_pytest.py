@@ -608,9 +608,10 @@ def test_cli_partitions_inventory_between_fast_and_node_sharded_lanes(tmp_path, 
     assert set(expected).isdisjoint(excluded | versioned) and set(expected) | excluded | versioned == inventory
     assert lane.node_sharded_files({"nodeShardedFiles": ["estimated"], "seconds": {"over": 3601, "at_limit": 3600}}) == {"estimated", "over"}
 
-    def execute(files, output, workers, timeout):
+    def execute(files, output, workers, timeout, *, report_code_coverage):
         assert files == expected and len(files) == len(set(files))
         assert output == tmp_path and (workers, timeout) == (4, 900)
+        assert report_code_coverage is False
         return 0
 
     monkeypatch.setattr(lane, "run", execute)
@@ -733,9 +734,14 @@ def test_cli_executes_exact_timing_shard(tmp_path, monkeypatch):
     groups = lane.split_files(files, history)
     assert sorted(path for group in groups for path in group) == files
     for index, group in enumerate(groups, 1):
-        monkeypatch.setattr(sys, "argv", ["run_isolated_pytest.py", "--output", str(tmp_path), "--shard", str(index)])
-        def execute(selected, output, workers, timeout):
+        argv = ["run_isolated_pytest.py", "--output", str(tmp_path), "--shard", str(index)]
+        if index == 2:
+            argv.append("--report-code-coverage")
+        monkeypatch.setattr(sys, "argv", argv)
+
+        def execute(selected, output, workers, timeout, *, report_code_coverage):
             assert selected == group and (workers, timeout) == (4, 900)
+            assert report_code_coverage is (index == 2)
             return 0
         monkeypatch.setattr(lane, "run", execute)
         assert lane.main() == 0
