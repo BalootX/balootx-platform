@@ -1,13 +1,20 @@
 from __future__ import annotations
 
+import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
+from baloot_platform.analysis.search_errors import SearchTimeBudgetExceeded
+from baloot_platform.observability import EVENT_LOGGER
+from baloot_platform.service import mcp_server as mcp
 from baloot_platform.service.mcp_server import MCPProtocol, create_http_app
 
 
@@ -293,3 +300,105 @@ def test_mcp_starts_without_oidc_provider_secrets(monkeypatch):
     with TestClient(create_http_app()) as client:
         assert client.get(metadata_path).json()["authorization_servers"] == ["https://mcp.example"]
         assert client.get(metadata_path + "/mcp").json()["authorization_servers"] == ["https://mcp.example"]
+
+
+@pytest.mark.parametrize("transport", ["http", "stdio"])
+def test_mcp_protocol_errors_have_safe_diagnostics(monkeypatch, caplog, transport):
+    monkeypatch.setenv("BALOOT_MCP_AUTH_TOKEN", "synthetic-mcp-key")
+    monkeypatch.setattr(EVENT_LOGGER, "propagate", True)
+    client = TestClient(create_http_app())
+    caller_id = "synthetic-caller-id"
+    request = {"jsonrpc": "2.0", "id": caller_id, "method": "resources/read"}
+
+    def send(body, expected_status=200):
+        if transport == "http":
+            response = client.post("/mcp", content=body, headers={"Authorization": "Bearer synthetic-mcp-key"})
+            assert response.status_code == expected_status
+            return response.json()
+        output = io.StringIO()
+        with monkeypatch.context() as streams:
+            streams.setattr(sys, "stdin", io.StringIO('{"jsonrpc":"2.0","id":0,"method":"initialize"}\n' + body + "\n"))
+            streams.setattr(sys, "stdout", output)
+            mcp.run_stdio()
+        initialized, response = map(json.loads, output.getvalue().splitlines())
+        assert initialized["id"] == 0
+        return response
+
+    parsed = send("{", 400)
+    assert parsed["id"] is None
+    assert parsed["error"]["code"] == -32700
+    assert parsed["error"]["message"] == "parse error"
+
+    validation = send(json.dumps(request))
+    assert validation["error"] == {"code": -32602, "message": "resources/read requires uri"}
+    request["params"] = {"uri": "baloot://bundle/current"}
+
+    def budget_exhausted(_uri):
+        raise SearchTimeBudgetExceeded("synthetic budget exhausted")
+
+    monkeypatch.setattr(mcp, "_read_resource", budget_exhausted)
+    censored = send(json.dumps(request))
+    assert censored["error"] == {
+        "code": -32000, "message": "time-censored evidence",
+        "data": {"reason": "time_censored", "message": "synthetic budget exhausted"},
+    }
+
+    def unexpected(_uri):
+        raise RuntimeError("synthetic internal detail")
+
+    monkeypatch.setattr(mcp, "_read_resource", unexpected)
+    failed = send(json.dumps(request))
+    assert failed["id"] == caller_id
+    assert failed["error"]["code"] == -32603
+    assert failed["error"]["message"] == "internal error"
+
+    records = [record for record in caplog.records if record.name == EVENT_LOGGER.name]
+    assert len(records) == 2
+    references = []
+    for response, record, operation, error_type in zip(
+        (parsed, failed), records, ("parse", "process"), ("JSONDecodeError", "RuntimeError"), strict=True,
+    ):
+        reference = response["error"]["data"]["requestId"]
+        assert response["error"]["data"] == {"requestId": reference}
+        assert uuid.UUID(reference).version == 4
+        assert json.loads(record.getMessage()) == {
+            "event": "mcp.request_failed", "operation": operation, "request_id": reference, "error_type": error_type,
+        }
+        assert record.exc_info is None
+        references.append(reference)
+    assert references[0] != references[1]
+
+
+def test_mcp_tool_failures_keep_safe_refusals_and_task_errors(monkeypatch, caplog, tmp_path):
+    monkeypatch.setenv("BALOOT_MCP_ALLOW_MUTATIONS", "false")
+    monkeypatch.setattr(EVENT_LOGGER, "propagate", True)
+    tasks = mcp.MCPTaskStore(tmp_path / "tasks.sqlite3")
+    monkeypatch.setattr(mcp, "_MCP_TASKS", tasks)
+    protocol = MCPProtocol(initialized=True)
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "create_video"}}
+    refused = protocol.process(request)["result"]
+    assert refused == {"isError": True, "content": [{"type": "text", "text": "MCP mutation tools are disabled"}]}
+
+    def unexpected(_name, _arguments):
+        raise RuntimeError("synthetic internal detail")
+
+    monkeypatch.setattr(mcp, "_call_tool", unexpected)
+    request["params"] = {"name": "get_current_bundle", "task": True}
+    failed = protocol.process(request)["result"]
+    safe_message = "The tool could not complete the request."
+    assert failed["isError"] is True
+    assert failed["content"] == [{"type": "text", "text": safe_message}]
+    reference = failed["_meta"]["requestId"]
+    assert uuid.UUID(reference).version == 4
+    records = [record for record in caplog.records if record.name == EVENT_LOGGER.name]
+    assert [json.loads(record.getMessage()) for record in records] == [{
+        "event": "mcp.request_failed", "operation": "tools/call", "request_id": reference, "error_type": "RuntimeError",
+    }]
+    assert records[0].exc_info is None
+    assert failed["task"]["status"] == "failed"
+    assert failed["task"]["error"] == safe_message
+    with sqlite3.connect(tasks.path) as conn:
+        assert conn.execute("SELECT error FROM mcp_tasks").fetchone() == (safe_message,)
+        conn.execute("UPDATE mcp_tasks SET error = ?", ("synthetic older error",))
+    listed = protocol.process({"jsonrpc": "2.0", "id": 2, "method": "tasks/list"})
+    assert listed["result"]["tasks"][0]["error"] == safe_message
