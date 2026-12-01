@@ -195,7 +195,10 @@ def validate_shards(receipts: list[dict], head: str, python: str, files: list[st
             raise ValueError("fast shard failed or head, Python, or executed inventory differs")
 
 
-def run(files: list[str], output: Path, workers: int = 4, timeout: int = 900) -> int:
+def run(
+    files: list[str], output: Path, workers: int = 4, timeout: int = 900,
+    *, report_code_coverage: bool = False,
+) -> int:
     available = {path.relative_to(ROOT).as_posix() for path in ROOT.glob("tests/test_*.py")}
     if not files or len(set(files)) != len(files) or not set(files) <= available:
         raise ValueError("expected unique repository test files, with no omissions by default")
@@ -214,6 +217,12 @@ def run(files: list[str], output: Path, workers: int = 4, timeout: int = 900) ->
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     clear_outputs(output / "results.json", output / "results.jsonl")
+    coverage_files = {}
+    coverage_report = output / "coverage.xml"
+    merged_coverage = output / ".coverage"
+    if report_code_coverage:
+        coverage_files = {path: output / f".coverage.{Path(path).stem}" for path in files}
+        clear_outputs(coverage_report, merged_coverage, *coverage_files.values())
     resources["beforeTests"] = resource_snapshot()
     (output / "resources.json").write_text(json.dumps(resources, indent=2) + "\n", encoding="utf-8")
     print("Resource scope: " + json.dumps(resources), flush=True)
@@ -231,6 +240,10 @@ def run(files: list[str], output: Path, workers: int = 4, timeout: int = 900) ->
         with tempfile.TemporaryDirectory(prefix="baloot-ci-", dir=os.environ.get("RUNNER_TEMP")) as runtime:
             env = isolated_environment(runtime)
             env["BALOOT_CI_NODE_RECEIPT"] = str(execution)
+            python_args = ["-m", "pytest"]
+            if path in coverage_files:
+                env["COVERAGE_FILE"] = str(coverage_files[path])
+                python_args[:0] = ["-m", "coverage", "run", "--branch", "--source=src/baloot_platform"]
             env["BALOOT_PYTEST_FILE_BUDGET"] = "1" if work_file_budget(path, file_timeout, history) else "0"
             with log.open("w", encoding="utf-8") as capture:
                 try:
@@ -238,7 +251,7 @@ def run(files: list[str], output: Path, workers: int = 4, timeout: int = 900) ->
                         raise TimeoutError("pytest job deadline expired before the file could run")
                     result = subprocess.run(
                         ["timeout", "--signal=TERM", "--kill-after=10s", str(file_timeout),
-                         sys.executable, "-m", "pytest", "-q", "--override-ini=addopts=",
+                         sys.executable, *python_args, "-q", "--override-ini=addopts=",
                          f"--override-ini=cache_dir={runtime}/pytest-cache", "--basetemp", f"{runtime}/tmp",
                          "-p", "scripts.run_heavy_pytest", path],
                         cwd=ROOT, env=env, stdout=capture, stderr=subprocess.STDOUT, check=False,
@@ -296,6 +309,15 @@ def run(files: list[str], output: Path, workers: int = 4, timeout: int = 900) ->
     (output / "resources.json").write_text(json.dumps(resources, indent=2) + "\n", encoding="utf-8")
     print("All-skipped files: " + ", ".join(row["file"] for row in results if row["allSkipped"]), flush=True)
     print(f"{failed} of {len(results)} Python test files had unexpected failures", flush=True)
+    if report_code_coverage and failed == 0:
+        fragments = [str(path) for path in coverage_files.values() if path.is_file()]
+        if not fragments:
+            raise ValueError("No code coverage data from the selected Python shard")
+        env = {**os.environ, "COVERAGE_FILE": str(merged_coverage)}
+        subprocess.run([sys.executable, "-m", "coverage", "combine", *fragments],
+                       cwd=ROOT, env=env, check=True, timeout=job_seconds_remaining(timeout))
+        subprocess.run([sys.executable, "-m", "coverage", "xml", "-o", str(coverage_report)],
+                       cwd=ROOT, env=env, check=True, timeout=job_seconds_remaining(timeout))
     return int(failed != 0)
 
 
@@ -305,6 +327,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=900,
                         help="File limit in seconds without a job deadline, and the cap for light files")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--report-code-coverage", action="store_true")
     parser.add_argument("--shard", type=int, choices=range(1, FAST_SHARDS + 1))
     args = parser.parse_args()
     history = json.loads((ROOT / ".github/python-test-durations.json").read_text(encoding="utf-8"))
@@ -313,7 +336,7 @@ def main() -> int:
         files = split_files(files, history)[args.shard - 1]
     excluded = node_sharded_files(history) | set(history.get("versionedNodeShardedFiles", []))
     print("Coverage handled by exact node-sharded jobs: " + ", ".join(sorted(excluded)), flush=True)
-    return run(files, args.output, args.workers, args.timeout)
+    return run(files, args.output, args.workers, args.timeout, report_code_coverage=args.report_code_coverage)
 
 
 if __name__ == "__main__":
