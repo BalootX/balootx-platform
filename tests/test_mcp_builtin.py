@@ -9,6 +9,7 @@ import sys
 import uuid
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -329,6 +330,21 @@ def test_mcp_protocol_errors_have_safe_diagnostics(monkeypatch, caplog, transpor
     assert parsed["error"]["code"] == -32700
     assert parsed["error"]["message"] == "parse error"
 
+    document = '{"synthetic_decoder_rejection": true}'
+    loads = json.loads
+
+    def reject_document(data, *args, **kwargs):
+        if data in (document, document.encode()):
+            raise ValueError("synthetic decoder rejection")
+        return loads(data, *args, **kwargs)
+
+    with monkeypatch.context() as decoder:
+        decoder.setattr(json, "loads", reject_document)
+        rejected = send(document, 400)
+    assert rejected["id"] is None
+    assert rejected["error"]["code"] == -32700
+    assert rejected["error"]["message"] == "parse error"
+
     validation = send(json.dumps(request))
     assert validation["error"] == {"code": -32602, "message": "resources/read requires uri"}
     request["params"] = {"uri": "baloot://bundle/current"}
@@ -353,10 +369,11 @@ def test_mcp_protocol_errors_have_safe_diagnostics(monkeypatch, caplog, transpor
     assert failed["error"]["message"] == "internal error"
 
     records = [record for record in caplog.records if record.name == EVENT_LOGGER.name]
-    assert len(records) == 2
+    assert len(records) == 3
     references = []
     for response, record, operation, error_type in zip(
-        (parsed, failed), records, ("parse", "process"), ("JSONDecodeError", "RuntimeError"), strict=True,
+        (parsed, rejected, failed), records,
+        ("parse", "parse", "process"), ("JSONDecodeError", "ValueError", "RuntimeError"), strict=True,
     ):
         reference = response["error"]["data"]["requestId"]
         assert response["error"]["data"] == {"requestId": reference}
@@ -366,7 +383,46 @@ def test_mcp_protocol_errors_have_safe_diagnostics(monkeypatch, caplog, transpor
         }
         assert record.exc_info is None
         references.append(reference)
-    assert references[0] != references[1]
+    assert len(set(references)) == len(references)
+
+
+def test_mcp_task_rejected_by_tool_validation_reaches_failed_state(monkeypatch, tmp_path):
+    tasks = mcp.MCPTaskStore(tmp_path / "tasks.sqlite3")
+    monkeypatch.setattr(mcp, "_MCP_TASKS", tasks)
+    protocol = MCPProtocol(initialized=True)
+    response = mcp._process_request(protocol, {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "get_game", "task": True},
+    })
+    assert response["id"] == 1
+    assert response["error"] == {"code": -32602, "message": "missing required argument: game_id"}
+    task, = tasks.list()
+    assert task["status"] == "failed"
+    assert task["result"] is None
+    assert task["error"] == "The tool could not complete the request."
+
+
+def test_mcp_tool_upstream_refusal_exposes_only_standard_status(monkeypatch):
+    base = "https://mcp-upstream.example"
+    monkeypatch.setenv("BALOOT_API_URL", base)
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(404, text="synthetic upstream details")
+    )
+    with httpx.Client(base_url=base, transport=transport) as client:
+        monkeypatch.setitem(mcp._API_CLIENTS, base, client)
+        protocol = MCPProtocol(initialized=True)
+        response = protocol.process({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "get_game", "arguments": {"game_id": "fixture"}},
+        })
+    assert response["result"] == {
+        "isError": True,
+        "content": [{"type": "text", "text": "404 Not Found"}],
+    }
 
 
 def test_mcp_tool_failures_keep_safe_refusals_and_task_errors(monkeypatch, caplog, tmp_path):

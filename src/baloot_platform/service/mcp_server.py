@@ -151,6 +151,9 @@ def _api(
             detail = None
         if isinstance(detail, dict) and detail.get("reason") == "time_censored":
             raise SearchTimeBudgetExceeded(str(detail.get("message") or "time-censored evidence"))
+    if 400 <= response.status_code < 500:
+        phrase = httpx.codes.get_reason_phrase(response.status_code)
+        raise _MCPToolRefusal(f"{response.status_code} {phrase}".rstrip())
     response.raise_for_status()
     return response.json()
 
@@ -1588,11 +1591,11 @@ class MCPProtocol:
                 }
                 if task_record is not None:
                     result["task"] = task_record
-            except MCPError:
-                raise
             except Exception as exc:  # tool failures are ordinary MCP tool errors
                 if task_record is not None:
                     task_record = _MCP_TASKS.finish(task_record["taskId"], failed=True)
+                if isinstance(exc, MCPError):
+                    raise
                 result = {
                     "content": [{"type": "text", "text": _TOOL_FAILURE}],
                     "isError": True,
@@ -1721,7 +1724,9 @@ class MCPProtocol:
         return {"jsonrpc": "2.0", "id": request_id, "error": payload}
 
 
-def _parse_error(exc: Exception) -> dict[str, Any]:
+def _decode_error(exc: Exception) -> dict[str, Any]:
+    if not isinstance(exc, (ValueError, RecursionError)):
+        return _internal_error(None, exc)
     reference = _record_failure("parse", exc)
     return MCPProtocol.error_response(None, MCPError(-32700, "parse error", {"requestId": reference}))
 
@@ -1751,10 +1756,8 @@ def run_stdio() -> None:
             continue
         try:
             message = json.loads(line)
-        except json.JSONDecodeError as exc:
-            response = _parse_error(exc)
         except Exception as exc:
-            response = _internal_error(None, exc)
+            response = _decode_error(exc)
         else:
             response = _process_request(protocol, message)
         if response is not None:
@@ -1870,7 +1873,7 @@ def create_http_app() -> FastAPI:
         try:
             message = await request.json()
         except Exception as exc:
-            return JSONResponse(status_code=400, content=_parse_error(exc))
+            return JSONResponse(status_code=400, content=_decode_error(exc))
         session_id = mcp_session_id or secrets.token_urlsafe(18); sessions[session_id] = __import__("time").time()
         tokens = (
             _REQUEST_SCOPES.set(context["scopes"]), _REQUEST_AUTHORIZATION.set(context["authorization"]),
