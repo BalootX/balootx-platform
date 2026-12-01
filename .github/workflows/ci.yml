@@ -318,7 +318,17 @@ jobs:
       - if: ${{ !cancelled() }}
         name: Build Foundry from the locked sources
         id: foundry-build
+        env:
+          BALOOT_STAGE_OPENAPI_REPAIR: ${{ steps.foundry-install.outcome == 'success' && '1' || '0' }}
         run: npm run build -- --outDir "$RUNNER_TEMP/foundry-dashboard"
+      - name: Retain generated Foundry OpenAPI repair on drift
+        if: ${{ !cancelled() && steps.foundry-build.outcome == 'failure' && steps.foundry-build.outputs.openapi-repair-path != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: foundry-openapi-repair-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ steps.foundry-build.outputs.openapi-repair-path }}
+          if-no-files-found: error
+          retention-days: 7
       - name: Verify served Foundry bundle parity
         if: ${{ !cancelled() && steps.foundry-build.outcome == 'success' }}
         id: foundry-parity
