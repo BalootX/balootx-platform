@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import time
 
 import pytest
 from service_test_client import OperatorClient as TestClient
@@ -22,7 +21,7 @@ from research_scenario_v4_helpers import (
 
 
 @pytest.mark.real_clock
-def test_v4_generated_search_public_api_journey_retains_result(root):
+def test_v4_generated_search_public_api_journey_retains_result(root, monkeypatch):
     revision_id = _published_ortools_v4_revision_id()
     _authority, context = api.RESEARCH.execution_context_factory.resolve_bundle_revision(revision_id)
     prefix = _api_budgeted_quality_prefix(root)
@@ -101,6 +100,19 @@ def test_v4_generated_search_public_api_journey_retains_result(root):
         "status": "published",
     }
 
+    executor = api.RESEARCH.executor
+    submit = executor.submit
+    execute_run = api.RESEARCH._execute
+    run_futures = {}
+
+    def capture_run_future(task, *args, **kwargs):
+        future = submit(task, *args, **kwargs)
+        if task == execute_run:
+            run_futures[args[0]] = future
+        return future
+
+    monkeypatch.setattr(executor, "submit", capture_run_future)
+
     with TestClient(api.app) as client:
         validated = client.post("/api/v2/research-recipes:validate", json=payload)
         assert validated.status_code == 200, validated.text
@@ -144,15 +156,12 @@ def test_v4_generated_search_public_api_journey_retains_result(root):
         _assert_public_launch_admission(admission, submitted_run["runCode"])
 
         run_code = submitted_run["runCode"]
-        run = submitted_run
-        deadline = time.monotonic() + 2 * admission["estimate"]["maximumCampaignSeconds"]
-        while time.monotonic() < deadline:
-            response = client.get(f"/api/v2/research-runs/{run_code}")
-            assert response.status_code == 200, response.text
-            run = response.json()
-            if run["status"] in {"completed", "failed", "cancelled"}:
-                break
-            time.sleep(0.1)
+        run_futures[run_code].result(
+            timeout=2 * admission["estimate"]["maximumCampaignSeconds"]
+        )
+        response = client.get(f"/api/v2/research-runs/{run_code}")
+        assert response.status_code == 200, response.text
+        run = response.json()
 
         assert run["status"] == "completed", run
         assert run["campaignAccounting"]["maximumCampaignSeconds"] == _API_CP_SAT_BUDGET_SECONDS
