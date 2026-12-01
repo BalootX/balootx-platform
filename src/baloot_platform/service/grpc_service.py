@@ -21,7 +21,7 @@ from baloot_platform.config import data_root, platform_root
 from baloot_platform.configuration.models import configuration_tenant_visible
 from baloot_platform.configuration.schedule import ConfigurationIntegrityError, ConfigurationScheduleConflict
 from baloot_platform.identity.ownership import SERVICE_SUBJECT_OWNER, owns_subject
-from baloot_platform.observability import configure_event_logging
+from baloot_platform.observability import configure_service_logging, service_startup
 from baloot_platform.security import Scope
 from baloot_platform.service.authorization import (
     DEFAULT_TENANT, RPC_SERVICE_KEY_METHODS, Credentials, claims_identity, configuration_read_tenant,
@@ -36,7 +36,8 @@ from baloot_platform.service.client_identity import (
 from baloot_platform.version import __version__
 from baloot_platform.storage.request_context import CURRENT_DATABASE_IDENTITY, DatabaseIdentityContext
 
-ROOT = platform_root()
+class _GrpcDependenciesUnavailable(RuntimeError):
+    """The optional gRPC tools or generated stubs are unavailable."""
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -63,7 +64,7 @@ async def serve() -> None:  # pragma: no cover - optional runtime
             sakka_pb2, sakka_pb2_grpc, shared_pb2, shared_pb2_grpc,
         )
     except ImportError as exc:
-        raise RuntimeError('Generate stubs and install with: pip install "baloot-platform[grpc]"') from exc
+        raise _GrpcDependenciesUnavailable('Generate stubs and install with: pip install "baloot-platform[grpc]"') from exc
 
     from baloot_platform.analysis.evaluator import analyze
     from baloot_platform.analysis.models import InformationState
@@ -95,7 +96,14 @@ async def serve() -> None:  # pragma: no cover - optional runtime
     from baloot_platform.storage.game_store import SQLiteGameStore
 
     require_verified_configuration()
+    cert_path = os.environ.get("BALOOT_GRPC_TLS_CERT")
+    key_path = os.environ.get("BALOOT_GRPC_TLS_KEY")
+    tls_credentials = None
+    if cert_path and key_path:
+        cert, key = Path(cert_path).read_bytes(), Path(key_path).read_bytes()
+        tls_credentials = grpc.ssl_server_credentials(((key, cert),))
     initialize_service_subject_ownership()
+    ROOT = platform_root()
     runtime = Path(os.environ.get("BALOOT_RUNTIME", data_root() / "runtime")).expanduser().resolve()
     runtime.mkdir(parents=True, exist_ok=True)
     manager = GameManager(ROOT, SQLiteGameStore(runtime / "grpc-games.sqlite3"))
@@ -1817,10 +1825,8 @@ async def serve() -> None:  # pragma: no cover - optional runtime
     hitl_pb2_grpc.add_HumanLearningServicer_to_server(HumanLearningService(), server)
     configuration_pb2_grpc.add_ConfigurationControlServicer_to_server(ConfigurationServiceV19(), server)
     bind = os.environ.get("BALOOT_GRPC_BIND", "[::]:50051")
-    if os.environ.get("BALOOT_GRPC_TLS_CERT") and os.environ.get("BALOOT_GRPC_TLS_KEY"):
-        cert = Path(os.environ["BALOOT_GRPC_TLS_CERT"]).read_bytes()
-        key = Path(os.environ["BALOOT_GRPC_TLS_KEY"]).read_bytes()
-        server.add_secure_port(bind, grpc.ssl_server_credentials(((key, cert),)))
+    if tls_credentials is not None:
+        server.add_secure_port(bind, tls_credentials)
     else:
         server.add_insecure_port(bind)
     await server.start()
@@ -1828,11 +1834,16 @@ async def serve() -> None:  # pragma: no cover - optional runtime
 
 
 def main() -> None:  # pragma: no cover
-    configure_event_logging()
-    try:
-        asyncio.run(serve())
-    except ConfigurationIntegrityError:
-        raise SystemExit(1) from None
+    configure_service_logging()
+    # C-core writes raw diagnostics outside Python logging and reads this at initialization.
+    os.environ["GRPC_VERBOSITY"] = "NONE"
+    with service_startup("grpc"):
+        try:
+            asyncio.run(serve())
+        except ConfigurationIntegrityError:
+            raise SystemExit(1) from None
+        except _GrpcDependenciesUnavailable as exc:
+            raise SystemExit(str(exc)) from None
 
 
 if __name__ == "__main__":  # pragma: no cover

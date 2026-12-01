@@ -142,6 +142,7 @@ def test_cli_generate_routes_without_building_a_media_bundle(monkeypatch):
     from baloot_platform import cli
     from baloot_platform.research import outcome_cli
     calls = []
+    monkeypatch.setattr(cli, 'configure_service_logging', lambda: None)
     monkeypatch.setattr('sys.argv', ['baloot', 'generate', '--spec', 'x.yaml', '--count', '1'])
     monkeypatch.setattr(cli, 'build_bundle', lambda *_: pytest.fail('generate built a media bundle'))
     monkeypatch.setattr(cli, 'platform_root', lambda: pytest.fail('routing invoked the host launcher'))
@@ -152,6 +153,7 @@ def test_cli_generate_routes_without_building_a_media_bundle(monkeypatch):
 
 def test_cli_help_lists_generate_and_misordered_generate_cannot_fall_through_to_video(monkeypatch, capsys):
     from baloot_platform import cli
+    monkeypatch.setattr(cli, 'configure_service_logging', lambda: None)
     monkeypatch.setattr(cli, 'build_bundle', lambda *_: pytest.fail('generate reached media setup'))
     monkeypatch.setattr(cli, 'platform_root', lambda: pytest.fail('help invoked the host launcher'))
     monkeypatch.setattr('sys.argv', ['baloot', '--help'])
