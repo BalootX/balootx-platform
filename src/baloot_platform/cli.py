@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import argparse
 import json
 import sys
 from pathlib import Path
 
 
+from .command_arguments import SafeArgumentParser
 from .config import build_bundle, platform_root
 from .core.enums import Contract, Suit
 from .core.match import simulate_match
@@ -25,7 +25,7 @@ def _run() -> None:
         from .research.outcome_cli import main as generate
         generate(sys.argv[2:])
         return
-    parser = argparse.ArgumentParser(prog="baloot", epilog="Verified research batches: baloot generate --help")
+    parser = SafeArgumentParser(prog="baloot", epilog="Verified research batches: baloot generate --help")
     parser.add_argument("command", choices=["round", "match", "video"])
     parser.add_argument("--root")
     parser.add_argument("--seed", type=int, default=917)

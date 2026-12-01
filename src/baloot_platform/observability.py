@@ -82,13 +82,6 @@ class ServerDiagnosticFormatter(logging.Formatter):
         return json.dumps(fields)
 
 
-def configure_service_logging() -> None:
-    diagnostics = logging.StreamHandler()
-    diagnostics.setFormatter(ServerDiagnosticFormatter())
-    logging.basicConfig(level=logging.WARNING, handlers=[diagnostics], force=True)
-    configure_event_logging()
-
-
 def _server_diagnostic_handler() -> logging.StreamHandler:
     # Named handlers present in this process can bypass the redacting root handler.
     for logger in logging.Logger.manager.loggerDict.copy().values():
@@ -102,6 +95,13 @@ def _server_diagnostic_handler() -> logging.StreamHandler:
     fallback.setLevel(logging.WARNING)
     logging.lastResort = fallback
     return logging.StreamHandler()
+
+
+def configure_service_logging() -> None:
+    diagnostics = _server_diagnostic_handler()
+    diagnostics.setFormatter(ServerDiagnosticFormatter())
+    logging.basicConfig(level=logging.WARNING, handlers=[diagnostics], force=True)
+    configure_event_logging()
 
 
 def service_log_config() -> dict[str, Any]:

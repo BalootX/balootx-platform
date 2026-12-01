@@ -1835,6 +1835,8 @@ async def serve() -> None:  # pragma: no cover - optional runtime
 
 def main() -> None:  # pragma: no cover
     configure_service_logging()
+    # C-core writes raw diagnostics outside Python logging and reads this at initialization.
+    os.environ["GRPC_VERBOSITY"] = "NONE"
     with service_startup("grpc"):
         try:
             asyncio.run(serve())

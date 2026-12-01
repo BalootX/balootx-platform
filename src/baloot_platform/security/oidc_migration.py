@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import argparse
 import json
 import logging
 import os
@@ -8,6 +7,7 @@ from typing import Any
 
 import httpx
 
+from baloot_platform.command_arguments import SafeArgumentParser
 from baloot_platform.config import build_bundle, platform_root
 from baloot_platform.configuration import PostgresConfigurationStore, VersionedConfigurationService
 from baloot_platform.observability import configure_service_logging, service_startup
@@ -233,7 +233,7 @@ def main() -> None:
 
 
 def _run() -> None:
-    parser = argparse.ArgumentParser(description="Migrate or roll back a legacy OIDC provider")
+    parser = SafeArgumentParser(prog="baloot-migrate-oidc", description="Migrate or roll back a legacy OIDC provider")
     parser.add_argument("--actor", required=True)
     parser.add_argument("--reason", required=True)
     parser.add_argument("--version")
@@ -246,10 +246,10 @@ def _run() -> None:
     dsn = os.environ.get("BALOOT_DATABASE_URL", "").strip()
     actor, reason = args.actor.strip(), args.reason.strip()
     if not (dsn and profile_id and actor and reason):
-        parser.error(f"BALOOT_DATABASE_URL, {OIDC_PROFILE_ENV}, actor and reason are required")
+        parser.usage_error(f"BALOOT_DATABASE_URL, {OIDC_PROFILE_ENV}, actor and reason are required")
     closing_revision = args.rollback or args.finalize
     if not closing_revision and not (args.version and args.algorithm):
-        parser.error("forward migration requires --version and at least one --algorithm")
+        parser.usage_error("forward migration requires --version and at least one --algorithm")
 
     try:
         import psycopg

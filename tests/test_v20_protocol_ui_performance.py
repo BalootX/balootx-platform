@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import logging
 import os
+import socket
 import subprocess
 import sys
 import uuid
@@ -150,9 +150,14 @@ def test_websocket_handshake_logs_are_safe(monkeypatch, caplog, query, status, c
 def service_logs(monkeypatch, capsys):
     root = logging.getLogger()
     root_level, event_level = root.level, EVENT_LOGGER.level
+    for logger in logging.Logger.manager.loggerDict.copy().values():
+        if isinstance(logger, logging.Logger):
+            monkeypatch.setattr(logger, "handlers", logger.handlers[:])
+            monkeypatch.setattr(logger, "propagate", logger.propagate)
     monkeypatch.setattr(root, "handlers", [])
     monkeypatch.setattr(EVENT_LOGGER, "handlers", [])
     monkeypatch.setattr(EVENT_LOGGER, "propagate", True)
+    monkeypatch.setattr(logging, "lastResort", logging.lastResort)
     try:
         yield capsys
     finally:
@@ -362,43 +367,98 @@ def test_mcp_http_selector_redacts_invalid_bind(monkeypatch, service_logs, trans
     _assert_startup_failure(output.err, "mcp", "ValueError")
 
 
-def test_mcp_stdio_keeps_diagnostics_off_the_protocol_stream(monkeypatch, service_logs):
-    from baloot_platform.service import mcp_server
+def test_mcp_stdio_keeps_diagnostics_off_the_protocol_stream(root, tmp_path):
+    completed = _launcher_process(root, "-c", dedent("""\
+        import io
+        import json
+        import logging
+        import sys
+        from unittest.mock import patch
 
-    monkeypatch.setenv("BALOOT_MCP_TRANSPORT", "stdio")
-    messages = [
-        {"jsonrpc": "2.0", "id": 0, "method": "initialize"},
-        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_current_bundle"}},
-    ]
-    monkeypatch.setattr(sys, "stdin", io.StringIO("".join(json.dumps(message) + "\n" for message in messages)))
+        upstream = logging.getLogger("httpx")
+        events = logging.getLogger("baloot_platform.events")
+        for logger in (upstream, events):
+            logger.addHandler(logging.StreamHandler(sys.stdout))
+            logger.propagate = False
 
-    def call(_name, _arguments):
-        logging.getLogger("httpx").warning("upstream request failed: %s", "synthetic-upstream-request")
-        return {"ok": True}
+        from baloot_platform.observability import log_event
+        from baloot_platform.service import mcp_server
 
-    monkeypatch.setattr(mcp_server, "_call_tool", call)
-    mcp_server.main()
+        messages = [
+            {"jsonrpc": "2.0", "id": 0, "method": "initialize"},
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_current_bundle"}},
+        ]
+        sys.stdin = io.StringIO("".join(json.dumps(message) + "\\n" for message in messages))
 
-    output = service_logs.readouterr()
-    initialized, result = map(json.loads, output.out.splitlines())
+        def call(_name, _arguments):
+            upstream.warning("upstream request failed: %s", "synthetic-upstream-request")
+            log_event("fixture.completed")
+            return {"ok": True}
+
+        with patch.object(mcp_server, "_call_tool", call):
+            mcp_server.main()
+        """), BALOOT_MCP_TRANSPORT="stdio", BALOOT_DATA_DIR=str(tmp_path))
+
+    assert completed.returncode == 0, completed.stderr
+    initialized, result = map(json.loads, completed.stdout.splitlines())
     assert initialized["id"] == 0
     assert result["id"] == 1 and result["result"]["structuredContent"] == {"ok": True}
-    assert "synthetic-upstream-request" not in output.err
-    assert json.loads(output.err)["event"] == "server.diagnostic"
+    assert "synthetic-upstream-request" not in completed.stderr
+    diagnostic, event = map(json.loads, completed.stderr.splitlines())
+    assert uuid.UUID(diagnostic.pop("trace_id")).version == 4
+    assert diagnostic.pop("source").startswith("<string>.call:")
+    assert diagnostic == {"event": "server.diagnostic", "level": "WARNING"}
+    assert event == {"event": "fixture.completed"}
 
 
-@pytest.mark.parametrize("module_name", ["baloot_platform.cli", "baloot_platform.security.oidc_migration"])
-def test_command_launcher_redacts_library_diagnostics(monkeypatch, service_logs, module_name):
-    launcher = import_module(module_name)
+@pytest.mark.parametrize(("module_name", "prefix", "arguments"), [
+    ("baloot_platform.cli", [], ["round", "--seed", "synthetic-value"]),
+    ("baloot_platform.cli", [], ["round", "--synthetic-option"]),
+    ("baloot_platform.cli", ["generate"], ["--spec", "fixture", "--out", "fixture", "--count", "synthetic-value"]),
+    ("baloot_platform.cli", ["generate"], ["--spec", "fixture", "--out", "fixture", "--count", "1", "--synthetic-option"]),
+    ("baloot_platform.security.oidc_migration", [], ["--actor", "fixture", "--reason", "fixture", "--r=synthetic-value"]),
+    ("baloot_platform.security.oidc_migration", [], ["--actor", "fixture", "--reason", "fixture", "--synthetic-option"]),
+])
+def test_command_launcher_usage_errors_omit_supplied_arguments(root, module_name, prefix, arguments):
+    completed = _launcher_process(root, "-c", f"from {module_name} import main; main()", *prefix, *arguments)
+    assert completed.returncode == 2 and completed.stdout == ""
+    assert completed.stderr.startswith("usage: baloot")
+    assert completed.stderr.endswith("error: Invalid arguments. Use --help for valid options.\n")
+    assert "synthetic-" not in completed.stderr
+
+
+def test_oidc_usage_keeps_safe_help_and_configuration_guidance(root):
+    launcher = "from baloot_platform.security.oidc_migration import main; main()"
+    help_output = _launcher_process(root, "-c", launcher, "--help")
+    assert help_output.returncode == 0 and help_output.stderr == ""
+    assert "--actor" in help_output.stdout and "--rollback" in help_output.stdout
+    incomplete = _launcher_process(
+        root, "-c", launcher, "--actor", "fixture", "--reason", "fixture",
+        BALOOT_DATABASE_URL="", BALOOT_OIDC_PROVIDERS_PROFILE="",
+    )
+    assert incomplete.returncode == 2 and incomplete.stdout == ""
+    assert "BALOOT_DATABASE_URL, BALOOT_OIDC_PROVIDERS_PROFILE, actor and reason are required" in incomplete.stderr
+
+
+@pytest.mark.parametrize(("module_name", "entrypoint"), [
+    ("baloot_platform.cli", "main"),
+    ("baloot_platform.research.outcome_cli", "launch"),
+    ("baloot_platform.security.oidc_migration", "main"),
+])
+def test_command_launcher_redacts_library_diagnostics(monkeypatch, service_logs, module_name, entrypoint):
+    launcher = getattr(import_module(module_name), entrypoint)
     monkeypatch.setattr(sys, "argv", ["baloot"])
+    upstream = logging.getLogger("httpx")
+    monkeypatch.setattr(upstream, "handlers", [logging.StreamHandler()])
+    monkeypatch.setattr(upstream, "propagate", False)
 
     def parse(_parser):
-        logging.getLogger("httpx").warning("upstream address: %s", "synthetic-command-address")
+        upstream.warning("upstream address: %s", "synthetic-command-address")
         raise SystemExit(0)
 
     monkeypatch.setattr(argparse.ArgumentParser, "parse_args", parse)
     with pytest.raises(SystemExit) as stopped:
-        launcher.main()
+        launcher()
     assert stopped.value.code == 0
 
     output = service_logs.readouterr()
@@ -438,6 +498,7 @@ def test_grpc_launcher_redacts_unreadable_tls_path(monkeypatch, service_logs, tm
     from baloot_platform.service import api, grpc_service
 
     monkeypatch.setattr(api, "require_verified_configuration", lambda: None)
+    monkeypatch.setenv("GRPC_VERBOSITY", "ERROR")
     monkeypatch.setenv("BALOOT_GRPC_TLS_CERT", str(tmp_path / "synthetic-certificate.pem"))
     monkeypatch.setenv("BALOOT_GRPC_TLS_KEY", str(tmp_path / "synthetic-key.pem"))
     monkeypatch.setattr(grpc.aio, "server", lambda **_: pytest.fail("TLS failure reached server construction"))
@@ -447,6 +508,25 @@ def test_grpc_launcher_redacts_unreadable_tls_path(monkeypatch, service_logs, tm
     output = service_logs.readouterr()
     assert output.out == ""
     _assert_startup_failure(output.err, "grpc", "FileNotFoundError")
+
+
+def test_grpc_launcher_redacts_native_bind_failure(root, tmp_path):
+    with socket.socket() as listener:
+        if sys.platform == "win32":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        bind = f"127.0.0.1:{listener.getsockname()[1]}"
+        completed = _launcher_process(
+            root, "-m", "baloot_platform.service.grpc_service",
+            BALOOT_GRPC_BIND=bind, GRPC_VERBOSITY="ERROR",
+            BALOOT_GRPC_TLS_CERT="", BALOOT_GRPC_TLS_KEY="",
+            BALOOT_DATA_DIR=str(tmp_path), BALOOT_RUNTIME=str(tmp_path), BALOOT_DATABASE_URL="",
+            BALOOT_ENV="test", BALOOT_API_KEY="synthetic-grpc-service",
+        )
+    assert completed.returncode == 1 and completed.stdout == ""
+    assert bind not in completed.stderr
+    _assert_startup_failure(completed.stderr, "grpc", "RuntimeError")
 
 
 @pytest.mark.parametrize("algorithm", ["synthetic-invalid", "RS256"])
@@ -499,14 +579,21 @@ def test_oidc_migration_launcher_redacts_provider_values(monkeypatch, service_lo
         _assert_startup_failure(output.err, "oidc_migration", "ValueError")
 
 
-@pytest.mark.parametrize("module_name", ["foundry_simulation_worker", "foundry_analysis_worker", "grpc_service"])
+@pytest.mark.parametrize("module_name", [
+    "worker", "foundry_simulation_worker", "foundry_simulation_fleet", "foundry_analysis_worker", "grpc_service",
+])
 def test_service_launcher_redacts_library_diagnostics(monkeypatch, service_logs, module_name):
     launcher = import_module(f"baloot_platform.service.{module_name}")
+    upstream = logging.getLogger("psycopg.pool")
+    monkeypatch.setattr(upstream, "handlers", [logging.StreamHandler()])
+    monkeypatch.setattr(upstream, "propagate", False)
 
     def run():
-        logging.getLogger("psycopg.pool").warning("connection to %s failed", "192.0.2.24")
+        upstream.warning("connection to %s failed", "192.0.2.24")
 
     if module_name == "grpc_service":
+        monkeypatch.setenv("GRPC_VERBOSITY", "ERROR")
+
         async def serve():
             run()
 

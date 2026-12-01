@@ -1,8 +1,8 @@
 """One command for verified outcome batches, without media dependencies."""
-import argparse
 import json
 from pathlib import Path
 
+from baloot_platform.command_arguments import SafeArgumentParser
 from baloot_platform.config import platform_root
 from baloot_platform.core.rules import RuleBook
 from .outcome_generation import load_outcome_policy
@@ -11,7 +11,7 @@ from .outcome_spec import load_outcome_spec
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = SafeArgumentParser(prog="baloot generate", description=__doc__)
     parser.add_argument('--spec', type=Path, required=True)
     parser.add_argument('--count', type=int, required=True)
     parser.add_argument('--seed', type=int, default=20261025)
@@ -40,5 +40,13 @@ def main(argv=None):
         raise SystemExit(1)
 
 
+def launch() -> None:
+    from baloot_platform.observability import configure_service_logging, service_startup
+
+    configure_service_logging()
+    with service_startup("cli"):
+        main()
+
+
 if __name__ == '__main__':
-    main()
+    launch()
