@@ -162,6 +162,87 @@ def migrated_postgres(root: Path, tmp_path_factory: pytest.TempPathFactory) -> t
     return migrator_dsn, make_conninfo(dsn, user="configuration_app")
 
 
+def test_profile_audit_replays_previous_release_and_appends_reasoned_events(
+    migrated_postgres: tuple[str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, app_dsn = migrated_postgres
+    previous = Path(os.environ["BALOOT_PREVIOUS_ROOT"]).resolve()
+    legacy = subprocess.run(
+        [sys.executable, "-c", """
+import json
+import sys
+from pathlib import Path
+
+import baloot_platform
+from baloot_platform.configuration import PostgresConfigurationStore, store as configuration_store
+from baloot_platform.storage.request_context import CURRENT_DATABASE_IDENTITY, DatabaseIdentityContext
+
+assert Path(baloot_platform.__file__).resolve().is_relative_to(Path("src").resolve())
+configuration_store.utc_now = lambda: "2026-07-01T12:00:00+00:00"
+CURRENT_DATABASE_IDENTITY.set(DatabaseIdentityContext(subject_id="FIXTURE-LEGACY", role="service"))
+store = PostgresConfigurationStore(sys.argv[1])
+try:
+    revision = store.create_profile(
+        family="performance", profile_id="legacy_audit_test", version="99.0.1",
+        scope="global", tenant_id=None, status="draft", payload={"fixture": "previous release"},
+        created_by="FIXTURE-LEGACY",
+    )
+    print(json.dumps(store.events_with_verification("profile", revision.revision_id)))
+finally:
+    store.close()
+""", app_dsn],
+        cwd=previous, env={**os.environ, "PYTHONPATH": str(previous / "src")},
+        capture_output=True, text=True, check=True,
+    )
+    previous_history = json.loads(legacy.stdout)
+    old_event, = previous_history["items"]
+    assert previous_history["verification"]["valid"]
+    assert "reason" not in old_event["payload"]
+    assert old_event["actorId"] == "FIXTURE-LEGACY"
+    assert old_event["createdAt"] == "2026-07-01T12:00:00+00:00"
+    revision_id = old_event["aggregateId"]
+    instant = "2026-07-02T12:00:00+00:00"
+    monkeypatch.setattr(configuration_store, "utc_now", lambda: instant)
+    store = PostgresConfigurationStore(app_dsn)
+    token = CURRENT_DATABASE_IDENTITY.set(DatabaseIdentityContext(subject_id="FIXTURE-PUBLISHER", role="service"))
+    try:
+        assert store.events_with_verification("profile", revision_id) == previous_history
+        published = store.publish_profile(revision_id, expected_etag=1, actor_id="FIXTURE-PUBLISHER", reason="Approve legacy draft")
+        assert published.status == "published"
+        history = store.events_with_verification("profile", revision_id)
+        assert history["verification"]["valid"]
+        assert history["items"][0] == old_event
+        published_event = history["items"][1]
+        assert published_event["previousHash"] == old_event["eventHash"]
+        assert published_event["actorId"] == "FIXTURE-PUBLISHER"
+        assert published_event["createdAt"] == instant
+        assert published_event["payload"]["reason"] == "Approve legacy draft"
+
+        arguments = dict(
+            family="performance", profile_id="reasoned_audit_test", version="99.0.1",
+            scope="global", tenant_id=None, status="published", payload={"fixture": "combined operation"},
+            created_by="FIXTURE-CREATOR",
+        )
+        with pytest.raises(ValueError, match="reason"):
+            store.create_profile(**arguments, reason="bad\0value")
+        assert store.list_profiles(profile_id="reasoned_audit_test") == []
+        revision = store.create_profile(**arguments, reason="Start and activate the fixture")
+        combined = store.events_with_verification("profile", revision.revision_id)
+        assert store.create_profile(**arguments, reason="Retry with a different reason") == revision
+        assert store.events_with_verification("profile", revision.revision_id) == combined
+        assert combined["verification"]["valid"]
+        assert [
+            (event["eventType"], event["actorId"], event["createdAt"], event["payload"]["reason"])
+            for event in combined["items"]
+        ] == [
+            (kind, "FIXTURE-CREATOR", instant, "Start and activate the fixture")
+            for kind in ("created", "published")
+        ]
+    finally:
+        CURRENT_DATABASE_IDENTITY.reset(token)
+        store.close()
+
+
 def test_configuration_schedule_migrates_populated_postgres_and_round_trips(
     root: Path, tmp_path: Path, migrated_postgres: tuple[str, str],
 ) -> None:

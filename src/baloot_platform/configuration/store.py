@@ -18,7 +18,16 @@ from baloot_platform.storage.request_context import (
     contextual_connection,
 )
 
-from .models import BundleRevision, ProfileRevision, bundle_payload_fingerprint, canonical, digest, utc_now
+from .models import (
+    TRANSITION_REASON_MAX_LENGTH,
+    TRANSITION_REASON_MIN_LENGTH,
+    BundleRevision,
+    ProfileRevision,
+    bundle_payload_fingerprint,
+    canonical,
+    digest,
+    utc_now,
+)
 from .profile_families import PROFILE_FAMILY_DEFINITIONS
 from .schedule import ConfigurationIntegrityError, ConfigurationScheduleConflict, normalize_schedule, valid_schedule_link, verify_revision_schedule
 
@@ -284,6 +293,19 @@ def _verify_event_values(values: list[dict[str, Any]]) -> dict[str, Any]:
         "eventCount": len(values),
         "eventHead": previous,
     }
+
+
+def _profile_reason_payload(reason: str | None) -> dict[str, str]:
+    if reason is None:
+        return {}
+    minimum = TRANSITION_REASON_MIN_LENGTH
+    maximum = TRANSITION_REASON_MAX_LENGTH
+    if not isinstance(reason, str) or len(reason) > maximum or len(reason.strip()) < minimum:
+        raise ValueError(f"configuration profile reason must contain {minimum} to {maximum} characters")
+    # PostgreSQL JSONB and the canonical UTF-8 digest must both accept the text.
+    if "\0" in reason or any("\ud800" <= char <= "\udfff" for char in reason):
+        raise ValueError("configuration profile reason must be valid UTF-8 text without NUL")
+    return {"reason": reason.strip()}
 
 
 def _validate_component_revisions(
@@ -1304,7 +1326,9 @@ class SQLiteConfigurationStore:
                        local_schedule: Mapping[str, str] | None = None,
                        rollout_percentage: float = 100.0, rollout_seed: str = "default",
                        supersedes_revision_id: str | None = None,
-                       require_matching_schedule: bool = True) -> ProfileRevision:
+                       require_matching_schedule: bool = True,
+                       reason: str | None = None) -> ProfileRevision:
+        reason_payload = _profile_reason_payload(reason)
         schedule = normalize_schedule(effective_from, effective_until, local_schedule)
         start, end, local = schedule
         payload_hash = digest(payload)
@@ -1374,7 +1398,7 @@ class SQLiteConfigurationStore:
                 revision_id,
                 "created",
                 created_by,
-                result.to_dict(include_payload=False),
+                {**result.to_dict(include_payload=False), **reason_payload},
             )
             if status == "published":
                 self._append_event_tx(
@@ -1383,7 +1407,7 @@ class SQLiteConfigurationStore:
                     revision_id,
                     "published",
                     created_by,
-                    {"payloadSha256": payload_hash},
+                    {"payloadSha256": payload_hash, **reason_payload},
                 )
             self._bump_invalidation_epoch_tx(conn)
             conn.execute("COMMIT")
@@ -1554,8 +1578,9 @@ class SQLiteConfigurationStore:
             return [self._profile(row) for row in conn.execute(sql, args).fetchall()]  # type: ignore[misc]
 
     def publish_profile(
-        self, revision_id: str, *, expected_etag: int, actor_id: str
+        self, revision_id: str, *, expected_etag: int, actor_id: str, reason: str | None = None
     ) -> ProfileRevision:
+        reason_payload = _profile_reason_payload(reason)
         now = utc_now()
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1599,7 +1624,7 @@ class SQLiteConfigurationStore:
                 revision_id,
                 "published",
                 actor_id,
-                {"etag": result.etag, "status": result.status},
+                {"etag": result.etag, "status": result.status, **reason_payload},
             )
             self._bump_invalidation_epoch_tx(conn)
             conn.execute("COMMIT")
@@ -2571,6 +2596,7 @@ class PostgresConfigurationStore:
         return profiles
 
     def create_profile(self, **kwargs: Any) -> ProfileRevision:
+        reason_payload = _profile_reason_payload(kwargs.get("reason"))
         schedule = normalize_schedule(kwargs.get("effective_from"), kwargs.get("effective_until"), kwargs.get("local_schedule"))
         start, end, local = schedule
         family = str(kwargs["family"])
@@ -2687,7 +2713,7 @@ class PostgresConfigurationStore:
                 revision_id,
                 "created",
                 kwargs["created_by"],
-                result.to_dict(include_payload=False),
+                {**result.to_dict(include_payload=False), **reason_payload},
             )
             if kwargs["status"] == "published":
                 self._append_event_tx(
@@ -2696,7 +2722,7 @@ class PostgresConfigurationStore:
                     revision_id,
                     "published",
                     kwargs["created_by"],
-                    {"payloadSha256": payload_hash},
+                    {"payloadSha256": payload_hash, **reason_payload},
                 )
             self._bump_invalidation_epoch_tx(conn)
             return result
@@ -2908,8 +2934,9 @@ class PostgresConfigurationStore:
         return [item for row in rows if (item := self._profile(row)) is not None]
 
     def publish_profile(
-        self, revision_id: str, *, expected_etag: int, actor_id: str
+        self, revision_id: str, *, expected_etag: int, actor_id: str, reason: str | None = None
     ) -> ProfileRevision:
+        reason_payload = _profile_reason_payload(reason)
         with contextual_connection(self.pool) as conn:
             row = conn.execute(
                 f"SELECT {_POSTGRES_PROFILE_COLUMNS} "
@@ -2965,7 +2992,7 @@ class PostgresConfigurationStore:
                 revision_id,
                 "published",
                 actor_id,
-                {"etag": result.etag, "status": result.status},
+                {"etag": result.etag, "status": result.status, **reason_payload},
             )
             self._bump_invalidation_epoch_tx(conn)
             return result

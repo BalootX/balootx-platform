@@ -11,11 +11,18 @@ def msg(name,fields):
  for field_name,number,type_id,type_name,label in fields:
   f=m.field.add(); f.name=field_name; f.number=number; f.type=type_id; f.label=label or T.LABEL_OPTIONAL
   if type_name: f.type_name=type_name
+ return m
 
-msg('Empty',[]); msg('Identifier',[('value',1,T.TYPE_STRING,None,None),('expected_etag',2,T.TYPE_UINT64,None,None)])
+def optional_reason(message, number):
+ oneof=message.oneof_decl.add(); oneof.name='_reason'
+ field=message.field.add(name='reason', number=number, type=T.TYPE_STRING, label=T.LABEL_OPTIONAL)
+ field.oneof_index=0; field.proto3_optional=True
+
+msg('Empty',[])
+optional_reason(msg('Identifier',[('value',1,T.TYPE_STRING,None,None),('expected_etag',2,T.TYPE_UINT64,None,None)]),3)
 msg('TransitionRequest',[('value',1,T.TYPE_STRING,None,None),('expected_etag',2,T.TYPE_UINT64,None,None),('reason',3,T.TYPE_STRING,None,None)])
 msg('ProfileQuery',[('family',1,T.TYPE_STRING,None,None),('profile_id',2,T.TYPE_STRING,None,None),('status',3,T.TYPE_STRING,None,None),('limit',4,T.TYPE_UINT32,None,None),('scope',5,T.TYPE_STRING,None,None),('tenant_id',6,T.TYPE_STRING,None,None)])
-msg('ProfileDraft',[('family',1,T.TYPE_STRING,None,None),('canonical_json',2,T.TYPE_BYTES,None,None),('scope',3,T.TYPE_STRING,None,None),('tenant_id',4,T.TYPE_STRING,None,None),('supersedes_revision_id',5,T.TYPE_STRING,None,None),('publish',6,T.TYPE_BOOL,None,None)])
+optional_reason(msg('ProfileDraft',[('family',1,T.TYPE_STRING,None,None),('canonical_json',2,T.TYPE_BYTES,None,None),('scope',3,T.TYPE_STRING,None,None),('tenant_id',4,T.TYPE_STRING,None,None),('supersedes_revision_id',5,T.TYPE_STRING,None,None),('publish',6,T.TYPE_BOOL,None,None)]),7)
 msg('ProfileResolution',[('family',1,T.TYPE_STRING,None,None),('profile_id',2,T.TYPE_STRING,None,None),('tenant_id',3,T.TYPE_STRING,None,None)])
 msg('ProfileCompare',[('left',1,T.TYPE_STRING,None,None),('right',2,T.TYPE_STRING,None,None)])
 msg('BundleQuery',[('bundle_id',1,T.TYPE_STRING,None,None),('status',2,T.TYPE_STRING,None,None),('limit',3,T.TYPE_UINT32,None,None),('scope',4,T.TYPE_STRING,None,None),('tenant_id',5,T.TYPE_STRING,None,None)])

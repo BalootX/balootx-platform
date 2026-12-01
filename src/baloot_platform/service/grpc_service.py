@@ -1498,6 +1498,7 @@ async def serve() -> None:  # pragma: no cover - optional runtime
                     scope=request.scope or "global", tenant_id=request.tenant_id or self._tenant(context),
                     supersedes_revision_id=request.supersedes_revision_id or None, publish=request.publish,
                     require_matching_schedule=False,
+                    reason=request.reason if request.HasField("reason") else None,
                 )
                 return self._result(value)
             except ValueError as exc:
@@ -1510,6 +1511,7 @@ async def serve() -> None:  # pragma: no cover - optional runtime
             try:
                 return self._result(CONFIGURATION.publish_profile(
                     request.value, expected_etag=request.expected_etag or 1, actor_id=identity.subject_id,
+                    reason=request.reason if request.HasField("reason") else None,
                 ))
             except KeyError:
                 await context.abort(grpc.StatusCode.NOT_FOUND, "profile revision not found")
