@@ -57,11 +57,13 @@ LITERAL = re.compile(
 SCHEMA_IDENTIFIERS = frozenset(("$id", "$ref", "$schema"))
 ATTESTATION_IDENTIFIERS = frozenset(("_type", "predicateType"))
 JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
-URI_ATOM = r"(?:[a-z0-9._~!$&'()*+,;=-]|%[a-f0-9]{2})"
+URI_UNESCAPED = r"[a-z0-9._~!$&'()*+,;=-]"
+URI_ATOM = rf"(?:{URI_UNESCAPED}|%[a-f0-9]{{2}})"
 URI_PATH_CHAR = rf"(?:{URI_ATOM}|[:@])"
+IPV_FUTURE = rf"v[a-f0-9]+\.(?:{URI_UNESCAPED}|:)+"
 IDENTIFIER_URI = re.compile(
     rf"[a-z][a-z0-9+.-]*://(?:(?:{URI_ATOM}|:)*@)?"
-    rf"(?:{URI_ATOM}+|\[(?:{URI_ATOM}|:)+\])(?::[0-9]*)?"
+    rf"(?:{URI_ATOM}+|\[(?:(?P<ipvfuture>{IPV_FUTURE})|(?!v)(?:{URI_ATOM}|:)+)\])(?::[0-9]*)?"
     rf"(?:/{URI_PATH_CHAR}*)*(?:\?(?:{URI_PATH_CHAR}|[/?])*)?(?:#(?:{URI_PATH_CHAR}|[/?])*)?",
     re.ASCII | re.IGNORECASE,
 )
@@ -203,8 +205,12 @@ def without_comments(path, source):
 
 def is_identifier_uri(value):
     # Only absolute URIs with an authority need masking to exclude a network literal.
-    if IDENTIFIER_URI.fullmatch(value) is None:
+    match = IDENTIFIER_URI.fullmatch(value)
+    if match is None:
         return False
+    if match["ipvfuture"] is not None:
+        # urlsplit can reject the uppercase version flag that the RFC permits.
+        return True
     try:
         return bool(urlsplit(value).hostname)
     except ValueError:

@@ -125,6 +125,15 @@ def test_source_literal_requires_real_identifier_context(path, source, match_cou
         "$id": SYNTHETIC_IP,
         "$defs": {"valid": {"$ref": SYNTHETIC_ENDPOINT}, "invalid": {"$ref": f"{SYNTHETIC_ENDPOINT}%zz"}},
     }), [SYNTHETIC_IP, f"{SYNTHETIC_ENDPOINT}%zz"]),
+    ("schemas/probe.schema.json", json.dumps({
+        "$schema": SCHEMA_DIALECT,
+        "$defs": {
+            "ipvfuture": {"$ref": "https://[v1.fixture:part!]/%41"},
+            "uppercase": {"$ref": "https://[Vf.fixture:part!]/schema"},
+            "ipv6": {"$ref": f"https://[{SYNTHETIC_IPV6}]/schema"},
+            "invalid": {"$ref": "https://[v1.fixture%41]/schema"},
+        },
+    }), ["https://[v1.fixture%41]/schema"]),
     ("src/statement.json", json.dumps({
         "_type": ATTESTATION_TYPE,
         "subject": [{"name": "sample", "digest": {"sha256": "0" * 64}}],
