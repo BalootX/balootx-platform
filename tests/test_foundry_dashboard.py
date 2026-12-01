@@ -557,6 +557,7 @@ def test_ortools_scenario_studio_binds_final_catalog_and_profile_copy(root) -> N
 
 def test_built_dashboard_is_arabic_first_and_served_from_the_api(root):
     from baloot_platform.service import api
+    from baloot_platform.service.foundry_copy import FOUNDRY_SETTINGS_COPY_PATH
 
     dashboard = root / "src" / "baloot_platform" / "service" / "static" / "foundry"
     index = (dashboard / "index.html").read_text(encoding="utf-8")
@@ -576,6 +577,8 @@ def test_built_dashboard_is_arabic_first_and_served_from_the_api(root):
         for group, messages in authored_product["foundry_copy"]["groups"].items()
         for key in messages
     }
+    schedule_copy = yaml.safe_load((root / FOUNDRY_SETTINGS_COPY_PATH).read_text(encoding="utf-8"))["settings"]
+    configured_keys.update(f"settings.{key}" for key in schedule_copy)
     manifest = json.loads(
         (root / "generated" / "localization-usage-ortools-v4.json").read_text(
             encoding="utf-8"
@@ -584,7 +587,7 @@ def test_built_dashboard_is_arabic_first_and_served_from_the_api(root):
     prefix = "localization.foundry_copy.groups."
     consumed_keys = {
         item["primitiveId"][len(prefix) :]
-        for item in manifest["receipts"]
+        for item in (*manifest["receipts"], *manifest["servedSettingsReceipts"])
         if item["primitiveId"].startswith(prefix)
     }
     assert 'lang="ar"' in index
@@ -615,7 +618,9 @@ def test_built_dashboard_is_arabic_first_and_served_from_the_api(root):
         assert copy_profile["page_title"] in response.text
         copy_script = re.search(r'<script id="foundry-copy" type="application/json">(.*?)</script>', response.text)
         assert copy_script is not None
-        served_helpers = json.loads(copy_script[1])["groups"]["helpers"]
+        served_copy = json.loads(copy_script[1])
+        assert served_copy["groups"]["settings"] == {**copy_profile["groups"]["settings"], **schedule_copy}
+        served_helpers = served_copy["groups"]["helpers"]
         assert served_helpers["request_timeout"] == copy_profile["groups"]["helpers"].get(
             "request_timeout", api.ACTIVE_BUNDLE.video["challenge_copy"]["request_timeout"]
         )
