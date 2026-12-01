@@ -2958,6 +2958,24 @@ def test_file_receipts_reject_unexpected_skip_xfail_and_xpass(phase):
         isolated.validate_execution(receipt, allowed)
 
 
+def test_code_coverage_report_reuses_one_required_shard_artifact(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    fast = jobs["python-fast-run"]
+    run = next(step for step in fast["steps"] if step.get("name") == "Run isolated Python shard")
+    assert run["env"]["REPORT_CODE_COVERAGE"] == (
+        "${{ github.job == 'python-fast-run' && matrix.python == '3.13' && matrix.shard == 2 }}"
+    )
+    assert "coverage_args+=(--report-code-coverage)" in run["run"]
+    commands = run["run"].splitlines()
+    assert any(line.strip().startswith("python-fast-run)") and '"${coverage_args[@]}"' in line for line in commands)
+    assert all('"${coverage_args[@]}"' not in line for line in commands
+               if line.strip().startswith(("python-backend-run)", "python-heavy)")))
+    upload = next(step for step in fast["steps"] if step.get("name") == "Upload Python shard receipts and logs")
+    assert upload["with"]["path"] == "${{ runner.temp }}/python-receipts/"
+    assert "python-fast-run" in jobs["ci-gate"]["needs"]
+    assert "python-fast-run" in jobs["python-coverage"]["needs"]
+
+
 def test_python_job_deadline_and_ortools_wheelhouse_follow_the_matrix(root, monkeypatch):
     from scripts import run_isolated_pytest as isolated
 
