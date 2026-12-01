@@ -770,13 +770,13 @@ def _write_manifest(
             r"[0-9a-f]{64}", product_hash
         ):
             raise ValueError(f"invalid localization history source: {path}")
+        if product_hash == new_product_hash:
+            continue
         if previous_by_product.setdefault(product_hash, previous_bytes) != previous_bytes:
             raise ValueError(f"ambiguous localization history source for {product_hash}: {path}")
 
     writes: dict[Path, bytes] = {}
     for product_hash, previous_bytes in previous_by_product.items():
-        if product_hash == new_product_hash:
-            continue
         for path in active_paths:
             history = path.parent / "localization-history" / f"{product_hash}.json"
             if not history.exists():

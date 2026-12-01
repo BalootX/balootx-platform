@@ -49,6 +49,7 @@ def _leaves(value, path=()):
     [
         "clean",
         "source-drift",
+        "source-drift-mixed",
         "product-drift",
         "missing-active",
         "existing-history",
@@ -63,10 +64,10 @@ def test_localization_check_stages_only_complete_repairs(tmp_path, monkeypatch, 
     old_bytes = MANIFEST_PATH.read_bytes()
     manifest = json.loads(old_bytes)
     old_product_hash = manifest["productHash"]
-    product_changed = case not in {"clean", "source-drift"}
+    product_changed = case not in {"clean", "source-drift", "source-drift-mixed"}
     if product_changed:
         manifest["productHash"] = "0" * 64
-    elif case == "source-drift":
+    elif case != "clean":
         source = next(iter(manifest["sources"]))
         manifest["sources"][source] = "0" * 64
     manifest.pop("sha256")
@@ -77,7 +78,9 @@ def test_localization_check_stages_only_complete_repairs(tmp_path, monkeypatch, 
     monkeypatch.setattr(sys, "argv", ["generator", "--check", "--repair-dir", str(repair)])
     paths = (MANIFEST_PATH.relative_to(ROOT), PACKAGED_PATH.relative_to(ROOT))
     checkout_files = dict.fromkeys(paths, old_bytes)
-    if case == "missing-active":
+    if case == "source-drift-mixed":
+        checkout_files[paths[0]] = generator._canonical_bytes(manifest)
+    elif case == "missing-active":
         del checkout_files[paths[1]]
     elif case == "divergent-active":
         divergent = json.loads(old_bytes)
