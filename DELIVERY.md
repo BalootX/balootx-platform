@@ -1,4 +1,4 @@
-Follows engineering standard v1.29.30.
+Follows engineering standard v1.29.35.
 
 # BalootX delivery
 
@@ -14,6 +14,8 @@ Follows engineering standard v1.29.30.
 | Manual dispatch | Full diagnostics under `CI diagnostic result`, the [viewer-seat proof cohort](.github/workflows/viewer-seat-proof.yml), or one [hosted QA journey](ci/TIMINGS.md#hosted-qa-journeys) with its listed coverage and retained evidence. |
 | [Nightly at 00:17 UTC or manual trigger](.github/workflows/nightly-candidates.yml) | Generates and proves synthetic deals on GitHub-hosted runners. The [pool seal](docs/RESEARCH_SCENARIO_V4.md#nightly-synthetic-pool) excludes repeated candidates, requires at least 14 admitted clips across at least three mechanisms, and retains a successful pool for three days. The [viewer-seat proof cohort](.github/workflows/viewer-seat-proof.yml) also runs and retains one receipt per pinned fixture for 30 days. Live variety and caption checks await qualification of the approved hosted private receiving route. |
 | Media verification | The full profile builds the governed inputs, renders shards, checks repeatability and playback parity, decodes the sample media, and generates media and supply-chain evidence. The trick-collection sample spans the frame before the first collection through the first frame of the next play in the replay. |
+
+Repository workflows share four job-level concurrency groups across PRs, the merge queue, main, screening and nightly work. Each group queues jobs with `queue: max` and GitHub cancels arrivals beyond its 100-waiting-job limit. Reusable workflows take a slot in the job that runs. GitHub-managed CodeQL and dependency jobs run separately from these groups. Use the hosted job intervals to verify the controlled peak and measure managed bursts separately.
 
 The required **ci-gate** check compares the producer results to the plan and fails on missing, failed, cancelled or unexpectedly skipped work. See [the current limits in the workflow](.github/workflows/ci.yml) and the [historical timing samples](ci/TIMINGS.md).
 
