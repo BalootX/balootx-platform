@@ -10,6 +10,9 @@ from dataclasses import dataclass, field
 from threading import RLock
 from typing import Any, Callable, Iterator, Mapping, MutableMapping
 
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
 from baloot_platform.version import __version__
 
 
@@ -51,7 +54,7 @@ def log_worker_result(worker: str, job_id: str | None, status: str) -> None:
 
 
 def run_worker(worker: str, run: Callable[[], None]) -> None:
-    configure_event_logging()
+    configure_service_logging()
     try:
         run()
     except Exception as exc:
@@ -77,6 +80,110 @@ class ServerDiagnosticFormatter(logging.Formatter):
         if record.exc_info and record.exc_info[0]:
             fields["error_type"] = record.exc_info[0].__name__
         return json.dumps(fields)
+
+
+def _server_diagnostic_handler() -> logging.StreamHandler:
+    # Named handlers present in this process can bypass the redacting root handler.
+    for logger in logging.Logger.manager.loggerDict.copy().values():
+        if isinstance(logger, logging.Logger):
+            for handler in logger.handlers[:]:
+                logger.removeHandler(handler)
+            logger.propagate = True
+    # Uvicorn disables access handlers, which can otherwise send orphan warnings to lastResort.
+    fallback = logging.StreamHandler()
+    fallback.setFormatter(ServerDiagnosticFormatter())
+    fallback.setLevel(logging.WARNING)
+    logging.lastResort = fallback
+    return logging.StreamHandler()
+
+
+def configure_service_logging() -> None:
+    diagnostics = _server_diagnostic_handler()
+    diagnostics.setFormatter(ServerDiagnosticFormatter())
+    logging.basicConfig(level=logging.WARNING, handlers=[diagnostics], force=True)
+    configure_event_logging()
+
+
+def service_log_config() -> dict[str, Any]:
+    # Uvicorn replays this configuration before importing the app in spawned workers.
+    return {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {"diagnostics": {"()": ServerDiagnosticFormatter}, "events": {"format": "%(message)s"}},
+        "handlers": {
+            "diagnostics": {"()": _server_diagnostic_handler, "formatter": "diagnostics"},
+            "events": {"class": "logging.StreamHandler", "formatter": "events", "stream": "ext://sys.stderr"},
+        },
+        "root": {"handlers": ["diagnostics"], "level": "WARNING"},
+        "loggers": {
+            "uvicorn": {"handlers": [], "level": "INFO", "propagate": True},
+            "uvicorn.access": {"handlers": [], "propagate": False},
+            EVENT_LOGGER.name: {"handlers": ["events"], "level": "INFO", "propagate": False},
+        },
+    }
+
+
+@contextlib.contextmanager
+def service_startup(service: str) -> Iterator[None]:
+    try:
+        yield
+    except Exception as exc:
+        log_event(
+            "service.startup_failed",
+            level=logging.ERROR,
+            service=service,
+            trace_id=uuid.uuid4().hex,
+            error_type=type(exc).__name__,
+        )
+        raise SystemExit(1) from None
+
+
+class RequestLoggingMiddleware:
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        transport = scope["type"]
+        if transport not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+        request_id = uuid.uuid4().hex
+        scope.setdefault("state", {})["request_id"] = request_id
+        responded = False
+
+        async def send_with_request_event(message: Message) -> None:
+            nonlocal responded
+            status = None
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["x-request-id"] = request_id
+                status = message["status"]
+            elif message["type"] == "websocket.http.response.start":
+                status = message["status"]
+            elif message["type"] == "websocket.accept":
+                status = 101
+            elif message["type"] == "websocket.close" and not responded:
+                status = 403
+            await send(message)
+            if status is not None:
+                responded = True
+                log_event(
+                    "request.response",
+                    request_id=request_id,
+                    transport=transport,
+                    status_code=status,
+                )
+
+        try:
+            await self.app(scope, receive, send_with_request_event)
+        except Exception as exc:
+            log_event(
+                "request.failed",
+                level=logging.ERROR,
+                request_id=request_id,
+                transport=transport,
+                error_type=type(exc).__name__,
+            )
+            raise
 
 
 @dataclass(slots=True)

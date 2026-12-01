@@ -5,7 +5,7 @@ from pathlib import Path
 
 def main():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'src'))
-    from baloot_platform.research.outcome_cli import main as generate
+    from baloot_platform.research.outcome_cli import launch as generate
     generate()
 
 

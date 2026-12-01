@@ -6,7 +6,6 @@ import hashlib
 import math
 import hmac
 import json
-import logging
 import os
 import re
 import subprocess
@@ -15,15 +14,13 @@ import threading
 import time
 import traceback
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from datetime import datetime
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any, Literal, Mapping
-
-import uvicorn
-from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import (
@@ -47,8 +44,6 @@ from pydantic import (
     model_serializer,
 )
 from pydantic.json_schema import SkipJsonSchema
-from starlette.datastructures import MutableHeaders
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from baloot_platform.config import build_bundle
 from baloot_platform.service.foundry_copy import load_foundry_settings_copy
@@ -71,12 +66,8 @@ from baloot_platform.research.family_catalog import (
     tag_query_schema_v1,
 )
 from baloot_platform.adjudication.research import AuthoredAdjudicationEventV1
-from baloot_platform.observability import (
-    TELEMETRY,
-    ServerDiagnosticFormatter,
-    configure_event_logging,
-    log_event,
-)
+from baloot_platform.observability import TELEMETRY, RequestLoggingMiddleware
+from baloot_platform.service.http_server import main as main
 from baloot_platform.challenge.miner import MiningRequest
 from baloot_platform.challenge.campaign import (
     SimulationCampaignSpecV1,
@@ -380,54 +371,6 @@ _RATE_LOCK = threading.RLock()
 _RATE_EVENTS: dict[str, deque[float]] = defaultdict(deque)
 _METRIC_LOCK = threading.RLock()
 _METRICS: dict[tuple[str, str, int], int] = defaultdict(int)
-
-
-class RequestLoggingMiddleware:
-    def __init__(self, app: ASGIApp):
-        self.app = app
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        transport = scope["type"]
-        if transport not in {"http", "websocket"}:
-            await self.app(scope, receive, send)
-            return
-        request_id = uuid.uuid4().hex
-        scope.setdefault("state", {})["request_id"] = request_id
-        responded = False
-
-        async def send_with_request_event(message: Message) -> None:
-            nonlocal responded
-            status = None
-            if message["type"] == "http.response.start":
-                MutableHeaders(scope=message)["x-request-id"] = request_id
-                status = message["status"]
-            elif message["type"] == "websocket.http.response.start":
-                status = message["status"]
-            elif message["type"] == "websocket.accept":
-                status = 101
-            elif message["type"] == "websocket.close" and not responded:
-                status = 403
-            await send(message)
-            if status is not None:
-                responded = True
-                log_event(
-                    "request.response",
-                    request_id=request_id,
-                    transport=transport,
-                    status_code=status,
-                )
-
-        try:
-            await self.app(scope, receive, send_with_request_event)
-        except Exception as exc:
-            log_event(
-                "request.failed",
-                level=logging.ERROR,
-                request_id=request_id,
-                transport=transport,
-                error_type=type(exc).__name__,
-            )
-            raise
 
 
 @asynccontextmanager
@@ -11390,19 +11333,3 @@ def render_challenge(challenge_id: str, request: ChallengeRenderRequest):
         _execute_challenge_render_job, job_id, challenge_id, request.model_dump()
     )
     return {"jobId": job_id, "challengeId": challenge_id, "status": "queued"}
-
-
-def main() -> None:
-    configure_event_logging()
-    log_config = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
-    log_config["formatters"]["default"] = {"()": ServerDiagnosticFormatter}
-    uvicorn.run(
-        "baloot_platform.service.api:app",
-        host=os.environ.get("BALOOT_HOST", "0.0.0.0"),
-        port=int(os.environ.get("BALOOT_PORT", "8080")),
-        reload=False,
-        access_log=False,
-        # Uvicorn sends its WebSocket access lines through the error logger.
-        log_level="warning",
-        log_config=log_config,
-    )
