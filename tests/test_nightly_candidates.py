@@ -338,6 +338,113 @@ def test_search_prefers_missing_mechanisms_and_counts_only_qualified_plays(
     ) == 4
 
 
+@pytest.mark.parametrize("outcome", ["qualified", "no_target", "priority_deadline"])
+def test_complementary_search_reserves_room_and_fills_without_reproof(
+    tmp_path, monkeypatch, outcome
+):
+    lead, capture = "LEAD", "FOLLOW_SUIT_CAPTURE"
+    target = nightly.COMPLEMENTARY_MECHANISM
+    deals = [
+        [({lead, target}, lead, True), ({target}, target, False), ({lead}, lead, True)],
+        [({lead, target}, lead, True), ({lead}, lead, True)],
+        [({capture, target}, capture, True), ({capture}, capture, True)],
+        [({lead}, lead, True)],
+    ]
+    if outcome == "qualified":
+        deals[3].append(({target}, target, True))
+    deals = iter(enumerate(deals))
+    attempts = []
+    clock = 0
+
+    def prefixes(*_):
+        deal, positions = next(deals)
+        for position, (hints, proved, passed) in enumerate(positions):
+            yield {
+                "playActions": [{}] * position,
+                "deal": deal,
+                "proved": proved,
+                "passesScore": passed,
+            }, hints
+
+    def qualify(row, prefix, *_, preferred_mechanism, **kwargs):
+        nonlocal clock
+        at = (prefix["deal"], row["playIndex"])
+        attempts.append((at, preferred_mechanism))
+        proved = row["provedMechanism"] = prefix["proved"]
+        if preferred_mechanism is not None and proved != preferred_mechanism:
+            row["reasons"] = ["not_complementary_mechanism"]
+            return False
+        row["scoreInputs"] = {"mechanism": proved}
+        if not prefix["passesScore"]:
+            if outcome == "priority_deadline":
+                clock = 1
+            row["reasons"] = ["score_below_minimum"]
+            return False
+        row["status"] = "passed"
+        return True
+
+    monkeypatch.setattr(nightly, "synthetic_prefixes", prefixes)
+    monkeypatch.setattr(nightly, "qualify", qualify)
+    monkeypatch.setattr(nightly, "time", SimpleNamespace(monotonic=lambda: clock))
+    index = {
+        "runId": 1,
+        "shard": nightly.COMPLEMENTARY_SHARD,
+        "roundBudget": 16,
+        "sourceCommit": "a" * 40,
+        "qualified": [],
+        "candidates": [],
+        "target": 2,
+    }
+    nightly.search(
+        tmp_path, index, 4, tmp_path / "index.json", None, None, None, None, None, None, None
+    )
+
+    early = [((0, 0), target), ((0, 1), target)]
+    if outcome != "priority_deadline":
+        early += [((1, 0), target), ((2, 0), target)]
+    if outcome == "qualified":
+        early += [((3, 1), target)]
+    fill = [((0, 2), None)]
+    if outcome == "no_target":
+        fill += [((1, 1), None)]
+    elif outcome == "priority_deadline":
+        fill += [((1, 0), None)]
+    assert attempts == early + fill
+    qualified = [row for row in index["candidates"] if row["id"] in index["qualified"]]
+    assert len({row["seed"] for row in qualified}) == len(qualified) == index["target"]
+    assert len({at for at, _ in attempts}) == len(attempts)
+    assert [row["provedMechanism"] for row in qualified] == (
+        [target, lead] if outcome == "qualified" else [lead, lead]
+    )
+    assert index["candidates"][0]["reasons"] == ["not_complementary_mechanism"]
+    assert index["candidates"][1]["reasons"] == ["score_below_minimum"]
+    counts = json.loads((tmp_path / "index.json").read_bytes())["mechanismCounts"]
+    assert counts["hinted"][target] == {"qualified": 5, "no_target": 4, "priority_deadline": 3}[outcome]
+    assert counts["proved"][target] == (2 if outcome == "qualified" else 1)
+    assert counts["rejected"][target] == 1
+    assert counts["rejected"][lead] == (1 if outcome == "priority_deadline" else 2)
+
+
+def test_common_exact_action_cannot_qualify_in_complementary_search(tmp_path, monkeypatch, sample):
+    fixture = json.loads(sample.raw)
+    proved = nightly.variety_inputs(
+        sample.exact, fixture["expected"]["selectedAction"], sample.engine.rules
+    )["mechanism"]
+    assert proved != nightly.COMPLEMENTARY_MECHANISM
+    monkeypatch.setattr(nightly, "winning_fixture", lambda *_: (fixture, {}))
+    monkeypatch.setattr(
+        nightly.viewer, "prove_fixture", lambda *_, **__: pytest.fail("common action reached viewer proof")
+    )
+    row = {"id": sample.scenario_id}
+    assert not nightly.qualify(
+        row, sample.prefix, tmp_path, engine=sample.engine, solver=None,
+        profile=sample.profile, proof_service=None, renderer=None, source=sample.source,
+        library=None, ffmpeg=None, preferred_mechanism=nightly.COMPLEMENTARY_MECHANISM,
+    )
+    assert row["provedMechanism"] == proved
+    assert row["status"] == "rejected" and row["reasons"] == ["not_complementary_mechanism"]
+
+
 def test_job_deadline_reserves_cleanup_time(monkeypatch):
     monkeypatch.setenv("BALOOT_NIGHTLY_BUDGET_SECONDS", "20")
     monkeypatch.setenv("BALOOT_NIGHTLY_JOB_DEADLINE", "130")

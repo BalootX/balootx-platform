@@ -1,7 +1,9 @@
 """Generate and qualify a bounded batch of synthetic decision clips."""
 
 import argparse
+from collections import Counter
 from contextlib import contextmanager
+from itertools import chain
 import json
 import os
 from pathlib import Path
@@ -53,6 +55,9 @@ REMOTION = notice.ROOT / "src/baloot_platform/video/remotion"
 PLAY_INDICES = range(20, 28)
 MINIMUM_POOL_SIZE = 14
 MINIMUM_MECHANISMS = 3
+COMPLEMENTARY_SHARD = 1
+COMPLEMENTARY_MECHANISM = "VOID_OFF_SUIT_DISCARD"
+COMPLEMENTARY_BUDGET_DIVISOR = 4
 CANDIDATE_ID = re.compile(r"candidate-[0-9a-f]{16}-[0-9]+")
 SYNTHETIC_IDENTITY = notice.ROOT / "examples/synthetic-clip-identity.json"
 PUBLICATION_PENDING = {"V_history_unavailable", "publication_qa_unverified"}
@@ -428,6 +433,7 @@ def qualify(
     source,
     library,
     ffmpeg,
+    preferred_mechanism=None,
 ):
     stage = "input"
     try:
@@ -439,6 +445,11 @@ def qualify(
         fixture, round_win = winning_fixture(
             exact, prefix, proof_service, canonical_sha256(profile), row["id"]
         )
+        variety = variety_inputs(exact, fixture["expected"]["selectedAction"], engine.rules)
+        row["provedMechanism"] = variety["mechanism"]
+        if preferred_mechanism is not None and row["provedMechanism"] != preferred_mechanism:
+            stage = "mechanism"
+            raise Rejected("not_complementary_mechanism")
         fixture_path = directory / "fixture.json"
         row["fixture"] = write_json(fixture_path, fixture)
 
@@ -474,7 +485,7 @@ def qualify(
         row["scorecard"] = card
         row["scoreInputs"] = {
             **measurements,
-            **variety_inputs(exact, proof["selectedAction"], engine.rules),
+            **variety,
         }
         failures = [
             reason
@@ -636,32 +647,39 @@ def search(
     ffmpeg,
 ):
     rng = random.Random(f"{index['runId']}:{index['shard']}")
+    counts = index["mechanismCounts"] = {
+        name: Counter() for name in ("hinted", "proved", "rejected")
+    }
     mechanisms = set()
-    for trial in range(index["roundBudget"]):
-        if time.monotonic() >= deadline:
-            stop_search()
-        seed = rng.getrandbits(64)
-        contract = (Contract.SUN, Contract.HOKUM)[trial % 2]
-        prefixes = synthetic_prefixes(engine, seed, contract)
-        if 0 < len(mechanisms) < MINIMUM_MECHANISMS:
-            # Stable ordering keeps the ordinary discovery path as a fallback.
-            prefixes = sorted(prefixes, key=lambda item: item[1] <= mechanisms)
-        for prefix, _ in prefixes:
+
+    def deals():
+        for trial in range(index["roundBudget"]):
             if time.monotonic() >= deadline:
                 stop_search()
-            play_index = len(prefix["playActions"])
-            row = {
-                "id": f"candidate-{seed:016x}-{play_index}",
-                "seed": f"{seed:016x}",
-                "contract": contract.value,
-                "playIndex": play_index,
-                "status": "rejected",
-                "stage": "search",
-                "reasons": ["generation_interrupted"],
-            }
-            index["candidates"].append(row)
-            directory = output / row["id"]
-            directory.mkdir()
+            seed = rng.getrandbits(64)
+            contract = (Contract.SUN, Contract.HOKUM)[trial % 2]
+            yield seed, contract, synthetic_prefixes(engine, seed, contract)
+
+    def attempt(seed, contract, prefix, hints, preferred_mechanism=None):
+        if time.monotonic() >= deadline:
+            stop_search()
+        play_index = len(prefix["playActions"])
+        row = {
+            "id": f"candidate-{seed:016x}-{play_index}",
+            "seed": f"{seed:016x}",
+            "contract": contract.value,
+            "playIndex": play_index,
+            "status": "rejected",
+            "stage": "search",
+            "reasons": ["generation_interrupted"],
+        }
+        index["candidates"].append(row)
+        directory = output / row["id"]
+        directory.mkdir()
+        # Hints count attempted prefixes. Rejections without a proof use their own bucket.
+        counts["hinted"].update(hints)
+        passed = False
+        try:
             passed = qualify(
                 row,
                 prefix,
@@ -674,12 +692,49 @@ def search(
                 source=index["sourceCommit"],
                 library=library,
                 ffmpeg=ffmpeg,
+                preferred_mechanism=preferred_mechanism,
             )
-            if passed:
-                mechanisms.add(row["scoreInputs"]["mechanism"])
-                index["qualified"].append(row["id"])
-            write_json(index_path, index)
-            if passed:
+        finally:
+            mechanism = row.get("provedMechanism")
+            if mechanism is not None:
+                counts["proved"][mechanism] += 1
+            if not passed:
+                counts["rejected"][mechanism or "UNPROVED"] += 1
+        if passed:
+            mechanisms.add(row["scoreInputs"]["mechanism"])
+            index["qualified"].append(row["id"])
+        write_json(index_path, index)
+        return passed
+
+    remaining = deals()
+    deferred = []
+    if index["shard"] == COMPLEMENTARY_SHARD:
+        # Bound priority within the same deal stream and leave most of the budget for fill.
+        now = time.monotonic()
+        priority_deadline = now + (deadline - now) / COMPLEMENTARY_BUDGET_DIVISOR
+        for _ in range(index["roundBudget"] // COMPLEMENTARY_BUDGET_DIVISOR):
+            if time.monotonic() >= priority_deadline:
+                break
+            seed, contract, prefixes = next(remaining)
+            untried = []
+            for prefix, hints in prefixes:
+                if COMPLEMENTARY_MECHANISM not in hints or time.monotonic() >= priority_deadline:
+                    untried.append((prefix, hints))
+                elif attempt(seed, contract, prefix, hints, COMPLEMENTARY_MECHANISM):
+                    break
+            else:
+                deferred.append((seed, contract, untried))
+                continue
+            break
+
+    if len(index["qualified"]) == index["target"]:
+        return
+    for seed, contract, prefixes in chain(deferred, remaining):
+        if 0 < len(mechanisms) < MINIMUM_MECHANISMS:
+            # Stable ordering keeps the ordinary discovery path as a fallback.
+            prefixes = sorted(prefixes, key=lambda item: item[1] <= mechanisms)
+        for prefix, hints in prefixes:
+            if attempt(seed, contract, prefix, hints):
                 break
         if len(index["qualified"]) == index["target"]:
             break
