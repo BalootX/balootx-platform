@@ -4804,6 +4804,8 @@ export type ProfileCreateRequest = {
      */
     publish?: boolean;
     /**
+     * Reason
+     *
      * Audit reason for creating the profile and for publishing it in the same request.
      */
     reason?: string | null;
@@ -4858,6 +4860,8 @@ export type ProfilePublishRequest = {
      */
     expectedEtag: number;
     /**
+     * Reason
+     *
      * Audit reason for publishing the profile draft.
      */
     reason?: string | null;
