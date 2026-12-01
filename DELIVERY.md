@@ -1,4 +1,4 @@
-Follows engineering standard v1.29.30.
+Follows engineering standard v1.29.31.
 
 # BalootX delivery
 
@@ -16,6 +16,8 @@ Follows engineering standard v1.29.30.
 | Media verification | The full profile builds the governed inputs, renders shards, checks repeatability and playback parity, decodes the sample media, and generates media and supply-chain evidence. The trick-collection sample spans the frame before the first collection through the first frame of the next play in the replay. |
 
 The required **ci-gate** check compares the producer results to the plan and fails on missing, failed, cancelled or unexpectedly skipped work. See [the current limits in the workflow](.github/workflows/ci.yml) and the [historical timing samples](ci/TIMINGS.md).
+
+The `python-fast-run (3.13, 2)` job adds `coverage.xml` to its existing shard artifact. It reports line and branch coverage of the product source exercised by that shard, with no percentage threshold. Test-file execution receipts still qualify the full Python inventory across all required shards.
 
 On a PR, `ci-gate` loads the verdict script and policy from the first parent of the checked-out merge commit and requires its second parent to match the event's PR head. In the merge queue, it loads both from the merge group's base SHA.
 
