@@ -1282,7 +1282,7 @@
   },
   "kind": "LocalizationUsageManifestV1",
   "productHash": "626fd5a0bf5238459c2fc9f3f876ff3384dd2d7ac8a18e22f5763b5f07cda8a2",
-  "receiptCount": 3316,
+  "receiptCount": 3303,
   "receipts": [
     {
       "consumers": [
@@ -13213,136 +13213,6 @@
       ],
       "primitiveId": "localization.foundry_copy.groups.settings.m_ff783005f7a9",
       "proofHash": "04869782a765c3a3c0a2564a653807bebd88b5d82e077a483dd8257f8a7af0bb",
-      "proofKind": "static_ast_reference",
-      "status": "proven_behavioral",
-      "templateFields": []
-    },
-    {
-      "consumers": [
-        "foundry_dashboard/src/main.tsx"
-      ],
-      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_create_error",
-      "proofHash": "69a9ef5844ebc9042cbce4a70cc339ff0c23ad69b390715f2912c4dea0f5a023",
-      "proofKind": "static_ast_reference",
-      "status": "proven_behavioral",
-      "templateFields": []
-    },
-    {
-      "consumers": [
-        "foundry_dashboard/src/main.tsx"
-      ],
-      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_created",
-      "proofHash": "a0b814e836d0b641009a718be1acd54a540706d4fe1734ef5ffc82103289e8d7",
-      "proofKind": "static_ast_reference",
-      "status": "proven_behavioral",
-      "templateFields": []
-    },
-    {
-      "consumers": [
-        "foundry_dashboard/src/main.tsx"
-      ],
-      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_end",
-      "proofHash": "b176cd6dce2072a4c85123cfb38ba850f56d2747fd432968a048b37f44d4c961",
-      "proofKind": "static_ast_reference",
-      "status": "proven_behavioral",
-      "templateFields": []
-    },
-    {
-      "consumers": [
-        "foundry_dashboard/src/main.tsx"
-      ],
-      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_existing_revision_error",
-      "proofHash": "72f6062b87bdeb06cfcb4dbab88ccb3ba209aa9e21fa2f41d97d0d36bfdac62c",
-      "proofKind": "static_ast_reference",
-      "status": "proven_behavioral",
-      "templateFields": []
-    },
-    {
-      "consumers": [
-        "foundry_dashboard/src/main.tsx"
-      ],
-      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_optional",
-      "proofHash": "1ff177bbe82232903f0a76d4c9bb2e0bfeb661db9de09db0908251e1b116ee1b",
-      "proofKind": "static_ast_reference",
-      "status": "proven_behavioral",
-      "templateFields": []
-    },
-    {
-      "consumers": [
-        "foundry_dashboard/src/main.tsx"
-      ],
-      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_order_error",
-      "proofHash": "a81120bed478a19b23d83e5d83dda640ce4c4436c02a42cc115477950d338826",
-      "proofKind": "static_ast_reference",
-      "status": "proven_behavioral",
-      "templateFields": []
-    },
-    {
-      "consumers": [
-        "foundry_dashboard/src/main.tsx"
-      ],
-      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_pending",
-      "proofHash": "2bf2a833d1fe7828cbc2590a4acae99822d03915fed91ba4c47cf02b61d163d5",
-      "proofKind": "static_ast_reference",
-      "status": "proven_behavioral",
-      "templateFields": []
-    },
-    {
-      "consumers": [
-        "foundry_dashboard/src/main.tsx"
-      ],
-      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_saved",
-      "proofHash": "602d41dbc6cc686d6e0f93c027b387331361aa8e202a43639a6b8c6107d6e14e",
-      "proofKind": "static_ast_reference",
-      "status": "proven_behavioral",
-      "templateFields": []
-    },
-    {
-      "consumers": [
-        "foundry_dashboard/src/main.tsx"
-      ],
-      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_start",
-      "proofHash": "c332795e1b61c38aa7a832108b7d59141f4033ae1bbecc208c19b49e6086f327",
-      "proofKind": "static_ast_reference",
-      "status": "proven_behavioral",
-      "templateFields": []
-    },
-    {
-      "consumers": [
-        "foundry_dashboard/src/main.tsx"
-      ],
-      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_time_error",
-      "proofHash": "29736201e876aa6d8362c7ead31730084ccb4f4e250ab6a2310eb0c6afc0c1b3",
-      "proofKind": "static_ast_reference",
-      "status": "proven_behavioral",
-      "templateFields": []
-    },
-    {
-      "consumers": [
-        "foundry_dashboard/src/main.tsx"
-      ],
-      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_zone",
-      "proofHash": "75ff5fdf7b5f5c9fc93ee700902c0112117cb18780b853c4c171010f77f2321d",
-      "proofKind": "static_ast_reference",
-      "status": "proven_behavioral",
-      "templateFields": []
-    },
-    {
-      "consumers": [
-        "foundry_dashboard/src/main.tsx"
-      ],
-      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_zone_error",
-      "proofHash": "0a6939d0331edaf1e1e5e68f95db2bd81d94aa8ed0418d1e0e073a08e280d979",
-      "proofKind": "static_ast_reference",
-      "status": "proven_behavioral",
-      "templateFields": []
-    },
-    {
-      "consumers": [
-        "foundry_dashboard/src/main.tsx"
-      ],
-      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_zone_help",
-      "proofHash": "8a7bb0a7543ba094c8f7888f2f01bc9dd06c95f6edff96fe49d0eec9a77bd66a",
       "proofKind": "static_ast_reference",
       "status": "proven_behavioral",
       "templateFields": []
@@ -37115,7 +36985,139 @@
     }
   ],
   "schemaVersion": 1,
-  "sha256": "ffd7d3b1f784812327fab1c4921874089e436f71f378364c01b1456b59d9e9a2",
+  "servedSettingsReceipts": [
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_create_error",
+      "proofHash": "69a9ef5844ebc9042cbce4a70cc339ff0c23ad69b390715f2912c4dea0f5a023",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_created",
+      "proofHash": "a0b814e836d0b641009a718be1acd54a540706d4fe1734ef5ffc82103289e8d7",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_end",
+      "proofHash": "b176cd6dce2072a4c85123cfb38ba850f56d2747fd432968a048b37f44d4c961",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_existing_revision_error",
+      "proofHash": "72f6062b87bdeb06cfcb4dbab88ccb3ba209aa9e21fa2f41d97d0d36bfdac62c",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_optional",
+      "proofHash": "1ff177bbe82232903f0a76d4c9bb2e0bfeb661db9de09db0908251e1b116ee1b",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_order_error",
+      "proofHash": "a81120bed478a19b23d83e5d83dda640ce4c4436c02a42cc115477950d338826",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_pending",
+      "proofHash": "2bf2a833d1fe7828cbc2590a4acae99822d03915fed91ba4c47cf02b61d163d5",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_saved",
+      "proofHash": "602d41dbc6cc686d6e0f93c027b387331361aa8e202a43639a6b8c6107d6e14e",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_start",
+      "proofHash": "c332795e1b61c38aa7a832108b7d59141f4033ae1bbecc208c19b49e6086f327",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_time_error",
+      "proofHash": "29736201e876aa6d8362c7ead31730084ccb4f4e250ab6a2310eb0c6afc0c1b3",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_zone",
+      "proofHash": "75ff5fdf7b5f5c9fc93ee700902c0112117cb18780b853c4c171010f77f2321d",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_zone_error",
+      "proofHash": "0a6939d0331edaf1e1e5e68f95db2bd81d94aa8ed0418d1e0e073a08e280d979",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.profile_schedule_zone_help",
+      "proofHash": "8a7bb0a7543ba094c8f7888f2f01bc9dd06c95f6edff96fe49d0eec9a77bd66a",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    }
+  ],
+  "sha256": "044a0e8d709d40542dab396f26ac372d41c8c88d1b0e4b307b54b29c6eb43b42",
   "sources": {
     "configs/product/foundry_settings_copy_v1.yaml": "dd83c97ac247b1a61f1bfd4b70e639e7219280502db50c89cfc345b245c3e467",
     "schemas/profiles/challenge.schema.json": "5f1c300a375345eea30be2c7bf239903326b0d39edba030be4a195aebd594b46",
@@ -37143,7 +37145,7 @@
     "src/baloot_platform/service/foundry_dashboard/src/features/research/scenarioStudio.tsx": "d017fadbb33fb565712d8a62ec51c265909feff18245c66cc17738332631e107",
     "src/baloot_platform/service/foundry_dashboard/src/features/research/workspace.tsx": "3fee276419a4288ab3ff87509172af3de03461532f8064cb659d7a766c6f54c1",
     "src/baloot_platform/service/foundry_dashboard/src/features/videos/model.ts": "b00bed40ca5b05ec165115949331d4165579b335b37bbc31c2bcd343de7146db",
-    "src/baloot_platform/service/foundry_dashboard/src/main.tsx": "2beeb7b66d7cd99285ae6a8d08a8d9db5722420970dda1f941649a49b8e642ab",
+    "src/baloot_platform/service/foundry_dashboard/src/main.tsx": "34e06ef09ab78b544afb8b077de85f92605c79823bd0f02c80bab86b25b607bc",
     "src/baloot_platform/service/foundry_dashboard/src/shared/format.ts": "4394ffa5e301f38f310ca7fd54bdf8888c6fba15e4c7b74a17e441501e57437f",
     "src/baloot_platform/service/foundry_dashboard/src/shared/json.ts": "dc8e07997a8b1be3a5229247bbe8c7b4dfe29e8e13681b964f893593b9ce3188",
     "src/baloot_platform/service/foundry_dashboard/src/shared/localization.ts": "62575d6ac2cdd3498d03ee8d6063a58217f73a0e4b7b046178608b665da1994c",
