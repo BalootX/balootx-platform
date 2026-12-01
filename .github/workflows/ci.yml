@@ -172,6 +172,7 @@ jobs:
       - name: Verify migration, store behavior and previous-release compatibility
         env:
           BALOOT_TEST_POSTGRES_URL: postgresql://baloot_test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/baloot_test
+          BALOOT_POSTGRES_SHARD_RECEIPT: &postgres-shard-receipt ${{ runner.temp }}/postgres-shard-isolation.json
           PREVIOUS_RELEASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: |
           previous_ref="${PREVIOUS_RELEASE:-HEAD^1}"
@@ -190,6 +191,13 @@ jobs:
           python -m pytest -q -s "$sqlite_startup" || status=$?
           wait "$configuration_pid" || status=$?
           exit "$status"
+      - name: Retain the PostgreSQL shard isolation receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: postgres-shard-isolation
+          path: *postgres-shard-receipt
+          if-no-files-found: error
+          retention-days: 7
 
   identity-postgres:
     needs: [plan, preflight]
