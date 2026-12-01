@@ -452,7 +452,7 @@ def test_command_launcher_redacts_library_diagnostics(monkeypatch, service_logs,
     monkeypatch.setattr(upstream, "handlers", [logging.StreamHandler()])
     monkeypatch.setattr(upstream, "propagate", False)
 
-    def parse(_parser):
+    def parse(_parser, args=None):
         upstream.warning("upstream address: %s", "synthetic-command-address")
         raise SystemExit(0)
 
