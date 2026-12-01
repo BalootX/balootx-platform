@@ -917,18 +917,35 @@ def test_sqlite_leases_are_utc_validated_and_expiry_is_evaluated_after_lock(
                     lease_seconds=duration,
                 )
 
+        begin_started = threading.Event()
+
+        def signal_begin(statement):
+            if statement == "BEGIN IMMEDIATE":
+                begin_started.set()
+
+        contender._db.set_trace_callback(signal_begin)
+
         def wait_past_expiry(operation):
-            store._db.execute("BEGIN IMMEDIATE")
-            expiry = datetime.now(timezone.utc) + timedelta(milliseconds=150)
-            store._db.execute(
-                "UPDATE research_shards SET lease_expires_at=? WHERE shard_id=?",
-                (expiry.isoformat(timespec="microseconds"), claim["shardId"]),
-            )
+            begin_started.clear()
             with ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(operation)
-                time.sleep(0.35)
-                waited_for_lock = not future.done()
-                store._db.commit()
+                store._db.execute("BEGIN IMMEDIATE")
+                try:
+                    future = executor.submit(operation)
+                    assert begin_started.wait(timeout=5), (
+                        "contender did not start BEGIN IMMEDIATE"
+                    )
+                    # An early clock sample would see the lease as live after the lock.
+                    expiry = datetime.now(timezone.utc) + timedelta(milliseconds=150)
+                    store._db.execute(
+                        "UPDATE research_shards SET lease_expires_at=? WHERE shard_id=?",
+                        (expiry.isoformat(timespec="microseconds"), claim["shardId"]),
+                    )
+                    remaining = (expiry - datetime.now(timezone.utc)).total_seconds()
+                    time.sleep(max(0.0, remaining))
+                    waited_for_lock = not future.done()
+                    store._db.commit()
+                finally:
+                    store._db.rollback()
                 assert waited_for_lock
                 with pytest.raises(RuntimeError, match="stale"):
                     future.result(timeout=5)
