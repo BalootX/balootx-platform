@@ -2687,7 +2687,7 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
         family: selected.family,
         payload,
         scope: selected.scope,
-        scopeKey: selected.scopeKey === '*' ? null : selected.scopeKey,
+        scopeKey: selected.scopeKey,
         tenantId: selected.tenantId,
         environment: selected.environment,
         rolloutPercentage: 100,

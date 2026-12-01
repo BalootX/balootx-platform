@@ -40,12 +40,14 @@ for (const project of ['desktop', '@mobile']) {
     const active = await readJson(await page.request.get(registry + '/resolve'));
     const sourcePayload = active.profiles[family];
     const dimensions = {scope: 'room', tenantId: 'fixture-tenant-' + testInfo.project.name, environment: 'fixture-settings'};
-    const scopes = ['scheduled', 'cleared', 'plain', 'existing-published'];
+    const scopes = ['scheduled', 'cleared', 'plain', 'existing-published', 'wildcard-scheduled'];
     const sources = [];
     for (const [index, name] of scopes.entries()) {
       const payload = structuredClone(sourcePayload);
       payload.profile.version = '99.' + (project === '@mobile' ? 2 : 1) + '.' + (index + 1);
-      const scopeKey = 'foundry-schedule-' + testInfo.project.name + '-' + name;
+      const scopeKey = name === 'plain' || name === 'wildcard-scheduled'
+        ? '*'
+        : 'foundry-schedule-' + testInfo.project.name + '-' + name;
       const response = await page.request.post(createPath, {data: {
         family, payload, ...dimensions, scopeKey, publish: true,
         ...(name === 'scheduled' ? {localSchedule: {effectiveUntil: '2099-01-01T09:15', timeZone: zone}} : {}),
@@ -151,7 +153,7 @@ for (const project of ['desktop', '@mobile']) {
     await end.fill('');
 
     const snapshot = async (scopeKey: string) => {
-      const params = {family, ...dimensions, scopeKey};
+      const params = {family, scope: dimensions.scope, scopeKey};
       const {items} = await readJson(await page.request.get(registry + '/profiles', {params}));
       const audit = await Promise.all(items.map(async (item: {revisionId: string}) =>
         readJson(await page.request.get(registry + '/profiles/' + item.revisionId + '/events'))));
@@ -255,10 +257,10 @@ for (const project of ['desktop', '@mobile']) {
 
     await selectSource(sources[2].revisionId);
     const plain = await submit();
-    expect(plain.request().postDataJSON()).toMatchObject({...dimensions, scopeKey: sources[2].scopeKey, publish: false});
+    expect(plain.request().postDataJSON()).toMatchObject({...dimensions, scopeKey: '*', publish: false});
     expect(plain.request().postDataJSON()).not.toHaveProperty('localSchedule');
     const plainDraft = await readJson(plain, 201);
-    expect(plainDraft).toMatchObject({...dimensions, scopeKey: sources[2].scopeKey, status: 'draft'});
+    expect(plainDraft).toMatchObject({...dimensions, scopeKey: '*', status: 'draft'});
     expect(plainDraft).not.toHaveProperty('localSchedule');
 
     await selectSource(matchingSource.revisionId);
@@ -282,6 +284,20 @@ for (const project of ['desktop', '@mobile']) {
     await expect(create).toBeEnabled();
     expect(await snapshot(matchingSource.scopeKey)).toEqual(beforeMatch);
     await page.screenshot({path: testInfo.outputPath('audit-profile-schedule-existing-published.png')});
+
+    await selectSource(sources[4].revisionId);
+    await summary.click();
+    await start.fill(wallTime);
+    await timeZone.fill(zone);
+    const wildcard = await submit();
+    expect(wildcard.request().postDataJSON()).toMatchObject({
+      ...dimensions, scopeKey: '*', publish: false, localSchedule: {effectiveFrom: wallTime, timeZone: zone},
+    });
+    const wildcardDraft = await readJson(wildcard, 201);
+    expect(wildcardDraft).toMatchObject({
+      ...dimensions, scopeKey: '*', status: 'draft', localSchedule: {effectiveFrom: wallTime + ':00', timeZone: zone},
+    });
+    await expect(revisions).toHaveValue(wildcardDraft.revisionId);
 
     const stillActive = await readJson(await page.request.get(registry + '/resolve'));
     expect(stillActive.bundle.revisionId).toBe(active.bundle.revisionId);
