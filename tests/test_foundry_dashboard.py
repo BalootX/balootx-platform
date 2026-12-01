@@ -587,7 +587,7 @@ def test_built_dashboard_is_arabic_first_and_served_from_the_api(root):
     prefix = "localization.foundry_copy.groups."
     consumed_keys = {
         item["primitiveId"][len(prefix) :]
-        for item in manifest["receipts"]
+        for item in (*manifest["receipts"], *manifest["servedSettingsReceipts"])
         if item["primitiveId"].startswith(prefix)
     }
     assert 'lang="ar"' in index

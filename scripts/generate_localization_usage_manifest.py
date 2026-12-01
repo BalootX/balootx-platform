@@ -612,6 +612,7 @@ def build_manifest(*, product: Mapping[str, Any] | None = None) -> dict[str, Any
         )
 
     receipts: list[dict[str, Any]] = []
+    settings_receipts: list[dict[str, Any]] = []
     for path in sorted(configured):
         consumers: list[str] = []
         proof_kind = "static_ast_reference"
@@ -641,7 +642,11 @@ def build_manifest(*, product: Mapping[str, Any] | None = None) -> dict[str, Any
             "templateFields": sorted(_template_fields(messages[path])),
         }
         proof["proofHash"] = canonical_sha256(proof)
-        receipts.append(proof)
+        # The compiler qualifies only the messages owned by the product profile.
+        if path in settings_messages:
+            settings_receipts.append(proof)
+        else:
+            receipts.append(proof)
 
     for field, consumers in (
         ("locale", copy_consumers),
@@ -717,6 +722,7 @@ def build_manifest(*, product: Mapping[str, Any] | None = None) -> dict[str, Any
         },
         "receiptCount": len(receipts),
         "receipts": receipts,
+        "servedSettingsReceipts": settings_receipts,
     }
     return {**core, "sha256": canonical_sha256(core)}
 
