@@ -163,7 +163,7 @@ Then add `What:` for the change, `Why:` for the reason, `Test:` for the test or 
 
 ## Development and staging
 
-DEV is provisioned and awaits acceptance of its unattended receiver. Once accepted, the receiver pulls the newest eligible [attested build from protected main](#dev-build), verifies provenance, rejects destructive migrations pending above the current revision and checks health after starting the build. A failed gate, deployment or health check keeps the last good build and opens a bug for Delivery.
+BalootX currently has no deployed development, staging or production environment. [Hosted CI](#ci) runs the build and verification jobs.
 
 Use synthetic data in development and staging. Promote the same attested artifact wherever both are configured. Use forward migrations for schema corrections and keep applied revisions immutable. Record the cause and expected fix time for a held deployment within an hour.
 
@@ -233,7 +233,6 @@ The hosted `remotion-image-parity` job exercises this preflight with the built i
 | `ci-gate` runs without a skip condition | The manual viewer-seat proof and QA journey lanes run their own proof checks. | 2026-12-22 |
 | Measured per-job limits in `.github/ci-timings.json` | BalootX Delivery needs [current per-job p95 samples](https://github.com/BalootX/balootx-platform/issues/156) before setting measured limits. | 2026-12-04 |
 | Release tags and GitHub Releases | The first release awaits the milestone's approved commit. BalootX Delivery tracks the [tag and GitHub Release](https://github.com/BalootX/balootx-platform/issues/102). Clips follow the [media release path](#media-release). | 2026-12-22 |
-| DEV deployment | The [provisioned DEV target](#development-and-staging) is outside GitHub Actions deployment environments. Unattended deployment awaits receiver acceptance. | 2026-12-22 |
 | One attested artifact across environments | No single attested artifact is promoted across environments. Clip releases use individually verified media artifacts. | 2026-12-22 |
 | Committed Python lockfile and locked CI installs | There is no Python lockfile. CI resolves dependencies from the ranges in [pyproject.toml](pyproject.toml) for installs and wheel builds. | 2026-12-22 |
 | Tracked pre-commit and pre-push hooks | Hosted preflight runs lint and focused tests. Contributors run the [privacy guard](AGENTS.md#privacy-and-public-pushes) as a separate pre-push command. | 2026-12-22 |
