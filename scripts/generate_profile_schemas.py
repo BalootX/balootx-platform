@@ -910,6 +910,9 @@ def main() -> None:
             variant = infer(data)
             apply_release_constraints(family, variant, data)
             if family == "product" and variant_relative == "product/studio_ortools.yaml":
+                # Published product revisions predate the optional profile-schedule copy.
+                settings = variant["properties"]["foundry_copy"]["properties"]["groups"]["properties"]["settings"]
+                settings["required"] = [key for key in settings["required"] if not key.startswith("profile_schedule_")]
                 # Frozen published revisions predate this optional authoring control.
                 fields = variant["properties"]["foundry_copy"]["properties"]["groups"]["properties"]["configuration_fields"]
                 fields["required"] = [key for key in fields["required"] if key not in {

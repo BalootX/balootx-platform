@@ -15575,6 +15575,42 @@
                     "m_ff783005f7a9": {
                       "type": "string"
                     },
+                    "profile_schedule_create_error": {
+                      "type": "string"
+                    },
+                    "profile_schedule_created": {
+                      "type": "string"
+                    },
+                    "profile_schedule_end": {
+                      "type": "string"
+                    },
+                    "profile_schedule_optional": {
+                      "type": "string"
+                    },
+                    "profile_schedule_order_error": {
+                      "type": "string"
+                    },
+                    "profile_schedule_pending": {
+                      "type": "string"
+                    },
+                    "profile_schedule_saved": {
+                      "type": "string"
+                    },
+                    "profile_schedule_start": {
+                      "type": "string"
+                    },
+                    "profile_schedule_time_error": {
+                      "type": "string"
+                    },
+                    "profile_schedule_zone": {
+                      "type": "string"
+                    },
+                    "profile_schedule_zone_error": {
+                      "type": "string"
+                    },
+                    "profile_schedule_zone_help": {
+                      "type": "string"
+                    },
                     "rules_advanced_json": {
                       "type": "string"
                     },
@@ -29046,6 +29082,42 @@
                   "type": "string"
                 },
                 "m_ff783005f7a9": {
+                  "type": "string"
+                },
+                "profile_schedule_create_error": {
+                  "type": "string"
+                },
+                "profile_schedule_created": {
+                  "type": "string"
+                },
+                "profile_schedule_end": {
+                  "type": "string"
+                },
+                "profile_schedule_optional": {
+                  "type": "string"
+                },
+                "profile_schedule_order_error": {
+                  "type": "string"
+                },
+                "profile_schedule_pending": {
+                  "type": "string"
+                },
+                "profile_schedule_saved": {
+                  "type": "string"
+                },
+                "profile_schedule_start": {
+                  "type": "string"
+                },
+                "profile_schedule_time_error": {
+                  "type": "string"
+                },
+                "profile_schedule_zone": {
+                  "type": "string"
+                },
+                "profile_schedule_zone_error": {
+                  "type": "string"
+                },
+                "profile_schedule_zone_help": {
                   "type": "string"
                 },
                 "rules_advanced_json": {
