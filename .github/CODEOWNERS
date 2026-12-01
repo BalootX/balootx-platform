@@ -82,6 +82,7 @@
 # Generated contracts and hosted media release evidence.
 /scripts/sync_package_resources.py @BalootX/maintainers
 /scripts/generate_openapi.py @BalootX/maintainers
+/scripts/generate_localization_usage_manifest.py @BalootX/maintainers
 /scripts/generate_professional_video_prototypes.py @BalootX/maintainers
 /scripts/render_release.py @BalootX/maintainers
 /scripts/render_kickoff.py @BalootX/maintainers

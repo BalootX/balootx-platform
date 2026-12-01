@@ -272,6 +272,7 @@ jobs:
           path: ~/.npm
           key: ${{ runner.os }}-node22-foundry-${{ hashFiles('src/baloot_platform/service/foundry_dashboard/package-lock.json') }}
       - &foundry-install
+        id: foundry-install
         working-directory: src/baloot_platform/service/foundry_dashboard
         run: npm ci --ignore-scripts --no-audit --no-fund
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.foundry-cache.outputs.cache-hit != 'true'
@@ -288,6 +289,32 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Run Foundry Vitest suite
         run: npm run test:research -- --reporter=default --reporter=junit --outputFile.junit="$RUNNER_TEMP/foundry-vitest.xml"
+      - name: Check localization usage and stage a repair on drift
+        id: localization-usage
+        if: ${{ !cancelled() && steps.foundry-install.outcome == 'success' }}
+        working-directory: .
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          repair="$RUNNER_TEMP/localization-usage-candidate"
+          status=0
+          python -P scripts/generate_localization_usage_manifest.py --check --repair-dir "$repair" || status=$?
+          # Exit 3 means the check failed and the generator staged a complete repair.
+          if [[ "$status" == 3 ]]; then
+            tree=$(git rev-parse 'HEAD^{tree}')
+            printf 'sourceHead=%s\nsourceTree=%s\nrunId=%s\nrunAttempt=%s\n' \
+              "$GITHUB_SHA" "$tree" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$repair/source.txt"
+            echo 'repair-staged=true' >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+      - name: Retain localization usage repair on drift
+        if: ${{ !cancelled() && steps.localization-usage.outputs.repair-staged == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: localization-usage-candidate-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/localization-usage-candidate/
+          if-no-files-found: error
+          retention-days: 7
       - if: ${{ !cancelled() }}
         name: Build Foundry from the locked sources
         id: foundry-build

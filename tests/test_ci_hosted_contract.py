@@ -1847,6 +1847,29 @@ def test_foundry_requires_checkout_and_installed_bundle_parity_before_browser_te
     assert "BALOOT_OPERATOR_E2E_FOUNDRY_DIR" not in steps["foundry-playwright"]["env"]
 
 
+def test_foundry_retains_localization_repair_without_masking_drift(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    steps = jobs["foundry"]["steps"]
+    install = next(step for step in steps if step.get("id") == "foundry-install")
+    check = next(step for step in steps if step.get("id") == "localization-usage")
+    upload = steps[steps.index(check) + 1]
+
+    assert steps.index(install) < steps.index(check)
+    assert install["run"].startswith("npm ci ")
+    assert check["working-directory"] == "."
+    assert "steps.foundry-install.outcome == 'success'" in check["if"]
+    assert 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"' in check["run"]
+    assert "scripts/generate_localization_usage_manifest.py --check --repair-dir" in check["run"]
+    assert 'if [[ "$status" == 3 ]]; then' in check["run"]
+    assert 'exit "$status"' == check["run"].splitlines()[-1]
+    assert not check.get("continue-on-error")
+    assert upload["if"] == "${{ !cancelled() && steps.localization-usage.outputs.repair-staged == 'true' }}"
+    assert upload["uses"].startswith("actions/upload-artifact@")
+    assert upload["with"]["name"] == "localization-usage-candidate-${{ github.sha }}-${{ github.run_attempt }}"
+    assert upload["with"]["if-no-files-found"] == "error"
+    assert "foundry" in jobs["ci-gate"]["needs"]
+
+
 def test_foundry_reuses_the_locked_browser_and_system_packages(root):
     job = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]["foundry"]
     assert job["timeout-minutes"] == 10

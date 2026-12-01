@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -41,6 +42,84 @@ def _leaves(value, path=()):
         yield ".".join(path)
         return
     yield ".".join(path)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "clean",
+        "source-drift",
+        "source-drift-mixed",
+        "product-drift",
+        "missing-active",
+        "existing-history",
+        "divergent-active",
+        "history-conflict",
+    ],
+)
+def test_localization_check_stages_only_complete_repairs(tmp_path, monkeypatch, case):
+    generator = _generator()
+    checkout = tmp_path / "checkout"
+    repair = tmp_path / "repair"
+    old_bytes = MANIFEST_PATH.read_bytes()
+    manifest = json.loads(old_bytes)
+    old_product_hash = manifest["productHash"]
+    product_changed = case not in {"clean", "source-drift", "source-drift-mixed"}
+    if product_changed:
+        manifest["productHash"] = "0" * 64
+    elif case != "clean":
+        source = next(iter(manifest["sources"]))
+        manifest["sources"][source] = "0" * 64
+    manifest.pop("sha256")
+    manifest["sha256"] = generator.canonical_sha256(manifest)
+
+    monkeypatch.setattr(generator, "ROOT", checkout)
+    monkeypatch.setattr(generator, "build_manifest", lambda: manifest)
+    monkeypatch.setattr(sys, "argv", ["generator", "--check", "--repair-dir", str(repair)])
+    paths = (MANIFEST_PATH.relative_to(ROOT), PACKAGED_PATH.relative_to(ROOT))
+    checkout_files = dict.fromkeys(paths, old_bytes)
+    if case == "source-drift-mixed":
+        checkout_files[paths[0]] = generator._canonical_bytes(manifest)
+    elif case == "missing-active":
+        del checkout_files[paths[1]]
+    elif case == "divergent-active":
+        divergent = json.loads(old_bytes)
+        divergent["sources"][next(iter(divergent["sources"]))] = "0" * 64
+        divergent.pop("sha256")
+        divergent["sha256"] = generator.canonical_sha256(divergent)
+        checkout_files[paths[1]] = generator._canonical_bytes(divergent)
+
+    histories = [path.parent / "localization-history" / f"{old_product_hash}.json" for path in paths]
+    if case == "existing-history":
+        checkout_files[histories[1]] = old_bytes
+    elif case == "history-conflict":
+        checkout_files[histories[1]] = b"different receipt"
+    for name, relative in zip(("OUTPUT", "PACKAGED_OUTPUT"), paths, strict=True):
+        monkeypatch.setattr(generator, name, checkout / relative)
+    for relative, content in checkout_files.items():
+        path = checkout / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    errors = {
+        "divergent-active": "ambiguous localization history source",
+        "history-conflict": "conflicting immutable localization receipt",
+    }
+    if case in errors:
+        with pytest.raises(ValueError, match=errors[case]):
+            generator.main()
+        assert not repair.exists()
+    elif case == "clean":
+        assert generator.main() == 0
+        assert not repair.exists()
+    else:
+        assert generator.main() == 3
+        expected = {path: generator._canonical_bytes(manifest) for path in paths}
+        if product_changed:
+            expected.update({path: old_bytes for path in histories if path not in checkout_files})
+        assert {p.relative_to(repair): p.read_bytes() for p in repair.rglob("*.json")} == expected
+
+    assert {p.relative_to(checkout): p.read_bytes() for p in checkout.rglob("*.json")} == checkout_files
 
 
 def test_localization_usage_manifest_is_deterministic_complete_and_packaged():
