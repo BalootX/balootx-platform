@@ -53,7 +53,7 @@ import {ResearchRecipeLedger} from './features/research/recipeLedger';
 import {ResearchRecipeController} from './features/research/recipes';
 import {researchRecipeErrorMessage} from './features/research/errorCopy';
 import {researchRecipeApi} from './api/research';
-import type {LocalSchedule, StoredLocalSchedule} from './api/generated/types.gen';
+import type {LocalSchedule, ProfileCreateRequest, StoredLocalSchedule} from './api/generated/types.gen';
 import {ResearchPerformanceSummary, ResearchStudio} from './features/research/workspace';
 import {copyJson, isSeatName, type JsonObject, type JsonValue, type SeatName} from './shared/json';
 import {date, number, hasFoundryCopy, requestTimeoutMessage, t, tCatalog, tVariant, useResearchWorkflowCopyRevision} from './shared/localization';
@@ -347,6 +347,8 @@ type ConfigProfile = {
   version: string;
   scope: string;
   scopeKey: string;
+  tenantId?: string | null;
+  environment?: string | null;
   status: string;
   payloadSha256: string;
   sequence: number;
@@ -2681,7 +2683,28 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
       const payload=copyJson(selected.payload); const profile=payload.profile as JsonObject | undefined;
       // Revision identity changes independently; cloning cannot invent support for a new contract version.
       if(profile) profile.status='draft';
-      const result=await api<ConfigProfile>('/api/v2/configuration/profiles', {method:'POST', headers:adminHeaders(), body:JSON.stringify({family:selected.family,payload,scope:selected.scope,scopeKey:selected.scopeKey==='*'?null:selected.scopeKey,rolloutPercentage:100,rolloutSeed:'default',supersedesRevisionId:selected.revisionId,publish:false,localSchedule})});
+      const body: ProfileCreateRequest = {
+        family: selected.family,
+        payload,
+        scope: selected.scope,
+        scopeKey: selected.scopeKey === '*' ? null : selected.scopeKey,
+        tenantId: selected.tenantId,
+        environment: selected.environment,
+        rolloutPercentage: 100,
+        rolloutSeed: 'default',
+        supersedesRevisionId: selected.revisionId,
+        publish: false,
+        localSchedule,
+      };
+      const result = await api<ConfigProfile>('/api/v2/configuration/profiles', {
+        method: 'POST', headers: adminHeaders(), body: JSON.stringify(body),
+      });
+      if (result.status !== 'draft') {
+        if (intent === profileIntent.current) {
+          setScheduleError({message: t("settings.profile_schedule_existing_revision_error")});
+        }
+        return;
+      }
       setProfiles(current => [result, ...current.filter(item => item.revisionId !== result.revisionId)]);
       if (intent === profileIntent.current) {
         setMessage(result.localSchedule ? t("settings.profile_schedule_created") : t("settings.rules_clone_ready"));

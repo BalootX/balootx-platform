@@ -39,18 +39,29 @@ for (const project of ['desktop', '@mobile']) {
   test('served Settings schedules, rejects, validates and reloads a draft ' + project, async ({page}, testInfo) => {
     const active = await readJson(await page.request.get(registry + '/resolve'));
     const sourcePayload = active.profiles[family];
-    const scopes = ['scheduled', 'cleared', 'plain'];
+    const dimensions = {scope: 'room', tenantId: 'fixture-tenant-' + testInfo.project.name, environment: 'fixture-settings'};
+    const scopes = ['scheduled', 'cleared', 'plain', 'existing-published'];
     const sources = [];
     for (const [index, name] of scopes.entries()) {
       const payload = structuredClone(sourcePayload);
       payload.profile.version = '99.' + (project === '@mobile' ? 2 : 1) + '.' + (index + 1);
       const scopeKey = 'foundry-schedule-' + testInfo.project.name + '-' + name;
       const response = await page.request.post(createPath, {data: {
-        family, payload, scope: 'room', scopeKey, publish: true,
+        family, payload, ...dimensions, scopeKey, publish: true,
         ...(name === 'scheduled' ? {localSchedule: {effectiveUntil: '2099-01-01T09:15', timeZone: zone}} : {}),
       }});
       sources.push(await readJson(response, 201));
     }
+    const matchingSource = sources[3];
+    const matchingPayload = structuredClone(matchingSource.payload);
+    matchingPayload.profile.status = 'draft';
+    const matchingSchedule = {effectiveFrom: wallTime, effectiveUntil: '2027-01-15T10:15', timeZone: zone};
+    const publishedMatch = await readJson(await page.request.post(createPath, {data: {
+      family, payload: matchingPayload, ...dimensions, scopeKey: matchingSource.scopeKey,
+      publish: true, localSchedule: matchingSchedule,
+    }}), 201);
+    expect(publishedMatch.status).toBe('published');
+    expect(publishedMatch.revisionId).not.toBe(matchingSource.revisionId);
 
     if (project === '@mobile') await page.setViewportSize({width: 320, height: 844});
     await openSettings(page);
@@ -139,14 +150,14 @@ for (const project of ['desktop', '@mobile']) {
     await expect(end).toHaveAccessibleDescription(/خلّ وقت النهاية بعد وقت البداية/);
     await end.fill('');
 
-    const snapshot = async () => {
-      const params = {family, scope: 'room', scopeKey: sources[0].scopeKey};
+    const snapshot = async (scopeKey: string) => {
+      const params = {family, ...dimensions, scopeKey};
       const {items} = await readJson(await page.request.get(registry + '/profiles', {params}));
       const audit = await Promise.all(items.map(async (item: {revisionId: string}) =>
         readJson(await page.request.get(registry + '/profiles/' + item.revisionId + '/events'))));
       return {items, audit};
     };
-    const before = await snapshot();
+    const before = await snapshot(sources[0].scopeKey);
     expect(before.items.map((item: {revisionId: string}) => item.revisionId)).toEqual([sources[0].revisionId]);
     expect(before.audit[0].verification.valid).toBe(true);
     const createUrl = '**' + createPath;
@@ -162,7 +173,7 @@ for (const project of ['desktop', '@mobile']) {
     await expect(error).toContainText('مفتاح الإدارة');
     await expect(timeZone).toHaveValue(zone);
     await expect(start).toHaveValue(wallTime);
-    expect(await snapshot()).toEqual(before);
+    expect(await snapshot(sources[0].scopeKey)).toEqual(before);
 
     let resumeRequest!: () => void;
     const pending = new Promise<void>(resolve => { resumeRequest = resolve; });
@@ -184,10 +195,11 @@ for (const project of ['desktop', '@mobile']) {
     }
     const createResponse = await created;
     const requestBody = createResponse.request().postDataJSON();
-    expect(requestBody.publish).toBe(false);
+    expect(requestBody).toMatchObject({...dimensions, scopeKey: sources[0].scopeKey, publish: false});
     expect(requestBody.localSchedule).toEqual({effectiveFrom: wallTime, timeZone: zone});
     const draft = await readJson(createResponse, 201);
     expect(draft).toMatchObject({
+      ...dimensions, scopeKey: sources[0].scopeKey,
       status: 'draft', effectiveFrom: '2027-01-15T06:15:00+00:00', effectiveUntil: null,
       localSchedule: {effectiveFrom: wallTime + ':00', timeZone: zone},
     });
@@ -216,6 +228,7 @@ for (const project of ['desktop', '@mobile']) {
     await saved.scrollIntoViewIfNeeded();
     await page.screenshot({path: testInfo.outputPath('audit-profile-schedule-saved.png')});
     const persisted = await readJson(await page.request.get(registry + '/profiles/' + draft.revisionId));
+    expect(persisted).toMatchObject({...dimensions, scopeKey: sources[0].scopeKey, status: 'draft'});
     expect(persisted.localSchedule).toEqual(draft.localSchedule);
     expect(persisted.effectiveFrom).toBe(draft.effectiveFrom);
 
@@ -234,13 +247,42 @@ for (const project of ['desktop', '@mobile']) {
     await start.fill('');
     await end.fill('');
     const cleared = await submit();
+    expect(cleared.request().postDataJSON()).toMatchObject({...dimensions, scopeKey: sources[1].scopeKey, publish: false});
     expect(cleared.request().postDataJSON()).not.toHaveProperty('localSchedule');
-    expect(await readJson(cleared, 201)).not.toHaveProperty('localSchedule');
+    const clearedDraft = await readJson(cleared, 201);
+    expect(clearedDraft).toMatchObject({...dimensions, scopeKey: sources[1].scopeKey, status: 'draft'});
+    expect(clearedDraft).not.toHaveProperty('localSchedule');
 
     await selectSource(sources[2].revisionId);
     const plain = await submit();
+    expect(plain.request().postDataJSON()).toMatchObject({...dimensions, scopeKey: sources[2].scopeKey, publish: false});
     expect(plain.request().postDataJSON()).not.toHaveProperty('localSchedule');
-    expect(await readJson(plain, 201)).not.toHaveProperty('localSchedule');
+    const plainDraft = await readJson(plain, 201);
+    expect(plainDraft).toMatchObject({...dimensions, scopeKey: sources[2].scopeKey, status: 'draft'});
+    expect(plainDraft).not.toHaveProperty('localSchedule');
+
+    await selectSource(matchingSource.revisionId);
+    await summary.click();
+    await start.fill(matchingSchedule.effectiveFrom);
+    await end.fill(matchingSchedule.effectiveUntil);
+    await timeZone.fill(zone);
+    const beforeMatch = await snapshot(matchingSource.scopeKey);
+    const existing = await submit();
+    expect(existing.request().postDataJSON()).toMatchObject({
+      ...dimensions, scopeKey: matchingSource.scopeKey, publish: false, localSchedule: matchingSchedule,
+    });
+    expect(await readJson(existing, 201)).toMatchObject({revisionId: publishedMatch.revisionId, status: 'published'});
+    await expect(error).toBeFocused();
+    await expect(error).toContainText('تعذّر إنشاء المسودة لأن نسخة مطابقة موجودة بالفعل');
+    await expect(status).not.toContainText('انحفظت المسودة');
+    await expect(revisions).toHaveValue(matchingSource.revisionId);
+    await expect(start).toHaveValue(matchingSchedule.effectiveFrom);
+    await expect(end).toHaveValue(matchingSchedule.effectiveUntil);
+    await expect(timeZone).toHaveValue(zone);
+    await expect(create).toBeEnabled();
+    expect(await snapshot(matchingSource.scopeKey)).toEqual(beforeMatch);
+    await page.screenshot({path: testInfo.outputPath('audit-profile-schedule-existing-published.png')});
+
     const stillActive = await readJson(await page.request.get(registry + '/resolve'));
     expect(stillActive.bundle.revisionId).toBe(active.bundle.revisionId);
     expect(stillActive.profileRevisions[family].revisionId).toBe(active.profileRevisions[family].revisionId);

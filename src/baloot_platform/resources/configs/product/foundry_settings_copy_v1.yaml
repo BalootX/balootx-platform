@@ -3,6 +3,7 @@ settings:
   profile_schedule_create_error: "تعذّر إنشاء المسودة. راجع الحقول وقائمة النسخ قبل المحاولة مرة ثانية."
   profile_schedule_created: "انحفظت المسودة بجدول سريان. ما تغيّر التشغيل الحالي."
   profile_schedule_end: "ينتهي السريان"
+  profile_schedule_existing_revision_error: "تعذّر إنشاء المسودة لأن نسخة مطابقة موجودة بالفعل. اختر نسخة أصلية مختلفة."
   profile_schedule_optional: "جدولة السريان (اختياري)"
   profile_schedule_order_error: "خلّ وقت النهاية بعد وقت البداية."
   profile_schedule_pending: "جاري إنشاء المسودة…"
