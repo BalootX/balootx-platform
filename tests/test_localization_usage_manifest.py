@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -41,6 +42,55 @@ def _leaves(value, path=()):
         yield ".".join(path)
         return
     yield ".".join(path)
+
+
+@pytest.mark.parametrize("case", ["clean", "source-drift", "product-drift", "history-conflict"])
+def test_localization_check_stages_only_complete_repairs(tmp_path, monkeypatch, case):
+    generator = _generator()
+    checkout = tmp_path / "checkout"
+    repair = tmp_path / "repair"
+    old_bytes = MANIFEST_PATH.read_bytes()
+    manifest = json.loads(old_bytes)
+    old_product_hash = manifest["productHash"]
+    product_changed = case in {"product-drift", "history-conflict"}
+    if product_changed:
+        manifest["productHash"] = "0" * 64
+    elif case == "source-drift":
+        source = next(iter(manifest["sources"]))
+        manifest["sources"][source] = "0" * 64
+    manifest.pop("sha256")
+    manifest["sha256"] = generator.canonical_sha256(manifest)
+
+    monkeypatch.setattr(generator, "ROOT", checkout)
+    monkeypatch.setattr(generator, "build_manifest", lambda: manifest)
+    monkeypatch.setattr(sys, "argv", ["generator", "--check", "--repair-dir", str(repair)])
+    paths = (MANIFEST_PATH.relative_to(ROOT), PACKAGED_PATH.relative_to(ROOT))
+    for name, relative in zip(("OUTPUT", "PACKAGED_OUTPUT"), paths, strict=True):
+        source_path = checkout / relative
+        source_path.parent.mkdir(parents=True)
+        source_path.write_bytes(old_bytes)
+        monkeypatch.setattr(generator, name, source_path)
+
+    histories = [path.parent / "localization-history" / f"{old_product_hash}.json" for path in paths]
+    if case == "history-conflict":
+        conflict = checkout / histories[1]
+        conflict.parent.mkdir()
+        conflict.write_bytes(b"different receipt")
+        with pytest.raises(ValueError, match="conflicting immutable localization receipt"):
+            generator.main()
+        assert not list(repair.rglob("*.json"))
+        assert conflict.read_bytes() == b"different receipt"
+    elif case == "clean":
+        assert generator.main() == 0
+        assert not repair.exists()
+    else:
+        assert generator.main() == 3
+        expected = {path: generator._canonical_bytes(manifest) for path in paths}
+        if product_changed:
+            expected.update(dict.fromkeys(histories, old_bytes))
+        assert {p.relative_to(repair): p.read_bytes() for p in repair.rglob("*.json")} == expected
+
+    assert all((checkout / path).read_bytes() == old_bytes for path in paths)
 
 
 def test_localization_usage_manifest_is_deterministic_complete_and_packaged():
