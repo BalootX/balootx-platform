@@ -244,6 +244,7 @@ def test_http_oidc_registry_key_only_changes_record_the_service_actor(monkeypatc
 def test_http_profile_event_views_preserve_verified_audit_and_legacy_shape(monkeypatch):
     from baloot_platform.security import Scope
     from baloot_platform.service import api
+    from baloot_platform.service.authorization import DEFAULT_TENANT
 
     monkeypatch.setenv("BALOOT_RATE_LIMIT_PER_MINUTE", "0")
     profiles = "/api/v1/configuration-registry/profiles"
@@ -251,13 +252,16 @@ def test_http_profile_event_views_preserve_verified_audit_and_legacy_shape(monke
     template = api.CONFIGURATION.resolve()["profiles"]["performance"]
     tenant = "fixture-audit-tenant"
 
-    def credential(role, *scopes):
-        token = api.ACCESS_TOKENS.issue(subject_id=f"fixture-audit-{role}", role=role, tenant_id=tenant, scopes=scopes)
+    def credential(role, tenant_id, *scopes):
+        token = api.ACCESS_TOKENS.issue(
+            subject_id=f"fixture-audit-{role}", role=role, tenant_id=tenant_id, scopes=scopes,
+        )
         return {"authorization": f"Bearer {token}"}
 
-    operator = credential("admin", Scope.READ, Scope.CONFIG_ADMIN)
-    tenant_reader = credential("player", Scope.READ)
-    tenant_readonly_admin = credential("admin", Scope.READ)
+    operator = credential("admin", DEFAULT_TENANT, Scope.READ, Scope.CONFIG_ADMIN)
+    tenant_reader = credential("player", tenant, Scope.READ)
+    tenant_readonly_admin = credential("admin", tenant, Scope.READ)
+    default_readonly_admin = credential("admin", DEFAULT_TENANT, Scope.READ)
 
     with TestClient(app) as client:
         def revision(name, created=None, published=None):
@@ -302,7 +306,7 @@ def test_http_profile_event_views_preserve_verified_audit_and_legacy_shape(monke
         for event in projection["items"]:
             del event["payload"]["reason"]
         _guest(client, "Fixture audit reader")
-        for reader in (tenant_reader, tenant_readonly_admin, {}):
+        for reader in (tenant_reader, tenant_readonly_admin, default_readonly_admin, {}):
             response = client.get(event_url, headers=reader)
             assert response.status_code == 200, response.text
             assert response.json() == projection
