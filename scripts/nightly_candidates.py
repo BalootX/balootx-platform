@@ -3,7 +3,7 @@
 import argparse
 from collections import Counter
 from contextlib import contextmanager
-from itertools import chain
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -33,7 +33,10 @@ from baloot_platform.research.calibration.score import (
     engine_interest_rank_key_v1,
     engine_interest_v1,
 )
-from baloot_platform.research.exact_state import ExactStateNormalizerV1
+from baloot_platform.research.exact_state import (
+    ExactStateNormalizerV1,
+    NormalizedExactStateV1,
+)
 from baloot_platform.research.lesson_tags import classify_public_mechanism_v1
 from baloot_platform.research.proof_service import UnifiedScenarioProofServiceV1
 from baloot_platform.research.scenario_contracts import (
@@ -69,6 +72,15 @@ class Rejected(ValueError):
 
 class SearchBudgetExhausted(Exception):
     """The nightly search reached its wall-clock limit."""
+
+
+@dataclass(frozen=True, slots=True)
+class DeferredCandidate:
+    row: dict
+    exact: NormalizedExactStateV1
+    fixture: dict
+    round_win: dict[str, int]
+    variety: dict
 
 
 def budget_seconds():
@@ -434,22 +446,26 @@ def qualify(
     library,
     ffmpeg,
     preferred_mechanism=None,
-):
+    cached: DeferredCandidate | None = None,
+) -> bool | DeferredCandidate:
     stage = "input"
     try:
-        exact = ExactStateNormalizerV1(engine.rules).normalize(prefix)
-        state = exact.round_state
-        row["exactStateId"] = exact.exact_state_id
-        if not 2 <= len(engine.legal_actions(state)) <= 4:
-            raise Rejected("G1_clarity")
-        fixture, round_win = winning_fixture(
-            exact, prefix, proof_service, canonical_sha256(profile), row["id"]
-        )
-        variety = variety_inputs(exact, fixture["expected"]["selectedAction"], engine.rules)
-        row["provedMechanism"] = variety["mechanism"]
-        if preferred_mechanism is not None and row["provedMechanism"] != preferred_mechanism:
-            stage = "mechanism"
-            raise Rejected("not_complementary_mechanism")
+        if cached is None:
+            exact = ExactStateNormalizerV1(engine.rules).normalize(prefix)
+            row["exactStateId"] = exact.exact_state_id
+            if not 2 <= len(engine.legal_actions(exact.round_state)) <= 4:
+                raise Rejected("G1_clarity")
+            fixture, round_win = winning_fixture(
+                exact, prefix, proof_service, canonical_sha256(profile), row["id"]
+            )
+            variety = variety_inputs(exact, fixture["expected"]["selectedAction"], engine.rules)
+            row["provedMechanism"] = variety["mechanism"]
+            if preferred_mechanism is not None and row["provedMechanism"] != preferred_mechanism:
+                row.update(status="deferred", stage="mechanism", reasons=["preferred_mechanism_differs"])
+                return DeferredCandidate(row, exact, fixture, round_win, variety)
+        else:
+            exact, fixture = cached.exact, cached.fixture
+            round_win, variety = cached.round_win, cached.variety
         fixture_path = directory / "fixture.json"
         row["fixture"] = write_json(fixture_path, fixture)
 
@@ -660,30 +676,31 @@ def search(
             contract = (Contract.SUN, Contract.HOKUM)[trial % 2]
             yield seed, contract, synthetic_prefixes(engine, seed, contract)
 
-    def attempt(seed, contract, prefix, hints, preferred_mechanism=None):
+    def attempt(seed, contract, prefix, hints, *, preferred_mechanism=None, cached=None):
         if time.monotonic() >= deadline:
             stop_search()
-        play_index = len(prefix["playActions"])
-        row = {
-            "id": f"candidate-{seed:016x}-{play_index}",
-            "seed": f"{seed:016x}",
-            "contract": contract.value,
-            "playIndex": play_index,
-            "status": "rejected",
-            "stage": "search",
-            "reasons": ["generation_interrupted"],
-        }
-        index["candidates"].append(row)
-        directory = output / row["id"]
-        directory.mkdir()
-        # Hints count attempted prefixes. Rejections without a proof use their own bucket.
-        counts["hinted"].update(hints)
-        passed = False
+        if cached is None:
+            play_index = len(prefix["playActions"])
+            row = {
+                "id": f"candidate-{seed:016x}-{play_index}",
+                "seed": f"{seed:016x}",
+                "contract": contract.value,
+                "playIndex": play_index,
+                "status": "rejected",
+                "stage": "search",
+                "reasons": ["generation_interrupted"],
+            }
+            index["candidates"].append(row)
+            (output / row["id"]).mkdir()
+            counts["hinted"].update(hints)
+        else:
+            row = cached.row
+        result = False
         try:
-            passed = qualify(
+            result = qualify(
                 row,
                 prefix,
-                directory,
+                output / row["id"],
                 engine=engine,
                 solver=solver,
                 profile=profile,
@@ -693,18 +710,20 @@ def search(
                 library=library,
                 ffmpeg=ffmpeg,
                 preferred_mechanism=preferred_mechanism,
+                cached=cached,
             )
         finally:
             mechanism = row.get("provedMechanism")
-            if mechanism is not None:
+            if cached is None and mechanism is not None:
                 counts["proved"][mechanism] += 1
-            if not passed:
+            if result is False:
+                # A mismatch remains eligible for fill and counts only on its final outcome.
                 counts["rejected"][mechanism or "UNPROVED"] += 1
-        if passed:
+        if result is True:
             mechanisms.add(row["scoreInputs"]["mechanism"])
             index["qualified"].append(row["id"])
         write_json(index_path, index)
-        return passed
+        return result
 
     remaining = deals()
     deferred = []
@@ -716,25 +735,36 @@ def search(
             if time.monotonic() >= priority_deadline:
                 break
             seed, contract, prefixes = next(remaining)
-            untried = []
+            fallback = []
             for prefix, hints in prefixes:
                 if COMPLEMENTARY_MECHANISM not in hints or time.monotonic() >= priority_deadline:
-                    untried.append((prefix, hints))
-                elif attempt(seed, contract, prefix, hints, COMPLEMENTARY_MECHANISM):
+                    fallback.append((prefix, hints, None))
+                    continue
+                result = attempt(
+                    seed, contract, prefix, hints, preferred_mechanism=COMPLEMENTARY_MECHANISM
+                )
+                if result is True:
                     break
+                if isinstance(result, DeferredCandidate):
+                    fallback.append((prefix, hints, result))
             else:
-                deferred.append((seed, contract, untried))
+                deferred.append((seed, contract, fallback))
                 continue
             break
 
+    def fill_order():
+        yield from deferred
+        for seed, contract, prefixes in remaining:
+            if 0 < len(mechanisms) < MINIMUM_MECHANISMS:
+                # Only new deals use the usual within-deal preference.
+                prefixes = sorted(prefixes, key=lambda item: item[1] <= mechanisms)
+            yield seed, contract, ((prefix, hints, None) for prefix, hints in prefixes)
+
     if len(index["qualified"]) == index["target"]:
         return
-    for seed, contract, prefixes in chain(deferred, remaining):
-        if 0 < len(mechanisms) < MINIMUM_MECHANISMS:
-            # Stable ordering keeps the ordinary discovery path as a fallback.
-            prefixes = sorted(prefixes, key=lambda item: item[1] <= mechanisms)
-        for prefix, hints in prefixes:
-            if attempt(seed, contract, prefix, hints):
+    for seed, contract, prefixes in fill_order():
+        for prefix, hints, cached in prefixes:
+            if attempt(seed, contract, prefix, hints, cached=cached):
                 break
         if len(index["qualified"]) == index["target"]:
             break
