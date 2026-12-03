@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -936,7 +936,7 @@ def nightly_pick(tmp_path, monkeypatch, capsys, sealed_nightly_pool):
         monkeypatch.setattr(module, "datetime", clock)
     monkeypatch.setattr(picker, "load_gate", lambda *args: gate)
 
-    def pick(*, download=False, verify_source=False):
+    def pick(*, download=False, verify_source=False, public_bundle=None):
         capsys.readouterr()
         flags = {
             "ledger": ledger,
@@ -947,6 +947,9 @@ def nightly_pick(tmp_path, monkeypatch, capsys, sealed_nightly_pool):
         }
         if not download:
             flags["artifact"] = artifact
+        if public_bundle is not None:
+            flags["artifact"] = public_bundle / "pool"
+            flags["public-source-record"] = public_bundle / picker.PUBLIC_SOURCE
         monkeypatch.setattr(
             sys,
             "argv",
@@ -988,6 +991,52 @@ def nightly_pick(tmp_path, monkeypatch, capsys, sealed_nightly_pool):
         artifact=artifact,
         run=run,
     )
+
+
+@pytest.mark.parametrize("case", ["match", "tree-mismatch", "expired"])
+def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nightly_pick, case):
+    index = json.loads((nightly_pick.artifact / picker.INDEX).read_bytes())
+    main = index["sourceCommit"]
+    tree = index["sourceTree"]
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def download(repo, output, observed_at):
+        assert (repo, observed_at) == ("BalootX/balootx-platform", now)
+        shutil.copytree(nightly_pick.artifact, output)
+        return {**nightly_pick.run, "createdAt": "2025-12-31T23:50:00Z"}
+
+    monkeypatch.setattr(picker, "download_pool", download)
+    monkeypatch.setattr(render_kickoff, "public_main_head", lambda policy: main)
+    monkeypatch.setattr(render_kickoff, "ensure_public_commit", lambda *args: None)
+    monkeypatch.setattr(render_kickoff, "git", lambda *args, **kwargs: tree)
+    handover = tmp_path / "public-handover"
+    picker.fetch_public_pool("BalootX/balootx-platform", handover)
+    record = handover / picker.PUBLIC_SOURCE
+    body = json.loads(record.read_bytes())
+    assert body["mainHead"] == main and body["mainTree"] == tree
+    if case == "tree-mismatch":
+        body["mainTree"] = "f" * 40
+        record.write_text(json.dumps(body), encoding="utf-8")
+    elif case == "expired":
+        index_age_seconds = render_kickoff.load_policy()["maxReceiptAgeSeconds"]
+        body["runCreatedAt"] = (now - timedelta(hours=1)).isoformat()
+        body["checkedAt"] = (now - timedelta(seconds=index_age_seconds + 1)).isoformat()
+        record.write_text(json.dumps(body), encoding="utf-8")
+
+    def unexpected_network(*args, **kwargs):
+        pytest.fail("An offline scheduled pick must not fetch Git data or an Actions artifact")
+
+    monkeypatch.setattr(render_kickoff, "git", unexpected_network)
+    monkeypatch.setattr(render_kickoff, "public_main_head", unexpected_network)
+    monkeypatch.setattr(picker, "download_pool", unexpected_network)
+    status, message = nightly_pick.pick(verify_source=True, public_bundle=handover)
+    if case == "match":
+        assert (status, message) == (0, "NIGHTLY_PICK_READY")
+        assert json.loads(nightly_pick.handoff.read_bytes())["status"] == "NEVER_POST"
+    else:
+        reason = "MISMATCH" if case == "tree-mismatch" else "STALE"
+        assert (status, message) == (1, f"NIGHTLY_PICK_HELD PUBLIC_POOL_SOURCE_{reason}")
+        assert not nightly_pick.handoff.exists()
 
 
 @pytest.mark.parametrize(
