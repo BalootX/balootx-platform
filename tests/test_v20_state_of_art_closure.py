@@ -820,6 +820,29 @@ def test_oidc_https_verifies_the_configured_name_and_refuses_mixed_dns(oidc_http
     assert requests == [(f"issuer.example:{port}", "/")]
 
 
+@pytest.mark.parametrize("timeouts, expected", [((1, 2, 0.5), (1, 2, 0.5)), ((9, 9, 9), (5, 4, 3))])
+def test_oidc_socket_operations_respect_shorter_timeouts(monkeypatch, timeouts, expected):
+    from unittest.mock import Mock
+    import httpcore
+    from baloot_platform.security import oidc_transport as oidc
+
+    clock, address, connect = 10.0, "2606:4700::1", Mock()
+    monkeypatch.setattr(oidc, "monotonic", lambda: clock)
+    monkeypatch.setattr(oidc, "getaddrinfo", lambda *args, **kwargs: [(0, 0, 0, "", (address, 443))])
+    monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", connect)
+    connect_timeout, tls_timeout, write_timeout = timeouts
+    connect_bound, tls_bound, write_bound = expected
+    with oidc.oidc_http_transport() as transport, oidc.provider_deadline(5):
+        stream = transport._pool._network_backend.connect_tcp("issuer.example", 443, timeout=connect_timeout)
+        clock = 11.0
+        tls = stream.start_tls(None, "issuer.example", timeout=tls_timeout)
+        clock = 12.0
+        tls.write(b"x", timeout=write_timeout)
+    connect.assert_called_once_with(address, 443, connect_bound, None, None)
+    connect.return_value.start_tls.assert_called_once_with(None, "issuer.example", tls_bound)
+    connect.return_value.start_tls.return_value.write.assert_called_once_with(b"x", write_bound)
+
+
 def test_oidc_stream_caps_wire_and_decoded_bytes(oidc_https):
     import gzip
     import ssl
@@ -952,7 +975,7 @@ def test_oidc_slow_headers_hit_the_callback_deadline(oidc_https, oidc_callback_a
         assert reply.json() == {"detail": "Sign-in is temporarily unavailable. Start a new sign-in and try again."}
 
 
-@pytest.mark.parametrize("failure", ["token", "discovery", "jwks", "parse", "verify"])
+@pytest.mark.parametrize("failure", ["token", "discovery", "jwks", "parse", "verify", "literal", "construction"])
 def test_oidc_transport_error_returns_safe_reply_and_fresh_callback_recovers(oidc_callback_app, monkeypatch, failure):
     from types import SimpleNamespace
 
@@ -964,7 +987,7 @@ def test_oidc_transport_error_returns_safe_reply_and_fresh_callback_recovers(oid
     clock, first, nonce = 10.0, True, ""
     key = Ed25519PrivateKey.from_private_bytes(b"a" * 32)
     jwk = {**json.loads(jwt.algorithms.OKPAlgorithm.to_jwk(key.public_key())), "kid": "fixture"}
-    verify = jwt.decode
+    verify, construct = jwt.decode, jwt.PyJWKSet.from_dict
     attempts: list[str] = []
     monkeypatch.setattr(oidc_transport, "monotonic", lambda: clock)
 
@@ -981,13 +1004,21 @@ def test_oidc_transport_error_returns_safe_reply_and_fresh_callback_recovers(oid
             clock += 2
         return claims
 
+    def construct_keys(data):
+        nonlocal clock
+        keys = construct(data)
+        if first and failure == "construction":
+            clock += 2
+        return keys
+
     def exchange(request):
         stage = "discovery" if request.url.path.endswith("openid-configuration") else request.url.path.strip("/")
         attempts.append(stage)
         if first and failure == stage:
             raise httpx.ConnectError("private fixture detail", request=request)
         if stage == "discovery":
-            return _oidc_json({"issuer": "https://issuer.example", "jwks_uri": "https://keys.example/jwks"})
+            key_host = "127.0.0.1" if first and failure == "literal" else "keys.example"
+            return _oidc_json({"issuer": "https://issuer.example", "jwks_uri": f"https://{key_host}/jwks"})
         if stage == "jwks":
             return _oidc_json({"keys": [jwk]})
         return _oidc_json({"id_token": jwt.encode({
@@ -997,6 +1028,7 @@ def test_oidc_transport_error_returns_safe_reply_and_fresh_callback_recovers(oid
 
     monkeypatch.setattr(oidc_transport, "json", SimpleNamespace(loads=parse))
     monkeypatch.setattr(jwt, "decode", verify_token)
+    monkeypatch.setattr(jwt.PyJWKSet, "from_dict", construct_keys)
     provider = OidcProviderConfig(
         "demo", "https://issuer.example", "https://issuer.example/auth", "https://issuer.example/token",
         "fixture", "https://app.example/callback", allowed_algorithms=("EdDSA",), http_timeout_seconds=2,
@@ -1021,7 +1053,7 @@ def test_oidc_transport_error_returns_safe_reply_and_fresh_callback_recovers(oid
         assert attempts == before_retry
         first = False
         assert client.post(path, json=begin()).status_code == 200
-    assert before_retry[-1] == {"parse": "token", "verify": "jwks"}.get(failure, failure)
+    assert before_retry[-1] == {"parse": "token", "verify": "jwks", "literal": "discovery", "construction": "jwks"}.get(failure, failure)
 
 
 def test_v20_passkey_state_is_durable_and_replay_safe(tmp_path: Path):

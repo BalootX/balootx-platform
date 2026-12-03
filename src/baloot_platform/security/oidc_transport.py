@@ -107,6 +107,8 @@ def oidc_http_transport(**kwargs) -> httpx.HTTPTransport:
         # Keep HTTPcore's original origin, Host header, and TLS name. Only TCP uses the checked IP.
         for index, address in enumerate(addresses):
             allowance = remaining() / (len(addresses) - index)
+            if timeout is not None:
+                allowance = min(timeout, allowance)
             try:
                 stream = connect(address, port, allowance, local_address, socket_options)
             except (httpcore.ConnectError, httpcore.ConnectTimeout):

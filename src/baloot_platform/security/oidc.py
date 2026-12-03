@@ -198,7 +198,10 @@ def _outbound_url(value: str) -> httpx.URL:
         address = ipaddress.ip_address(url.host)
     except ValueError:
         return url
-    require_public_address(address)
+    try:
+        require_public_address(address)
+    except ValueError:
+        raise _ProviderFailure from None
     return url
 
 
@@ -581,7 +584,7 @@ class OidcCallbackService:
                             remaining()
                             keys = PyJWKSet.from_dict(data)
                             remaining()
-                        except (httpx.HTTPError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+                        except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
                             raise OidcSigningKeyError("OIDC ID token validation failed") from None
                         self._last_successful_fetch = time.monotonic()
                         return keys
