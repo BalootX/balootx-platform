@@ -16,6 +16,7 @@ from baloot_platform.storage.request_context import (
     CURRENT_DATABASE_IDENTITY,
     apply_postgres_identity_context,
     contextual_connection,
+    database_timeout,
 )
 
 from .models import (
@@ -716,7 +717,7 @@ class SQLiteConfigurationStore:
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        conn = sqlite3.connect(self.path, timeout=database_timeout(30), isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.create_function("configuration_profile_visible", 2, _sqlite_profile_visible)
         conn.execute("PRAGMA journal_mode=WAL")

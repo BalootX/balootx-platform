@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import os
+import re
 import secrets
+import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass, field
 from functools import partial
 from itertools import count
@@ -29,12 +33,16 @@ from pydantic import (
     field_validator,
 )
 from baloot_platform.version import PROFILE_VERSION_PATTERN
-from baloot_platform.storage.request_context import CURRENT_DATABASE_IDENTITY, DatabaseIdentityContext
+from baloot_platform.storage.request_context import (
+    CURRENT_DATABASE_IDENTITY, DATABASE_DEADLINE, DatabaseIdentityContext, DatabaseUnavailable, database_timeout,
+)
 
 from .oidc_transport import (
     OidcHttpClient, OidcResolutionDeadline, oidc_http_client, oidc_io_budget, oidc_remaining,
     process_oidc_response, require_public_oidc_host,
 )
+
+from .state_v20 import OidcSchemaUnavailable
 
 if TYPE_CHECKING:
     import jwt
@@ -50,6 +58,8 @@ DEFAULT_OIDC_HTTP_TIMEOUT = 15
 _DEFAULT_SCOPES = ("openid", "profile", "email")
 _DEFAULT_CLOCK_SKEW = 30
 _DEFAULT_DISCOVERY_TTL = 300
+_EXPIRY_SWEEP_SECONDS = 60
+_REGISTRY_TIMEOUT_SECONDS = 15
 _LEGACY_PROVIDER_FIELDS = (
     "PROVIDER_ID",
     "ISSUER",
@@ -425,31 +435,51 @@ class HttpOidcRuntime:
     def current(self, *, startup: bool = False) -> OidcCallbackService | None:
         if self.profile_id is None:
             return None
-        with self._lock:
+        token = DATABASE_DEADLINE.set(time.monotonic() + _REGISTRY_TIMEOUT_SECONDS)
+        try:
+            if not self._lock.acquire(timeout=database_timeout(_REGISTRY_TIMEOUT_SECONDS)):
+                raise DatabaseUnavailable("OIDC registry refresh deadline expired")
             try:
-                revision = _resolve_revision(self.configuration, self.profile_id)
-            except OidcProfileUnavailable:
-                self._callback = None
-                self._revision_id = None
-                if startup:
-                    raise
-                return None
-            if revision["revisionId"] != self._revision_id:
-                providers = _resolved_providers(revision)
-                require_rls = getattr(self.security_state, "require_oidc_rls", None)
-                if providers and require_rls is not None:
-                    require_rls()
-                require_issuers = getattr(self.security_state, "require_oidc_issuers", None)
-                if providers and require_issuers is not None:
-                    legacy_id = os.environ.get("BALOOT_OIDC_PROVIDER_ID", LEGACY_DEFAULT_PROVIDER_ID)
-                    legacy_issuer = os.environ.get("BALOOT_OIDC_ISSUER")
-                    issuers = {key: provider.issuer for key, provider in providers.items()}
-                    if legacy_id in issuers and legacy_issuer and issuers[legacy_id] != legacy_issuer:
-                        raise ValueError(f"SQLite OIDC provider {legacy_id!r} requires its original issuer")
-                    require_issuers(issuers)
-                self._callback = OidcCallbackService(providers, self.transactions, http_client=self.client)
-                self._revision_id = revision["revisionId"]
-            return self._callback
+                try:
+                    revision = _resolve_revision(self.configuration, self.profile_id)
+                except OidcProfileUnavailable:
+                    self._callback = None
+                    self._revision_id = None
+                    if startup:
+                        raise
+                    return None
+                revision_id = revision["revisionId"]
+                callback = self._callback
+                if revision_id != self._revision_id:
+                    callback = self._build_callback(revision)
+                require_schema = getattr(self.security_state, "require_oidc_schema", None)
+                if callback and callback.providers and require_schema is not None:
+                    require_schema()
+                database_timeout(_REGISTRY_TIMEOUT_SECONDS)
+                self._callback = callback
+                self._revision_id = revision_id
+                return callback
+            finally:
+                self._lock.release()
+        except sqlite3.OperationalError as exc:
+            raise DatabaseUnavailable("OIDC registry database unavailable") from exc
+        finally:
+            DATABASE_DEADLINE.reset(token)
+
+    def _build_callback(self, revision: dict[str, Any]) -> OidcCallbackService:
+        providers = _resolved_providers(revision)
+        require_rls = getattr(self.security_state, "require_oidc_rls", None)
+        if providers and require_rls is not None:
+            require_rls()
+        require_issuers = getattr(self.security_state, "require_oidc_issuers", None)
+        if providers and require_issuers is not None:
+            legacy_id = os.environ.get("BALOOT_OIDC_PROVIDER_ID", LEGACY_DEFAULT_PROVIDER_ID)
+            legacy_issuer = os.environ.get("BALOOT_OIDC_ISSUER")
+            issuers = {key: provider.issuer for key, provider in providers.items()}
+            if legacy_id in issuers and legacy_issuer and issuers[legacy_id] != legacy_issuer:
+                raise ValueError(f"SQLite OIDC provider {legacy_id!r} requires its original issuer")
+            require_issuers(issuers)
+        return OidcCallbackService(providers, self.transactions, http_client=self.client)
 
 
 @contextmanager
@@ -458,10 +488,36 @@ def http_oidc_runtime(
 ) -> Iterator[HttpOidcRuntime]:
     runtime = HttpOidcRuntime(configuration, security_state)
     try:
-        runtime.current(startup=True)
+        try:
+            runtime.current(startup=True)
+        except (DatabaseUnavailable, OidcSchemaUnavailable):
+            pass  # Readiness and the sign-in routes refuse until the database is upgraded.
         yield runtime
     finally:
         runtime.client.close()
+
+
+@asynccontextmanager
+async def oidc_expiry_maintenance(security_state: Any):
+    stop = asyncio.Event()
+
+    async def sweep():
+        while not stop.is_set():
+            try:
+                await asyncio.to_thread(security_state.prune_expired_oidc)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("OIDC expiry cleanup failed (%s)", type(exc).__name__)
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=_EXPIRY_SWEEP_SECONDS)
+            except TimeoutError:
+                continue
+
+    task = asyncio.create_task(sweep())
+    try:
+        yield
+    finally:
+        stop.set()
+        await task
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,16 +542,44 @@ class PkceTransactionStore:
         self.ttl_seconds = max(60, min(1800, int(ttl_seconds)))
         self.backend = backend
         self._items: dict[str, PkceTransaction] = {}
+        self._browser_proofs: dict[str, tuple[int, str]] = {}
+        self._memory_lock = threading.Lock()
+
+    def browser_proof(self, key: str, proof: str) -> str:
+        now = int(time.time())
+        key = "browser." + key
+        expires_at = now + self.ttl_seconds
+        if self.backend is not None:
+            return self.backend.oidc_browser_proof(key, proof, now, expires_at)
+        with self._memory_lock:
+            self._browser_proofs = {
+                key: entry for key, entry in self._browser_proofs.items() if entry[0] > now
+            }
+            previous_expiry, value = self._browser_proofs.get(key, (now, proof))
+            self._browser_proofs[key] = (max(expires_at, previous_expiry), value)
+            return value
 
     @staticmethod
     def _challenge(verifier: str) -> str:
         digest = hashlib.sha256(verifier.encode()).digest()
         return base64.urlsafe_b64encode(digest).decode().rstrip("=")
 
+    @staticmethod
+    def _state_key(state: str, browser_binding: str | None) -> str:
+        # The browser proof is independent of the public state and never stored in the payload.
+        if browser_binding is None:
+            return state
+        return hmac.digest(browser_binding.encode(), state.encode(), "sha256").hex()
+
     def create(
         self, provider_id: str, *, return_to: str = "/", provider_binding: str | None = None,
+        browser_binding: str | None = None, now: int | None = None,
     ) -> PkceTransaction:
-        now = int(time.time())
+        database_now = getattr(self.backend, "oidc_now", None)
+        if database_now is not None:
+            now = database_now()
+        elif now is None:
+            now = int(time.time())
         verifier = secrets.token_urlsafe(48)
         transaction_id = secrets.token_urlsafe(18)
         if provider_binding is not None:
@@ -507,22 +591,31 @@ class PkceTransactionStore:
             verifier=verifier, challenge=self._challenge(verifier), created_at=now,
             expires_at=now + self.ttl_seconds, return_to=return_to,
         )
+        key = self._state_key(item.state, browser_binding)
         if self.backend is not None:
-            self.backend.save_oidc(item.state, asdict(item), item.expires_at)
+            self.backend.save_oidc(key, asdict(item), item.expires_at)
         else:
-            self._items[item.state] = item
+            with self._memory_lock:
+                self._items = {key: entry for key, entry in self._items.items() if entry.expires_at > now}
+                self._items[key] = item
         return item
 
-    def consume(self, state: str, *, now: int | None = None) -> PkceTransaction:
+    def consume(
+        self, state: str, *, now: int | None = None, browser_binding: str | None = None,
+    ) -> PkceTransaction:
+        if re.fullmatch(r"[A-Za-z0-9_-]{32}", state) is None:
+            raise ValueError("unknown or reused OIDC state")
         current = int(time.time() if now is None else now)
+        key = self._state_key(state, browser_binding)
         if self.backend is not None:
-            payload = self.backend.consume_oidc(state, current)
+            payload = self.backend.consume_oidc(key, current)
             item = PkceTransaction(**payload) if payload else None
         else:
-            item = self._items.pop(state, None)
+            with self._memory_lock:
+                item = self._items.pop(key, None)
         if item is None:
             raise ValueError("unknown or reused OIDC state")
-        if item.expires_at <= current:
+        if self.backend is None and item.expires_at <= current:
             raise ValueError("OIDC transaction expired")
         return item
 
@@ -665,12 +758,12 @@ class OidcCallbackService:
         return claims
 
     def complete(
-        self, *, provider_id: str, state: str, code: str,
+        self, *, provider_id: str, state: str, code: str, browser_binding: str | None = None,
     ) -> dict[str, Any]:
         provider = self.providers.get(provider_id)
         if provider is None:
             raise ValueError("OIDC provider is not configured")
-        transaction = self.transactions.consume(state)
+        transaction = self.transactions.consume(state, browser_binding=browser_binding)
         if transaction.provider_id != provider_id:
             raise ValueError("OIDC provider/state mismatch")
         if transaction.provider_binding is not None and transaction.provider_binding != provider.transaction_binding():

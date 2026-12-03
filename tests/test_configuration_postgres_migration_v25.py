@@ -16,7 +16,7 @@ from scripts import migrate_postgres
 MIGRATION_NAME = "025_configuration_store_contract.sql"
 SHARED_RUN_MIGRATION_NAME = "029_shared_run_game_access.sql"
 SCHEDULE_MIGRATION_NAME = "033_configuration_local_schedule.sql"
-LATEST_MIGRATION_NAME = "035_oidc_identity_read_scope.sql"
+LATEST_MIGRATION_NAME = "037_oidc_transaction_expiry_index.sql"
 FROZEN_PREDECESSOR_HASHES = {
     "011_configuration_registry_v19.sql": (
         "1e79c94b6244244afe0a2fd1f9ef421dcfadca6c32a48bd4c7f4b8fee97b9931"
@@ -40,6 +40,15 @@ FROZEN_PREDECESSOR_HASHES = {
         "462ff77337f9f041713130d907e74ff3442916517cf395751950ab44805464c4"
     ),
 }
+
+
+def test_oidc_expiry_index_uses_the_concurrent_migration_path(root):
+    path = root / "migrations" / LATEST_MIGRATION_NAME
+    sql = migrate_postgres._migration_sql(path.read_bytes(), path.name)
+    assert sql == (
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS oidc_transactions_expiry_idx\n"
+        "  ON security.oidc_transactions(expires_at, state);"
+    )
 
 
 def _migration(root: Path) -> tuple[Path, str]:

@@ -9,10 +9,13 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
+from time import time
 from typing import Any
 
 from baloot_platform.identity.ownership import ownership_ids
-from baloot_platform.storage.request_context import CURRENT_DATABASE_IDENTITY, contextual_connection
+from baloot_platform.storage.request_context import (
+    CURRENT_DATABASE_IDENTITY, contextual_connection, database_timeout, postgres_connection,
+)
 
 _SQLITE_OIDC_LINKS = """
 CREATE TABLE IF NOT EXISTS security_external_identities_v20(
@@ -24,6 +27,16 @@ CREATE TABLE IF NOT EXISTS security_external_identities_v20(
 
 
 _OIDC_IDENTITY_CONFLICT = "OIDC external identity is already linked to another account"
+_OIDC_ISSUER_LINK_CONFLICT = "oidc_issuer_link_owner_conflict"
+_OIDC_CLEANUP_AVAILABLE = """
+    EXISTS (
+      SELECT 1 FROM pg_proc
+      WHERE oid = to_regprocedure('security.prune_expired_oidc_transactions()')
+        AND prosecdef AND has_function_privilege(oid, 'EXECUTE')
+    )
+    AND has_table_privilege(session_user, to_regclass('security.oidc_transactions'), 'INSERT')
+    AND has_table_privilege(to_regclass('security.oidc_transactions'), 'INSERT')
+"""
 
 
 class OidcIdentityConflict(ValueError):
@@ -32,6 +45,10 @@ class OidcIdentityConflict(ValueError):
 
 class SQLiteOidcIssuerChange(ValueError):
     """An existing SQLite provider cannot switch issuers."""
+
+
+class OidcSchemaUnavailable(RuntimeError):
+    """The OIDC PostgreSQL schema or application execution grant is incomplete."""
 
 
 def complete_oidc_sign_in(state, identities, verified, *, display_name, user_agent):
@@ -61,6 +78,8 @@ class SQLiteSecurityStateStore:
                 CREATE TABLE IF NOT EXISTS security_oidc_transactions_v20(
                   state TEXT PRIMARY KEY, payload_json TEXT NOT NULL, expires_at INTEGER NOT NULL, consumed_at INTEGER
                 );
+                CREATE INDEX IF NOT EXISTS security_oidc_transactions_expiry_v20_idx
+                  ON security_oidc_transactions_v20(expires_at, state);
                 CREATE TABLE IF NOT EXISTS security_websocket_tickets_v20(
                   nonce_hash TEXT PRIMARY KEY, subject_id TEXT NOT NULL, room_id TEXT NOT NULL,
                   audience TEXT NOT NULL, expires_at INTEGER NOT NULL, consumed_at INTEGER
@@ -109,11 +128,41 @@ class SQLiteSecurityStateStore:
                 yield conn, "main"
 
     def _connect(self) -> sqlite3.Connection:
-        conn=sqlite3.connect(self.path,timeout=30); conn.row_factory=sqlite3.Row; return conn
+        conn = sqlite3.connect(self.path, timeout=database_timeout(30))
+        conn.row_factory = sqlite3.Row
+        return conn
 
     def save_oidc(self, state: str, payload: dict[str, Any], expires_at: int) -> None:
-        with self._lock,self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
+            self._prune_expired_oidc(conn, payload["created_at"])
             conn.execute("INSERT OR REPLACE INTO security_oidc_transactions_v20(state,payload_json,expires_at,consumed_at) VALUES(?,?,?,NULL)",(state,json.dumps(payload,ensure_ascii=False,sort_keys=True),int(expires_at)))
+
+    @staticmethod
+    def _prune_expired_oidc(conn: sqlite3.Connection, now: int) -> None:
+        conn.execute(
+            """DELETE FROM security_oidc_transactions_v20 WHERE state IN (
+                 SELECT state FROM security_oidc_transactions_v20 WHERE expires_at <= ?
+                 ORDER BY expires_at, state LIMIT 64
+               )""",
+            (now,),
+        )
+
+    def prune_expired_oidc(self) -> None:
+        with self._lock, closing(self._connect()) as conn, conn:
+            self._prune_expired_oidc(conn, int(time()))
+
+    def oidc_browser_proof(self, key: str, proof: str, now: int, expires_at: int) -> str:
+        with self._lock, closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                """INSERT INTO security_oidc_transactions_v20(state, payload_json, expires_at)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(state) DO UPDATE SET
+                     payload_json = CASE WHEN expires_at <= ? THEN excluded.payload_json ELSE payload_json END,
+                     expires_at = max(expires_at, excluded.expires_at)
+                   RETURNING payload_json""",
+                (key, json.dumps({"proof": proof}), expires_at, now),
+            ).fetchone()
+        return json.loads(row[0])["proof"]
 
     def consume_oidc(self, state: str, now: int) -> dict[str, Any] | None:
         with self._lock,self._connect() as conn:
@@ -289,7 +338,7 @@ class PostgresSecurityStateStore:
         self.pool=ConnectionPool(dsn,min_size=1,max_size=16,open=True)
 
     def require_oidc_rls(self) -> None:
-        with contextual_connection(self.pool) as conn:
+        with postgres_connection(self.pool, timeout=5, statement_timeout=5) as conn:
             if not oidc_identity_rls_active(conn) or conn.execute(
                 "SELECT has_table_privilege(session_user, 'security.oidc_issuer_transitions', 'UPDATE')"
             ).fetchone()[0]:
@@ -297,11 +346,69 @@ class PostgresSecurityStateStore:
                     "OIDC requires the identity policies and an application login subject to row-level security"
                 )
 
-    def save_oidc(self,state,payload,expires_at):
-        with contextual_connection(self.pool) as conn: conn.execute("INSERT INTO security.oidc_transactions(state,payload_json,expires_at) VALUES(%s,%s::jsonb,to_timestamp(%s)) ON CONFLICT(state) DO UPDATE SET payload_json=excluded.payload_json,expires_at=excluded.expires_at,consumed_at=NULL",(state,json.dumps(payload,ensure_ascii=False),expires_at))
-    def consume_oidc(self,state,now):
+    def require_oidc_schema(self) -> None:
+        with postgres_connection(self.pool, timeout=5, statement_timeout=5) as conn:
+            ready, = conn.execute(
+                f"""SELECT EXISTS (
+                     SELECT 1 FROM pg_trigger
+                     WHERE tgrelid = to_regclass('security.external_identities')
+                       AND tgname = 'mirror_oidc_issuer_link' AND tgenabled IN ('O', 'A')
+                       AND strpos(pg_get_functiondef(tgfoid), %s) > 0
+                   ) AND EXISTS (
+                     SELECT 1 FROM pg_index
+                     WHERE indexrelid = to_regclass('security.oidc_transactions_expiry_idx')
+                       AND indrelid = to_regclass('security.oidc_transactions') AND indisvalid
+                   ) AND {_OIDC_CLEANUP_AVAILABLE}""",
+                (_OIDC_ISSUER_LINK_CONFLICT,),
+            ).fetchone()
+        if not ready:
+            raise OidcSchemaUnavailable("OIDC requires the conflict and expiry migrations and cleanup execution grant")
+
+    def prune_expired_oidc(self) -> None:
+        with self.pool.connection(timeout=5) as conn:
+            conn.execute("SET LOCAL statement_timeout = '5s'")
+            available, = conn.execute(f"SELECT {_OIDC_CLEANUP_AVAILABLE}").fetchone()
+            if available:
+                conn.execute("SELECT security.prune_expired_oidc_transactions()")
+
+    def oidc_now(self) -> int:
         with contextual_connection(self.pool) as conn:
-            row=conn.execute("UPDATE security.oidc_transactions SET consumed_at=to_timestamp(%s) WHERE state=%s AND consumed_at IS NULL AND expires_at>to_timestamp(%s) RETURNING payload_json",(now,state,now)).fetchone()
+            now, = conn.execute("SELECT floor(extract(epoch FROM statement_timestamp()))::bigint").fetchone()
+        return now
+
+    def save_oidc(self, state: str, payload: dict[str, Any], expires_at: int) -> None:
+        with contextual_connection(self.pool) as conn:
+            conn.execute("SELECT security.prune_expired_oidc_transactions()")
+            conn.execute(
+                """INSERT INTO security.oidc_transactions(state, payload_json, expires_at)
+                   VALUES (%s, %s::jsonb, to_timestamp(%s))
+                   ON CONFLICT(state) DO UPDATE SET
+                     payload_json = excluded.payload_json, expires_at = excluded.expires_at, consumed_at = NULL""",
+                (state, json.dumps(payload, ensure_ascii=False), expires_at),
+            )
+
+    def oidc_browser_proof(self, key: str, proof: str, now: int, expires_at: int) -> str:
+        with contextual_connection(self.pool) as conn:
+            row = conn.execute(
+                """INSERT INTO security.oidc_transactions AS previous(state, payload_json, expires_at)
+                   VALUES (%s, %s::jsonb, statement_timestamp() + make_interval(secs => %s))
+                   ON CONFLICT(state) DO UPDATE SET
+                     payload_json = CASE WHEN previous.expires_at <= clock_timestamp()
+                         THEN excluded.payload_json ELSE previous.payload_json END,
+                     expires_at = greatest(previous.expires_at, excluded.expires_at)
+                   RETURNING payload_json""",
+                (key, json.dumps({"proof": proof}), expires_at - now),
+            ).fetchone()
+        return row[0]["proof"]
+
+    def consume_oidc(self, state: str, _now: int) -> dict[str, Any] | None:
+        with contextual_connection(self.pool) as conn:
+            row = conn.execute(
+                """UPDATE security.oidc_transactions SET consumed_at = clock_timestamp()
+                   WHERE state = %s AND consumed_at IS NULL AND expires_at > clock_timestamp()
+                   RETURNING payload_json""",
+                (state,),
+            ).fetchone()
         return dict(row[0]) if row else None
     def save_ticket(self,nonce_hash,subject_id,room_id,audience,expires_at):
         with contextual_connection(self.pool) as conn: conn.execute("INSERT INTO security.websocket_tickets(nonce_hash,subject_id,room_id,audience,expires_at) VALUES(%s,%s,%s,%s,to_timestamp(%s))",(nonce_hash,subject_id,room_id,audience,expires_at))
@@ -357,8 +464,7 @@ class PostgresSecurityStateStore:
                      json.dumps(claims, ensure_ascii=False), linked_at),
                 )
             except RaiseException as exc:
-                # Migration 030 uses PL/pgSQL's default SQLSTATE for a mirror ownership conflict.
-                if exc.diag.message_primary == _OIDC_IDENTITY_CONFLICT:
+                if exc.diag.constraint_name == _OIDC_ISSUER_LINK_CONFLICT:
                     raise OidcIdentityConflict(_OIDC_IDENTITY_CONFLICT) from exc
                 raise
             if row.rowcount != 1:

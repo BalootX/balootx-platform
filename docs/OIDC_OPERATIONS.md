@@ -36,7 +36,7 @@ Example request body
 
 The keys in `providers` are the `providerId` values clients send. Each row declares which of `RS256`, `ES256` and `EdDSA` the provider may use to sign ID tokens, its OIDC scopes, tolerated clock skew, HTTP timeout, and Discovery cache lifetime. The client ID must appear in the token audience. The optional `trusted_additional_audiences` list defaults to empty. Multiple audiences require the token's `azp` to equal the client ID. If the token supplies an `azp` with a single audience, it must also equal the client ID. The API verifies the Discovery document's issuer exactly and uses its HTTPS `jwks_uri`. Each provider has its own client and key set. A changed signing-key URL takes effect on the next verification after the Discovery cache expires.
 
-Use HTTPS URLs throughout. Redirect URIs may use HTTP on localhost or loopback. A public client omits `client_secret_env`. Leave the registry unconfigured with no legacy variables, or publish an empty `providers` object, to disable OIDC sign-in.
+Use HTTPS URLs throughout. The issuer and token endpoint must resolve to public addresses when you save or publish a revision. The discovered signing-key host must also resolve to public addresses. Give the API and migration command direct network access to these hosts. They connect to a checked address and verify TLS for the provider hostname. A callback shares the provider's HTTP timeout across token exchange, Discovery and signing-key requests. Redirect URIs may use HTTP on localhost or loopback. A public client omits `client_secret_env`. Leave the registry unconfigured with no legacy variables, or publish an empty `providers` object, to disable OIDC sign-in.
 
 ### Approve confidential registrations in the deployment
 
@@ -60,9 +60,15 @@ For PostgreSQL, use an application login subject to row-level security. The API 
 
 The identity read policy limits regular reads to a caller's own account. Verified callbacks and the dedicated issuer migration login can look up links across accounts for their authorized operations. Both logins need `EXECUTE` on `security.oidc_identity_authorized()` when installation defaults restrict execution of new functions.
 
-Signed-out clients can send JSON POSTs to the OIDC begin and callback routes without a session or API key. Clients presenting a valid session must follow the API's session CSRF policy. An API key or a verified access token follows the same rules as on other routes. A successful callback returns a session token in its response body. It does not set a browser cookie.
+The v1 OIDC endpoints retain their existing request, response, and cookie-free callback contract. The v1 OIDC removal date is **2027-03-03**. Move clients to `/api/v2/security/oidc:begin` and `/api/v2/security/oidc:callback` before then. Finish any v1 transaction through the v1 callback.
 
-If the callback cannot save the account link or session, start a new sign-in when the response asks you to retry. For a link ownership conflict or incompatible provider configuration, contact support. The failed callback does not issue a session.
+For v2, generate 32 random bytes, encode them as unpadded base64url for `browserNonce`, and keep the value in same-origin browser state. Share the nonce across overlapping first starts. Clients that can open sign-in in multiple tabs can initialize it in one read-write IndexedDB transaction. V2 begin issues one encrypted `__Host-baloot_oidc` session cookie and preserves an authenticated cookie on later starts. Send it back from the same HTTPS origin for every pending v2 callback. HTTP replicas must share `BALOOT_ACCESS_TOKEN_SECRET` so each replica can read the cookie.
+
+Signed-out clients can send JSON POSTs to both versions without a Baloot session or API key. A v2 callback for a sign-in that began with a Baloot session must present the same session. Requests using a Baloot session follow the API's session CSRF policy. A successful callback returns the new session token in its response body.
+
+The v2 callback returns HTTP 502 if the provider rejects the token exchange or the exchange fails in transit. It returns HTTP 400 when sign-in cannot be verified, including when no provider is active. Both responses direct the client to start a new sign-in. A consumed state stays consumed if exchange or verification fails. The callback returns HTTP 503 with restart guidance if it cannot save the account link or session. An unavailable provider configuration returns HTTP 503 with support guidance. A link ownership conflict returns HTTP 409.
+
+Before serving sign-in on PostgreSQL, apply the [registry upgrade migrations](#upgrade-a-release-that-already-uses-the-provider-registry). The callback uses the issuer trigger's constraint identifier to return HTTP 409 for a link ownership conflict.
 
 The current API restricts OIDC registry rows and audit history to authenticated configuration administrators on PostgreSQL and SQLite. Ordinary callers see only accessible profiles in listings. A direct lookup for a restricted revision returns not found. The sign-in runtime can resolve the published registry internally. PostgreSQL also keeps earlier API binaries from reading or modifying OIDC registry rows, including retained revisions. Use the current API for registry administration.
 
@@ -113,7 +119,12 @@ The predecessor reads ordinary configuration and its audit on a separate SQLite 
 
    Move the stopped rollback database and its journal companions aside. Install the restored image as the runtime configuration database and start the new release. Keep both inputs until startup and audit verification pass.
 
-## Migrate the previous release
+## Upgrade a release that already uses the provider registry
+
+1. Apply the [conflict diagnostic](../migrations/036_oidc_issuer_conflict_diagnostic.sql), [expiry cleanup](../migrations/037_oidc_transaction_expiry.sql), and [concurrent expiry index](../migrations/037_oidc_transaction_expiry_index.sql) migrations with the standard PostgreSQL runner. The preceding registry-enabled release can keep serving during the upgrade. If installation defaults restrict new functions, grant the application login `EXECUTE` on `security.prune_expired_oidc_transactions()`. Its existing transaction insert privilege authorizes cleanup. With OIDC configured, readiness polls and sign-in recheck those prerequisites and return HTTP 503 while they are unavailable. The API stays live and recovers readiness in the same process once the migrations and grant are usable.
+2. Route both versions to the new release once it is ready. In-flight v1 callbacks can finish using the prior request. Current provider revisions and issuer links carry across the upgrade. Startup validates the saved registry locally. Provider name resolution is checked on registry writes and outbound connections.
+
+## Migrate an installation without the provider registry
 
 The previous API cannot complete a PostgreSQL OIDC callback under RLS. Plan a sign-in pause for the cutover. The previous API can continue to serve other routes.
 
@@ -124,11 +135,11 @@ The previous API cannot complete a PostgreSQL OIDC callback under RLS. Plan a si
    baloot-migrate-oidc --version 1.0.0 --algorithm RS256 --actor operator-id --reason "Migrate legacy provider"
    ```
 
-3. Start the new HTTP API with the same profile ID, deployment binding and referenced confidential client secret. Route both OIDC endpoints to it once it is ready. The new callback accepts unconsumed legacy state while the transaction and authorization code are still valid. Keep the migrated provider key and client metadata stable until those transactions expire. A consumed or expired transaction requires a fresh sign-in. Keep the legacy environment variables until the rollback window closes. The new API logs one startup warning when it ignores those variables.
+3. Start the new HTTP API with the same profile ID, deployment binding and referenced confidential client secret. Route both OIDC endpoints to it once it is ready. Have users with a pending sign-in start again. Keep the legacy environment variables until the rollback window closes. The new API logs one startup warning when it ignores those variables.
 
 The migration warns when a legacy JWKS override is configured. The provider needs a valid Discovery document before migration. The transition mirrors link upserts. Direct link updates and deletes belong to the transition commands while aliases are active.
 
-To roll back, pause new OIDC begins and keep callbacks on the new API with its registry and database intact. Allow outstanding transactions to complete or expire, then close the callback route and wait for active callbacks to finish. Run `baloot-migrate-oidc --rollback REVISION_ID --actor operator-id --reason "Restore previous release"` with the original migration revision ID. The command restores the legacy issuer keys, including links created during rollout, and retires the active revision of the migrated profile. Keep the registry access policies installed. Restore the previous API for other routes and keep OIDC paused until an API with RLS-capable callbacks is ready. The previous reader can decode the new state format, but the previous callback still lacks write access under RLS.
+To roll back, pause new OIDC begins and keep callbacks on the new API with its registry and database intact. Allow outstanding transactions to complete or expire, then close the callback route and wait for active callbacks to finish. Run `baloot-migrate-oidc --rollback REVISION_ID --actor operator-id --reason "Restore previous release"` with the original migration revision ID. The command restores the legacy issuer keys, including links created during rollout, and retires the active revision of the migrated profile. Keep the registry access policies installed. Restore the previous API for other routes and keep OIDC paused until an API with browser-bound state and RLS-capable callbacks is ready.
 
 After accepting the new release, run `baloot-migrate-oidc --finalize REVISION_ID --actor operator-id --reason "Close rollback window"` to remove the legacy aliases, then remove the old metadata variables. Repeating a command preserves the original audit record.
 

@@ -17,6 +17,13 @@ from baloot_platform.identity import Identity, IdentityService
 from baloot_platform.security import AccessClaims, AuthorizationPolicy, Scope, SignedAccessTokenService
 
 DEFAULT_TENANT = "default"
+SECURITY_PREFIX = "/api/v1/security"
+OIDC_V2_PREFIX = "/api/v2/security"
+OIDC_BEGIN = "/oidc:begin"
+OIDC_CALLBACK = "/oidc:callback"
+OIDC_SIGN_IN_PATHS = frozenset(
+    prefix + route for prefix in (SECURITY_PREFIX, OIDC_V2_PREFIX) for route in (OIDC_BEGIN, OIDC_CALLBACK)
+)
 
 HISTORY_GAME_REOPEN_PATH = "/api/v1/history/games/{identifier}:reopen"
 HISTORY_GAME_AUDIT_PATH = "/api/v1/history/games/{identifier}:audit"
@@ -39,8 +46,7 @@ HTTP_POLICY: dict[tuple[str, str], Scope | None] = {
     ("GET", "/api/v1/health"): None,
     ("GET", "/api/v1/options"): None,
     ("GET", "/api/v1/security/capabilities"): None,
-    ("POST", "/api/v1/security/oidc:begin"): None,
-    ("POST", "/api/v1/security/oidc:callback"): None,
+    **{("POST", path): None for path in OIDC_SIGN_IN_PATHS},
     ("GET", "/api/v2/challenge-locators/{code}"): None,
     ("GET", "/api/v2/challenge-locators/{code}/attempt"): None,
     ("GET", "/app"): None,
