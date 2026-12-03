@@ -35,6 +35,7 @@ def oidc_tls_server(tmp_path, monkeypatch, oidc_dns):
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
     ))
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(cert_path, key_path)
     handshakes, requests, responses = [], [], {}
 

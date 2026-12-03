@@ -796,8 +796,9 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
     ).splitlines()
     for path in paths:
         source = subprocess.check_output(["git", "show", f"{predecessor}:{path}"], cwd=root)
-        assert (root / path).read_bytes() == source
-        (before_036 / Path(path).name).write_bytes(source)
+        current = root / path
+        assert current.read_bytes() == source
+        (before_036 / current.name).write_bytes(source)
     assert sorted(path.name for path in before_036.glob("*.sql"))[-1] == "035_oidc_identity_read_scope.sql"
     migrate_postgres.apply_migrations(dsn, before_036)
     with psycopg.connect(dsn) as conn:
