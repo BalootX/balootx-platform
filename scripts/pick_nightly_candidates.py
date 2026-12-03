@@ -28,6 +28,7 @@ from scripts.nightly_candidates import CANDIDATE_ID, MINIMUM_POOL_SIZE, notice
 
 ARTIFACT = "nightly-synthetic-candidates"
 WORKFLOW = "nightly-candidates.yml"
+PUBLIC_REPO = "BalootX/balootx-platform"
 SEAL = "SHA256SUMS.txt"
 INDEX = "candidate-index.json"
 PUBLIC_SOURCE = "public-source.json"
@@ -91,23 +92,28 @@ def download_pool(repo, output, now):
     return run
 
 
-def fetch_public_pool(repo, output):
+def fetch_public_pool(output):
     output = output.resolve()
     require(not output.exists(), "PUBLIC_POOL_OUTPUT_ALREADY_EXISTS")
     with TemporaryDirectory(prefix=".public-pool-", dir=output.parent) as temporary:
         bundle = Path(temporary) / "handoff"
         bundle.mkdir()
         pool = bundle / "pool"
-        run = download_pool(repo, pool, datetime.now(UTC))
+        run = download_pool(PUBLIC_REPO, pool, datetime.now(UTC))
         policy = render_kickoff.load_policy()
         main = render_kickoff.public_main_head(policy)
         checked_at = datetime.now(UTC)
         require(run["headSha"] == main, "PUBLIC_POOL_NOT_CURRENT_MAIN")
         checkout = render_kickoff.TRUSTED_ROOT
-        render_kickoff.ensure_public_commit(checkout, main, policy)
-        tree = render_kickoff.git(
-            checkout, "rev-parse", f"{main}^{{tree}}", timeout=policy["gitTimeoutSeconds"]["local"],
-        )
+        timeout = policy["gitTimeoutSeconds"]["local"]
+        try:
+            tree = render_kickoff.git(checkout, "rev-parse", "--verify", f"{main}^{{tree}}", timeout=timeout)
+        except ValueError as exc:
+            raise PlanError("PUBLIC_POOL_PICKUP_CHECKOUT_STALE") from exc
+        try:
+            render_kickoff.verify_public_authority(checkout, main, Path(__file__).resolve(), timeout=timeout)
+        except ValueError as exc:
+            raise PlanError("PUBLIC_POOL_PICKUP_AUTHORITY_STALE") from exc
         write_handoff(bundle / PUBLIC_SOURCE, {
             "runId": run["databaseId"],
             "runCreatedAt": run["createdAt"],
@@ -462,10 +468,12 @@ def main():
     inputs = ("ledger", "caption-pool", "gate", "policy", "output")
     for name in (*inputs, "artifact", "public-source-record", "fetch-public-pool"):
         parser.add_argument(f"--{name}", type=Path)
-    parser.add_argument("--repo", default="BalootX/balootx-platform")
+    parser.add_argument("--repo", default=PUBLIC_REPO)
     args = parser.parse_args()
     private_inputs = [getattr(args, name.replace("-", "_")) for name in inputs]
     if args.fetch_public_pool is not None:
+        if args.repo != PUBLIC_REPO:
+            parser.error(f"--fetch-public-pool requires {PUBLIC_REPO}")
         if any(private_inputs) or args.artifact is not None or args.public_source_record is not None:
             parser.error("--fetch-public-pool cannot be combined with picker inputs")
     elif not all(private_inputs) or (args.public_source_record is not None and args.artifact is None):
@@ -474,7 +482,7 @@ def main():
     marker = "PUBLIC_POOL" if args.fetch_public_pool is not None else "NIGHTLY_PICK"
     try:
         if args.fetch_public_pool is not None:
-            fetch_public_pool(args.repo, args.fetch_public_pool)
+            fetch_public_pool(args.fetch_public_pool)
         else:
             prepare(args, load_gate(args.gate, args.policy))
     except PlanError as error:

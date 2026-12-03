@@ -993,7 +993,7 @@ def nightly_pick(tmp_path, monkeypatch, capsys, sealed_nightly_pool):
     )
 
 
-@pytest.mark.parametrize("case", ["match", "tree-mismatch", "expired"])
+@pytest.mark.parametrize("case", ["match", "tree-mismatch", "expired", "stale-code", "stale-policy", "missing-main"])
 def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nightly_pick, case):
     index = json.loads((nightly_pick.artifact / picker.INDEX).read_bytes())
     main = index["sourceCommit"]
@@ -1007,10 +1007,25 @@ def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nig
 
     monkeypatch.setattr(picker, "download_pool", download)
     monkeypatch.setattr(render_kickoff, "public_main_head", lambda policy: main)
-    monkeypatch.setattr(render_kickoff, "ensure_public_commit", lambda *args: None)
-    monkeypatch.setattr(render_kickoff, "git", lambda *args, **kwargs: tree)
+
+    def git(checkout, command, *args, **kwargs):
+        assert command in ("rev-parse", "hash-object")
+        if case == "missing-main":
+            raise ValueError("missing main tree")
+        stale = {"stale-code": "pick_nightly_candidates.py", "stale-policy": "render-kickoff.json"}
+        if command == "hash-object" and Path(args[-1]).name == stale.get(case):
+            return "f" * 40
+        return tree
+
+    monkeypatch.setattr(render_kickoff, "git", git)
     handover = tmp_path / "public-handover"
-    picker.fetch_public_pool("BalootX/balootx-platform", handover)
+    if case in ("stale-code", "stale-policy", "missing-main"):
+        reason = "CHECKOUT" if case == "missing-main" else "AUTHORITY"
+        with pytest.raises(picker.PlanError, match=f"PUBLIC_POOL_PICKUP_{reason}_STALE"):
+            picker.fetch_public_pool(handover)
+        assert not handover.exists()
+        return
+    picker.fetch_public_pool(handover)
     record = handover / picker.PUBLIC_SOURCE
     body = json.loads(record.read_bytes())
     assert body["mainHead"] == main and body["mainTree"] == tree
@@ -1037,6 +1052,16 @@ def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nig
         reason = "MISMATCH" if case == "tree-mismatch" else "STALE"
         assert (status, message) == (1, f"NIGHTLY_PICK_HELD PUBLIC_POOL_SOURCE_{reason}")
         assert not nightly_pick.handoff.exists()
+
+
+def test_public_pickup_rejects_a_different_repository(tmp_path, monkeypatch, capsys):
+    bundle = tmp_path / "public-handover"
+    monkeypatch.setattr(sys, "argv", ["picker", "--fetch-public-pool", str(bundle), "--repo", "fixture/other"])
+    with pytest.raises(SystemExit) as error:
+        picker.main()
+    assert error.value.code == 2
+    assert f"--fetch-public-pool requires {picker.PUBLIC_REPO}" in capsys.readouterr().err
+    assert not bundle.exists()
 
 
 @pytest.mark.parametrize(
