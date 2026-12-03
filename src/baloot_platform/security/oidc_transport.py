@@ -14,6 +14,7 @@ import httpx
 
 _DNS_WORKERS = 4
 _POOL_CONNECTIONS = 10
+_MAX_RESPONSE_BYTES = 1024 * 1024
 _resolver = ThreadPoolExecutor(max_workers=_DNS_WORKERS, thread_name_prefix="oidc-dns")
 _resolver_slots = BoundedSemaphore(_DNS_WORKERS)
 _io_deadline: ContextVar[float | None] = ContextVar("oidc_io_deadline", default=None)
@@ -95,12 +96,17 @@ def _public_addresses(host: str, port: int, deadline: float) -> tuple[str, ...]:
     return addresses
 
 
+class OidcResolutionDeadline(ValueError):
+    pass
+
+
 def require_public_oidc_host(url: httpx.URL, timeout: float) -> None:
     try:
         with oidc_io_budget(timeout) as deadline:
             _public_addresses(url.raw_host.decode("ascii"), url.port or 443, deadline)
+            _remaining(deadline)
     except httpcore.ConnectTimeout:
-        raise ValueError("host resolution exceeded the provider timeout") from None
+        raise OidcResolutionDeadline("host resolution exceeded the provider timeout") from None
 
 
 class _OidcDialStream(httpcore.NetworkStream):
@@ -182,11 +188,34 @@ class _OidcTransport(httpx.BaseTransport):
                         phase: remaining if value is None else min(value, remaining)
                         for phase, value in request.extensions["timeout"].items()
                     }
-                    response = self._pool.request(
+                    headers = [
+                        (key, value) for key, value in request.headers.raw
+                        if key.lower() not in {b"cookie", b"accept-encoding"}
+                    ]
+                    with self._pool.stream(
                         request.method, url,
-                        headers=[(key, value) for key, value in request.headers.raw if key.lower() != b"cookie"],
+                        headers=[*headers, (b"accept-encoding", b"identity")],
                         content=request.stream, extensions={**request.extensions, "timeout": timeouts},
-                    )
+                    ) as response:
+                        if any(
+                            key.lower() == b"content-encoding" and value.strip().lower() != b"identity"
+                            for key, value in response.headers
+                        ):
+                            raise httpx.DecodingError("Unsupported OIDC provider response encoding", request=request)
+                        body = bytearray()
+                        for chunk in response.iter_stream():
+                            if len(chunk) > _MAX_RESPONSE_BYTES - len(body):
+                                raise httpx.DecodingError("OIDC provider response exceeds the byte limit", request=request)
+                            body.extend(chunk)
+                        result = httpx.Response(
+                            response.status, headers=[
+                                (key, value) for key, value in response.headers
+                                if key.lower() not in {b"set-cookie", b"set-cookie2"}
+                            ],
+                            content=bytes(body), extensions=response.extensions,
+                        )
+                        _remaining(deadline)
+                        return result
                 finally:
                     self._slots.release()
         except httpcore.PoolTimeout as exc:
@@ -195,12 +224,6 @@ class _OidcTransport(httpx.BaseTransport):
             raise httpx.TimeoutException(str(exc), request=request) from exc
         except (httpcore.NetworkError, httpcore.ProtocolError) as exc:
             raise httpx.RequestError(str(exc), request=request) from exc
-        return httpx.Response(
-            response.status, headers=[
-                (key, value) for key, value in response.headers if key.lower() not in {b"set-cookie", b"set-cookie2"}
-            ],
-            content=response.content, extensions=response.extensions,
-        )
 
     def close(self) -> None:
         self._pool.close()

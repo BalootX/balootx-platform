@@ -28,7 +28,6 @@ from .oidc import (
     oidc_http_client,
     parse_oidc_provider_profile,
     resolve_oidc_client_secrets,
-    validate_oidc_provider_hosts,
 )
 from .oidc_transport import OidcHttpClient, oidc_io_budget
 from .state_v20 import oidc_identity_rls_active
@@ -59,7 +58,6 @@ def legacy_oidc_profile(
     if provider_id in resolve_oidc_client_secrets(local, legacy_discovery=True):
         payload["providers"][provider_id]["client_secret_env"] = LEGACY_OIDC_CLIENT_SECRET_ENV
     with oidc_io_budget(DEFAULT_OIDC_HTTP_TIMEOUT):
-        validate_oidc_provider_hosts(local)
         if "BALOOT_OIDC_JWKS_URI" in os.environ:
             logging.getLogger(__name__).warning("The legacy JWKS override is ignored; OIDC Discovery is required")
         issuer, _ = discover_oidc_issuer(client, legacy_issuer, timeout=DEFAULT_OIDC_HTTP_TIMEOUT)
@@ -120,15 +118,16 @@ def migrate_legacy_oidc(
     ).fetchone():
         raise _OIDCMigrationRefusal("discovered issuer already has identity links for this provider")
 
-    revision = configuration.create_profile(
-        family=OIDC_PROVIDER_FAMILY, payload=payload, created_by=actor, publish=True
+    revision = configuration.store.create_profile(
+        family=OIDC_PROVIDER_FAMILY, profile_id=profile_id, version=local.profile.version,
+        scope="global", scope_key="*", payload=payload, created_by=actor, status="published",
     )
-    revision_id = revision["revisionId"]
-    if revision["status"] == "draft":
-        revision = configuration.publish_profile(
-            revision_id, expected_etag=revision["etag"], actor_id=actor
+    revision_id = revision.revision_id
+    if revision.status == "draft":
+        revision = configuration.store.publish_profile(
+            revision_id, expected_etag=revision.etag, actor_id=actor,
         )
-    if revision["status"] != "published":
+    if revision.status != "published":
         raise _OIDCMigrationRefusal("migration requires a new profile version")
     conn.execute(
         "INSERT INTO security.oidc_issuer_transitions "

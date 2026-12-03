@@ -338,11 +338,15 @@ def test_oidc_cold_signing_key_validation_and_connection_share_one_deadline(oidc
     assert requests == [("token.example", "/token"), ("issuer.example", "/.well-known/openid-configuration")]
 
 
-def test_legacy_oidc_validation_and_discovery_share_the_deadline(oidc_tls_server, monkeypatch):
+def test_legacy_oidc_discovery_and_signing_key_resolution_share_the_deadline(oidc_tls_server, monkeypatch):
     from baloot_platform.security.oidc_migration import legacy_oidc_profile
 
-    port, _, requests, _, _ = oidc_tls_server
+    port, _, requests, responses, _ = oidc_tls_server
     issuer = f"https://issuer.example:{port}"
+    discovery_path = "/.well-known/openid-configuration"
+    responses["issuer.example", discovery_path] = lambda: (
+        200, {}, {"issuer": issuer, "jwks_uri": f"https://keys.example:{port}/keys"},
+    )
     for name, value in {
         "ISSUER": issuer, "AUTHORIZATION_ENDPOINT": issuer + "/authorize",
         "TOKEN_ENDPOINT": issuer + "/token", "CLIENT_ID": "fixture",
@@ -364,10 +368,10 @@ def test_legacy_oidc_validation_and_discovery_share_the_deadline(oidc_tls_server
 
     monkeypatch.setattr(oidc_transport, "monotonic", lambda: now)
     monkeypatch.setattr(oidc_transport, "_resolve", advancing)
-    with oidc_transport.oidc_http_client() as client, pytest.raises(ValueError, match="issuer discovery failed"):
+    with oidc_transport.oidc_http_client() as client, pytest.raises(ValueError, match="host resolution exceeded"):
         legacy_oidc_profile(client, profile_id="fixture", version="1.0.0", reason="Fixture", algorithms=["EdDSA"])
     assert deadlines == [25, 25]
-    assert requests == []
+    assert requests == [("issuer.example", discovery_path)]
 
 
 def test_legacy_oidc_unapproved_registration_uses_no_dns_or_http(oidc_tls_server, monkeypatch):
@@ -431,10 +435,57 @@ def test_oidc_pool_admission_uses_the_budget_remaining_after_token_exchange(oidc
     with oidc_transport.oidc_http_client() as client:
         monkeypatch.setattr(client._transport, "_slots", BusyPool())
         service = OidcCallbackService({"demo": provider}, transactions, http_client=client)
-        with pytest.raises(OidcSigningKeyError, match="issuer discovery failed"):
+        with pytest.raises(OidcSigningKeyError, match="issuer discovery deadline expired"):
             service.complete(provider_id="demo", state=started.state, code="fixture-code")
     assert waits == [5, 1]
     assert requests == [("token.example", "/token")]
+
+
+@pytest.mark.parametrize(("headers", "detail"), [
+    ({}, "exceeds the byte limit"), ({"Content-Encoding": "gzip"}, "Unsupported OIDC provider response encoding"),
+])
+def test_oidc_transport_limits_provider_bytes_before_buffering(oidc_tls_server, monkeypatch, headers, detail):
+    port, _, requests, responses, _ = oidc_tls_server
+    responses["issuer.example", "/probe"] = lambda: (200, headers, {"fixture": "a" * 80})
+    monkeypatch.setattr(oidc_transport, "_MAX_RESPONSE_BYTES", 64)
+
+    def unbounded_read(*_args, **_kwargs):
+        pytest.fail("Provider response must be streamed through the byte limit")
+
+    monkeypatch.setattr(httpcore.Response, "read", unbounded_read)
+    with oidc_transport.oidc_http_client() as client, pytest.raises(httpx.DecodingError, match=detail):
+        client.get(f"https://issuer.example:{port}/probe")
+    assert requests == [("issuer.example", "/probe")]
+
+
+def test_oidc_token_json_parsing_remains_inside_callback_deadline(oidc_tls_server, monkeypatch):
+    port, _, requests, responses, _ = oidc_tls_server
+    issuer = f"https://issuer.example:{port}"
+    provider = OidcProviderConfig(
+        "demo", issuer, issuer + "/authorize", issuer + "/token", "fixture-client",
+        "https://app.example/callback", allowed_algorithms=("EdDSA",), http_timeout_seconds=5,
+    )
+    transactions = PkceTransactionStore()
+    started = transactions.create("demo")
+    responses["issuer.example", "/token"] = lambda: (200, {}, {"id_token": "fixture"})
+    clock = 10.0
+    monkeypatch.setattr(oidc_transport, "monotonic", lambda: clock)
+    parse = httpx.Response.json
+
+    def slow_parse(response):
+        nonlocal clock
+        result = parse(response)
+        clock += 5
+        return result
+
+    monkeypatch.setattr(httpx.Response, "json", slow_parse)
+    with oidc_transport.oidc_http_client() as client:
+        service = OidcCallbackService({"demo": provider}, transactions, http_client=client)
+        with pytest.raises(httpx.ReadTimeout, match="response deadline expired"):
+            service.complete(provider_id="demo", state=started.state, code="fixture-code")
+        with pytest.raises(ValueError, match="reused OIDC state"):
+            service.complete(provider_id="demo", state=started.state, code="fixture-code")
+    assert requests == [("issuer.example", "/token")]
 
 
 def test_oidc_signing_key_lock_uses_the_budget_remaining_after_token_exchange(oidc_dns, monkeypatch):

@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
+from time import time
 from typing import Any
 
 from baloot_platform.identity.ownership import ownership_ids
@@ -33,6 +34,10 @@ class OidcIdentityConflict(ValueError):
 
 class SQLiteOidcIssuerChange(ValueError):
     """An existing SQLite provider cannot switch issuers."""
+
+
+class OidcSchemaUnavailable(RuntimeError):
+    """The OIDC PostgreSQL schema or application execution grant is incomplete."""
 
 
 def complete_oidc_sign_in(state, identities, verified, *, display_name, user_agent):
@@ -116,14 +121,22 @@ class SQLiteSecurityStateStore:
 
     def save_oidc(self, state: str, payload: dict[str, Any], expires_at: int) -> None:
         with self._lock, closing(self._connect()) as conn, conn:
-            conn.execute(
-                """DELETE FROM security_oidc_transactions_v20 WHERE state IN (
-                     SELECT state FROM security_oidc_transactions_v20 WHERE expires_at <= ?
-                     ORDER BY expires_at, state LIMIT 64
-                   )""",
-                (payload["created_at"],),
-            )
+            self._prune_expired_oidc(conn, payload["created_at"])
             conn.execute("INSERT OR REPLACE INTO security_oidc_transactions_v20(state,payload_json,expires_at,consumed_at) VALUES(?,?,?,NULL)",(state,json.dumps(payload,ensure_ascii=False,sort_keys=True),int(expires_at)))
+
+    @staticmethod
+    def _prune_expired_oidc(conn: sqlite3.Connection, now: int) -> None:
+        conn.execute(
+            """DELETE FROM security_oidc_transactions_v20 WHERE state IN (
+                 SELECT state FROM security_oidc_transactions_v20 WHERE expires_at <= ?
+                 ORDER BY expires_at, state LIMIT 64
+               )""",
+            (now,),
+        )
+
+    def prune_expired_oidc(self) -> None:
+        with self._lock, closing(self._connect()) as conn, conn:
+            self._prune_expired_oidc(conn, int(time()))
 
     def oidc_browser_proof(self, key: str, proof: str, now: int, expires_at: int) -> str:
         with self._lock, closing(self._connect()) as conn, conn:
@@ -312,13 +325,41 @@ class PostgresSecurityStateStore:
         self.pool=ConnectionPool(dsn,min_size=1,max_size=16,open=True)
 
     def require_oidc_rls(self) -> None:
-        with contextual_connection(self.pool) as conn:
+        with self.pool.connection(timeout=5) as conn:
+            conn.execute("SET LOCAL statement_timeout = '5s'")
             if not oidc_identity_rls_active(conn) or conn.execute(
                 "SELECT has_table_privilege(session_user, 'security.oidc_issuer_transitions', 'UPDATE')"
             ).fetchone()[0]:
                 raise RuntimeError(
                     "OIDC requires the identity policies and an application login subject to row-level security"
                 )
+
+    def require_oidc_schema(self) -> None:
+        with self.pool.connection(timeout=5) as conn:
+            conn.execute("SET LOCAL statement_timeout = '5s'")
+            ready, = conn.execute(
+                """SELECT EXISTS (
+                     SELECT 1 FROM pg_trigger
+                     WHERE tgrelid = 'security.external_identities'::regclass
+                       AND tgname = 'mirror_oidc_issuer_link' AND tgenabled IN ('O', 'A')
+                       AND strpos(pg_get_functiondef(tgfoid), %s) > 0
+                   ) AND EXISTS (
+                     SELECT 1 FROM pg_index
+                     WHERE indexrelid = to_regclass('security.oidc_transactions_expiry_idx')
+                       AND indrelid = 'security.oidc_transactions'::regclass AND indisvalid
+                   ) AND COALESCE(has_function_privilege(
+                     to_regprocedure('security.prune_expired_oidc_transactions()')::oid, 'EXECUTE'
+                   ), false) AND has_table_privilege(session_user, 'security.oidc_transactions', 'INSERT')
+                   AND has_table_privilege('security.oidc_transactions', 'INSERT')""",
+                (_OIDC_ISSUER_LINK_CONFLICT,),
+            ).fetchone()
+        if not ready:
+            raise OidcSchemaUnavailable("OIDC requires the conflict and expiry migrations and cleanup execution grant")
+
+    def prune_expired_oidc(self) -> None:
+        with self.pool.connection(timeout=5) as conn:
+            conn.execute("SET LOCAL statement_timeout = '5s'")
+            conn.execute("SELECT security.prune_expired_oidc_transactions()")
 
     def save_oidc(self,state,payload,expires_at):
         with contextual_connection(self.pool) as conn:

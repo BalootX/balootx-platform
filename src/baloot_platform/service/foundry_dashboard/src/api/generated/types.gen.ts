@@ -4463,12 +4463,6 @@ export type NormalizedExactStateV1Response = {
  */
 export type OidcBeginRequest = {
     /**
-     * Browsernonce
-     *
-     * An optional private, random nonce that coordinates overlapping starts before the browser receives its sign-in cookie.
-     */
-    browserNonce?: string | null;
-    /**
      * Providerid
      */
     providerId: string;
@@ -4492,8 +4486,6 @@ export type OidcCallbackRequest = {
     providerId: string;
     /**
      * State
-     *
-     * The browser must return the sign-in cookie issued by begin, using the same HTTPS origin and Baloot session.
      */
     state: string;
 };
@@ -4506,6 +4498,26 @@ export type OidcErrorResponse = {
      * Detail
      */
     detail: string;
+};
+
+/**
+ * OidcV2BeginRequest
+ */
+export type OidcV2BeginRequest = {
+    /**
+     * Browsernonce
+     *
+     * A private, random nonce that coordinates overlapping starts before the browser receives its sign-in cookie.
+     */
+    browserNonce: string;
+    /**
+     * Providerid
+     */
+    providerId: string;
+    /**
+     * Returnto
+     */
+    returnTo?: string;
 };
 
 /**
@@ -19701,17 +19713,9 @@ export type OidcBeginApiV1SecurityOidcBeginPostData = {
 
 export type OidcBeginApiV1SecurityOidcBeginPostErrors = {
     /**
-     * Provider unavailable
-     */
-    404: OidcErrorResponse;
-    /**
      * Validation Error
      */
     422: HttpValidationError;
-    /**
-     * Provider configuration unavailable
-     */
-    503: OidcErrorResponse;
 };
 
 export type OidcBeginApiV1SecurityOidcBeginPostError = OidcBeginApiV1SecurityOidcBeginPostErrors[keyof OidcBeginApiV1SecurityOidcBeginPostErrors];
@@ -19732,25 +19736,9 @@ export type OidcCompleteApiV1SecurityOidcCallbackPostData = {
 
 export type OidcCompleteApiV1SecurityOidcCallbackPostErrors = {
     /**
-     * Sign-in could not be verified. Start a new sign-in.
-     */
-    400: OidcErrorResponse;
-    /**
-     * Account link conflict. Contact support.
-     */
-    409: OidcErrorResponse;
-    /**
      * Validation Error
      */
     422: HttpValidationError;
-    /**
-     * Token exchange failed. Start a new sign-in.
-     */
-    502: OidcErrorResponse;
-    /**
-     * Provider configuration unavailable. Contact support. If the session could not be saved, start a new sign-in.
-     */
-    503: OidcErrorResponse;
 };
 
 export type OidcCompleteApiV1SecurityOidcCallbackPostError = OidcCompleteApiV1SecurityOidcCallbackPostErrors[keyof OidcCompleteApiV1SecurityOidcCallbackPostErrors];
@@ -24610,6 +24598,76 @@ export type ProveScoreReachabilityApiV2ScoreReachabilityCatalogsCatalogHashProve
 };
 
 export type ProveScoreReachabilityApiV2ScoreReachabilityCatalogsCatalogHashProvePostResponse = ProveScoreReachabilityApiV2ScoreReachabilityCatalogsCatalogHashProvePostResponses[keyof ProveScoreReachabilityApiV2ScoreReachabilityCatalogsCatalogHashProvePostResponses];
+
+export type OidcV2BeginApiV2SecurityOidcBeginPostData = {
+    body: OidcV2BeginRequest;
+    path?: never;
+    query?: never;
+    url: '/api/v2/security/oidc:begin';
+};
+
+export type OidcV2BeginApiV2SecurityOidcBeginPostErrors = {
+    /**
+     * Provider unavailable
+     */
+    404: OidcErrorResponse;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+    /**
+     * Provider configuration unavailable
+     */
+    503: OidcErrorResponse;
+};
+
+export type OidcV2BeginApiV2SecurityOidcBeginPostError = OidcV2BeginApiV2SecurityOidcBeginPostErrors[keyof OidcV2BeginApiV2SecurityOidcBeginPostErrors];
+
+export type OidcV2BeginApiV2SecurityOidcBeginPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
+
+export type OidcV2CompleteApiV2SecurityOidcCallbackPostData = {
+    body: OidcCallbackRequest;
+    path?: never;
+    query?: never;
+    url: '/api/v2/security/oidc:callback';
+};
+
+export type OidcV2CompleteApiV2SecurityOidcCallbackPostErrors = {
+    /**
+     * Sign-in could not be verified. Start a new sign-in.
+     */
+    400: OidcErrorResponse;
+    /**
+     * Account link conflict. Contact support.
+     */
+    409: OidcErrorResponse;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+    /**
+     * Token exchange failed. Start a new sign-in.
+     */
+    502: OidcErrorResponse;
+    /**
+     * Provider configuration unavailable. Contact support. If the session could not be saved, start a new sign-in.
+     */
+    503: OidcErrorResponse;
+};
+
+export type OidcV2CompleteApiV2SecurityOidcCallbackPostError = OidcV2CompleteApiV2SecurityOidcCallbackPostErrors[keyof OidcV2CompleteApiV2SecurityOidcCallbackPostErrors];
+
+export type OidcV2CompleteApiV2SecurityOidcCallbackPostResponses = {
+    /**
+     * Successful Response
+     */
+    200: unknown;
+};
 
 export type ListResearchSemanticDisagreementsApiV2SemanticDisagreementsGetData = {
     body?: never;

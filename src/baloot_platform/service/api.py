@@ -51,7 +51,7 @@ from baloot_platform.configuration.schedule import (
     ConfigurationIntegrityError,
     ConfigurationScheduleConflict,
 )
-from baloot_platform.security.oidc import http_oidc_runtime
+from baloot_platform.security.oidc import http_oidc_runtime, oidc_expiry_maintenance
 from baloot_platform.guide import build_engine_guide
 from baloot_platform.analysis.belief_v7 import (
     BeliefPolicy,
@@ -119,6 +119,7 @@ from baloot_platform.service.authorization import (
     DEFAULT_TENANT,
     HISTORY_GAME_AUDIT_PATH,
     HISTORY_GAME_REOPEN_PATH,
+    OIDC_SIGN_IN_PATHS,
     credentials,
     history_without_media,
     http_request_scope,
@@ -131,7 +132,6 @@ from baloot_platform.service.client_identity import (
     service_subject_ownership,
 )
 from baloot_platform.service.routes.auth import request_token, require_identity
-from baloot_platform.service.routes.security import OIDC_SIGN_IN_PATHS
 from baloot_platform.service.routes.configuration import (
     configuration_integrity_response,
     configuration_schedule_conflict_response,
@@ -385,7 +385,8 @@ async def _lifespan(_app: FastAPI):
             # Distributed deployments recover work through separately leased workers.
             if not DATABASE_URL:
                 _recover_local_foundry_work()
-            yield
+            async with oidc_expiry_maintenance(oidc):
+                yield
     finally:
         _app.state.oidc = None
         # Test clients and short-lived workers must not leak executor threads.
@@ -7591,6 +7592,8 @@ def ready(request: Request):
                 for environment, error in CONTAINER.research_configuration_errors.items()
             },
         )
+    if getattr(getattr(request.app.state, "oidc", None), "schema_unavailable", False):
+        return configuration_unavailable_response(request, "OIDC database prerequisites are unavailable")
     bundle = ACTIVE_BUNDLE
     return {
         "status": "ready",

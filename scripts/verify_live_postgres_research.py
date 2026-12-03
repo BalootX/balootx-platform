@@ -105,7 +105,10 @@ REQUIRED_MIGRATION_HASHES = {
         "9041536b67f162c0c0ea3b54e39df9d8202a084f3c93cb9b48b25b1742747400"
     ),
     "037_oidc_transaction_expiry.sql": (
-        "a5de5dd91915cae9988632405bdba2dbbaf57c0a9d9b2c3b0fa63058bab042a7"
+        "15e7677491e53788b4b25e3bacf4643b771b3c48a44af42b8b071ac5ea6c7e39"
+    ),
+    "037_oidc_transaction_expiry_index.sql": (
+        "76f7ae295901c446320a07cc83082db1ad0862824242c615ac2af80d625990d8"
     ),
 }
 CONFIGURATION_V25_CONSTRAINTS = frozenset(

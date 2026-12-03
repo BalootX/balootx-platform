@@ -7987,19 +7987,6 @@
       },
       "OidcBeginRequest": {
         "properties": {
-          "browserNonce": {
-              "anyOf": [
-                {
-                  "pattern": "^[A-Za-z0-9_-]{43}$",
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "An optional private, random nonce that coordinates overlapping starts before the browser receives its sign-in cookie.",
-              "title": "Browsernonce"
-          },
           "providerId": {
             "title": "Providerid",
             "type": "string"
@@ -8011,7 +7998,7 @@
           }
         },
         "required": [
-            "providerId"
+          "providerId"
         ],
         "title": "OidcBeginRequest",
         "type": "object"
@@ -8027,7 +8014,6 @@
             "type": "string"
           },
           "state": {
-            "description": "The browser must return the sign-in cookie issued by begin, using the same HTTPS origin and Baloot session.",
             "title": "State",
             "type": "string"
           }
@@ -8051,6 +8037,31 @@
           "detail"
         ],
         "title": "OidcErrorResponse",
+        "type": "object"
+      },
+      "OidcV2BeginRequest": {
+        "properties": {
+          "browserNonce": {
+            "description": "A private, random nonce that coordinates overlapping starts before the browser receives its sign-in cookie.",
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "title": "Browsernonce",
+            "type": "string"
+          },
+          "providerId": {
+            "title": "Providerid",
+            "type": "string"
+          },
+          "returnTo": {
+            "default": "/",
+            "title": "Returnto",
+            "type": "string"
+          }
+        },
+        "required": [
+          "providerId",
+          "browserNonce"
+        ],
+        "title": "OidcV2BeginRequest",
         "type": "object"
       },
       "OpenCaseRequest": {
@@ -36441,25 +36452,7 @@
                 "schema": {}
               }
             },
-            "description": "Successful Response",
-            "headers": {
-              "Set-Cookie": {
-                "description": "The secure __Host-baloot_oidc cookie shared by sign-ins in this browser session.",
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OidcErrorResponse"
-                }
-              }
-            },
-            "description": "Provider unavailable"
+            "description": "Successful Response"
           },
           "422": {
             "content": {
@@ -36470,16 +36463,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OidcErrorResponse"
-                }
-              }
-            },
-            "description": "Provider configuration unavailable"
           }
         },
         "summary": "Oidc Begin",
@@ -36490,7 +36473,6 @@
     },
     "/api/v1/security/oidc:callback": {
       "post": {
-        "description": "The browser must return the sign-in cookie issued by begin, using the same HTTPS origin and Baloot session.",
         "operationId": "oidc_complete_api_v1_security_oidc_callback_post",
         "requestBody": {
           "content": {
@@ -36511,26 +36493,6 @@
             },
             "description": "Successful Response"
           },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OidcErrorResponse"
-                }
-              }
-            },
-            "description": "Sign-in could not be verified. Start a new sign-in."
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OidcErrorResponse"
-                }
-              }
-            },
-            "description": "Account link conflict. Contact support."
-          },
           "422": {
             "content": {
               "application/json": {
@@ -36540,26 +36502,6 @@
               }
             },
             "description": "Validation Error"
-          },
-          "502": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OidcErrorResponse"
-                }
-              }
-            },
-            "description": "Token exchange failed. Start a new sign-in."
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/OidcErrorResponse"
-                }
-              }
-            },
-            "description": "Provider configuration unavailable. Contact support. If the session could not be saved, start a new sign-in."
           }
         },
         "summary": "Oidc Complete",
@@ -45120,6 +45062,153 @@
           }
         },
         "summary": "Prove Score Reachability"
+      }
+    },
+    "/api/v2/security/oidc:begin": {
+      "post": {
+        "operationId": "oidc_v2_begin_api_v2_security_oidc_begin_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OidcV2BeginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response",
+            "headers": {
+              "Set-Cookie": {
+                "description": "The secure __Host-baloot_oidc cookie shared by sign-ins in this browser session.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcErrorResponse"
+                }
+              }
+            },
+            "description": "Provider unavailable"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcErrorResponse"
+                }
+              }
+            },
+            "description": "Provider configuration unavailable"
+          }
+        },
+        "summary": "Oidc V2 Begin",
+        "tags": [
+          "security"
+        ]
+      }
+    },
+    "/api/v2/security/oidc:callback": {
+      "post": {
+        "description": "The browser must return the sign-in cookie issued by begin, using the same HTTPS origin and Baloot session.",
+        "operationId": "oidc_v2_complete_api_v2_security_oidc_callback_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OidcCallbackRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcErrorResponse"
+                }
+              }
+            },
+            "description": "Sign-in could not be verified. Start a new sign-in."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcErrorResponse"
+                }
+              }
+            },
+            "description": "Account link conflict. Contact support."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcErrorResponse"
+                }
+              }
+            },
+            "description": "Token exchange failed. Start a new sign-in."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OidcErrorResponse"
+                }
+              }
+            },
+            "description": "Provider configuration unavailable. Contact support. If the session could not be saved, start a new sign-in."
+          }
+        },
+        "summary": "Oidc V2 Complete",
+        "tags": [
+          "security"
+        ]
       }
     },
     "/api/v2/semantic-disagreements": {

@@ -1,16 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
-from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass, field
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Iterator, Literal
@@ -31,7 +32,10 @@ from pydantic import (
 from baloot_platform.version import PROFILE_VERSION_PATTERN
 from baloot_platform.storage.request_context import CURRENT_DATABASE_IDENTITY, DatabaseIdentityContext
 
-from .oidc_transport import OidcHttpClient, oidc_http_client, oidc_io_budget, oidc_remaining, require_public_oidc_host
+from .oidc_transport import (
+    OidcHttpClient, OidcResolutionDeadline, oidc_http_client, oidc_io_budget, oidc_remaining, require_public_oidc_host,
+)
+from .state_v20 import OidcSchemaUnavailable
 
 if TYPE_CHECKING:
     import jwt
@@ -48,6 +52,7 @@ _DEFAULT_SCOPES = ("openid", "profile", "email")
 _DEFAULT_CLOCK_SKEW = 30
 _DEFAULT_DISCOVERY_TTL = 300
 _REFRESH_BACKOFF_SECONDS = 5
+_EXPIRY_SWEEP_SECONDS = 60
 _LEGACY_PROVIDER_FIELDS = (
     "PROVIDER_ID",
     "ISSUER",
@@ -191,6 +196,16 @@ def _validate_oidc_url(value: str, *, allow_loopback: bool = False) -> None:
         raise ValueError("must be an absolute HTTPS URL without user info or a fragment")
 
 
+def _provider_json(response: httpx.Response) -> Any:
+    oidc_remaining()
+    try:
+        return response.json()
+    except RecursionError:
+        raise ValueError("OIDC response JSON is too deeply nested") from None
+    finally:
+        oidc_remaining()
+
+
 def discover_oidc_issuer(client: httpx.Client | OidcHttpClient, issuer: str, *, timeout: int) -> tuple[str, str]:
     _validate_oidc_url(issuer)
     if "?" in issuer:
@@ -200,8 +215,10 @@ def discover_oidc_issuer(client: httpx.Client | OidcHttpClient, issuer: str, *, 
         try:
             response = client.get(discovery_url, follow_redirects=False, timeout=oidc_remaining())
             response.raise_for_status()
-            metadata = response.json()
-        except (httpcore.TimeoutException, httpx.HTTPError, httpx.InvalidURL, ValueError):
+            metadata = _provider_json(response)
+        except (httpcore.TimeoutException, httpx.TimeoutException):
+            raise OidcResolutionDeadline("OIDC issuer discovery deadline expired") from None
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
             raise ValueError("OIDC issuer discovery failed") from None
         if not isinstance(metadata, dict) or not isinstance(metadata.get("issuer"), str):
             raise ValueError("OIDC discovery requires an issuer")
@@ -411,49 +428,42 @@ class HttpOidcRuntime:
         self._lock = threading.Lock()
         self._revision_id: str | None = None
         self._callback: OidcCallbackService | None = None
-        self._refreshing = False
-        self._failed_revision: str | None = None
-        self._retry_after = 0.0
+        self.schema_unavailable = False
 
     def current(self, *, startup: bool = False) -> OidcCallbackService | None:
         if self.profile_id is None:
             return None
-        with self._lock:
+        if not self._lock.acquire(timeout=DEFAULT_OIDC_HTTP_TIMEOUT):
+            raise RuntimeError("OIDC registry refresh deadline expired")
+        try:
             try:
                 revision = _resolve_revision(self.configuration, self.profile_id)
             except OidcProfileUnavailable:
                 self._callback = None
                 self._revision_id = None
+                self.schema_unavailable = False
                 if startup:
                     raise
                 return None
             revision_id = revision["revisionId"]
             if revision_id == self._revision_id:
                 return self._callback
-            if self._refreshing or (revision_id == self._failed_revision and monotonic() < self._retry_after):
-                raise RuntimeError("OIDC provider refresh is temporarily unavailable")
-            self._refreshing = True
-        try:
-            callback = self._build_callback(revision)
-            with self._lock:
-                self._callback = callback
-                self._revision_id = revision_id
-                self._failed_revision = None
-            return callback
-        except (ValueError, RuntimeError):
-            with self._lock:
-                self._failed_revision = revision_id
-                self._retry_after = monotonic() + _REFRESH_BACKOFF_SECONDS
+            self._callback = self._build_callback(revision)
+            self._revision_id = revision_id
+            self.schema_unavailable = False
+            return self._callback
+        except OidcSchemaUnavailable:
+            self.schema_unavailable = True
             raise
         finally:
-            with self._lock:
-                self._refreshing = False
+            self._lock.release()
 
     def _build_callback(self, revision: dict[str, Any]) -> OidcCallbackService:
         providers = _resolved_providers(revision)
         require_rls = getattr(self.security_state, "require_oidc_rls", None)
         if providers and require_rls is not None:
             require_rls()
+            self.security_state.require_oidc_schema()
         require_issuers = getattr(self.security_state, "require_oidc_issuers", None)
         if providers and require_issuers is not None:
             legacy_id = os.environ.get("BALOOT_OIDC_PROVIDER_ID", LEGACY_DEFAULT_PROVIDER_ID)
@@ -471,10 +481,41 @@ def http_oidc_runtime(
 ) -> Iterator[HttpOidcRuntime]:
     runtime = HttpOidcRuntime(configuration, security_state)
     try:
-        runtime.current(startup=True)
+        try:
+            runtime.current(startup=True)
+        except OidcSchemaUnavailable:
+            pass  # Readiness and the sign-in routes refuse until the database is upgraded.
         yield runtime
     finally:
         runtime.client.close()
+
+
+@asynccontextmanager
+async def oidc_expiry_maintenance(runtime: HttpOidcRuntime):
+    if runtime.profile_id is None:
+        yield
+        return
+
+    stop = asyncio.Event()
+
+    async def sweep():
+        while not stop.is_set():
+            if not runtime.schema_unavailable:
+                try:
+                    await asyncio.to_thread(runtime.security_state.prune_expired_oidc)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("OIDC expiry cleanup failed (%s)", type(exc).__name__)
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=_EXPIRY_SWEEP_SECONDS)
+            except TimeoutError:
+                continue
+
+    task = asyncio.create_task(sweep())
+    try:
+        yield
+    finally:
+        stop.set()
+        await task
 
 
 @dataclass(frozen=True, slots=True)
@@ -556,6 +597,8 @@ class PkceTransactionStore:
     def consume(
         self, state: str, *, now: int | None = None, browser_binding: str | None = None,
     ) -> PkceTransaction:
+        if re.fullmatch(r"[A-Za-z0-9_-]{32}", state) is None:
+            raise ValueError("unknown or reused OIDC state")
         current = int(time.time() if now is None else now)
         key = self._state_key(state, browser_binding)
         if self.backend is not None:
@@ -592,7 +635,6 @@ class OidcCallbackService:
         self.claims_verifier = claims_verifier
         self._jwks_clients: dict[str, tuple[float, jwt.PyJWKClient]] = {}
         self._discovery_lock = threading.Lock()
-        self._discovering: dict[str, Future[jwt.PyJWKClient]] = {}
         self._discovery_retry_after: dict[str, float] = {}
 
     def _jwks_client(self, provider: OidcProviderConfig) -> jwt.PyJWKClient:
@@ -603,17 +645,6 @@ class OidcCallbackService:
                 return cached[1]
             if monotonic() < self._discovery_retry_after.get(key, 0):
                 raise OidcSigningKeyError("OIDC issuer discovery temporarily unavailable")
-            pending = self._discovering.get(key)
-            leader = pending is None
-            if pending is None:
-                pending = self._discovering[key] = Future()
-        if not leader:
-            try:
-                client = pending.result(timeout=oidc_remaining())
-                oidc_remaining()
-                return client
-            except (TimeoutError, httpcore.TimeoutException):
-                raise OidcSigningKeyError("OIDC issuer discovery deadline expired") from None
         try:
             issuer, jwks_uri = discover_oidc_issuer(
                 self._client, provider.issuer, timeout=provider.http_timeout_seconds,
@@ -627,20 +658,14 @@ class OidcCallbackService:
             with self._discovery_lock:
                 self._jwks_clients[key] = (monotonic() + provider.discovery_cache_seconds, client)
                 self._discovery_retry_after.pop(key, None)
-            pending.set_result(client)
             return client
+        except OidcResolutionDeadline as exc:
+            raise OidcSigningKeyError(str(exc)) from None
         except ValueError as exc:
             with self._discovery_lock:
-                self._discovery_retry_after[key] = monotonic() + _REFRESH_BACKOFF_SECONDS
-            failure = OidcSigningKeyError(str(exc))
-            pending.set_exception(failure)
-            raise failure from None
-        except BaseException as exc:
-            pending.set_exception(exc)
-            raise
-        finally:
-            with self._discovery_lock:
-                del self._discovering[key]
+                if self._jwks_clients.get(key) is cached:
+                    self._discovery_retry_after[key] = monotonic() + _REFRESH_BACKOFF_SECONDS
+            raise OidcSigningKeyError(str(exc)) from None
 
     def _new_jwks_client(self, uri: str, timeout: int) -> jwt.PyJWKClient:
         from jwt import PyJWKClient, PyJWKSet
@@ -664,13 +689,13 @@ class OidcCallbackService:
                 try:
                     response = http.get(self.uri, timeout=oidc_remaining(), follow_redirects=False)
                     response.raise_for_status()
-                except (httpcore.TimeoutException, httpx.HTTPError):
-                    raise PyJWKClientConnectionError("OIDC signing keys unavailable") from None
-                try:
-                    data = response.json()
+                    data = _provider_json(response)
                     if not isinstance(data, dict):
                         raise ValueError("expected a JSON object")
                     keys = PyJWKSet.from_dict(data)
+                    oidc_remaining()
+                except (httpcore.TimeoutException, httpx.HTTPError):
+                    raise PyJWKClientConnectionError("OIDC signing keys unavailable") from None
                 except (ValueError, TypeError, AttributeError, KeyError):
                     raise PyJWKClientError("OIDC signing keys are invalid") from None
                 # PyJWT caches the parsed set and uses this timestamp to throttle unknown-key refreshes.
@@ -753,13 +778,20 @@ class OidcCallbackService:
                 timeout=oidc_remaining(), follow_redirects=False,
             )
             response.raise_for_status()
-            tokens = response.json()
+            try:
+                tokens = _provider_json(response)
+            except httpcore.TimeoutException:
+                raise httpx.ReadTimeout("OIDC provider response deadline expired", request=response.request) from None
             if not isinstance(tokens, dict):
                 raise ValueError("OIDC token response must be a JSON object")
             id_token = tokens.get("id_token")
             if not isinstance(id_token, str) or not id_token:
                 raise ValueError("OIDC provider did not return an ID token")
             claims = self._verify_id_token(id_token, provider, transaction.nonce)
+            try:
+                oidc_remaining()
+            except httpcore.TimeoutException:
+                raise OidcSigningKeyError("OIDC verification deadline expired") from None
         return {
             "providerId": provider_id, "issuer": provider.issuer,
             "externalSubject": str(claims["sub"]), "claims": claims,

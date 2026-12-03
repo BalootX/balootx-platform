@@ -1,8 +1,5 @@
 BEGIN;
 
-CREATE INDEX IF NOT EXISTS oidc_transactions_expiry_idx
-  ON security.oidc_transactions(expires_at, state);
-
 CREATE FUNCTION security.prune_expired_oidc_transactions() RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN

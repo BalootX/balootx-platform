@@ -7,8 +7,8 @@ import sys
 def test_openapi_contract_matches_application(root):
     from baloot_platform.service.api import app
 
-    stored = json.loads((root / "api/openapi.json").read_text(encoding="utf-8"))
-    assert stored == app.openapi()
+    rendered = (json.dumps(app.openapi(), ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    assert (root / "api/openapi.json").read_bytes() == rendered
 
 
 def test_openapi_declares_oidc_browser_cookie_and_restart_errors(monkeypatch):
@@ -19,16 +19,17 @@ def test_openapi_declares_oidc_browser_cookie_and_restart_errors(monkeypatch):
     from baloot_platform.service.api import app
 
     schema = app.openapi()
-    begin = schema["paths"]["/api/v1/security/oidc:begin"]["post"]
-    callback = schema["paths"]["/api/v1/security/oidc:callback"]["post"]
+    begin = schema["paths"]["/api/v2/security/oidc:begin"]["post"]
+    callback = schema["paths"]["/api/v2/security/oidc:callback"]["post"]
     cookie = begin["responses"]["200"]["headers"]["Set-Cookie"]["description"]
     assert "__Host-baloot_oidc cookie shared by sign-ins" in cookie
     assert "must return the sign-in cookie" in callback["description"]
-    browser_nonce = schema["components"]["schemas"]["OidcBeginRequest"]
-    assert browser_nonce["required"] == ["providerId"]
-    assert browser_nonce["properties"]["browserNonce"]["anyOf"] == [
-        {"type": "string", "pattern": "^[A-Za-z0-9_-]{43}$"}, {"type": "null"},
-    ]
+    models = schema["components"]["schemas"]
+    assert "browserNonce" not in models["OidcBeginRequest"]["properties"]
+    browser_nonce = models["OidcV2BeginRequest"]
+    assert browser_nonce["required"] == ["providerId", "browserNonce"]
+    assert browser_nonce["properties"]["browserNonce"]["pattern"] == "^[A-Za-z0-9_-]{43}$"
+    assert "headers" not in schema["paths"]["/api/v1/security/oidc:begin"]["post"]["responses"]["200"]
     for status in ("400", "502"):
         response = callback["responses"][status]
         assert "Start a new sign-in" in response["description"]
@@ -40,7 +41,7 @@ def test_openapi_declares_oidc_browser_cookie_and_restart_errors(monkeypatch):
     def bad_configuration():
         raise ValueError("fixture-provider-detail")
 
-    path = "/api/v1/security/oidc:callback"
+    path = "/api/v2/security/oidc:callback"
     body = {"providerId": "fixture", "state": "fixture-state", "code": "fixture-code"}
     session = TestClient(app)
     try:
