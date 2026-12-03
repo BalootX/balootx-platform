@@ -2957,16 +2957,21 @@ def test_file_receipts_reject_unexpected_skip_xfail_and_xpass(phase):
         isolated.validate_execution(receipt, allowed)
 
 
-def test_hosted_workflows_share_four_non_cancelling_job_groups(root):
+def test_hosted_workflows_reserve_four_non_cancelling_groups_for_merge_checks(root):
     workflow_dir = root / ".github/workflows"
     workflows = sorted([*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")])
     assert workflows
     local_workflows = {f"./.github/workflows/{path.name}" for path in workflows}
-    fixed_groups = {f"balootx-hosted-{slot}" for slot in range(1, 5)}
-    matrix_group = "balootx-hosted-${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}"
-    used_groups = set()
+    slots = {str(slot) for slot in range(1, 5)}
+    matrix_slot = "${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}"
+    merge_namespace = "${{ github.event_name == 'merge_group' && 'merge-' || '' }}"
+    merge_workflows = {"ci.yml", "commit-screen.yml"}
+    used_slots = set()
 
     for workflow in workflows:
+        prefix = "balootx-hosted-"
+        if workflow.name in merge_workflows:
+            prefix += merge_namespace
         jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
         for job_id, job in jobs.items():
             if "uses" in job:
@@ -2977,13 +2982,15 @@ def test_hosted_workflows_share_four_non_cancelling_job_groups(root):
             rule = job["concurrency"]
             assert rule["queue"] == "max" and not rule.get("cancel-in-progress"), (workflow.name, job_id)
             group = rule["group"]
-            assert group in fixed_groups or group == matrix_group, (workflow.name, job_id, group)
-            if group == matrix_group:
+            assert group.startswith(prefix), (workflow.name, job_id, group)
+            slot = group[len(prefix):]
+            assert slot in slots or slot == matrix_slot, (workflow.name, job_id, group)
+            if slot == matrix_slot:
                 assert "matrix" in job["strategy"], (workflow.name, job_id)
-            else:
-                used_groups.add(group)
+            elif workflow.name == "ci.yml":
+                used_slots.add(slot)
 
-    assert used_groups == fixed_groups
+    assert used_slots == slots
 
 
 def test_code_coverage_report_reuses_one_required_shard_artifact(root):
