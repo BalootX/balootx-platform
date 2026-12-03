@@ -1,4 +1,4 @@
-Follows engineering standard v1.29.43.
+Follows engineering standard v1.29.44.
 
 # BalootX delivery
 
@@ -18,6 +18,8 @@ Follows engineering standard v1.29.43.
 Repository workflows share four job-level concurrency groups across PRs, the merge queue, main, screening and nightly work. Each group queues jobs with `queue: max` and GitHub cancels arrivals beyond its 100-waiting-job limit. Reusable workflows take a slot in the job that runs. GitHub-managed CodeQL and dependency jobs run separately from these groups. Use the hosted job intervals to verify the controlled peak and measure managed bursts separately.
 
 The required **ci-gate** check compares the producer results to the plan and fails on missing, failed, cancelled or unexpectedly skipped work. See [the current limits in the workflow](.github/workflows/ci.yml) and the [historical timing samples](ci/TIMINGS.md).
+
+Delivery records daily PR feedback and the time from first commit to merge on `main`, using the shared flow-time collector to identify where changes waited.
 
 The `python-fast-run (3.13, 2)` job adds `coverage.xml` to its existing shard artifact. It reports line and branch coverage from the timed fast files eligible under the [timing profile](.github/python-test-durations.json). Timing-sensitive and higher-cost files run without tracing. The job lists the measured files and applies no percentage threshold. Test-file execution receipts still qualify the full Python inventory across all required shards.
 
@@ -159,6 +161,7 @@ The PostgreSQL migration runner keeps the OIDC policy transition and its filenam
 - For manual admission, including workflow edits until the App-bound cutover, require a configured reviewer's GO naming the current head before enabling auto-merge. Before pushing again, disable auto-merge and remove any queue entry. Require a GO naming the new head before re-enabling auto-merge. Any test deletion, skip or weakening requires independent review, including changes to safety-rule tests and the test-file guard allowlist. Use manual admission when the live gate misses the change.
 - The reviewer-only status cutover requires a complete comment snapshot verified across the GitHub APIs. Keep the existing `ci-gate` verdict step until the designated App's `review-verdict` status is required and verified on PRs and merge groups.
 - For the cutover, the authorized reviewer route records `review-verdict-input` on the exact independently reviewed PR head using the designated reviewer App. The poster checks that input alongside the base-owned review policy and emits `review-verdict` on the PR head and its merge-group commit. The writing App and PR jobs have no access to the review input route.
+- Use the reviewer's scoped verdict route and sanitized response. Reconcile an uncertain write against the live head and verdict through the project App before posting again or admitting the PR.
 - For non-critical changes, the thread that made the change opens its own PR and enables auto-merge at once. The PR merges through the queue once the required CI checks are green.
 - For critical PRs, keep the exact-head verdict on the PR. Link the GitHub check or merge when reporting it. Retain separate audit and provenance evidence where the deployment and build gates require it.
 - Main requires `ci-gate` and the CodeQL ruleset check. At verified reviewer cutover, add `review-verdict` as a required status bound to the designated reviewer App after verifying trusted statuses on PR heads and merge-group commits.
