@@ -22,7 +22,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened]
   merge_group:
     types: [checks_requested]
     branches: [main]
@@ -1514,7 +1514,7 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - name: Require an independent verdict on critical changes
-        if: (github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.event_name == 'merge_group'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

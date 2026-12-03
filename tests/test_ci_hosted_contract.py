@@ -920,6 +920,7 @@ def test_hosted_ci_contract(root):
     assert triggers["merge_group"] == {"types": ["checks_requested"], "branches": ["main"]}
     assert "pull_request_target" not in triggers
     assert not {"paths", "paths-ignore"} & triggers["pull_request"].keys()
+    assert triggers["pull_request"]["types"] == ["opened", "synchronize", "reopened"]
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
     main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main' && "
@@ -991,7 +992,7 @@ def test_hosted_ci_contract(root):
     assert jobs["ci-gate"]["permissions"] == {"contents": "read", "pull-requests": "read"}
     review_step = next(step for step in jobs["ci-gate"]["steps"] if "GH_TOKEN" in step.get("env", {}))
     assert review_step["if"] == (
-        "(github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.event_name == 'merge_group'"
+        "github.event_name == 'pull_request' || github.event_name == 'merge_group'"
     )
     assert review_step["env"]["GH_TOKEN"] == "${{ github.token }}"
     assert review_step["env"]["REVIEW_BASE"] == "${{ github.event.merge_group.base_sha }}"
@@ -1860,6 +1861,12 @@ def test_qa_journey_dispatch_rejects_unknown_and_conflicting_choices(root, monke
     monkeypatch.setenv("VIEWER_SEAT_PROOF", "true")
     with pytest.raises(SystemExit, match="Turn off viewer-seat-proof"):
         exec(validate, {})
+
+
+def test_go_qa_journey_uses_the_sdk_module_identity(root):
+    mod = (root / "sdk/go/go.mod").read_text(encoding="utf-8")
+    module_lines = [line.split() for line in mod.splitlines() if line.strip().startswith("module ")]
+    assert module_lines == [["module", verify_qa_journey.GO_PACKAGE]]
 
 
 @pytest.mark.parametrize("defect", [None, "skipped", "failed", "missing", "repeated", "no-package-pass", "cached"])
