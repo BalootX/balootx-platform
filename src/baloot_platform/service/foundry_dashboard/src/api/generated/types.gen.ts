@@ -4486,8 +4486,20 @@ export type OidcCallbackRequest = {
     providerId: string;
     /**
      * State
+     *
+     * The browser must return the sign-in cookie issued by begin for this state, using the same HTTPS origin and Baloot session.
      */
     state: string;
+};
+
+/**
+ * OidcErrorResponse
+ */
+export type OidcErrorResponse = {
+    /**
+     * Detail
+     */
+    detail: string;
 };
 
 /**
@@ -19683,9 +19695,17 @@ export type OidcBeginApiV1SecurityOidcBeginPostData = {
 
 export type OidcBeginApiV1SecurityOidcBeginPostErrors = {
     /**
+     * Provider unavailable
+     */
+    404: OidcErrorResponse;
+    /**
      * Validation Error
      */
     422: HttpValidationError;
+    /**
+     * Provider configuration unavailable
+     */
+    503: OidcErrorResponse;
 };
 
 export type OidcBeginApiV1SecurityOidcBeginPostError = OidcBeginApiV1SecurityOidcBeginPostErrors[keyof OidcBeginApiV1SecurityOidcBeginPostErrors];
@@ -19706,9 +19726,25 @@ export type OidcCompleteApiV1SecurityOidcCallbackPostData = {
 
 export type OidcCompleteApiV1SecurityOidcCallbackPostErrors = {
     /**
+     * Sign-in could not be verified. Start a new sign-in.
+     */
+    400: OidcErrorResponse;
+    /**
+     * Account link conflict. Contact support.
+     */
+    409: OidcErrorResponse;
+    /**
      * Validation Error
      */
     422: HttpValidationError;
+    /**
+     * Token exchange failed. Start a new sign-in.
+     */
+    502: OidcErrorResponse;
+    /**
+     * Provider configuration or sign-in unavailable
+     */
+    503: OidcErrorResponse;
 };
 
 export type OidcCompleteApiV1SecurityOidcCallbackPostError = OidcCompleteApiV1SecurityOidcCallbackPostErrors[keyof OidcCompleteApiV1SecurityOidcCallbackPostErrors];

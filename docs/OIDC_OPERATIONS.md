@@ -60,7 +60,7 @@ For PostgreSQL, use an application login subject to row-level security. The API 
 
 The identity read policy limits regular reads to a caller's own account. Verified callbacks and the dedicated issuer migration login can look up links across accounts for their authorized operations. Both logins need `EXECUTE` on `security.oidc_identity_authorized()` when installation defaults restrict execution of new functions.
 
-Signed-out clients can send JSON POSTs to the OIDC begin and callback routes without a Baloot session or API key. Begin sets a short-lived, secure browser cookie. Send it back from the same HTTPS origin when submitting the callback. Clients that began sign-in with a Baloot session must present the same session and follow the API's session CSRF policy. An API key or a verified access token follows the same rules as on other routes. A successful callback returns the new session token in its response body.
+Signed-out clients can send JSON POSTs to the OIDC begin and callback routes without a Baloot session or API key. Begin sets a short-lived encrypted cookie for that state so a browser can start more than one sign-in. Send the corresponding cookie back from the same HTTPS origin when submitting the callback. Clients that began sign-in with a Baloot session must present the same session and follow the API's session CSRF policy. An API key or a verified access token follows the same rules as on other routes. A successful callback returns the new session token in its response body. HTTP replicas must share the deployment's `BALOOT_ACCESS_TOKEN_SECRET` to read sign-in cookies issued by each other.
 
 If the provider rejects the token exchange or the exchange hits a transport error, the callback returns HTTP 502. If the callback cannot verify the sign-in, it returns HTTP 400. Both responses direct the client to start a new sign-in. A state consumed by the callback stays consumed even if the exchange or verification fails.
 
@@ -117,7 +117,12 @@ The predecessor reads ordinary configuration and its audit on a separate SQLite 
 
    Move the stopped rollback database and its journal companions aside. Install the restored image as the runtime configuration database and start the new release. Keep both inputs until startup and audit verification pass.
 
-## Migrate the previous release
+## Upgrade a release that already uses the provider registry
+
+1. Apply [migration 036](../migrations/036_oidc_issuer_conflict_diagnostic.sql) with the standard PostgreSQL migration runner. The preceding registry-enabled release can continue serving sign-ins on the migrated schema during preparation.
+2. Switch the begin and callback routes together to the new release after it is ready. Ask users who started sign-in on the preceding release to start again. Current provider revisions and issuer links carry across the upgrade.
+
+## Migrate an installation without the provider registry
 
 The previous API cannot complete a PostgreSQL OIDC callback under RLS. Plan a sign-in pause for the cutover. The previous API can continue to serve other routes.
 
@@ -128,7 +133,7 @@ The previous API cannot complete a PostgreSQL OIDC callback under RLS. Plan a si
    baloot-migrate-oidc --version 1.0.0 --algorithm RS256 --actor operator-id --reason "Migrate legacy provider"
    ```
 
-3. Start the new HTTP API with the same profile ID, deployment binding and referenced confidential client secret. Route both OIDC endpoints to it once it is ready. A sign-in that began on a release without the browser cookie must restart after the cutover. Keep the legacy environment variables until the rollback window closes. The new API logs one startup warning when it ignores those variables.
+3. Start the new HTTP API with the same profile ID, deployment binding and referenced confidential client secret. Route both OIDC endpoints to it once it is ready. Have users with a pending sign-in start again. Keep the legacy environment variables until the rollback window closes. The new API logs one startup warning when it ignores those variables.
 
 The migration warns when a legacy JWKS override is configured. The provider needs a valid Discovery document before migration. The transition mirrors link upserts. Direct link updates and deletes belong to the transition commands while aliases are active.
 

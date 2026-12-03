@@ -1563,6 +1563,8 @@ export const oidcBeginApiV1SecurityOidcBeginPost = <ThrowOnError extends boolean
 
 /**
  * Oidc Complete
+ *
+ * The browser must return the sign-in cookie issued by begin for this state, using the same HTTPS origin and Baloot session.
  */
 export const oidcCompleteApiV1SecurityOidcCallbackPost = <ThrowOnError extends boolean = false>(options: Options<OidcCompleteApiV1SecurityOidcCallbackPostData, ThrowOnError>): RequestResult<OidcCompleteApiV1SecurityOidcCallbackPostResponses, OidcCompleteApiV1SecurityOidcCallbackPostErrors, ThrowOnError> => (options.client ?? client).post<OidcCompleteApiV1SecurityOidcCallbackPostResponses, OidcCompleteApiV1SecurityOidcCallbackPostErrors, ThrowOnError>({
     url: '/api/v1/security/oidc:callback',

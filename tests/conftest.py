@@ -65,8 +65,8 @@ def rules(root: Path) -> RuleBook:
     return RuleBook.load(root / "configs/rules/saudi_common_v1.yaml")
 
 
-@pytest.fixture
-def oidc_dns(monkeypatch):
+@pytest.fixture(scope="module")
+def oidc_dns_answers():
     import socket
 
     addresses = {}
@@ -79,8 +79,15 @@ def oidc_dns(monkeypatch):
             for answer in socket.getaddrinfo(ip, port, type=type, flags=socket.AI_NUMERICHOST)
         ]
 
-    monkeypatch.setattr("baloot_platform.security.oidc.getaddrinfo", resolve)
-    return addresses
+    with pytest.MonkeyPatch.context() as patches:
+        patches.setattr("baloot_platform.security.oidc_transport.getaddrinfo", resolve)
+        yield addresses
+
+
+@pytest.fixture
+def oidc_dns(oidc_dns_answers):
+    yield oidc_dns_answers
+    oidc_dns_answers.clear()
 
 
 @pytest.fixture(scope="session")

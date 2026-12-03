@@ -790,8 +790,10 @@ jobs:
           BALOOT_TEST_OIDC_LEGACY_REF: 8424ad4302911f7d3d0a193640cae38368c460f1
           BALOOT_TEST_OIDC_PRE_REGISTRY_REF: 92e44d74a0a4d1e8abd8869d1ebf3915ea4948fc
           BALOOT_TEST_OIDC_PRE_CORRECTION_REF: d51efd8e1817322f670fa68d56de06b2a622879b
+          BALOOT_TEST_OIDC_REGISTRY_PREDECESSOR_REF: 0c91379eb95dc5a8f0119a18ed50e4e3d88a18de
         run: |
-          for ref in "$BALOOT_TEST_OIDC_LEGACY_REF" "$BALOOT_TEST_OIDC_PRE_REGISTRY_REF" "$BALOOT_TEST_OIDC_PRE_CORRECTION_REF"; do
+          for ref in "$BALOOT_TEST_OIDC_LEGACY_REF" "$BALOOT_TEST_OIDC_PRE_REGISTRY_REF" \
+            "$BALOOT_TEST_OIDC_PRE_CORRECTION_REF" "$BALOOT_TEST_OIDC_REGISTRY_PREDECESSOR_REF"; do
             if ! git cat-file -e "${ref}^{commit}"; then
               git fetch --no-tags --depth=1 origin "$ref"
             fi

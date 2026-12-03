@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import ipaddress
 import json
 import logging
 import os
@@ -12,7 +11,6 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from socket import SOCK_STREAM, getaddrinfo
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Iterator, Literal
 from urllib.parse import urlencode, urlsplit
@@ -30,6 +28,8 @@ from pydantic import (
 )
 from baloot_platform.version import PROFILE_VERSION_PATTERN
 from baloot_platform.storage.request_context import CURRENT_DATABASE_IDENTITY, DatabaseIdentityContext
+
+from .oidc_transport import oidc_http_client, require_public_oidc_host
 
 if TYPE_CHECKING:
     import jwt
@@ -188,59 +188,10 @@ def _validate_oidc_url(value: str, *, allow_loopback: bool = False) -> None:
         raise ValueError("must be an absolute HTTPS URL without user info or a fragment")
 
 
-def _public_oidc_addresses(url: httpx.URL) -> tuple[str, ...]:
-    error = "host must resolve to public IP addresses"
-    try:
-        answers = getaddrinfo(url.raw_host.decode("ascii"), url.port or 443, type=SOCK_STREAM)
-    except OSError:
-        raise ValueError(error) from None
-    addresses = tuple(dict.fromkeys(answer[4][0] for answer in answers))
-    if not addresses:
-        raise ValueError(error)
-    for address in addresses:
-        ip = ipaddress.ip_address(address)
-        if isinstance(ip, ipaddress.IPv6Address):
-            if ip.is_site_local:
-                raise ValueError(error)
-            ip = ip.ipv4_mapped or ip
-        if not ip.is_global or ip.is_multicast or ip.is_reserved:
-            raise ValueError(error)
-    return addresses
-
-
-class _OidcTransport(httpx.HTTPTransport):
-    def handle_request(self, request: httpx.Request) -> httpx.Response:
-        if request.url.scheme != "https":
-            raise httpx.UnsupportedProtocol("OIDC provider requests require HTTPS", request=request)
-        try:
-            addresses = _public_oidc_addresses(request.url)
-        except ValueError as exc:
-            raise httpx.ConnectError(str(exc), request=request) from exc
-        # Connect to the checked address while keeping HTTP authority and TLS verification on the provider name.
-        extensions = {**request.extensions, "sni_hostname": request.url.raw_host.decode("ascii")}
-        for address in addresses:
-            pinned = httpx.Request(
-                request.method, request.url.copy_with(host=address), headers=request.headers,
-                stream=request.stream, extensions=extensions,
-            )
-            try:
-                return super().handle_request(pinned)
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                if address == addresses[-1]:
-                    raise
-
-
-def oidc_http_client() -> httpx.Client:
-    # Pool connections by request only: TLS sessions must not be shared by names on the same IP.
-    transport = _OidcTransport(limits=httpx.Limits(max_keepalive_connections=0))
-    return httpx.Client(transport=transport, follow_redirects=False)
-
-
 def discover_oidc_issuer(client: httpx.Client, issuer: str, *, timeout: int) -> tuple[str, str]:
     _validate_oidc_url(issuer)
     if "?" in issuer:
         raise ValueError("OIDC issuer must not contain a query")
-    _public_oidc_addresses(httpx.URL(issuer))
     discovery_url = issuer.rstrip("/") + "/.well-known/openid-configuration"
     try:
         response = client.get(discovery_url, follow_redirects=False, timeout=timeout)
@@ -254,7 +205,7 @@ def discover_oidc_issuer(client: httpx.Client, issuer: str, *, timeout: int) -> 
     if not isinstance(jwks_uri, str):
         raise ValueError("OIDC discovery requires a jwks_uri")
     _validate_oidc_url(jwks_uri)
-    _public_oidc_addresses(httpx.URL(jwks_uri))
+    require_public_oidc_host(httpx.URL(jwks_uri), timeout)
     return metadata["issuer"], jwks_uri
 
 
@@ -300,7 +251,7 @@ def validate_oidc_provider_profile(payload: dict[str, Any]) -> OidcProviderProfi
             authority = (url.host, url.port)
             if authority not in checked_urls:
                 try:
-                    _public_oidc_addresses(url)
+                    require_public_oidc_host(url, row.http_timeout_seconds)
                 except ValueError as exc:
                     raise ValueError(f"OIDC provider {key!r} {field}: {exc}") from None
                 checked_urls.add(authority)
@@ -611,10 +562,13 @@ class OidcCallbackService:
                     response.raise_for_status()
                 except httpx.HTTPError:
                     raise PyJWKClientConnectionError("OIDC signing keys unavailable") from None
-                data = response.json()
-                if not isinstance(data, dict):
-                    raise PyJWKClientError("OIDC signing keys must be a JSON object")
-                keys = PyJWKSet.from_dict(data)
+                try:
+                    data = response.json()
+                    if not isinstance(data, dict):
+                        raise ValueError("expected a JSON object")
+                    keys = PyJWKSet.from_dict(data)
+                except (ValueError, TypeError, AttributeError, KeyError):
+                    raise PyJWKClientError("OIDC signing keys are invalid") from None
                 # PyJWT caches the parsed set and uses this timestamp to throttle unknown-key refreshes.
                 self._last_successful_fetch = time.monotonic()
                 return keys
