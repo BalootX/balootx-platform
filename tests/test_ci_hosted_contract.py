@@ -1864,9 +1864,12 @@ def test_qa_journey_dispatch_rejects_unknown_and_conflicting_choices(root, monke
 
 
 def test_go_qa_journey_uses_the_sdk_module_identity(root):
-    mod = (root / "sdk/go/go.mod").read_text(encoding="utf-8")
-    module_lines = [line.split() for line in mod.splitlines() if line.strip().startswith("module ")]
-    assert module_lines == [["module", verify_qa_journey.GO_PACKAGE]]
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
+    steps = workflow["jobs"]["sdks"]["steps"]
+    proof = next(step for step in steps if step.get("name") == "Verify Go SDK module identity")
+    assert '["go", "mod", "edit", "-json"], cwd="sdk/go"' in proof["run"]
+    assert 'metadata["Module"]["Path"] != GO_PACKAGE' in proof["run"]
+    assert "from scripts.verify_qa_journey import GO_PACKAGE" in proof["run"]
 
 
 @pytest.mark.parametrize("defect", [None, "skipped", "failed", "missing", "repeated", "no-package-pass", "cached"])

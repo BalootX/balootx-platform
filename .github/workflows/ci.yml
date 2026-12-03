@@ -477,6 +477,17 @@ jobs:
         with:
           go-version: '1.23'
           cache: false
+      - name: Verify Go SDK module identity
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          from scripts.verify_qa_journey import GO_PACKAGE
+
+          metadata = json.loads(subprocess.check_output(["go", "mod", "edit", "-json"], cwd="sdk/go", timeout=10))
+          if metadata["Module"]["Path"] != GO_PACKAGE:
+              raise SystemExit("Go SDK module path differs from the QA journey contract")
+          PY
       - run: npx --yes --package typescript@5.8.3 tsc -p sdk/typescript/tsconfig.json --noEmit
       - run: node --experimental-strip-types --test sdk/typescript/src/client.test.mjs
       - run: go test ./...
