@@ -583,9 +583,10 @@ class OidcCallbackService:
                             _validate_public_jwks(data)
                             remaining()
                             keys = PyJWKSet.from_dict(data)
-                            remaining()
                         except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
                             raise OidcSigningKeyError("OIDC ID token validation failed") from None
+                        finally:
+                            remaining()
                         self._last_successful_fetch = time.monotonic()
                         return keys
 

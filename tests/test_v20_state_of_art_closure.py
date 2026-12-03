@@ -975,7 +975,7 @@ def test_oidc_slow_headers_hit_the_callback_deadline(oidc_https, oidc_callback_a
         assert reply.json() == {"detail": "Sign-in is temporarily unavailable. Start a new sign-in and try again."}
 
 
-@pytest.mark.parametrize("failure", ["token", "discovery", "jwks", "parse", "verify", "literal", "construction"])
+@pytest.mark.parametrize("failure", ["token", "discovery", "jwks", "parse", "verify", "literal", "construction", "construction_error"])
 def test_oidc_transport_error_returns_safe_reply_and_fresh_callback_recovers(oidc_callback_app, monkeypatch, failure):
     from types import SimpleNamespace
 
@@ -1007,8 +1007,10 @@ def test_oidc_transport_error_returns_safe_reply_and_fresh_callback_recovers(oid
     def construct_keys(data):
         nonlocal clock
         keys = construct(data)
-        if first and failure == "construction":
+        if first and failure in {"construction", "construction_error"}:
             clock += 2
+            if failure == "construction_error":
+                raise jwt.exceptions.PyJWKSetError("fixture key set rejected")
         return keys
 
     def exchange(request):
@@ -1053,7 +1055,7 @@ def test_oidc_transport_error_returns_safe_reply_and_fresh_callback_recovers(oid
         assert attempts == before_retry
         first = False
         assert client.post(path, json=begin()).status_code == 200
-    assert before_retry[-1] == {"parse": "token", "verify": "jwks", "literal": "discovery", "construction": "jwks"}.get(failure, failure)
+    assert before_retry[-1] == {"parse": "token", "verify": "jwks", "literal": "discovery", "construction": "jwks", "construction_error": "jwks"}.get(failure, failure)
 
 
 def test_v20_passkey_state_is_durable_and_replay_safe(tmp_path: Path):
