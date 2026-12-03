@@ -25,6 +25,7 @@ from .oidc import (
     OIDC_PROVIDER_FAMILY,
     OidcCredentialConfigurationError,
     discover_oidc_issuer,
+    oidc_http_client,
     resolve_oidc_client_secrets,
     validate_oidc_provider_profile,
 )
@@ -259,7 +260,7 @@ def _run() -> None:
 
     try:
         if not closing_revision:
-            with httpx.Client(follow_redirects=False) as client:
+            with oidc_http_client() as client:
                 legacy_issuer, payload = legacy_oidc_profile(
                     client, profile_id=profile_id, version=args.version,
                     reason=reason, algorithms=args.algorithm,

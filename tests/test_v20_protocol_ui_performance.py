@@ -530,7 +530,7 @@ def test_grpc_launcher_redacts_native_bind_failure(root, tmp_path):
 
 
 @pytest.mark.parametrize("algorithm", ["synthetic-invalid", "RS256"])
-def test_oidc_migration_launcher_redacts_provider_values(monkeypatch, service_logs, algorithm):
+def test_oidc_migration_launcher_redacts_provider_values(monkeypatch, service_logs, algorithm, oidc_dns):
     from baloot_platform.security import oidc_migration
     from baloot_platform.security.oidc import OIDC_CREDENTIAL_BINDINGS_ENV
 

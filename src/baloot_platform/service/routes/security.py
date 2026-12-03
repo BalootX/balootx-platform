@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import logging
+import re
+import secrets
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+import httpx
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from baloot_platform.identity import IdentityService
@@ -13,6 +16,7 @@ from baloot_platform.security import (
     SignedAccessTokenService, WebSocketTicketService,
 )
 from baloot_platform.security.state_v20 import OidcIdentityConflict, SQLiteOidcIssuerChange, complete_oidc_sign_in
+from baloot_platform.storage.request_context import CURRENT_DATABASE_IDENTITY
 
 from .auth import require_identity
 
@@ -20,6 +24,19 @@ SECURITY_PREFIX = "/api/v1/security"
 OIDC_BEGIN = "/oidc:begin"
 OIDC_CALLBACK = "/oidc:callback"
 OIDC_SIGN_IN_PATHS = frozenset((SECURITY_PREFIX + OIDC_BEGIN, SECURITY_PREFIX + OIDC_CALLBACK))
+_OIDC_SIGN_IN_UNAVAILABLE = "Sign-in is temporarily unavailable. Start a new sign-in and try again."
+_OIDC_VERIFICATION_FAILED = "Unable to verify sign-in. Start a new sign-in and try again."
+_OIDC_BROWSER_COOKIE = "__Host-baloot_oidc"
+
+
+def _oidc_browser_secret(request: Request) -> str | None:
+    value = request.cookies.get(_OIDC_BROWSER_COOKIE, "")
+    return value if re.fullmatch(r"[0-9a-f]{64}", value) else None
+
+
+def _oidc_browser_binding(secret: str) -> str:
+    return f"{secret}.{CURRENT_DATABASE_IDENTITY.get().session_id}"
+
 
 def _current_oidc(request: Request):
     runtime = getattr(request.app.state, "oidc", None)
@@ -111,15 +128,22 @@ def build_security_router(
         return {"accessToken": access_token, "tokenType": "Bearer", "expiresIn": body.lifetimeSeconds, "role": role}
 
     @router.post(OIDC_BEGIN)
-    def oidc_begin(body: OidcBeginRequest, request: Request):
+    def oidc_begin(body: OidcBeginRequest, request: Request, response: Response):
         oidc = _current_oidc(request)
         provider = oidc.providers.get(body.providerId) if oidc else None
         if provider is None:
             raise HTTPException(404, "OIDC provider is not configured")
+        browser_secret = _oidc_browser_secret(request) or secrets.token_hex(32)
         transaction = oidc.transactions.create(
             provider.provider_id, return_to=body.returnTo,
             provider_binding=provider.transaction_binding(),
+            browser_binding=_oidc_browser_binding(browser_secret),
         )
+        response.set_cookie(
+            _OIDC_BROWSER_COOKIE, browser_secret, max_age=oidc.transactions.ttl_seconds,
+            path="/", secure=True, httponly=True, samesite="lax",
+        )
+        response.headers["Cache-Control"] = "no-store"
         return {
             "authorizationUrl": provider.authorization_url(
                 state=transaction.state, nonce=transaction.nonce, code_challenge=transaction.challenge,
@@ -133,10 +157,18 @@ def build_security_router(
         oidc = _current_oidc(request)
         if oidc is None:
             raise HTTPException(400, "OIDC provider is not configured")
+        browser_secret = _oidc_browser_secret(request)
+        if browser_secret is None:
+            raise HTTPException(400, _OIDC_VERIFICATION_FAILED)
         try:
-            result = oidc.complete(provider_id=body.providerId, state=body.state, code=body.code)
-        except (ValueError, RuntimeError) as exc:
-            raise HTTPException(400, str(exc)) from exc
+            result = oidc.complete(
+                provider_id=body.providerId, state=body.state, code=body.code,
+                browser_binding=_oidc_browser_binding(browser_secret),
+            )
+        except httpx.HTTPError:
+            raise HTTPException(502, _OIDC_SIGN_IN_UNAVAILABLE) from None
+        except (ValueError, RuntimeError):
+            raise HTTPException(400, _OIDC_VERIFICATION_FAILED) from None
         claims = dict(result["claims"])
         display = str(claims.get("name") or claims.get("preferred_username") or claims.get("email") or "مستخدم البلوت")[:40]
         try:
@@ -152,7 +184,7 @@ def build_security_router(
                 "oidc.link_failed", level=logging.ERROR, request_id=request.state.request_id,
                 error_type=type(exc).__name__,
             )
-            raise HTTPException(503, "Sign-in is temporarily unavailable. Start a new sign-in and try again.") from None
+            raise HTTPException(503, _OIDC_SIGN_IN_UNAVAILABLE) from None
         return {**session, "returnTo": result["returnTo"], "providerId": result["providerId"]}
 
     @router.post("/passkeys:begin")

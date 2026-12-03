@@ -4,6 +4,7 @@ import ast
 import gc
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -74,13 +75,15 @@ def test_oidc_migration_replay_is_atomic_and_preserves_data(root, tmp_path, hist
         source = previous_blob(path)
         assert migrations[name].read_bytes() == source
         (previous_migrations / name).write_bytes(source)
-    oidc_files = sorted(migrations.keys() - {path.name for path in previous_migrations.iterdir()})
-    assert oidc_files == [
+    oidc_files = [
         "030_oidc_issuer_transition.sql",
         "031_oidc_registry_access.sql",
         "032_oidc_identity_authority.sql",
         "033_oidc_database_roles.sql",
         "035_oidc_identity_read_scope.sql",
+    ]
+    assert sorted(migrations.keys() - {path.name for path in previous_migrations.iterdir()}) == [
+        *oidc_files, "036_oidc_issuer_conflict_diagnostic.sql",
     ]
     expected_receipts = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in migrations.items()}
 
@@ -329,7 +332,7 @@ def test_oidc_migration_replay_is_atomic_and_preserves_data(root, tmp_path, hist
     assert snapshot() == original_data
     assert_access()
 
-def test_sqlite_oidc_storage_survives_release_roundtrip(root, tmp_path, monkeypatch):
+def test_sqlite_oidc_storage_survives_release_roundtrip(root, tmp_path, monkeypatch, oidc_dns):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -436,6 +439,7 @@ def test_sqlite_oidc_storage_survives_release_roundtrip(root, tmp_path, monkeypa
             verified = {"providerId": provider, "issuer": issuer + "/", "externalSubject": "existing", "claims": {}}
             callback = SimpleNamespace(complete=lambda **_body: verified)
             app.state.oidc = SimpleNamespace(current=lambda: callback)
+            client.cookies.set("__Host-baloot_oidc", "a" * 64)
             response = client.post("/api/v1/security/oidc:callback", json=callback_body)
             assert response.status_code == 503 and response.json() == unavailable
             assert "set-cookie" not in response.headers
@@ -725,7 +729,7 @@ def test_sqlite_oidc_recovers_across_super_journal_commit(root, tmp_path, monkey
                 assert retried == owner["local_subject_id"]
 
 
-def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog, capsys):
+def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog, capsys, oidc_dns):
     import httpx
     import jwt
     import psycopg
@@ -740,6 +744,7 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
     from baloot_platform.configuration import PostgresConfigurationStore, VersionedConfigurationService
     from baloot_platform.identity import IdentityService
     from baloot_platform.identity.store import PostgresIdentityStore
+    from baloot_platform.observability import EVENT_LOGGER
     from baloot_platform.security import oidc
     from baloot_platform.security.access import Scope
     from baloot_platform.security.oidc_migration import (
@@ -887,9 +892,11 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
     def provider_http(request):
         outbound_requests.append((request.method, str(request.url)))
         if request.method == "GET":
+            if str(request.url) == keys_uri:
+                return httpx.Response(200, json={"keys": [jwk]})
             assert str(request.url) == discovery_url
             return httpx.Response(200, json={"issuer": discovered_issuer, "jwks_uri": keys_uri})
-        form = parse_qs(request.content.decode())
+        form = parse_qs(request.read().decode())
         token_requests.append((str(request.url), form.get("client_secret")))
         expected_secret = {
             original_binding["token_endpoint"]: legacy_metadata["CLIENT_SECRET"],
@@ -984,6 +991,8 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
     def callback(client, transaction, *, headers=None):
         return client.post("/api/v1/security/oidc:callback", headers=headers, json=transaction)
 
+    verification_failed = {"detail": "Unable to verify sign-in. Start a new sign-in and try again."}
+
     def linked_owner(issuer, subject):
         with psycopg.connect(dsn, row_factory=dict_row) as conn:
             item = lookup(conn, issuer, subject)
@@ -996,8 +1005,14 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
         assert result["returnTo"] == "/app"
         assert result["session"]["sessionId"].startswith("SES-")
         replay = callback(client, transaction)
-        assert replay.status_code == 400 and "reused OIDC state" in replay.json()["detail"]
+        assert replay.status_code == 400 and replay.json() == verification_failed
         return result["identity"]["subjectId"]
+
+    def wire_http(_transport, request):
+        hostname = request.extensions["sni_hostname"]
+        assert request.headers["host"] == hostname
+        request.url = request.url.copy_with(host=hostname)
+        return provider_http(request)
 
     with ExitStack() as stack:
         monkeypatch.setenv("BALOOT_DATABASE_URL", app_dsn)
@@ -1008,7 +1023,7 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
         monkeypatch.setenv("BALOOT_API_KEY", service_key)
         monkeypatch.setenv("BALOOT_ENFORCE_SESSION_CSRF", "true")
         monkeypatch.setenv("BALOOT_RATE_LIMIT_PER_MINUTE", "0")
-        monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda _self, request: provider_http(request))
+        monkeypatch.setattr(httpx.HTTPTransport, "handle_request", wire_http)
         from baloot_platform.service import api
 
         stack.callback(api.CONTAINER.shutdown)
@@ -1052,7 +1067,7 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
         previous_client = stack.enter_context(TestClient(previous))
         assert previous_client.post("/api/v1/security/oidc:begin", json={"providerId": "default"}).status_code == 401
         legacy_existing = begin(previous_client, code="old-existing", subject="existing", headers=legacy_headers)
-        legacy_new = begin(previous_client, code="old-new", subject="old-callback", headers=legacy_headers)
+        legacy_new = begin(previous_client, code="old-new", subject="old-callback", issuer=legacy, headers=legacy_headers)
 
         with psycopg.connect(dsn) as conn:
             link(conn, canonical, "collision")
@@ -1231,7 +1246,13 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
             headers={**session_headers, "x-csrf-token": guest.json()["csrfToken"]},
         )
         assert accepted.status_code == 200
-        assert "set-cookie" not in accepted.headers
+        assert accepted.headers["set-cookie"].startswith("__Host-baloot_oidc=")
+        # Leaving the Baloot session must invalidate its pending sign-in even in the same browser.
+        signed_in = {"providerId": "default", "state": accepted.json()["state"], "code": "fixture-signed-in"}
+        exchanges_before = len(token_requests)
+        refused = callback(current_client, signed_in)
+        assert refused.status_code == 400 and refused.json() == verification_failed
+        assert len(token_requests) == exchanges_before
 
         def assert_registry_boundary(revision):
             prefix = "/api/v1/configuration-registry/profiles"
@@ -1262,10 +1283,21 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
         assert_registry_boundary(revision_id)
         unsigned_identity = begin(current_client, code="invalid-signature", subject="invalid-identity")
         refused = callback(current_client, unsigned_identity)
-        assert refused.status_code == 400 and refused.json()["detail"] == "OIDC ID token validation failed"
+        assert refused.status_code == 400 and refused.json() == verification_failed
         assert linked_owner(canonical, "invalid-identity") is None
-        assert complete(current_client, legacy_existing) == "local-existing"
-        legacy_subject = complete(current_client, legacy_new)
+        exchanges_before = len(token_requests)
+        for unbound in (legacy_existing, legacy_new):
+            refused = callback(current_client, unbound)
+            assert refused.status_code == 400 and refused.json() == verification_failed
+            assert unbound["code"] in outstanding_codes
+        assert len(token_requests) == exchanges_before
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="row-level security"):
+            callback(previous_client, legacy_new, headers=legacy_headers)
+        assert legacy_new["code"] not in outstanding_codes
+        assert linked_owner(canonical, "old-callback") is None
+        assert linked_owner(legacy, "old-callback") is None
+
+        legacy_subject = complete(current_client, begin(current_client, code="restart", subject="old-callback"))
         assert complete(current_client, begin(current_client, code="new-existing", subject="existing")) == "local-existing"
         new_subject = complete(current_client, begin(current_client, code="new-new", subject="new-callback"))
         assert new_subject not in {legacy_subject, "local-existing"}
@@ -1273,14 +1305,17 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
         assert linked_owner(legacy, "new-callback") == new_subject
 
         def assert_owner_cannot_change(subject):
-            with pytest.raises(OidcIdentityConflict, match="already linked"):
+            with pytest.raises(OidcIdentityConflict, match="already linked") as raised:
                 with store.external_identity_transaction(identity_store, ("default", canonical, subject)) as conn:
                     store.link_external_identity(
                         provider_id="default", issuer=canonical, external_subject=subject,
                         local_subject_id="wrong-account", claims={}, linked_at="2026-01-01T00:00:00Z", connection=conn,
                     )
+            return raised.value.__cause__
 
-        assert_owner_cannot_change("new-callback")
+        cause = assert_owner_cannot_change("new-callback")
+        assert isinstance(cause, psycopg.errors.RaiseException)
+        assert cause.diag.constraint_name == "oidc_issuer_link_owner_conflict"
         conflict = begin(current_client, code="ownership-conflict", subject="new-callback")
         with monkeypatch.context() as stale_lookup:
             stale_lookup.setattr(api.SECURITY_STATE, "get_external_identity", lambda *_args, **_kwargs: None)
@@ -1291,16 +1326,12 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
         assert callback(current_client, conflict).status_code == 400
         assert linked_owner(canonical, "new-callback") == new_subject
 
-        # An old callback can consume a new transaction and verify PKCE, but RLS still blocks its write.
-        wrong_route = begin(current_client, code="wrong-route", subject="legacy-write-denied", issuer=legacy)
+        # A callback routed to a predecessor cannot consume browser-bound state.
+        wrong_route = begin(current_client, code="wrong-route", subject="existing")
         assert callback(previous_client, wrong_route).status_code == 401
-        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="row-level security"):
-            callback(previous_client, wrong_route, headers=legacy_headers)
-        assert wrong_route["code"] not in outstanding_codes
-        replay = callback(current_client, wrong_route)
-        assert replay.status_code == 400 and "reused OIDC state" in replay.json()["detail"]
-        assert linked_owner(legacy, "legacy-write-denied") is None
-        assert linked_owner(canonical, "legacy-write-denied") is None
+        assert callback(previous_client, wrong_route, headers=legacy_headers).status_code == 400
+        assert wrong_route["code"] in outstanding_codes
+        assert complete(current_client, wrong_route) == "local-existing"
 
         drain = begin(current_client, code="drain", subject="existing")
         expired = begin(current_client, code="expire", subject="existing")
@@ -1314,7 +1345,7 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
         assert complete(current_client, drain) == "local-existing"
         now += runtime.transactions.ttl_seconds
         response = callback(current_client, expired)
-        assert response.status_code == 400 and "OIDC state" in response.json()["detail"]
+        assert response.status_code == 400 and response.json() == verification_failed
         assert expired["code"] in outstanding_codes
 
         assert command("--rollback", revision_id, reason="Return to the previous release")["links"] == 3
@@ -1390,9 +1421,16 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
         def reject_link(**_values):
             raise psycopg.OperationalError("internal fixture database detail")
 
-        with monkeypatch.context() as failure:
+        first_record = len(caplog.records)
+        with monkeypatch.context() as failure, caplog.at_level(logging.ERROR, logger=EVENT_LOGGER.name):
+            failure.setattr(EVENT_LOGGER, "propagate", True)
             failure.setattr(api.SECURITY_STATE, "link_external_identity", reject_link)
             refused = callback(current_client, failed)
+        event, = (record for record in caplog.records[first_record:] if record.name == EVENT_LOGGER.name)
+        assert json.loads(event.getMessage()) == {
+            "event": "oidc.link_failed", "request_id": refused.headers["x-request-id"], "error_type": "OperationalError",
+        }
+        assert event.levelno == logging.ERROR and event.exc_info is None and event.stack_info is None
         assert refused.status_code == 503
         assert refused.json() == {"detail": "Sign-in is temporarily unavailable. Start a new sign-in and try again."}
         assert "set-cookie" not in refused.headers
@@ -1440,7 +1478,7 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
             "client_secret_env": rotated_binding["client_secret_env"],
         })
         stale = callback(current_client, pending)
-        assert stale.status_code == 400 and "provider changed" in stale.json()["detail"]
+        assert stale.status_code == 400 and stale.json() == verification_failed
         assert token_requests == before_exchange
         assert complete(current_client, begin(current_client, code="approved-rotation", subject="existing")) == "local-existing"
         assert token_requests == [*before_exchange, (rotated_binding["token_endpoint"], ["synthetic-rotated-fixture"])]

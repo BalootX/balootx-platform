@@ -65,6 +65,24 @@ def rules(root: Path) -> RuleBook:
     return RuleBook.load(root / "configs/rules/saudi_common_v1.yaml")
 
 
+@pytest.fixture
+def oidc_dns(monkeypatch):
+    import socket
+
+    addresses = {}
+
+    def resolve(host, port, *, type):
+        assert host.endswith(".example"), f"Unexpected OIDC test DNS lookup for {host}"
+        return [
+            answer
+            for ip in addresses.get(host, ("2606:4700::1",))
+            for answer in socket.getaddrinfo(ip, port, type=type, flags=socket.AI_NUMERICHOST)
+        ]
+
+    monkeypatch.setattr("baloot_platform.security.oidc.getaddrinfo", resolve)
+    return addresses
+
+
 @pytest.fixture(scope="session")
 def convention(root: Path):
     return yaml.safe_load((root / "configs/conventions/conservative_v1.yaml").read_text())

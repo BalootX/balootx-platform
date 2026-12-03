@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS security_external_identities_v20(
 
 
 _OIDC_IDENTITY_CONFLICT = "OIDC external identity is already linked to another account"
+_OIDC_ISSUER_LINK_CONFLICT = "oidc_issuer_link_owner_conflict"
 
 
 class OidcIdentityConflict(ValueError):
@@ -357,8 +358,7 @@ class PostgresSecurityStateStore:
                      json.dumps(claims, ensure_ascii=False), linked_at),
                 )
             except RaiseException as exc:
-                # Migration 030 uses PL/pgSQL's default SQLSTATE for a mirror ownership conflict.
-                if exc.diag.message_primary == _OIDC_IDENTITY_CONFLICT:
+                if exc.diag.constraint_name == _OIDC_ISSUER_LINK_CONFLICT:
                     raise OidcIdentityConflict(_OIDC_IDENTITY_CONFLICT) from exc
                 raise
             if row.rowcount != 1:

@@ -9,8 +9,9 @@ from datetime import datetime
 from email.message import Message
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
-from urllib.request import HTTPHandler, HTTPSHandler, OpenerDirector
+from urllib.request import HTTPHandler, HTTPSHandler
 from urllib.response import addinfourl
 
 import httpx
@@ -19,6 +20,7 @@ import yaml
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from hypothesis import given, strategies as st
 from security_probe_helpers import security_probe_app
@@ -35,8 +37,10 @@ from baloot_platform.security import (
 from baloot_platform.security.oidc import (
     OIDC_CREDENTIAL_BINDINGS_ENV,
     OIDC_PROVIDER_FAMILY,
+    OidcProviderProfile,
     http_oidc_runtime,
     load_oidc_providers,
+    oidc_http_client,
     validate_oidc_provider_profile,
 )
 from baloot_platform.service.container import build_container
@@ -124,6 +128,90 @@ def test_v20_oidc_callback_pkce_nonce_and_claim_validation(tmp_path: Path):
     with pytest.raises(ValueError): service.complete(provider_id="demo", state=transaction.state, code="code")
 
 
+@pytest.mark.parametrize(
+    ("provider_status", "provider_body", "status"),
+    [
+        pytest.param(401, b'{"error":"fixture-provider-detail"}', 502, id="rejected-exchange"),
+        pytest.param(None, b"", 502, id="transport-timeout"),
+        pytest.param(200, b"fixture-provider-detail", 400, id="malformed-json"),
+        pytest.param(200, b"null", 400, id="non-object-json"),
+        pytest.param(200, b'{"id_token":42}', 400, id="non-string-token"),
+    ],
+)
+def test_oidc_callback_failure_requires_new_sign_in(tmp_path, monkeypatch, provider_status, provider_body, status):
+    from baloot_platform.identity import IdentityService
+    from baloot_platform.identity.store import SQLiteIdentityStore
+
+    monkeypatch.setattr("baloot_platform.security.oidc.time", SimpleNamespace(time=lambda: 1_800_000_000))
+    state = SQLiteSecurityStateStore(tmp_path / "security.sqlite3")
+    identities = IdentityService(SQLiteIdentityStore(tmp_path / "identity.sqlite3"))
+    provider = OidcProviderConfig(
+        "demo", "https://issuer.example", "https://issuer.example/auth",
+        "https://issuer.example/token", "fixture-client", "https://app.example/callback",
+        allowed_algorithms=("RS256",),
+    )
+    exchanges = 0
+
+    def exchange(request):
+        nonlocal exchanges
+        assert request.url == httpx.URL(provider.token_endpoint)
+        exchanges += 1
+        if exchanges > 1:
+            return httpx.Response(200, json={"id_token": "fixture-token"})
+        if provider_status is None:
+            raise httpx.ReadTimeout("fixture-provider-detail", request=request)
+        return httpx.Response(provider_status, content=provider_body)
+
+    app = FastAPI()
+    app.include_router(build_security_router(identities, None, None, None, None, state))
+    origin = "https://app.example"
+    with httpx.Client(transport=httpx.MockTransport(exchange)) as provider_http, TestClient(app, base_url=origin) as client:
+        service = OidcCallbackService(
+            {provider.provider_id: provider}, PkceTransactionStore(backend=state), http_client=provider_http,
+            claims_verifier=lambda _token, config, nonce: {
+                "sub": "fixture-subject", "iss": config.issuer, "aud": config.client_id, "nonce": nonce,
+            },
+        )
+        app.state.oidc = SimpleNamespace(current=lambda: service)
+
+        def begin():
+            response = client.post("/api/v1/security/oidc:begin", json={"providerId": provider.provider_id})
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "no-store"
+            cookie = response.headers["set-cookie"]
+            assert cookie.startswith("__Host-baloot_oidc=")
+            assert all(flag in cookie for flag in ("HttpOnly", "Secure", "Path=/", "SameSite=lax"))
+            return {"providerId": provider.provider_id, "state": response.json()["state"], "code": "fixture-code"}
+
+        callback = "/api/v1/security/oidc:callback"
+        verification_failed = {"detail": "Unable to verify sign-in. Start a new sign-in and try again."}
+        upstream_failed = {"detail": "Sign-in is temporarily unavailable. Start a new sign-in and try again."}
+        original = begin()
+        with TestClient(app, base_url=origin) as other_browser:
+            rejected = other_browser.post(callback, json=original)
+            assert rejected.status_code == 400 and rejected.json() == verification_failed
+            assert other_browser.post(
+                "/api/v1/security/oidc:begin", json={"providerId": provider.provider_id},
+            ).status_code == 200
+            rejected = other_browser.post(callback, json=original)
+            assert rejected.status_code == 400 and rejected.json() == verification_failed
+            assert exchanges == 0
+        response = client.post(callback, json=original)
+        assert response.status_code == status
+        assert response.json() == (upstream_failed if status == 502 else verification_failed)
+        assert "set-cookie" not in response.headers
+        rejected = client.post(callback, json=original)
+        assert rejected.status_code == 400 and rejected.json() == verification_failed
+        assert exchanges == 1
+        assert state.get_external_identity(provider.provider_id, provider.issuer, "fixture-subject") is None
+
+        fresh = begin()
+        assert fresh["state"] != original["state"]
+        completed = client.post(callback, json=fresh)
+        assert completed.status_code == 200 and exchanges == 2
+        assert completed.json()["session"]["token"]
+
+
 def test_sqlite_oidc_sign_in_adopts_existing_ownership(tmp_path):
     from baloot_platform.identity import IdentityService
     from baloot_platform.identity.store import SQLiteIdentityStore
@@ -181,7 +269,7 @@ def _oidc_credential_binding(key: str, row: dict) -> dict:
 
 
 @pytest.fixture
-def oidc_configuration(tmp_path):
+def oidc_configuration(tmp_path, oidc_dns):
     from baloot_platform.storage.request_context import CURRENT_DATABASE_IDENTITY, DatabaseIdentityContext
 
     root = platform_root()
@@ -315,7 +403,10 @@ def test_v20_oidc_registry_drives_api_and_preserves_audit(
             )
         )
         caplog.set_level("INFO", logger="baloot_platform.security.oidc")
-        with http_oidc_runtime(container.configuration, container.security_state) as runtime, TestClient(api) as client:
+        with (
+            http_oidc_runtime(container.configuration, container.security_state) as runtime,
+            TestClient(api, base_url="https://app.example") as client,
+        ):
             api.state.oidc = runtime
             oidc = runtime.current()
             assert oidc is not None
@@ -363,7 +454,8 @@ def test_v20_oidc_registry_drives_api_and_preserves_audit(
             stale = client.post("/api/v1/security/oidc:callback", json={
                 "providerId": "alpha", "state": states["alpha"], "code": "fixture-code",
             })
-            assert stale.status_code == 400 and "provider changed" in stale.json()["detail"]
+            assert stale.status_code == 400
+            assert stale.json() == {"detail": "Unable to verify sign-in. Start a new sign-in and try again."}
             begin = client.post("/api/v1/security/oidc:begin", json={"providerId": "alpha"})
             assert parse_qs(urlsplit(begin.json()["authorizationUrl"]).query)["scope"] == ["openid fixture:read"]
             oidc_configuration.retire_profile(
@@ -444,6 +536,51 @@ def test_v20_oidc_registry_rejects_rows_on_write(oidc_configuration, field, valu
         )
     assert "synthetic-fixture" not in str(exc.value)
     assert oidc_configuration.store.list_profiles(family=OIDC_PROVIDER_FAMILY) == []
+
+
+@pytest.mark.parametrize(
+    ("field", "answers"),
+    [
+        ("issuer", ("fd00::1",)),
+        ("token_endpoint", ("127.0.0.1",)),
+        ("token_endpoint", ("2606:4700::1", "fe80::1")),
+        ("issuer", ("::ffff:127.0.0.1",)),
+        ("issuer", ()),
+    ],
+)
+def test_oidc_registry_requires_public_addresses_on_write(oidc_configuration, oidc_dns, field, answers):
+    oidc_dns["restricted.example"] = answers
+    row = {**_oidc_row("alpha"), field: "https://restricted.example"}
+    with pytest.raises(ValueError, match=rf"OIDC provider 'alpha' {field}: host must resolve to public IP addresses"):
+        oidc_configuration.create_profile(
+            family=OIDC_PROVIDER_FAMILY, payload=_oidc_profile({"alpha": row}),
+            created_by="operator", publish=True,
+        )
+    assert oidc_configuration.store.list_profiles(family=OIDC_PROVIDER_FAMILY) == []
+
+
+def test_oidc_http_transport_uses_checked_address_and_provider_tls_name(oidc_dns, monkeypatch):
+    oidc_dns["provider.example"] = ("2606:4700::1", "2606:4700::2")
+    connections = []
+
+    def connect(_transport, request):
+        connections.append(request.url.host)
+        assert request.headers["host"] == "provider.example"
+        assert request.extensions["sni_hostname"] == "provider.example"
+        if len(connections) == 1:
+            raise httpx.ConnectError("fixture initial address unavailable", request=request)
+        return httpx.Response(200, json={"fixture": True})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", connect)
+    with oidc_http_client() as client:
+        response = client.get("https://provider.example/keys")
+        assert response.json() == {"fixture": True}
+        assert connections == ["2606:4700::1", "2606:4700::2"]
+
+        oidc_dns["provider.example"] = ("127.0.0.1",)
+        with pytest.raises(httpx.ConnectError, match="host must resolve to public IP addresses"):
+            client.post("https://provider.example/token")
+        assert len(connections) == 2
 
 
 def test_v20_oidc_schema_and_writes_agree_on_profile_version(oidc_configuration):
@@ -548,14 +685,14 @@ def test_v20_oidc_registry_refuses_rollout_conditions(monkeypatch, oidc_configur
 
 @given(st.lists(st.from_regex(r"[a-z][a-z0-9-]{0,10}", fullmatch=True), max_size=4, unique=True))
 def test_v20_oidc_registry_preserves_provider_keys(keys):
-    validated = validate_oidc_provider_profile(
+    validated = OidcProviderProfile.model_validate(
         _oidc_profile({key: _oidc_row(key) for key in keys})
     )
     assert list(validated.providers) == keys
 
 
 @pytest.mark.parametrize("algorithm", ["EdDSA", "RS256"])
-def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, algorithm):
+def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, oidc_dns, algorithm):
     import jwt
 
     provider = OidcProviderConfig(
@@ -598,19 +735,18 @@ def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, 
     jwks_reads = []
     metadata = {"issuer": provider.issuer, "jwks_uri": jwks_url}
     token = ""
-
-    def fetch_jwks(_opener, request, timeout=None):
-        jwks_reads.append(request.full_url)
-        assert request.full_url == metadata["jwks_uri"]
-        return BytesIO(json.dumps({"keys": keys}).encode())
-
-    monkeypatch.setattr(OpenerDirector, "open", fetch_jwks)
+    redirect_keys = False
 
     def exchange(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
-            discovery_reads.append(str(request.url))
-            assert str(request.url) == discovery_url
-            return httpx.Response(200, json=metadata)
+            if str(request.url) == discovery_url:
+                discovery_reads.append(str(request.url))
+                return httpx.Response(200, json=metadata)
+            jwks_reads.append(str(request.url))
+            assert str(request.url) == metadata["jwks_uri"]
+            if redirect_keys:
+                return httpx.Response(302, headers={"Location": "https://other.example/keys"})
+            return httpx.Response(200, json={"keys": keys})
         assert str(request.url) == provider.token_endpoint
         params = parse_qs(request.content.decode())
         assert params["client_id"] == [provider.client_id]
@@ -651,8 +787,18 @@ def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, 
         with pytest.raises(ValueError, match="absolute HTTPS URL"):
             complete()
         metadata["jwks_uri"] = jwks_url
+        oidc_dns["keys.example"] = ("fe80::1",)
+        with pytest.raises(ValueError, match="host must resolve to public IP addresses"):
+            complete()
         assert jwks_reads == []
+        del oidc_dns["keys.example"]
         discovery_reads.clear()
+        redirect_keys = True
+        with pytest.raises(ValueError, match="OIDC ID token validation failed"):
+            complete()
+        assert jwks_reads == [jwks_url]
+        jwks_reads.clear()
+        redirect_keys = False
         assert complete()["externalSubject"] == "external-1"
         assert complete(azp=provider.client_id)["externalSubject"] == "external-1"
         trusted_audiences = [provider.client_id, "trusted-client"]

@@ -101,6 +101,9 @@ REQUIRED_MIGRATION_HASHES = {
     "035_oidc_identity_read_scope.sql": (
         "847165c7983b064820050be9161f2eb8cf66b5ffe0e7260a921ce6eee74eee5d"
     ),
+    "036_oidc_issuer_conflict_diagnostic.sql": (
+        "9041536b67f162c0c0ea3b54e39df9d8202a084f3c93cb9b48b25b1742747400"
+    ),
 }
 CONFIGURATION_V25_CONSTRAINTS = frozenset(
     {

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -10,6 +12,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from socket import SOCK_STREAM, getaddrinfo
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Iterator, Literal
 from urllib.parse import urlencode, urlsplit
@@ -166,7 +169,8 @@ def _validate_oidc_url(value: str, *, allow_loopback: bool = False) -> None:
     try:
         url = urlsplit(value)
         port = url.port
-    except ValueError:
+        httpx.URL(value)
+    except (ValueError, httpx.InvalidURL):
         raise ValueError("invalid URL authority") from None
     loopback_redirect = (
         allow_loopback and url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
@@ -184,10 +188,59 @@ def _validate_oidc_url(value: str, *, allow_loopback: bool = False) -> None:
         raise ValueError("must be an absolute HTTPS URL without user info or a fragment")
 
 
+def _public_oidc_addresses(url: httpx.URL) -> tuple[str, ...]:
+    error = "host must resolve to public IP addresses"
+    try:
+        answers = getaddrinfo(url.raw_host.decode("ascii"), url.port or 443, type=SOCK_STREAM)
+    except OSError:
+        raise ValueError(error) from None
+    addresses = tuple(dict.fromkeys(answer[4][0] for answer in answers))
+    if not addresses:
+        raise ValueError(error)
+    for address in addresses:
+        ip = ipaddress.ip_address(address)
+        if isinstance(ip, ipaddress.IPv6Address):
+            if ip.is_site_local:
+                raise ValueError(error)
+            ip = ip.ipv4_mapped or ip
+        if not ip.is_global or ip.is_multicast or ip.is_reserved:
+            raise ValueError(error)
+    return addresses
+
+
+class _OidcTransport(httpx.HTTPTransport):
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.scheme != "https":
+            raise httpx.UnsupportedProtocol("OIDC provider requests require HTTPS", request=request)
+        try:
+            addresses = _public_oidc_addresses(request.url)
+        except ValueError as exc:
+            raise httpx.ConnectError(str(exc), request=request) from exc
+        # Connect to the checked address while keeping HTTP authority and TLS verification on the provider name.
+        extensions = {**request.extensions, "sni_hostname": request.url.raw_host.decode("ascii")}
+        for address in addresses:
+            pinned = httpx.Request(
+                request.method, request.url.copy_with(host=address), headers=request.headers,
+                stream=request.stream, extensions=extensions,
+            )
+            try:
+                return super().handle_request(pinned)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if address == addresses[-1]:
+                    raise
+
+
+def oidc_http_client() -> httpx.Client:
+    # Pool connections by request only: TLS sessions must not be shared by names on the same IP.
+    transport = _OidcTransport(limits=httpx.Limits(max_keepalive_connections=0))
+    return httpx.Client(transport=transport, follow_redirects=False)
+
+
 def discover_oidc_issuer(client: httpx.Client, issuer: str, *, timeout: int) -> tuple[str, str]:
     _validate_oidc_url(issuer)
     if "?" in issuer:
         raise ValueError("OIDC issuer must not contain a query")
+    _public_oidc_addresses(httpx.URL(issuer))
     discovery_url = issuer.rstrip("/") + "/.well-known/openid-configuration"
     try:
         response = client.get(discovery_url, follow_redirects=False, timeout=timeout)
@@ -201,6 +254,7 @@ def discover_oidc_issuer(client: httpx.Client, issuer: str, *, timeout: int) -> 
     if not isinstance(jwks_uri, str):
         raise ValueError("OIDC discovery requires a jwks_uri")
     _validate_oidc_url(jwks_uri)
+    _public_oidc_addresses(httpx.URL(jwks_uri))
     return metadata["issuer"], jwks_uri
 
 
@@ -224,7 +278,7 @@ class OidcProviderProfile(BaseModel):
 
 def validate_oidc_provider_profile(payload: dict[str, Any]) -> OidcProviderProfile:
     try:
-        return OidcProviderProfile.model_validate(payload)
+        profile = OidcProviderProfile.model_validate(payload)
     except ValidationError as exc:
         problems = []
         for error in exc.errors(include_input=False, include_context=False, include_url=False):
@@ -239,6 +293,18 @@ def validate_oidc_provider_profile(payload: dict[str, Any]) -> OidcProviderProfi
                     label += " " + ".".join(map(str, location))
             problems.append(f"{label}: {error['msg']}")
         raise ValueError("; ".join(problems)) from None
+    checked_urls = set()
+    for key, row in profile.providers.items():
+        for field, value in (("issuer", row.issuer), ("token_endpoint", row.token_endpoint)):
+            url = httpx.URL(value)
+            authority = (url.host, url.port)
+            if authority not in checked_urls:
+                try:
+                    _public_oidc_addresses(url)
+                except ValueError as exc:
+                    raise ValueError(f"OIDC provider {key!r} {field}: {exc}") from None
+                checked_urls.add(authority)
+    return profile
 
 
 def _configured_profile() -> str | None:
@@ -371,7 +437,7 @@ class HttpOidcRuntime:
         self.configuration = configuration
         self.security_state = security_state
         self.profile_id = _configured_profile()
-        self.client = httpx.Client(follow_redirects=False)
+        self.client = oidc_http_client()
         self.transactions = PkceTransactionStore(
             ttl_seconds=int(os.environ.get("BALOOT_OIDC_TRANSACTION_TTL", "600")),
             backend=security_state,
@@ -450,8 +516,16 @@ class PkceTransactionStore:
         digest = hashlib.sha256(verifier.encode()).digest()
         return base64.urlsafe_b64encode(digest).decode().rstrip("=")
 
+    @staticmethod
+    def _state_key(state: str, browser_binding: str | None) -> str:
+        # The browser proof is independent of the public state and never stored in the payload.
+        if browser_binding is None:
+            return state
+        return hmac.digest(browser_binding.encode(), state.encode(), "sha256").hex()
+
     def create(
         self, provider_id: str, *, return_to: str = "/", provider_binding: str | None = None,
+        browser_binding: str | None = None,
     ) -> PkceTransaction:
         now = int(time.time())
         verifier = secrets.token_urlsafe(48)
@@ -465,19 +539,23 @@ class PkceTransactionStore:
             verifier=verifier, challenge=self._challenge(verifier), created_at=now,
             expires_at=now + self.ttl_seconds, return_to=return_to,
         )
+        key = self._state_key(item.state, browser_binding)
         if self.backend is not None:
-            self.backend.save_oidc(item.state, asdict(item), item.expires_at)
+            self.backend.save_oidc(key, asdict(item), item.expires_at)
         else:
-            self._items[item.state] = item
+            self._items[key] = item
         return item
 
-    def consume(self, state: str, *, now: int | None = None) -> PkceTransaction:
+    def consume(
+        self, state: str, *, now: int | None = None, browser_binding: str | None = None,
+    ) -> PkceTransaction:
         current = int(time.time() if now is None else now)
+        key = self._state_key(state, browser_binding)
         if self.backend is not None:
-            payload = self.backend.consume_oidc(state, current)
+            payload = self.backend.consume_oidc(key, current)
             item = PkceTransaction(**payload) if payload else None
         else:
-            item = self._items.pop(state, None)
+            item = self._items.pop(key, None)
         if item is None:
             raise ValueError("unknown or reused OIDC state")
         if item.expires_at <= current:
@@ -497,15 +575,13 @@ class OidcCallbackService:
                  claims_verifier: Callable[[str, OidcProviderConfig, str], dict[str, Any]] | None = None):
         self.providers = dict(providers)
         self.transactions = transactions
-        self._client = http_client or httpx.Client(follow_redirects=False)
+        self._client = http_client or oidc_http_client()
         self._owns_client = http_client is None
         self.claims_verifier = claims_verifier
         self._jwks_clients: dict[str, tuple[float, jwt.PyJWKClient]] = {}
         self._discovery_locks = {key: threading.Lock() for key in providers}
 
     def _jwks_client(self, provider: OidcProviderConfig) -> jwt.PyJWKClient:
-        from jwt import PyJWKClient
-
         with self._discovery_locks[provider.provider_id]:
             cached = self._jwks_clients.get(provider.provider_id)
             if cached is not None and monotonic() < cached[0]:
@@ -515,12 +591,34 @@ class OidcCallbackService:
             )
             if issuer != provider.issuer:
                 raise ValueError("OIDC discovery issuer mismatch")
-            # PyJWT 2.15.1 rejects redirects when fetching the discovered key set.
-            client = cached[1] if cached is not None and cached[1].uri == jwks_uri else PyJWKClient(
-                jwks_uri, timeout=provider.http_timeout_seconds,
-            )
+            if cached is not None and cached[1].uri == jwks_uri:
+                client = cached[1]
+            else:
+                client = self._new_jwks_client(jwks_uri, provider.http_timeout_seconds)
             self._jwks_clients[provider.provider_id] = (monotonic() + provider.discovery_cache_seconds, client)
             return client
+
+    def _new_jwks_client(self, uri: str, timeout: int) -> jwt.PyJWKClient:
+        from jwt import PyJWKClient
+        from jwt.exceptions import PyJWKClientConnectionError
+
+        http = self._client
+
+        class OidcJwksClient(PyJWKClient):
+            def fetch_data(self):
+                data = None
+                try:
+                    response = http.get(self.uri, timeout=self.timeout, follow_redirects=False)
+                    response.raise_for_status()
+                    data = response.json()
+                except httpx.HTTPError:
+                    raise PyJWKClientConnectionError("OIDC signing keys unavailable") from None
+                finally:
+                    if self.jwk_set_cache is not None:
+                        self.jwk_set_cache.put(data)
+                return data
+
+        return OidcJwksClient(uri, timeout=timeout)
 
     def _verify_id_token(self, token: str, provider: OidcProviderConfig, nonce: str) -> dict[str, Any]:
         if self.claims_verifier is not None:
@@ -568,11 +666,13 @@ class OidcCallbackService:
             raise ValueError("OIDC subject is missing")
         return claims
 
-    def complete(self, *, provider_id: str, state: str, code: str) -> dict[str, Any]:
+    def complete(
+        self, *, provider_id: str, state: str, code: str, browser_binding: str | None = None,
+    ) -> dict[str, Any]:
         provider = self.providers.get(provider_id)
         if provider is None:
             raise ValueError("OIDC provider is not configured")
-        transaction = self.transactions.consume(state)
+        transaction = self.transactions.consume(state, browser_binding=browser_binding)
         if transaction.provider_id != provider_id:
             raise ValueError("OIDC provider/state mismatch")
         if transaction.provider_binding is not None and transaction.provider_binding != provider.transaction_binding():
@@ -589,9 +689,11 @@ class OidcCallbackService:
             timeout=provider.http_timeout_seconds, follow_redirects=False,
         )
         response.raise_for_status()
-        tokens = dict(response.json())
-        id_token = str(tokens.get("id_token") or "")
-        if not id_token:
+        tokens = response.json()
+        if not isinstance(tokens, dict):
+            raise ValueError("OIDC token response must be a JSON object")
+        id_token = tokens.get("id_token")
+        if not isinstance(id_token, str) or not id_token:
             raise ValueError("OIDC provider did not return an ID token")
         claims = self._verify_id_token(id_token, provider, transaction.nonce)
         return {
