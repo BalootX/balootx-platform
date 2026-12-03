@@ -139,7 +139,9 @@ def test_v20_oidc_callback_pkce_nonce_and_claim_validation(tmp_path: Path):
         pytest.param(200, b'{"id_token":42}', 400, id="non-string-token"),
     ],
 )
-def test_oidc_callback_failure_requires_new_sign_in(tmp_path, monkeypatch, caplog, provider_status, provider_body, status):
+def test_oidc_callback_failure_requires_new_sign_in(
+    tmp_path, monkeypatch, caplog, capture_service_events, provider_status, provider_body, status,
+):
     from baloot_platform.identity import IdentityService
     from baloot_platform.identity.store import SQLiteIdentityStore
     from baloot_platform.observability import EVENT_LOGGER
@@ -201,8 +203,7 @@ def test_oidc_callback_failure_requires_new_sign_in(tmp_path, monkeypatch, caplo
             rejected = other_browser.post(callback, json=original)
             assert rejected.status_code == 400 and rejected.json() == verification_failed
             assert exchanges == 0
-        with monkeypatch.context() as logging_probe, caplog.at_level(logging.INFO):
-            logging_probe.setattr(EVENT_LOGGER, "propagate", True)
+        with capture_service_events(), caplog.at_level(logging.INFO):
             first_record = len(caplog.records)
             response = client.post(callback, json=original)
         records = caplog.records[first_record:]
@@ -322,7 +323,7 @@ def test_sqlite_oidc_browser_proof_is_shared_until_expiration(tmp_path):
     "keys-transport", "keys-redirect", "keys-json", "keys-object", "keys-shape", "keys-member",
     "keys-alg-type", "keys-unknown-id",
 ])
-def test_oidc_signing_key_failures_return_safe_restart(tmp_path, oidc_dns, monkeypatch, caplog, failure):
+def test_oidc_signing_key_failures_return_safe_restart(tmp_path, oidc_dns, caplog, capture_service_events, failure):
     import jwt
     from baloot_platform.identity import IdentityService
     from baloot_platform.identity.store import SQLiteIdentityStore
@@ -394,8 +395,7 @@ def test_oidc_signing_key_failures_return_safe_restart(tmp_path, oidc_dns, monke
         begun = browser.post("/api/v1/security/oidc:begin", json={"providerId": "demo", "browserNonce": "a" * 43})
         assert begun.status_code == 200
         body = {"providerId": "demo", "state": begun.json()["state"], "code": "fixture-code"}
-        with monkeypatch.context() as probe, caplog.at_level(logging.INFO):
-            probe.setattr(EVENT_LOGGER, "propagate", True)
+        with capture_service_events(), caplog.at_level(logging.INFO):
             first = len(caplog.records)
             callback = "/api/v1/security/oidc:callback"
             initial = browser.post(callback, json=body)

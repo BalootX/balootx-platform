@@ -740,7 +740,7 @@ def test_sqlite_oidc_recovers_across_super_journal_commit(root, tmp_path, monkey
                 assert retried == owner["local_subject_id"]
 
 
-def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog, capsys, oidc_dns):
+def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog, capsys, oidc_dns, capture_service_events):
     import httpx
     import jwt
     import psycopg
@@ -1513,15 +1513,21 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
             raise psycopg.OperationalError("internal fixture database detail")
 
         first_record = len(caplog.records)
-        with monkeypatch.context() as failure, caplog.at_level(logging.ERROR, logger=EVENT_LOGGER.name):
-            failure.setattr(EVENT_LOGGER, "propagate", True)
+        capsys.readouterr()
+        with monkeypatch.context() as failure, capture_service_events():
             failure.setattr(api.SECURITY_STATE, "link_external_identity", reject_link)
             refused = callback(current_client, failed)
-        event, = (record for record in caplog.records[first_record:] if record.name == EVENT_LOGGER.name)
+        event, = (
+            record for record in caplog.records[first_record:]
+            if record.name == EVENT_LOGGER.name and record.levelno == logging.ERROR
+        )
         assert json.loads(event.getMessage()) == {
             "event": "oidc.link_failed", "request_id": refused.headers["x-request-id"], "error_type": "OperationalError",
         }
-        assert event.levelno == logging.ERROR and event.exc_info is None and event.stack_info is None
+        assert event.exc_info is None and event.stack_info is None
+        emitted = capsys.readouterr().err
+        assert event.getMessage() in emitted.splitlines()
+        assert "internal fixture database detail" not in emitted
         assert refused.status_code == 503
         assert refused.json() == {"detail": "Sign-in is temporarily unavailable. Start a new sign-in and try again."}
         assert "set-cookie" not in refused.headers

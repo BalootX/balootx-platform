@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 # Establish a fresh, process-local runtime before any test module imports the
@@ -88,6 +89,24 @@ def oidc_dns_answers():
 def oidc_dns(oidc_dns_answers):
     yield oidc_dns_answers
     oidc_dns_answers.clear()
+
+
+@pytest.fixture
+def capture_service_events(caplog):
+    from baloot_platform.observability import EVENT_LOGGER
+
+    @contextmanager
+    def capture():
+        # Service startup replaces the root handlers and keeps event propagation off.
+        with pytest.MonkeyPatch.context() as logging_setup:
+            logging_setup.setattr(EVENT_LOGGER, "propagate", False)
+            EVENT_LOGGER.addHandler(caplog.handler)
+            try:
+                yield
+            finally:
+                EVENT_LOGGER.removeHandler(caplog.handler)
+
+    return capture
 
 
 @pytest.fixture(scope="session")
