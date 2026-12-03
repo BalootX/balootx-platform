@@ -7987,6 +7987,12 @@
       },
       "OidcBeginRequest": {
         "properties": {
+          "browserNonce": {
+            "description": "A private, random browser nonce shared by overlapping sign-in starts.",
+            "pattern": "^[A-Za-z0-9_-]{43}$",
+            "title": "Browsernonce",
+            "type": "string"
+          },
           "providerId": {
             "title": "Providerid",
             "type": "string"
@@ -7998,7 +8004,8 @@
           }
         },
         "required": [
-          "providerId"
+          "providerId",
+          "browserNonce"
         ],
         "title": "OidcBeginRequest",
         "type": "object"
@@ -8014,7 +8021,7 @@
             "type": "string"
           },
           "state": {
-            "description": "The browser must return the sign-in cookie issued by begin for this state, using the same HTTPS origin and Baloot session.",
+            "description": "The browser must return the sign-in cookie issued by begin, using the same HTTPS origin and Baloot session.",
             "title": "State",
             "type": "string"
           }
@@ -36431,7 +36438,7 @@
             "description": "Successful Response",
             "headers": {
               "Set-Cookie": {
-                "description": "A secure sign-in cookie named __Host-baloot_oidc_ followed by the returned state.",
+                "description": "The secure __Host-baloot_oidc cookie shared by sign-ins in this browser session.",
                 "schema": {
                   "type": "string"
                 }
@@ -36477,7 +36484,7 @@
     },
     "/api/v1/security/oidc:callback": {
       "post": {
-        "description": "The browser must return the sign-in cookie issued by begin for this state, using the same HTTPS origin and Baloot session.",
+        "description": "The browser must return the sign-in cookie issued by begin, using the same HTTPS origin and Baloot session.",
         "operationId": "oidc_complete_api_v1_security_oidc_callback_post",
         "requestBody": {
           "content": {
@@ -36546,7 +36553,7 @@
                 }
               }
             },
-            "description": "Provider configuration or sign-in unavailable"
+            "description": "Provider configuration unavailable. Contact support. If the session could not be saved, start a new sign-in."
           }
         },
         "summary": "Oidc Complete",

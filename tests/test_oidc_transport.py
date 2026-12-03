@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from ipaddress import IPv4Address
 import socket
 import ssl
 from threading import Barrier, Thread
@@ -14,12 +15,13 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from baloot_platform.security import OidcCallbackService, OidcProviderConfig, PkceTransactionStore
+from baloot_platform.security.oidc import OidcSigningKeyError
 from baloot_platform.security import oidc_transport
 
 
 @pytest.fixture
 def oidc_tls_server(tmp_path, monkeypatch, oidc_dns):
-    hosts = ("issuer.example", "token.example", "keys.example")
+    hosts = ("issuer.example", "token.example", "keys.example", "issuer.provider.example", "keys.provider.example")
     key = Ed25519PrivateKey.generate()
     now = datetime.now(UTC)
     name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, hosts[0])])
@@ -37,7 +39,7 @@ def oidc_tls_server(tmp_path, monkeypatch, oidc_dns):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(cert_path, key_path)
-    handshakes, requests, responses = [], [], {}
+    handshakes, requests, responses, cookies = [], [], {}, []
 
     def server_name(connection, name, _context):
         connection.fixture_name = name
@@ -52,6 +54,8 @@ def oidc_tls_server(tmp_path, monkeypatch, oidc_dns):
             host, _, _ = self.headers["Host"].partition(":")
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
             requests.append((host, self.path))
+            assert self.connection.fixture_name == host
+            cookies.append(self.headers.get("Cookie"))
             status, headers, data = responses[(host, self.path)]()
             body = json.dumps(data).encode()
             self.send_response(status)
@@ -79,14 +83,14 @@ def oidc_tls_server(tmp_path, monkeypatch, oidc_dns):
         monkeypatch.setenv("SSL_CERT_FILE", str(cert_path))
         monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", fixture_socket)
         try:
-            yield server.server_port, handshakes, requests, responses
+            yield server.server_port, handshakes, requests, responses, cookies
         finally:
             server.shutdown()
             listener.join(timeout=5)
 
 
-def test_oidc_tls_pool_reuses_only_the_verified_authority(oidc_tls_server):
-    port, handshakes, requests, responses = oidc_tls_server
+def test_oidc_tls_pool_isolates_the_verified_authority(oidc_tls_server):
+    port, handshakes, requests, responses, _ = oidc_tls_server
     simultaneous = Barrier(2)
 
     def probe():
@@ -99,12 +103,15 @@ def test_oidc_tls_pool_reuses_only_the_verified_authority(oidc_tls_server):
     with oidc_transport.oidc_http_client() as client, ThreadPoolExecutor(max_workers=2) as callers:
         first = list(callers.map(lambda host: client.get(f"https://{host}:{port}/probe"), hosts))
         assert all(response.json() == {"ok": True} for response in first)
+        assert len(handshakes) == len(hosts) and set(handshakes) == set(hosts)
+        # The handler checks the TLS name whether the pool keeps the first socket or opens a new one.
         responses["issuer.example", "/probe"] = lambda: (200, {}, {})
         assert client.get(f"https://issuer.example:{port}/probe").status_code == 200
-        assert sorted(handshakes) == list(hosts)
+        assert set(handshakes) == set(hosts)
+        verified_handshakes = len(handshakes)
         with pytest.raises(httpx.RequestError):
             client.get(f"https://mismatch.example:{port}/probe")
-        assert handshakes[-1] == "mismatch.example"
+        assert handshakes[verified_handshakes:] == ["mismatch.example"]
         assert ("mismatch.example", "/probe") not in requests
 
 
@@ -114,7 +121,7 @@ def test_oidc_provider_calls_refuse_redirects_and_recheck_signing_key_connection
 ):
     import jwt
 
-    port, _, requests, responses = oidc_tls_server
+    port, _, requests, responses, _ = oidc_tls_server
     issuer = f"https://issuer.example:{port}"
     jwks = f"https://keys.example:{port}/keys"
     provider = OidcProviderConfig(
@@ -139,7 +146,7 @@ def test_oidc_provider_calls_refuse_redirects_and_recheck_signing_key_connection
             if host == "keys.example":
                 key_answers += 1
                 if key_answers == 2:
-                    return socket.getaddrinfo("::ffff:127.0.0.1", port, type=type, flags=socket.AI_NUMERICHOST)
+                    return socket.getaddrinfo("::ffff:808:808", port, type=type, flags=socket.AI_NUMERICHOST)
             return original(host, port, type=type)
 
         monkeypatch.setattr(oidc_transport, "getaddrinfo", resolving)
@@ -203,7 +210,12 @@ def test_oidc_resolver_deadline_does_not_wait_for_a_late_answer(monkeypatch):
 def test_oidc_tls_gets_the_remaining_connection_budget(oidc_dns, monkeypatch):
     now = 10.0
     monkeypatch.setattr(oidc_transport, "monotonic", lambda: now)
-    stream = object()
+    class SecureStream:
+        def get_extra_info(self, name):
+            assert name == "fixture"
+            return "secure"
+
+    stream = SecureStream()
     tls = []
 
     class TcpStream:
@@ -220,5 +232,138 @@ def test_oidc_tls_gets_the_remaining_connection_budget(oidc_dns, monkeypatch):
     monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", connect)
     backend = oidc_transport._OidcNetworkBackend()
     tcp = backend.connect_tcp("issuer.example", 443, timeout=5)
-    assert tcp.start_tls(ssl.create_default_context(), "issuer.example", timeout=5) is stream
+    secured = tcp.start_tls(ssl.create_default_context(), "issuer.example", timeout=5)
+    assert secured.get_extra_info("fixture") == "secure"
     assert tls == [("issuer.example", 2)]
+
+
+@pytest.mark.parametrize("address", [
+    pytest.param("::ffff:808:808", id="mapped-public"),
+    pytest.param("::808:808", id="compatible-public"),
+    pytest.param("::ffff:0:808:808", id="ipv4-translation"),
+    pytest.param("64:ff9b::808:808", id="nat64"),
+    pytest.param("64:ff9b:1::808:808", id="local-nat64"),
+    pytest.param("2002:808:808::1", id="six-to-four"),
+    pytest.param("2001::1", id="teredo"),
+    pytest.param("fe80::1", id="link-local"),
+    pytest.param(str(IPv4Address(bytes((169, 254, 0, 1)))), id="link-local-ipv4"),
+    pytest.param("127.0.0.1", id="loopback"),
+    pytest.param("fd00::1", id="private-ipv6"),
+    pytest.param(str(IPv4Address(bytes((10, 0, 0, 1)))), id="private-ipv4"),
+    pytest.param(str(IPv4Address(bytes((100, 64, 0, 1)))), id="cgnat"),
+    pytest.param("ff02::1", id="multicast"),
+    pytest.param(str(IPv4Address(bytes((224, 0, 0, 1)))), id="multicast-ipv4"),
+    pytest.param("::", id="unspecified-ipv6"),
+    pytest.param("0.0.0.0", id="unspecified-ipv4"),
+    pytest.param("192.0.2.1", id="documentation-ipv4-test-net-1"),
+    pytest.param("198.51.100.1", id="documentation-ipv4-test-net-2"),
+    pytest.param("203.0.113.1", id="documentation-ipv4-test-net-3"),
+    pytest.param("2001:db8::1", id="documentation-ipv6"),
+    pytest.param("3fff::1", id="new-documentation-ipv6"),
+])
+def test_oidc_shared_address_policy_refuses_special_ranges_at_entry_and_connect(address, oidc_dns, monkeypatch):
+    oidc_dns["issuer.example"] = ("2606:4700::1", address)
+    url = "https://issuer.example"
+    monkeypatch.setattr(
+        httpcore.SyncBackend, "connect_tcp", lambda *_args, **_kwargs: pytest.fail("Refused DNS answers reached TCP"),
+    )
+    with pytest.raises(ValueError, match="host must resolve to public IP addresses"):
+        oidc_transport.require_public_oidc_host(httpx.URL(url), 5)
+    with oidc_transport.oidc_http_client() as client, pytest.raises(
+        httpx.RequestError, match="host must resolve to public IP addresses",
+    ):
+        client.get(url)
+
+
+def test_oidc_shared_client_ignores_provider_cookies_on_both_authorities(oidc_tls_server, caplog):
+    port, handshakes, _, responses, cookies = oidc_tls_server
+    issuer, keys = "issuer.provider.example", "keys.provider.example"
+    responses[issuer, "/discovery"] = lambda: (
+        200, {"Set-Cookie": "fixture=provider-value; Domain=provider.example; Path=/; Secure"}, {},
+    )
+    responses[keys, "/keys"] = lambda: (200, {}, {})
+    with oidc_transport.oidc_http_client() as client:
+        initial = client.get(f"https://{issuer}:{port}/discovery")
+        assert initial.status_code == 200 and "set-cookie" not in initial.headers
+        assert not hasattr(client, "cookies")
+        assert client.get(f"https://{keys}:{port}/keys").status_code == 200
+        assert client.get(f"https://{issuer}:{port}/discovery", headers={"cookie": "fixture=explicit"}).status_code == 200
+        marker = "synthetic-provider-query"
+        responses[keys, "/keys?hint=" + marker] = lambda: (503, {}, {})
+        with caplog.at_level("INFO"):
+            response = client.get(f"https://{keys}:{port}/keys?hint={marker}")
+        assert response.status_code == 503 and marker not in caplog.text
+    assert cookies == [None, None, None, None]
+    assert set(handshakes) == {issuer, keys}
+
+
+def test_oidc_cold_signing_key_validation_and_connection_share_one_deadline(oidc_tls_server, monkeypatch):
+    import jwt
+
+    port, _, requests, responses, _ = oidc_tls_server
+    issuer = f"https://issuer.example:{port}"
+    jwks = f"https://keys.example:{port}/keys"
+    provider = OidcProviderConfig(
+        "demo", issuer, issuer + "/authorize", f"https://token.example:{port}/token", "fixture-client",
+        "https://app.example/callback", allowed_algorithms=("EdDSA",), http_timeout_seconds=5,
+    )
+    transactions = PkceTransactionStore()
+    started = transactions.create("demo")
+    jwt_token = jwt.encode({"nonce": started.nonce}, Ed25519PrivateKey.generate(), algorithm="EdDSA",
+                           headers={"kid": "fixture"})
+    responses["token.example", "/token"] = lambda: (200, {}, {"id_token": jwt_token})
+    responses["issuer.example", "/.well-known/openid-configuration"] = lambda: (
+        200, {}, {"issuer": issuer, "jwks_uri": jwks},
+    )
+    now = 10.0
+    key_deadlines = []
+    resolve = oidc_transport._resolve
+
+    def advancing(host, port, deadline):
+        nonlocal now
+        answers = resolve(host, port, deadline)
+        if host == "keys.example":
+            key_deadlines.append(deadline)
+            now += 4 if len(key_deadlines) == 1 else 1
+        return answers
+
+    monkeypatch.setattr(oidc_transport, "monotonic", lambda: now)
+    monkeypatch.setattr(oidc_transport, "_resolve", advancing)
+    with oidc_transport.oidc_http_client() as client:
+        service = OidcCallbackService({"demo": provider}, transactions, http_client=client)
+        with pytest.raises(OidcSigningKeyError):
+            service.complete(provider_id="demo", state=started.state, code="fixture-code")
+    assert key_deadlines == [15, 15]
+    assert requests == [("token.example", "/token"), ("issuer.example", "/.well-known/openid-configuration")]
+
+
+def test_legacy_oidc_validation_and_discovery_share_the_deadline(oidc_tls_server, monkeypatch):
+    from baloot_platform.security.oidc_migration import legacy_oidc_profile
+
+    port, _, requests, _, _ = oidc_tls_server
+    issuer = f"https://issuer.example:{port}"
+    for name, value in {
+        "ISSUER": issuer, "AUTHORIZATION_ENDPOINT": issuer + "/authorize",
+        "TOKEN_ENDPOINT": issuer + "/token", "CLIENT_ID": "fixture",
+        "REDIRECT_URI": "https://app.example/callback",
+    }.items():
+        monkeypatch.setenv("BALOOT_OIDC_" + name, value)
+    monkeypatch.delenv("BALOOT_OIDC_CLIENT_SECRET", raising=False)
+    monkeypatch.setenv("BALOOT_OIDC_CREDENTIAL_BINDINGS", "[]")
+    now = 10.0
+    deadlines = []
+    resolve = oidc_transport._resolve
+
+    def advancing(host, port, deadline):
+        nonlocal now
+        answers = resolve(host, port, deadline)
+        deadlines.append(deadline)
+        now += 14 if len(deadlines) == 1 else 1
+        return answers
+
+    monkeypatch.setattr(oidc_transport, "monotonic", lambda: now)
+    monkeypatch.setattr(oidc_transport, "_resolve", advancing)
+    with oidc_transport.oidc_http_client() as client, pytest.raises(ValueError, match="issuer discovery failed"):
+        legacy_oidc_profile(client, profile_id="fixture", version="1.0.0", reason="Fixture", algorithms=["EdDSA"])
+    assert deadlines == [25, 25]
+    assert requests == []

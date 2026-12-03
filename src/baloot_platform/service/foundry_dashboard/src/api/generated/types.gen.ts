@@ -4463,6 +4463,12 @@ export type NormalizedExactStateV1Response = {
  */
 export type OidcBeginRequest = {
     /**
+     * Browsernonce
+     *
+     * A private, random browser nonce shared by overlapping sign-in starts.
+     */
+    browserNonce: string;
+    /**
      * Providerid
      */
     providerId: string;
@@ -4487,7 +4493,7 @@ export type OidcCallbackRequest = {
     /**
      * State
      *
-     * The browser must return the sign-in cookie issued by begin for this state, using the same HTTPS origin and Baloot session.
+     * The browser must return the sign-in cookie issued by begin, using the same HTTPS origin and Baloot session.
      */
     state: string;
 };
@@ -19742,7 +19748,7 @@ export type OidcCompleteApiV1SecurityOidcCallbackPostErrors = {
      */
     502: OidcErrorResponse;
     /**
-     * Provider configuration or sign-in unavailable
+     * Provider configuration unavailable. Contact support. If the session could not be saved, start a new sign-in.
      */
     503: OidcErrorResponse;
 };

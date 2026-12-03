@@ -16,6 +16,7 @@ from baloot_platform.security import (
     AesGcmPayloadCipher, AuthorizationPolicy, PasskeyChallengeService, ROLE_SCOPES, Scope,
     SignedAccessTokenService, WebSocketTicketService,
 )
+from baloot_platform.security.oidc import OidcSigningKeyError
 from baloot_platform.security.state_v20 import OidcIdentityConflict, SQLiteOidcIssuerChange, complete_oidc_sign_in
 from baloot_platform.storage.request_context import CURRENT_DATABASE_IDENTITY
 
@@ -27,15 +28,16 @@ OIDC_CALLBACK = "/oidc:callback"
 OIDC_SIGN_IN_PATHS = frozenset((SECURITY_PREFIX + OIDC_BEGIN, SECURITY_PREFIX + OIDC_CALLBACK))
 _OIDC_SIGN_IN_UNAVAILABLE = "Sign-in is temporarily unavailable. Start a new sign-in and try again."
 _OIDC_VERIFICATION_FAILED = "Unable to verify sign-in. Start a new sign-in and try again."
-_OIDC_BROWSER_COOKIE = "__Host-baloot_oidc_"
+_OIDC_BROWSER_COOKIE = "__Host-baloot_oidc"
 _OIDC_COOKIE_DESCRIPTION = (
-    "The browser must return the sign-in cookie issued by begin for this state, "
+    "The browser must return the sign-in cookie issued by begin, "
     "using the same HTTPS origin and Baloot session."
 )
+_OIDC_NONCE_DESCRIPTION = "A private, random browser nonce shared by overlapping sign-in starts."
 
 
-def _oidc_cookie_context(state: str) -> bytes:
-    return f"{state}.{CURRENT_DATABASE_IDENTITY.get().session_id}".encode()
+def _oidc_cookie_context() -> bytes:
+    return CURRENT_DATABASE_IDENTITY.get().session_id.encode()
 
 
 def _read_oidc_binding(request: Request, state: str, cipher: AesGcmPayloadCipher) -> str | None:
@@ -43,11 +45,11 @@ def _read_oidc_binding(request: Request, state: str, cipher: AesGcmPayloadCipher
 
     if not re.fullmatch(r"[A-Za-z0-9_-]{32}", state):
         return None
-    cookie = request.cookies.get(_OIDC_BROWSER_COOKIE + state)
+    cookie = request.cookies.get(_OIDC_BROWSER_COOKIE)
     if not cookie:
         return None
     try:
-        return cipher.decrypt_json(cookie, aad=_oidc_cookie_context(state))["binding"]
+        return cipher.decrypt_json(cookie, aad=_oidc_cookie_context())["binding"]
     except (ValueError, KeyError, TypeError, AttributeError, InvalidTag):
         return None
 
@@ -70,6 +72,7 @@ class TokenRequest(BaseModel):
 
 class OidcBeginRequest(BaseModel):
     providerId: str
+    browserNonce: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$", description=_OIDC_NONCE_DESCRIPTION)
     returnTo: str = "/"
 
 
@@ -114,6 +117,7 @@ def build_security_router(
 ) -> APIRouter:
     router = APIRouter(prefix=SECURITY_PREFIX, tags=["security"])
     browser_cipher = AesGcmPayloadCipher(hmac.digest(tokens.secret, b"baloot:oidc-browser:v1", "sha256"))
+    proof_index_key = hmac.digest(tokens.secret, b"baloot:oidc-browser-index:v1", "sha256")
 
     @router.get("/capabilities")
     def capabilities(request: Request):
@@ -150,7 +154,7 @@ def build_security_router(
         OIDC_BEGIN,
         responses={
             200: {"headers": {"Set-Cookie": {
-                "description": "A secure sign-in cookie named __Host-baloot_oidc_ followed by the returned state.",
+                "description": "The secure __Host-baloot_oidc cookie shared by sign-ins in this browser session.",
                 "schema": {"type": "string"},
             }}},
             404: {"model": OidcErrorResponse, "description": "Provider unavailable"},
@@ -162,16 +166,18 @@ def build_security_router(
         provider = oidc.providers.get(body.providerId) if oidc else None
         if provider is None:
             raise HTTPException(404, "OIDC provider is not configured")
-        binding = secrets.token_urlsafe(32)
+        context = _oidc_cookie_context()
+        key = hmac.digest(proof_index_key, body.browserNonce.encode() + b"." + context, "sha256").hex()
+        proposed = browser_cipher.encrypt_json({"binding": secrets.token_urlsafe(32)}, aad=context)
+        proof, now = oidc.transactions.browser_proof(key, proposed)
+        binding = browser_cipher.decrypt_json(proof, aad=context)["binding"]
         transaction = oidc.transactions.create(
             provider.provider_id, return_to=body.returnTo,
             provider_binding=provider.transaction_binding(),
-            browser_binding=binding,
+            browser_binding=binding, now=now,
         )
-        # Separate cookies let simultaneous begins retain proofs for both states.
-        proof = browser_cipher.encrypt_json({"binding": binding}, aad=_oidc_cookie_context(transaction.state))
         response.set_cookie(
-            _OIDC_BROWSER_COOKIE + transaction.state, proof, max_age=oidc.transactions.ttl_seconds,
+            _OIDC_BROWSER_COOKIE, proof, max_age=oidc.transactions.ttl_seconds,
             path="/", secure=True, httponly=True, samesite="lax",
         )
         response.headers["Cache-Control"] = "no-store"
@@ -190,13 +196,16 @@ def build_security_router(
             400: {"model": OidcErrorResponse, "description": "Sign-in could not be verified. Start a new sign-in."},
             409: {"model": OidcErrorResponse, "description": "Account link conflict. Contact support."},
             502: {"model": OidcErrorResponse, "description": "Token exchange failed. Start a new sign-in."},
-            503: {"model": OidcErrorResponse, "description": "Provider configuration or sign-in unavailable"},
+            503: {"model": OidcErrorResponse, "description": (
+                "Provider configuration unavailable. Contact support. "
+                "If the session could not be saved, start a new sign-in."
+            )},
         },
     )
     def oidc_complete(body: OidcCallbackRequest, request: Request):
         oidc = _current_oidc(request)
         if oidc is None:
-            raise HTTPException(400, "OIDC provider is not configured")
+            raise HTTPException(400, _OIDC_VERIFICATION_FAILED)
         binding = _read_oidc_binding(request, body.state, browser_cipher)
         if binding is None:
             raise HTTPException(400, _OIDC_VERIFICATION_FAILED)
@@ -211,6 +220,12 @@ def build_security_router(
                 error_type=type(exc).__name__,
             )
             raise HTTPException(502, _OIDC_SIGN_IN_UNAVAILABLE) from None
+        except OidcSigningKeyError as exc:
+            log_event(
+                "oidc.signing_keys_failed", level=logging.WARNING, request_id=request.state.request_id,
+                error_type=type(exc).__name__,
+            )
+            raise HTTPException(400, _OIDC_VERIFICATION_FAILED) from None
         except (ValueError, RuntimeError):
             raise HTTPException(400, _OIDC_VERIFICATION_FAILED) from None
         claims = dict(result["claims"])

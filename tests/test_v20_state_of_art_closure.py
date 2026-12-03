@@ -12,6 +12,7 @@ from email.message import Message
 from io import BytesIO
 from pathlib import Path
 from threading import Barrier
+from threading import Event
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPHandler, HTTPSHandler
@@ -177,11 +178,13 @@ def test_oidc_callback_failure_requires_new_sign_in(tmp_path, monkeypatch, caplo
         app.state.oidc = SimpleNamespace(current=lambda: service)
 
         def begin():
-            response = client.post("/api/v1/security/oidc:begin", json={"providerId": provider.provider_id})
+            response = client.post(
+                "/api/v1/security/oidc:begin", json={"providerId": provider.provider_id, "browserNonce": "a" * 43},
+            )
             assert response.status_code == 200
             assert response.headers["cache-control"] == "no-store"
             cookie = response.headers["set-cookie"]
-            assert cookie.startswith(f"__Host-baloot_oidc_{response.json()['state']}=enc:v1:")
+            assert cookie.startswith("__Host-baloot_oidc=enc:v1:")
             assert all(flag in cookie for flag in ("HttpOnly", "Secure", "Path=/", "SameSite=lax"))
             return {"providerId": provider.provider_id, "state": response.json()["state"], "code": "fixture-code"}
 
@@ -193,7 +196,7 @@ def test_oidc_callback_failure_requires_new_sign_in(tmp_path, monkeypatch, caplo
             rejected = other_browser.post(callback, json=original)
             assert rejected.status_code == 400 and rejected.json() == verification_failed
             assert other_browser.post(
-                "/api/v1/security/oidc:begin", json={"providerId": provider.provider_id},
+                "/api/v1/security/oidc:begin", json={"providerId": provider.provider_id, "browserNonce": "b" * 43},
             ).status_code == 200
             rejected = other_browser.post(callback, json=original)
             assert rejected.status_code == 400 and rejected.json() == verification_failed
@@ -230,7 +233,7 @@ def test_oidc_callback_failure_requires_new_sign_in(tmp_path, monkeypatch, caplo
         assert completed.json()["session"]["token"]
 
 
-def test_oidc_browser_keeps_both_overlapping_first_sign_ins(tmp_path, monkeypatch):
+def test_oidc_browser_keeps_one_proof_for_overlapping_first_sign_ins(tmp_path, monkeypatch):
     from baloot_platform.identity import IdentityService
     from baloot_platform.identity.store import SQLiteIdentityStore
 
@@ -243,13 +246,13 @@ def test_oidc_browser_keeps_both_overlapping_first_sign_ins(tmp_path, monkeypatc
         allowed_algorithms=("EdDSA",),
     )
     starts = Barrier(2)
-    create = transactions.create
+    create_proof = transactions.browser_proof
 
     def overlapping(*args, **kwargs):
         starts.wait(timeout=5)
-        return create(*args, **kwargs)
+        return create_proof(*args, **kwargs)
 
-    monkeypatch.setattr(transactions, "create", overlapping)
+    monkeypatch.setattr(transactions, "browser_proof", overlapping)
     app = security_probe_app()
     app.include_router(build_security_router(identities, SignedAccessTokenService(b"a" * 32), None, None, None, store))
     calls = 0
@@ -269,31 +272,61 @@ def test_oidc_browser_keeps_both_overlapping_first_sign_ins(tmp_path, monkeypatc
             },
         ))
         begun = list(requests.map(lambda _: browser.post(
-            "/api/v1/security/oidc:begin", json={"providerId": "demo"},
+            "/api/v1/security/oidc:begin", json={"providerId": "demo", "browserNonce": "a" * 43},
             headers={"cookie": "__Host-baloot_oidc=" + "a" * 64},
         ), range(2)))
         assert all(result.status_code == 200 for result in begun)
         first, second = [result.json()["state"] for result in begun]
         assert first != second
-        first_name, second_name = ["__Host-baloot_oidc_" + state for state in (first, second)]
-        first_proof, second_proof = [browser.cookies[name] for name in (first_name, second_name)]
-        assert first_proof.startswith("enc:v1:") and second_proof.startswith("enc:v1:")
+        cookie_name = "__Host-baloot_oidc"
+        assert [*browser.cookies] == [cookie_name]
+        proof = browser.cookies[cookie_name]
+        assert proof.startswith("enc:v1:")
+        assert begun[0].headers["set-cookie"] == begun[1].headers["set-cookie"]
         callback = "/api/v1/security/oidc:callback"
         first_body = {"providerId": "demo", "state": first, "code": "fixture-code"}
-        for invalid in ("a" * 64, second_proof):
-            refused = browser.post(callback, json=first_body, headers={"cookie": f"{first_name}={invalid}"})
-            assert refused.status_code == 400
+        refused = browser.post(callback, json=first_body, headers={"cookie": f"{cookie_name}=" + "a" * 64})
+        assert refused.status_code == 400
         assert calls == 0
         assert browser.post(callback, json=first_body).status_code == 200
         assert browser.post(callback, json={**first_body, "state": second}).status_code == 200
+        monkeypatch.setattr(transactions, "browser_proof", create_proof)
+        again = browser.post("/api/v1/security/oidc:begin", json={"providerId": "demo", "browserNonce": "a" * 43})
+        assert again.status_code == 200 and browser.cookies[cookie_name] == proof
         assert calls == 2
 
 
-@pytest.mark.parametrize("malformed", [{"keys": 42}, {"keys": [None]}, []])
-def test_oidc_malformed_signing_keys_return_safe_restart(tmp_path, oidc_dns, malformed):
+def test_sqlite_oidc_browser_proof_is_shared_until_expiration(tmp_path):
+    path = tmp_path / "security.sqlite3"
+    worker_one = SQLiteSecurityStateStore(path)
+    worker_two = SQLiteSecurityStateStore(path)
+    key = "browser.fixture"
+    barrier = Barrier(2)
+
+    def create(store, proposal):
+        barrier.wait(timeout=5)
+        return store.oidc_browser_proof(key, proposal, 10, 20)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(create, worker_one, "fixture-sealed-one")
+        second = workers.submit(create, worker_two, "fixture-sealed-two")
+        proof = first.result(timeout=5)
+        assert second.result(timeout=5) == proof
+    assert worker_two.oidc_browser_proof(key, "fixture-sealed-three", 19, 29) == proof
+    assert worker_one.oidc_browser_proof(key, "fixture-sealed-four", 29, 39) == "fixture-sealed-four"
+
+
+@pytest.mark.parametrize("failure", [
+    "discovery-status", "discovery-transport", "discovery-redirect", "keys-status",
+    "discovery-json", "discovery-shape", "discovery-address",
+    "keys-transport", "keys-redirect", "keys-json", "keys-object", "keys-shape", "keys-member",
+    "keys-alg-type", "keys-unknown-id",
+])
+def test_oidc_signing_key_failures_return_safe_restart(tmp_path, oidc_dns, monkeypatch, caplog, failure):
     import jwt
     from baloot_platform.identity import IdentityService
     from baloot_platform.identity.store import SQLiteIdentityStore
+    from baloot_platform.observability import EVENT_LOGGER
 
     store = SQLiteSecurityStateStore(tmp_path / "security.sqlite3")
     identities = IdentityService(SQLiteIdentityStore(tmp_path / "identity.sqlite3"))
@@ -304,7 +337,31 @@ def test_oidc_malformed_signing_keys_return_safe_restart(tmp_path, oidc_dns, mal
     )
     key = Ed25519PrivateKey.generate()
     token = jwt.encode({"sub": "fixture"}, key, algorithm="EdDSA", headers={"kid": "fixture"})
+    marker = "fixture-provider-error-private"
+    malformed = {
+        "keys-object": [marker],
+        "keys-shape": {"keys": 42},
+        "keys-member": {"keys": [None]},
+        "keys-alg-type": {"keys": [{"kty": "RSA", "alg": [marker]}]},
+        "keys-unknown-id": {"keys": [{
+            **json.loads(jwt.algorithms.OKPAlgorithm.to_jwk(key.public_key())), "kid": marker,
+        }]},
+    }
+    if failure == "keys-alg-type":
+        with pytest.raises(TypeError, match="unhashable type"):
+            jwt.PyJWKSet.from_dict(malformed[failure])
+    if failure == "discovery-address":
+        oidc_dns["keys.example"] = ("::ffff:808:808",)
     paths = []
+
+    def upstream_error(phase, request):
+        if failure == phase + "-status":
+            return httpx.Response(503, json={"fixture": marker})
+        if failure == phase + "-redirect":
+            return httpx.Response(302, headers={"Location": f"https://other.example/{marker}"})
+        if failure == phase + "-transport":
+            raise httpx.ReadTimeout(marker, request=request)
+        return None
 
     def exchange(request):
         path = request.url.path
@@ -312,9 +369,20 @@ def test_oidc_malformed_signing_keys_return_safe_restart(tmp_path, oidc_dns, mal
         if path == "/token":
             return httpx.Response(200, json={"id_token": token})
         if path == "/.well-known/openid-configuration":
-            return httpx.Response(200, json={"issuer": provider.issuer, "jwks_uri": "https://keys.example/keys"})
+            refused = upstream_error("discovery", request)
+            if refused is not None:
+                return refused
+            if failure == "discovery-json":
+                return httpx.Response(200, content=marker)
+            issuer = [marker] if failure == "discovery-shape" else provider.issuer
+            return httpx.Response(200, json={"issuer": issuer, "jwks_uri": "https://keys.example/keys"})
         assert path == "/keys"
-        return httpx.Response(200, json=malformed)
+        refused = upstream_error("keys", request)
+        if refused is not None:
+            return refused
+        if failure == "keys-json":
+            return httpx.Response(200, content=marker)
+        return httpx.Response(200, json=malformed[failure])
 
     app = security_probe_app()
     app.include_router(build_security_router(identities, SignedAccessTokenService(b"a" * 32), None, None, None, store))
@@ -323,14 +391,29 @@ def test_oidc_malformed_signing_keys_return_safe_restart(tmp_path, oidc_dns, mal
     ) as browser:
         service = OidcCallbackService({"demo": provider}, PkceTransactionStore(backend=store), http_client=outbound)
         app.state.oidc = SimpleNamespace(current=lambda: service)
-        begun = browser.post("/api/v1/security/oidc:begin", json={"providerId": "demo"})
+        begun = browser.post("/api/v1/security/oidc:begin", json={"providerId": "demo", "browserNonce": "a" * 43})
         assert begun.status_code == 200
         body = {"providerId": "demo", "state": begun.json()["state"], "code": "fixture-code"}
-        for _ in range(2):
-            refused = browser.post("/api/v1/security/oidc:callback", json=body)
-            assert refused.status_code == 400
-            assert refused.json() == {"detail": "Unable to verify sign-in. Start a new sign-in and try again."}
-        assert paths == ["/token", "/.well-known/openid-configuration", "/keys"]
+        with monkeypatch.context() as probe, caplog.at_level(logging.INFO):
+            probe.setattr(EVENT_LOGGER, "propagate", True)
+            first = len(caplog.records)
+            callback = "/api/v1/security/oidc:callback"
+            initial = browser.post(callback, json=body)
+            replay = browser.post(callback, json=body)
+            for refused in (initial, replay):
+                assert refused.status_code == 400
+                assert refused.json() == {"detail": "Unable to verify sign-in. Start a new sign-in and try again."}
+        records = caplog.records[first:]
+        event, = (record for record in records if record.name == EVENT_LOGGER.name
+                  and json.loads(record.getMessage())["event"] == "oidc.signing_keys_failed")
+        assert json.loads(event.getMessage()) == {
+            "event": "oidc.signing_keys_failed", "request_id": initial.headers["x-request-id"],
+            "error_type": "OidcSigningKeyError",
+        }
+        assert event.exc_info is None and event.stack_info is None
+        assert all(marker not in record.getMessage() and token not in record.getMessage() for record in records)
+        expected_paths = ["/token", "/.well-known/openid-configuration"]
+        assert paths == expected_paths + ([] if failure.startswith("discovery") else ["/keys"])
         assert store.get_external_identity("demo", provider.issuer, "fixture") is None
 
 
@@ -554,7 +637,7 @@ def test_v20_oidc_registry_drives_api_and_preserves_audit(
             assert client.get("/api/v1/security/capabilities", headers=headers).json()["oidcProviders"] == ["alpha", "beta"]
             states = {}
             for key in ("alpha", "beta"):
-                begin = client.post("/api/v1/security/oidc:begin", json={"providerId": key})
+                begin = client.post("/api/v1/security/oidc:begin", json={"providerId": key, "browserNonce": "a" * 43})
                 assert begin.status_code == 200
                 states[key] = begin.json()["state"]
                 url = urlsplit(begin.json()["authorizationUrl"])
@@ -563,7 +646,7 @@ def test_v20_oidc_registry_drives_api_and_preserves_audit(
                 assert params["client_id"] == [f"{key}-client"]
                 assert params["prompt"] == ["login"]
                 assert params["code_challenge_method"] == ["S256"]
-            unknown = client.post("/api/v1/security/oidc:begin", json={"providerId": "legacy"})
+            unknown = client.post("/api/v1/security/oidc:begin", json={"providerId": "legacy", "browserNonce": "a" * 43})
             assert unknown.status_code == 404
             updated_alpha = {**_oidc_row("alpha"), "token_endpoint": "https://alpha.example/new-token",
                              "scopes": ["openid", "fixture:read"]}
@@ -578,7 +661,7 @@ def test_v20_oidc_registry_drives_api_and_preserves_audit(
             })
             assert stale.status_code == 400
             assert stale.json() == {"detail": "Unable to verify sign-in. Start a new sign-in and try again."}
-            begin = client.post("/api/v1/security/oidc:begin", json={"providerId": "alpha"})
+            begin = client.post("/api/v1/security/oidc:begin", json={"providerId": "alpha", "browserNonce": "a" * 43})
             assert parse_qs(urlsplit(begin.json()["authorizationUrl"]).query)["scope"] == ["openid fixture:read"]
             oidc_configuration.retire_profile(
                 replacement_revision["revisionId"], expected_etag=replacement_revision["etag"],
@@ -604,16 +687,17 @@ def test_v20_oidc_request_validation_respects_the_application_root(monkeypatch):
     session = api.IDENTITY.create_guest("Request validation fixture")["session"]
     mount = "/fixture-prefix"
     with TestClient(probe, root_path=mount) as client:
-        for route, body, handler_status in (
-            (OIDC_BEGIN, {"providerId": "fixture"}, 404),
-            (OIDC_CALLBACK, {"providerId": "fixture", "state": "fixture", "code": "fixture"}, 400),
+        for route, body, handler_status, detail in (
+            (OIDC_BEGIN, {"providerId": "fixture", "browserNonce": "a" * 43}, 404, "OIDC provider is not configured"),
+            (OIDC_CALLBACK, {"providerId": "fixture", "state": "fixture", "code": "fixture"}, 400,
+             "Unable to verify sign-in. Start a new sign-in and try again."),
         ):
             path = mount + SECURITY_PREFIX + route
             response = client.post(path, content=json.dumps(body), headers={"content-type": "text/plain"})
             assert response.status_code == 415, response.text
             response = client.post(path, json=body)
             assert response.status_code == handler_status, response.text
-            assert response.json()["detail"] == "OIDC provider is not configured"
+            assert response.json()["detail"] == detail
 
             client.cookies.set(COOKIE_NAME, session["token"])
             for headers in ({}, {"x-csrf-token": "incorrect"}):
@@ -622,7 +706,7 @@ def test_v20_oidc_request_validation_respects_the_application_root(monkeypatch):
                 assert response.json()["detail"] == "csrf token required"
             response = client.post(path, json=body, headers={"x-csrf-token": session["csrfToken"]})
             assert response.status_code == handler_status, response.text
-            assert response.json()["detail"] == "OIDC provider is not configured"
+            assert response.json()["detail"] == detail
             client.cookies.clear()
 
 
@@ -771,6 +855,56 @@ def test_v20_oidc_startup_follows_current_published_revision(monkeypatch, oidc_c
         load_oidc_providers(oidc_configuration)
 
 
+def test_oidc_runtime_refresh_does_not_hold_the_sign_in_lock_during_dns(
+    monkeypatch, oidc_configuration, oidc_dns,
+):
+    from baloot_platform.security import oidc, oidc_transport
+
+    monkeypatch.setenv("BALOOT_OIDC_PROVIDERS_PROFILE", "signin")
+    oidc_configuration.create_profile(
+        family=OIDC_PROVIDER_FAMILY, payload=_oidc_profile({"alpha": _oidc_row("alpha")}),
+        created_by="operator", publish=True,
+    )
+    lookup = oidc_transport.getaddrinfo
+    entered, release = Event(), Event()
+    attempts = []
+    clock = 10.0
+    monkeypatch.setattr(oidc, "monotonic", lambda: clock)
+
+    def resolver(host, port, *, type):
+        if host == "beta.example":
+            attempts.append(host)
+            if len(attempts) == 1:
+                entered.set()
+                assert release.wait(5)
+                raise OSError("fixture resolver unavailable")
+        return lookup(host, port, type=type)
+
+    with http_oidc_runtime(oidc_configuration, object()) as runtime, ThreadPoolExecutor(max_workers=2) as executor:
+        updated = _oidc_profile({"beta": _oidc_row("beta")})
+        updated["profile"]["version"] = "1.0.1"
+        oidc_configuration.create_profile(
+            family=OIDC_PROVIDER_FAMILY, payload=updated, created_by="operator", publish=True,
+        )
+        monkeypatch.setattr(oidc_transport, "getaddrinfo", resolver)
+        first = executor.submit(runtime.current)
+        try:
+            assert entered.wait(3)
+            second = executor.submit(runtime.current)
+            with pytest.raises(RuntimeError, match="refresh is temporarily unavailable"):
+                second.result(timeout=2)
+        finally:
+            release.set()
+        with pytest.raises(ValueError, match="host must resolve to public IP addresses"):
+            first.result(timeout=3)
+        with pytest.raises(RuntimeError, match="refresh is temporarily unavailable"):
+            runtime.current()
+        assert attempts == ["beta.example"]
+        clock += 5
+        assert set(runtime.current().providers) == {"beta"}
+        assert attempts == ["beta.example", "beta.example"]
+
+
 def test_v20_oidc_registry_refuses_rollout_conditions(monkeypatch, oidc_configuration):
     monkeypatch.setenv("BALOOT_OIDC_PROVIDERS_PROFILE", "signin")
     oidc_configuration.create_profile(
@@ -787,6 +921,55 @@ def test_v20_oidc_registry_preserves_provider_keys(oidc_dns_answers, keys):
         _oidc_profile({key: _oidc_row(key) for key in keys})
     )
     assert list(validated.providers) == keys
+
+
+def test_oidc_discovery_failure_backs_off_without_holding_the_provider_lock(oidc_dns, monkeypatch):
+    from baloot_platform.security import oidc, oidc_transport
+
+    provider = OidcProviderConfig(
+        "demo", "https://issuer.example", "https://issuer.example/auth",
+        "https://issuer.example/token", "fixture-client", "https://app.example/callback",
+        allowed_algorithms=("EdDSA",),
+    )
+    clock = 10.0
+    monkeypatch.setattr(oidc, "monotonic", lambda: clock)
+    entered, release = Event(), Event()
+    lookup = oidc_transport.getaddrinfo
+    attempts = 0
+
+    def resolver(host, port, *, type):
+        nonlocal attempts
+        assert host == "keys.example"
+        attempts += 1
+        if attempts == 1:
+            entered.set()
+            assert release.wait(5)
+            raise OSError("fixture DNS error")
+        return lookup(host, port, type=type)
+
+    monkeypatch.setattr(oidc_transport, "getaddrinfo", resolver)
+    metadata = {"issuer": provider.issuer, "jwks_uri": "https://keys.example/keys"}
+    with (
+        httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=metadata))) as http,
+        ThreadPoolExecutor(max_workers=2) as callers,
+    ):
+        service = OidcCallbackService({"demo": provider}, PkceTransactionStore(), http_client=http)
+        initial = callers.submit(service._jwks_client, provider)
+        try:
+            assert entered.wait(3)
+            next_call = callers.submit(service._jwks_client, provider)
+            with pytest.raises(oidc.OidcSigningKeyError, match="temporarily unavailable"):
+                next_call.result(timeout=2)
+        finally:
+            release.set()
+        with pytest.raises(oidc.OidcSigningKeyError, match="host must resolve to public IP addresses"):
+            initial.result(timeout=3)
+        with pytest.raises(oidc.OidcSigningKeyError, match="temporarily unavailable"):
+            service._jwks_client(provider)
+        assert attempts == 1
+        clock += 5
+        assert service._jwks_client(provider).uri == metadata["jwks_uri"]
+        assert attempts == 2
 
 
 @pytest.mark.parametrize("algorithm", ["EdDSA", "RS256"])
@@ -880,14 +1063,17 @@ def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, 
         metadata["issuer"] = provider.issuer.rstrip("/")
         with pytest.raises(ValueError, match="discovery issuer mismatch"):
             complete()
+        rotation_clock += 5.0
         metadata["issuer"] = provider.issuer
         metadata["jwks_uri"] = "http://keys.example/oidc/public"
         with pytest.raises(ValueError, match="absolute HTTPS URL"):
             complete()
+        rotation_clock += 5.0
         metadata["jwks_uri"] = jwks_url
         oidc_dns["keys.example"] = ("fe80::1",)
         with pytest.raises(ValueError, match="host must resolve to public IP addresses"):
             complete()
+        rotation_clock += 5.0
         assert jwks_reads == []
         del oidc_dns["keys.example"]
         discovery_reads.clear()

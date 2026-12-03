@@ -9,6 +9,7 @@
     "tests/test_ortools_scenario_model.py": "103/579 cases after 2400s projects about 13491s; shard the complete node set on each Python version in the full workflow matrix."
   },
   "additionalSources": {
+    "tests/test_oidc_transport.py": "Hosted PR 317 run 47066050558 job 144119804920, head 9c622190a32386670e5cf60172b671adf952ce13: 3.339s elapsed for all eight file tests. One assertion failed, so the sample is for scheduling only.",
     "tests/test_research_profile_publication_parity.py": "Scheduling weight: median completed file duration across Python 3.12 and 3.13 receipts from main runs 45405321120 and 45401279200.",
     "tests/test_research_scenario_v4_api_estimate.py": "Scheduling weight: median completed file duration across Python 3.12 and 3.13 receipts from main runs 45405321120 and 45401279200.",
     "tests/test_v9_shared_explain_review.py": "Scheduling weight: median completed file duration across Python 3.12 and 3.13 receipts from main runs 45405321120 and 45401279200.",
@@ -177,6 +178,7 @@
     "tests/test_holdout_candidates.py": 1489.03,
     "tests/test_informed_project_visibility.py": 1.018,
     "tests/test_nightly_candidates.py": 8.313,
+    "tests/test_oidc_transport.py": 3.339,
     "tests/test_ortools_scenario_model.py": 2400,
     "tests/test_outcome_auction.py": 1.577,
     "tests/test_outcome_benchmark.py": 1.322,
@@ -305,6 +307,7 @@
     "tests/test_negative_project_prefix.py": 16.206,
     "tests/test_nightly_candidates.py": 8.313,
     "tests/test_observer_information_projection.py": 3.707,
+    "tests/test_oidc_transport.py": 3.339,
     "tests/test_openapi_drift.py": 47.698,
     "tests/test_optional_project_declarations_v1.py": 19.85,
     "tests/test_organic_foundry_audit_contracts.py": 14.749,

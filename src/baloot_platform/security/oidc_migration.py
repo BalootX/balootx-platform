@@ -29,6 +29,7 @@ from .oidc import (
     resolve_oidc_client_secrets,
     validate_oidc_provider_profile,
 )
+from .oidc_transport import OidcHttpClient, oidc_io_budget
 from .state_v20 import oidc_identity_rls_active
 
 
@@ -37,7 +38,7 @@ class _OIDCMigrationRefusal(ValueError):
 
 
 def legacy_oidc_profile(
-    client: httpx.Client, *, profile_id: str, version: str, reason: str, algorithms: list[str]
+    client: httpx.Client | OidcHttpClient, *, profile_id: str, version: str, reason: str, algorithms: list[str]
 ) -> tuple[str, dict[str, Any]]:
     fields = ("issuer", "authorization_endpoint", "token_endpoint", "client_id", "redirect_uri")
     provider = {field: os.environ.get(f"BALOOT_OIDC_{field.upper()}") for field in fields}
@@ -53,15 +54,16 @@ def legacy_oidc_profile(
         "providers": {provider_id: {**provider, "allowed_algorithms": algorithms}},
     }
     # The legacy spelling can differ by a trailing slash before Discovery establishes the exact issuer.
-    if provider_id in resolve_oidc_client_secrets(validate_oidc_provider_profile(payload), legacy_discovery=True):
-        payload["providers"][provider_id]["client_secret_env"] = LEGACY_OIDC_CLIENT_SECRET_ENV
-    if "BALOOT_OIDC_JWKS_URI" in os.environ:
-        logging.getLogger(__name__).warning("The legacy JWKS override is ignored; OIDC Discovery is required")
-    issuer, _ = discover_oidc_issuer(client, legacy_issuer, timeout=DEFAULT_OIDC_HTTP_TIMEOUT)
-    if issuer.rstrip("/") != legacy_issuer.rstrip("/"):
-        raise _OIDCMigrationRefusal("discovered issuer differs from legacy issuer beyond a trailing slash")
-    payload["providers"][provider_id]["issuer"] = issuer
-    resolve_oidc_client_secrets(validate_oidc_provider_profile(payload))
+    with oidc_io_budget(DEFAULT_OIDC_HTTP_TIMEOUT):
+        if provider_id in resolve_oidc_client_secrets(validate_oidc_provider_profile(payload), legacy_discovery=True):
+            payload["providers"][provider_id]["client_secret_env"] = LEGACY_OIDC_CLIENT_SECRET_ENV
+        if "BALOOT_OIDC_JWKS_URI" in os.environ:
+            logging.getLogger(__name__).warning("The legacy JWKS override is ignored; OIDC Discovery is required")
+        issuer, _ = discover_oidc_issuer(client, legacy_issuer, timeout=DEFAULT_OIDC_HTTP_TIMEOUT)
+        if issuer.rstrip("/") != legacy_issuer.rstrip("/"):
+            raise _OIDCMigrationRefusal("discovered issuer differs from legacy issuer beyond a trailing slash")
+        payload["providers"][provider_id]["issuer"] = issuer
+        resolve_oidc_client_secrets(validate_oidc_provider_profile(payload))
     return legacy_issuer, payload
 
 

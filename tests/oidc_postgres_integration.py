@@ -412,6 +412,8 @@ def test_sqlite_oidc_storage_survives_release_roundtrip(root, tmp_path, monkeypa
     monkeypatch.setenv("BALOOT_OIDC_PROVIDERS_PROFILE", "signin")
     monkeypatch.setenv("BALOOT_OIDC_ISSUER", issuer)
     monkeypatch.delenv("BALOOT_OIDC_PROVIDER_ID", raising=False)
+    ticks = 0.0
+    monkeypatch.setattr("baloot_platform.security.oidc.monotonic", lambda: ticks)
     configuration.create_profile(family="oidc_providers", payload=payload, created_by="fixture", publish=True)
     with http_oidc_runtime(configuration, state) as runtime:
         provider_config = runtime.current().providers[provider]
@@ -428,12 +430,13 @@ def test_sqlite_oidc_storage_survives_release_roundtrip(root, tmp_path, monkeypa
         with pytest.raises(ValueError, match="requires its original issuer"):
             runtime.current()
         monkeypatch.delenv("BALOOT_OIDC_ISSUER")
+        ticks += 5
         with pytest.raises(SQLiteOidcIssuerChange, match="requires its original issuer"):
             runtime.current()
         unavailable = {"detail": "OIDC provider configuration is unavailable. Contact support to continue."}
         callback_body = {"providerId": provider, "state": "fixture-state", "code": "fixture-code"}
         with TestClient(app, base_url="https://app.example") as client:
-            response = client.post("/api/v1/security/oidc:begin", json={"providerId": provider})
+            response = client.post("/api/v1/security/oidc:begin", json={"providerId": provider, "browserNonce": "a" * 43})
             assert response.status_code == 503 and response.json() == unavailable
             response = client.post("/api/v1/security/oidc:callback", json=callback_body)
             assert response.status_code == 503 and response.json() == unavailable
@@ -445,7 +448,7 @@ def test_sqlite_oidc_storage_survives_release_roundtrip(root, tmp_path, monkeypa
                 transactions=PkceTransactionStore(),
             )
             app.state.oidc = SimpleNamespace(current=lambda: callback)
-            begun = client.post("/api/v1/security/oidc:begin", json={"providerId": provider})
+            begun = client.post("/api/v1/security/oidc:begin", json={"providerId": provider, "browserNonce": "a" * 43})
             assert begun.status_code == 200
             callback_body["state"] = begun.json()["state"]
             response = client.post("/api/v1/security/oidc:callback", json=callback_body)
@@ -1006,9 +1009,10 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
             (issuer, subject),
         ).fetchone()
 
-    def begin(client, *, code, subject, issuer=canonical, headers=None):
+    def begin(client, *, code, subject, issuer=canonical, headers=None, browser_nonce="a" * 43):
         response = client.post(
-            "/api/v1/security/oidc:begin", headers=headers, json={"providerId": "default", "returnTo": "/app"},
+            "/api/v1/security/oidc:begin", headers=headers,
+            json={"providerId": "default", "returnTo": "/app", "browserNonce": browser_nonce},
         )
         assert response.status_code == 200, response.text
         started = response.json()
@@ -1304,7 +1308,7 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
             current_client, code="fixture-signed-in", subject="existing",
             headers={**session_headers, "x-csrf-token": guest.json()["csrfToken"]},
         )
-        binding_name = "__Host-baloot_oidc_" + signed_in["state"]
+        binding_name = "__Host-baloot_oidc"
         flow_cookie = f"{binding_name}={current_client.cookies[binding_name]}"
         other_guest = current_client.post("/api/v1/auth/guest", json={"displayName": "Second fixture guest"})
         assert other_guest.status_code == 201
@@ -1453,8 +1457,10 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
             audit = configuration.store.events_with_verification("profile", revision_id)
             assert audit["verification"]["valid"]
             assert audit["items"][-1]["eventType"] == "oidc_issuer_rolled_back"
-        assert current_client.post("/api/v1/security/oidc:begin", json={"providerId": "default"}).status_code == 404
-        assert callback(current_client, drain).json()["detail"] == "OIDC provider is not configured"
+        assert current_client.post(
+            "/api/v1/security/oidc:begin", json={"providerId": "default", "browserNonce": "a" * 43},
+        ).status_code == 404
+        assert callback(current_client, drain).json() == verification_failed
         assert_registry_boundary(revision_id)
         assert_registry_boundary(newer_revision["revisionId"])
         previous_existing = begin(
@@ -1475,8 +1481,10 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
             assert lookup(conn, canonical, "existing")["local_subject_id"] == "local-existing"
 
         assert_registry_boundary(revision_id)
-        concurrent = [begin(current_client, code=f"race-{suffix}", subject="same-account") for suffix in ("first", "second")]
         with ThreadPoolExecutor(max_workers=2) as executor:
+            concurrent = list(executor.map(lambda suffix: begin(
+                current_client, code=f"race-{suffix}", subject="same-account", browser_nonce="r" * 43,
+            ), ("first", "second")))
             results = list(executor.map(lambda value: callback(current_client, value), concurrent))
         assert all(result.status_code == 200 for result in results)
         assert all("set-cookie" not in result.headers for result in results)
@@ -1552,7 +1560,7 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
             assert refused.status_code == 503
             assert refused.json() == {"detail": "OIDC provider configuration is unavailable. Contact support to continue."}
             assert current_client.post(
-                "/api/v1/security/oidc:begin", json={"providerId": provider_id},
+                "/api/v1/security/oidc:begin", json={"providerId": provider_id, "browserNonce": "a" * 43},
             ).status_code == 503
             assert token_requests == before_exchange
 

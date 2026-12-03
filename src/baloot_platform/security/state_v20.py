@@ -116,6 +116,19 @@ class SQLiteSecurityStateStore:
         with self._lock,self._connect() as conn:
             conn.execute("INSERT OR REPLACE INTO security_oidc_transactions_v20(state,payload_json,expires_at,consumed_at) VALUES(?,?,?,NULL)",(state,json.dumps(payload,ensure_ascii=False,sort_keys=True),int(expires_at)))
 
+    def oidc_browser_proof(self, key: str, proof: str, now: int, expires_at: int) -> str:
+        with self._lock, closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                """INSERT INTO security_oidc_transactions_v20(state, payload_json, expires_at)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(state) DO UPDATE SET
+                     payload_json = CASE WHEN expires_at <= ? THEN excluded.payload_json ELSE payload_json END,
+                     expires_at = max(expires_at, excluded.expires_at)
+                   RETURNING payload_json""",
+                (key, json.dumps({"proof": proof}), expires_at, now),
+            ).fetchone()
+        return json.loads(row[0])["proof"]
+
     def consume_oidc(self, state: str, now: int) -> dict[str, Any] | None:
         with self._lock,self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -300,6 +313,21 @@ class PostgresSecurityStateStore:
 
     def save_oidc(self,state,payload,expires_at):
         with contextual_connection(self.pool) as conn: conn.execute("INSERT INTO security.oidc_transactions(state,payload_json,expires_at) VALUES(%s,%s::jsonb,to_timestamp(%s)) ON CONFLICT(state) DO UPDATE SET payload_json=excluded.payload_json,expires_at=excluded.expires_at,consumed_at=NULL",(state,json.dumps(payload,ensure_ascii=False),expires_at))
+
+    def oidc_browser_proof(self, key: str, proof: str, now: int, expires_at: int) -> str:
+        with contextual_connection(self.pool) as conn:
+            row = conn.execute(
+                """INSERT INTO security.oidc_transactions AS previous(state, payload_json, expires_at)
+                   VALUES (%s, %s::jsonb, to_timestamp(%s))
+                   ON CONFLICT(state) DO UPDATE SET
+                     payload_json = CASE WHEN previous.expires_at <= to_timestamp(%s)
+                         THEN excluded.payload_json ELSE previous.payload_json END,
+                     expires_at = greatest(previous.expires_at, excluded.expires_at)
+                   RETURNING payload_json""",
+                (key, json.dumps({"proof": proof}), expires_at, now),
+            ).fetchone()
+        return row[0]["proof"]
+
     def consume_oidc(self,state,now):
         with contextual_connection(self.pool) as conn:
             row=conn.execute("UPDATE security.oidc_transactions SET consumed_at=to_timestamp(%s) WHERE state=%s AND consumed_at IS NULL AND expires_at>to_timestamp(%s) RETURNING payload_json",(now,state,now)).fetchone()
