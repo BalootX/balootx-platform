@@ -20,7 +20,35 @@ from baloot_platform.service.authorization import claims_identity
 from baloot_platform.service.client_identity import service_client_identity
 
 COOKIE_NAME = "baloot_session"
+_FRIENDS_PATH = "/friends"
+_FRIEND_REQUESTS_PATH = "/friends/requests"
 _FRIEND_READ_DEPRECATION = "@1796256000"  # 2026-12-03 UTC (RFC 9745).
+
+
+def _friend_read_deprecation(successor: str) -> tuple[dict[str, str], dict[str, Any]]:
+    headers = {
+        "Deprecation": _FRIEND_READ_DEPRECATION,
+        "Link": f'<{successor}>; rel="successor-version"',
+    }
+    return headers, {
+        "description": f"Use `GET {successor}`. Successful responses include `Deprecation` and `Link` headers.",
+        "responses": {
+            "200": {
+                "headers": {
+                    "Deprecation": {
+                        "description": "Deprecation date as an RFC 9745 structured date.",
+                        "schema": {"type": "string"},
+                        "example": headers["Deprecation"],
+                    },
+                    "Link": {
+                        "description": "Link to the matching v2 read with the successor-version relation.",
+                        "schema": {"type": "string"},
+                        "example": headers["Link"],
+                    },
+                },
+            },
+        },
+    }
 
 
 class GuestRequest(BaseModel):
@@ -133,6 +161,8 @@ def build_auth_router(
 ) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["identity"])
     paged_router = APIRouter(prefix="/api/v2", tags=["identity"])
+    friends_headers, friends_openapi = _friend_read_deprecation(paged_router.prefix + _FRIENDS_PATH)
+    requests_headers, requests_openapi = _friend_read_deprecation(paged_router.prefix + _FRIEND_REQUESTS_PATH)
 
     def actor(request: Request, scope: Scope, *, require_signed_scope: bool = False) -> Identity:
         identity, session = require_identity(request, service)
@@ -240,21 +270,19 @@ def build_auth_router(
             }])
         return page(partial(service.search_page, maximum_results=pagination.maximum_search_results), query, limit, cursor)
 
-    @router.get("/friends", deprecated=True)
+    @router.get(_FRIENDS_PATH, deprecated=True, openapi_extra=friends_openapi)
     def friends(request: Request, response: Response):
         identity = actor(request, Scope.READ)
-        response.headers["Deprecation"] = _FRIEND_READ_DEPRECATION
-        response.headers["Link"] = '</api/v2/friends>; rel="successor-version"'
+        response.headers.update(friends_headers)
         return {"items": service.friends(identity.subject_id)}
 
-    @router.get("/friends/requests", deprecated=True)
+    @router.get(_FRIEND_REQUESTS_PATH, deprecated=True, openapi_extra=requests_openapi)
     def friend_requests(request: Request, response: Response):
         identity = actor(request, Scope.READ)
-        response.headers["Deprecation"] = _FRIEND_READ_DEPRECATION
-        response.headers["Link"] = '</api/v2/friends/requests>; rel="successor-version"'
+        response.headers.update(requests_headers)
         return {"items": service.requests(identity.subject_id)}
 
-    @paged_router.get("/friends", response_model=IdentityPage)
+    @paged_router.get(_FRIENDS_PATH, response_model=IdentityPage)
     def friends_page(
         request: Request, limit: int | None = Query(default=None, ge=1),
         cursor: str | None = Query(default=None, max_length=CURSOR_MAX_LENGTH),
@@ -262,7 +290,7 @@ def build_auth_router(
         identity = actor(request, Scope.READ, require_signed_scope=True)
         return page(service.friend_page, identity.subject_id, limit, cursor)
 
-    @paged_router.get("/friends/requests", response_model=PendingRequestPage)
+    @paged_router.get(_FRIEND_REQUESTS_PATH, response_model=PendingRequestPage)
     def friend_requests_page(
         request: Request, limit: int | None = Query(default=None, ge=1),
         cursor: str | None = Query(default=None, max_length=CURSOR_MAX_LENGTH),

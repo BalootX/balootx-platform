@@ -646,12 +646,16 @@ export const foundryCopyApiV1FoundryCopyGet = <ThrowOnError extends boolean = fa
 /**
  * Friends
  *
+ * Use `GET /api/v2/friends`. Successful responses include `Deprecation` and `Link` headers.
+ *
  * @deprecated
  */
 export const friendsApiV1FriendsGet = <ThrowOnError extends boolean = false>(options?: Options<FriendsApiV1FriendsGetData, ThrowOnError>): RequestResult<FriendsApiV1FriendsGetResponses, unknown, ThrowOnError> => (options?.client ?? client).get<FriendsApiV1FriendsGetResponses, unknown, ThrowOnError>({ url: '/api/v1/friends', ...options });
 
 /**
  * Friend Requests
+ *
+ * Use `GET /api/v2/friends/requests`. Successful responses include `Deprecation` and `Link` headers.
  *
  * @deprecated
  */

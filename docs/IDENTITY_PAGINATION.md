@@ -10,6 +10,8 @@ Existing `GET /api/v1/friends` and `GET /api/v1/friends/requests` keep their com
 
 `GET /api/v1/users:search` retains its one-list response, guest access, wildcard matching, limit clamping, and sort by descending identity kind and display name. V2 search denies guests by default, with an explicit opt-in in the bundled identity profile. Queries outside the configured length bounds, invalid cursors and limits below one return HTTP 422. V2 treats wildcards literally, ranks the exact username first and orders the remaining matches by subject ID inside the result cap.
 
+The Python SDK's `search_users()` and the TypeScript SDK's `searchUsers()` use v2 and accept optional `cursor` and `limit` values.
+
 Signed access tokens require `baloot.read` for identity lists and search in both versions. A signed token with an unmapped role has no scopes on any policy-guarded route.
 
 ## Migrate friend reads to v2

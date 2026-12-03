@@ -121,23 +121,29 @@ def test_friend_routes_preserve_service_delegation_and_require_read_scope(tmp_pa
     monkeypatch.setattr(api, "IDENTITY", service)
     monkeypatch.setattr(api, "ACCESS_TOKENS", tokens)
     _, legacy = service_subject_ownership({}, configured_key=key)
-    for subject_id in (legacy, "SUB-DELEGATED", "SUB-FRIEND", "SUB-SENDER"):
-        store.insert_subject(
-            subject_id=subject_id, kind="local", username=None, display_name=subject_id,
-            password_salt=None, password_hash=None, created_at="2026-01-01T00:00:00+00:00",
-        )
-    for owner in (legacy, "SUB-DELEGATED"):
-        friendship = service.request_friend("SUB-FRIEND", owner)
+    delegated_owner = "SUB-DELEGATED"
+    owner_rows = {
+        legacy: ("SUB-LEGACY-FRIEND", "SUB-LEGACY-SENDER"),
+        delegated_owner: ("SUB-FRIEND", "SUB-SENDER"),
+    }
+    for owner, (friend_id, sender_id) in owner_rows.items():
+        for subject_id in (owner, friend_id, sender_id):
+            store.insert_subject(
+                subject_id=subject_id, kind="local", username=None, display_name=subject_id,
+                password_salt=None, password_hash=None, created_at="2026-01-01T00:00:00+00:00",
+            )
+        friendship = service.request_friend(friend_id, owner)
         service.respond_friend(friendship["requestId"], owner, accept=True)
-        service.request_friend("SUB-SENDER", owner)
+        service.request_friend(sender_id, owner)
 
     app = security_probe_app()
     app.include_router(build_auth_router(api.IDENTITY, pagination=api.CONTAINER.identity_pagination, policy=api.AUTHORIZATION_POLICY))
-    delegated = {"x-api-key": key, "x-baloot-subject-id": "SUB-DELEGATED"}
+    delegated = {"x-api-key": key, "x-baloot-subject-id": delegated_owner}
 
     def bearer(role, scope):
-        return {"Authorization": "Bearer " + tokens.issue(subject_id="SUB-DELEGATED", role=role, scopes=[scope], now=now)}
+        return {"Authorization": "Bearer " + tokens.issue(subject_id=delegated_owner, role=role, scopes=[scope], now=now)}
 
+    paths = app.openapi()["paths"]
     with TestClient(app) as client:
         query = {"query": "SUB"}
         for version in ("v1", "v2"):
@@ -153,32 +159,44 @@ def test_friend_routes_preserve_service_delegation_and_require_read_scope(tmp_pa
                 path = f"/api/{version}/{resource}"
                 assert client.get(path).status_code == 401
                 assert client.get(path, headers={**delegated, "x-api-key": "invalid"}).status_code == 401
-                for headers, owner in (({"x-api-key": key}, legacy), (delegated, "SUB-DELEGATED")):
+                successor = f"/api/v2/{resource}"
+                expected_link = f'<{successor}>; rel="successor-version"'
+                if version == "v1":
+                    operation = paths[path]["get"]
+                    assert operation["deprecated"] is True
+                    assert successor in operation["description"]
+                    documented_headers = operation["responses"]["200"]["headers"]
+                    assert documented_headers["Deprecation"]["example"] == "@1796256000"
+                    assert documented_headers["Link"]["example"] == expected_link
+                readers = [({"x-api-key": key}, legacy), (delegated, delegated_owner)]
+                for role in ("guest", "player", "expert", "referee", "admin", "service"):
+                    readers.append((bearer(role, Scope.READ), delegated_owner))
+                    assert client.get(path, headers=bearer(role, Scope.PLAY)).status_code == 403
+                assert client.get(path, headers=bearer("unknown", Scope.READ)).status_code == 403
+                for headers, owner in readers:
                     response = client.get(path, headers=headers)
                     assert response.status_code == 200
                     if version == "v1":
                         assert response.headers["Deprecation"] == "@1796256000"
-                        assert response.headers["Link"] == f'</api/v2/{resource}>; rel="successor-version"'
+                        assert response.headers["Link"] == expected_link
                     else:
                         assert "Deprecation" not in response.headers
+                        assert "successor-version" not in response.headers.get("Link", "")
                     row, = response.json()["items"]
+                    friend_id, sender_id = owner_rows[owner]
                     if resource == "friends":
-                        assert row["subjectId"] == "SUB-FRIEND"
+                        assert row["subjectId"] == friend_id
                     elif version == "v1":
                         assert row["recipient_id"] == owner
+                        assert row["sender_id"] == sender_id
                         assert row["responded_at"] is None
                     else:
                         assert row["recipientId"] == owner
-                for role in ("guest", "player", "expert", "referee", "admin", "service"):
-                    allowed = client.get(path, headers=bearer(role, Scope.READ))
-                    assert allowed.status_code == 200
-                    assert len(allowed.json()["items"]) == 1
-                    assert client.get(path, headers=bearer(role, Scope.PLAY)).status_code == 403
-                assert client.get(path, headers=bearer("unknown", Scope.READ)).status_code == 403
+                        assert row["senderId"] == sender_id
 
         outgoing = client.post("/api/v1/friends/requests", json={"recipientId": "SUB-SENDER"}, headers=delegated)
         assert outgoing.status_code == 201
-        assert outgoing.json()["senderId"] == "SUB-DELEGATED"
+        assert outgoing.json()["senderId"] == delegated_owner
         pending, = client.get("/api/v1/friends/requests", headers=delegated).json()["items"]
         response = client.post(f"/api/v1/friends/requests/{pending['request_id']}:respond", json={"accept": False}, headers=delegated)
         assert response.status_code == 200
