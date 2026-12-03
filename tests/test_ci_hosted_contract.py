@@ -3166,10 +3166,11 @@ def test_one_run_never_holds_more_than_twenty_hosted_jobs(root):
     assert peak(0, frozenset(), sorted(full - {"dependency-review", "python-version-smoke"}), False) <= 20
 
 
-def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
+def test_dependabot_disables_automatic_version_prs(root):
     updates = yaml.safe_load((root / ".github/dependabot.yml").read_bytes())["updates"]
     assert {row["package-ecosystem"] for row in updates} == {"github-actions", "pip", "npm", "gomod", "docker"}
     for update in updates:
+        assert update["open-pull-requests-limit"] == 0
         assert update["schedule"]["interval"] == "weekly"
         group, = update["groups"].values()
         assert group == {"patterns": ["*"], "update-types": ["minor", "patch"]}
