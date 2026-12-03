@@ -52,6 +52,41 @@ def require_public_address(address: ipaddress.IPv4Address | ipaddress.IPv6Addres
         raise ValueError("OIDC provider address must be public")
 
 
+def _io_timeout(timeout):
+    budget = remaining()
+    return budget if timeout is None else min(timeout, budget)
+
+
+class _DeadlineStream(httpcore.NetworkStream):
+    def __init__(self, stream):
+        self._stream = stream
+
+    def read(self, max_bytes, timeout=None):
+        data = self._stream.read(max_bytes, _io_timeout(timeout))
+        remaining()
+        return data
+
+    def write(self, buffer, timeout=None):
+        self._stream.write(buffer, _io_timeout(timeout))
+        remaining()
+
+    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        stream = self._stream
+        try:
+            stream = stream.start_tls(ssl_context, server_hostname, _io_timeout(timeout))
+            remaining()
+        except BaseException:
+            stream.close()
+            raise
+        return _DeadlineStream(stream)
+
+    def close(self):
+        self._stream.close()
+
+    def get_extra_info(self, info):
+        return self._stream.get_extra_info(info)
+
+
 def oidc_http_transport(**kwargs) -> httpx.HTTPTransport:
     transport = httpx.HTTPTransport(**kwargs)
     backend = transport._pool._network_backend
@@ -60,6 +95,7 @@ def oidc_http_transport(**kwargs) -> httpx.HTTPTransport:
     def connect_tcp(host, port, timeout=None, local_address=None, socket_options=None):
         remaining()
         try:
+            # shortcut: getaddrinfo is bounded by the OS resolver timeout, not the provider deadline; move to a cancellable resolver if provider DNS stalls are observed
             answers = getaddrinfo(host, port, type=SOCK_STREAM)
             addresses = tuple(dict.fromkeys(answer[4][0] for answer in answers))
             if not addresses:
@@ -82,31 +118,26 @@ def oidc_http_transport(**kwargs) -> httpx.HTTPTransport:
                 except httpx.TimeoutException:
                     stream.close()
                     raise
-                return stream
+                return _DeadlineStream(stream)
 
     backend.connect_tcp = connect_tcp
     return transport
 
 
-def provider_json(client: httpx.Client | httpx.HTTPTransport, method: str, url: httpx.URL, *, data=None):
-    headers = {"Accept": "application/json", "Accept-Encoding": "gzip"}
-    timeout = remaining()
-    if isinstance(client, httpx.BaseTransport):
-        request = httpx.Request(
-            method, url, headers=headers, data=data, extensions={"timeout": httpx.Timeout(timeout).as_dict()},
-        )
-        response = client.handle_request(request)
-        response.request = request
-    else:
-        request = client.build_request(method, url, headers=headers, data=data, timeout=timeout)
-        response = client.send(request, stream=True, follow_redirects=False)
+def provider_json(transport: httpx.BaseTransport, method: str, url: httpx.URL, *, data=None):
+    request = httpx.Request(
+        method, url, data=data, headers={"Accept": "application/json", "Accept-Encoding": "gzip"},
+        extensions={"timeout": httpx.Timeout(remaining()).as_dict()},
+    )
+    response = transport.handle_request(request)
+    response.request = request
     with closing(response):
         response.raise_for_status()
         encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
         if encoding not in {"identity", "gzip"}:
             raise ValueError("Unsupported OIDC provider response encoding")
         raw = bytearray()
-        for chunk in response.iter_raw() if not response.is_stream_consumed else (response.content,):
+        for chunk in response.iter_raw():
             remaining()
             if len(raw) + len(chunk) > MAX_RESPONSE_BYTES:
                 raise ValueError("OIDC provider response exceeds the byte limit")

@@ -859,6 +859,7 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
     monkeypatch.setenv(rotated_binding["client_secret_env"], "synthetic-rotated-fixture")
 
     keys_uri = canonical + "/keys"
+    discovery_keys_uri = "https://127.0.0.1/keys"
     discovery_url = canonical + "/.well-known/openid-configuration"
     discovered_issuer = canonical
     signing_key = Ed25519PrivateKey.from_private_bytes(b"a" * 32)
@@ -884,13 +885,16 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
 
     monkeypatch.setattr(OpenerDirector, "open", fetch_keys)
 
+    def provider_reply(payload):
+        return httpx.Response(200, stream=httpx.ByteStream(json.dumps(payload).encode()))
+
     def provider_http(request):
         if str(request.url) == keys_uri:
-            return httpx.Response(200, json={"keys": [jwk]})
+            return provider_reply({"keys": [jwk]})
         outbound_requests.append((request.method, str(request.url)))
         if request.method == "GET":
             assert str(request.url) == discovery_url
-            return httpx.Response(200, json={"issuer": discovered_issuer, "jwks_uri": keys_uri})
+            return provider_reply({"issuer": discovered_issuer, "jwks_uri": discovery_keys_uri})
         form = parse_qs(request.content.decode())
         token_requests.append((str(request.url), form.get("client_secret")))
         expected_secret = {
@@ -911,13 +915,14 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
                   "nonce": nonce, "iat": now, "exp": now + 60}
         key = Ed25519PrivateKey.from_private_bytes(b"b" * 32) if form["code"][0] == "invalid-signature" else signing_key
         encoded = jwt.encode(claims, key, algorithm="EdDSA", headers={"kid": "fixture"})
-        return httpx.Response(200, json={"id_token": encoded})
+        return provider_reply({"id_token": encoded})
 
-    with httpx.Client(transport=httpx.MockTransport(provider_http)) as client:
+    with httpx.MockTransport(provider_http) as client:
         source, payload = legacy_oidc_profile(
             client, profile_id="signin", version="1.0.0",
             reason="Migrate fixture links", algorithms=["EdDSA"],
         )
+    discovery_keys_uri = keys_uri
     assert source == legacy
     assert payload["providers"]["default"]["issuer"] == canonical
     assert payload["providers"]["default"]["client_secret_env"] == "BALOOT_OIDC_CLIENT_SECRET"

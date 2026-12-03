@@ -37,7 +37,7 @@ class _OIDCMigrationRefusal(ValueError):
 
 
 def legacy_oidc_profile(
-    client: httpx.Client | httpx.HTTPTransport, *, profile_id: str, version: str, reason: str, algorithms: list[str]
+    client: httpx.BaseTransport, *, profile_id: str, version: str, reason: str, algorithms: list[str]
 ) -> tuple[str, dict[str, Any]]:
     fields = ("issuer", "authorization_endpoint", "token_endpoint", "client_id", "redirect_uri")
     provider = {field: os.environ.get(f"BALOOT_OIDC_{field.upper()}") for field in fields}
