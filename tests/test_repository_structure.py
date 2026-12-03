@@ -245,7 +245,7 @@ def test_ci_shards_receive_builds_and_required_node_dependencies(root: Path) -> 
 
 def test_full_ci_reuses_only_the_run_local_installed_python_runtime(root: Path) -> None:
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
-    for name in ("foundry", "python-fast-run", "python-backend-run", "python-heavy",
+    for name in ("python-fast-run", "python-backend-run", "python-heavy",
                  "media-inputs", "media-render", "media-release-smoke"):
         steps = jobs[name]["steps"]
         index, = (i for i, step in enumerate(steps) if step.get("with", {}).get("name", "").startswith("python-runtime-"))
@@ -262,6 +262,24 @@ def test_full_ci_reuses_only_the_run_local_installed_python_runtime(root: Path) 
     upload = jobs["python-wheelhouse"]["steps"][-1]["with"]
     assert upload["name"] == "python-runtime-${{ matrix.python }}"
     assert upload["path"] == "${{ runner.temp }}/python-runtime.tar.gz"
+
+    foundry = jobs["foundry"]
+    assert foundry["needs"] == "plan" and foundry["timeout-minutes"] == 10
+    assert {"foundry", "python-wheelhouse"} <= set(jobs["ci-gate"]["needs"])
+    steps = foundry["steps"]
+    assert not any(step.get("with", {}).get("name", "").startswith("python-runtime-") for step in steps)
+    assert not any(step.get("name") == "Activate installed Python runtime" for step in steps)
+    full, = (step for step in steps if step.get("name") == "Install the full Foundry Python runtime")
+    assert full["if"] == "needs.plan.outputs.full == 'true'"
+    assert full["working-directory"] == "."
+    assert '"$GITHUB_SHA"' in full["run"]
+    assert 'python -P -m venv "$runtime"' in full["run"]
+    assert '"$runtime/bin/python" -I -m pip install' in full["run"]
+    assert "'.[dev,grpc,security]'" in full["run"] and "pip install -e" not in full["run"]
+    assert '>> "$GITHUB_PATH"' in full["run"]
+    affected, = (step for step in steps if step.get("run") == "python -m pip install -e '.[dev,grpc,security]'")
+    assert affected["if"] == "needs.plan.outputs.full == 'false'"
+    assert affected["working-directory"] == "."
 
 
 def test_ci_runtime_installs_project_wheel_with_checkout_metadata_on_pythonpath(root: Path, tmp_path: Path) -> None:
