@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 from email.message import Message
 from io import BytesIO
 from pathlib import Path
@@ -557,7 +556,7 @@ def test_v20_oidc_registry_preserves_provider_keys(oidc_dns_answers, keys):
 
 
 @pytest.mark.parametrize("algorithm", ["EdDSA", "RS256"])
-def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, algorithm):
+def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, algorithm, oidc_verifier_clock):
     import jwt
 
     provider = OidcProviderConfig(
@@ -573,12 +572,7 @@ def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, 
     )
     timestamp = 1_767_225_600
 
-    class FixedDateTime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls.fromtimestamp(timestamp, tz)
-
-    monkeypatch.setattr(jwt.api_jwt, "datetime", FixedDateTime)
+    oidc_verifier_clock(timestamp)
     if algorithm == "EdDSA":
         private_key = Ed25519PrivateKey.from_private_bytes(b"a" * 32)
         other_key = Ed25519PrivateKey.from_private_bytes(b"b" * 32)
@@ -703,8 +697,8 @@ def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, 
 
         from baloot_platform.security.oidc_transport import oidc_io_budget
 
-        with oidc_io_budget(provider.http_timeout_seconds), pytest.raises(PyJWKClientConnectionError):
-            service._jwks_client(provider).get_jwk_set(refresh=True)
+        with oidc_io_budget(provider.http_timeout_seconds) as deadline, pytest.raises(PyJWKClientConnectionError):
+            service._jwks_client(provider, deadline).get_jwk_set(refresh=True)
         assert complete()["externalSubject"] == "external-1"
         assert jwks_reads == [jwks_url, jwks_url]
         keys_status = 200
@@ -807,24 +801,76 @@ def test_v20_security_contract_removes_query_bearer_and_forces_rls():
 
 
 @pytest.mark.parametrize(
-    ("field", "answers"),
+    ("field", "literal"),
     [
-        ("issuer", ("fd00::1",)),
-        ("token_endpoint", ("127.0.0.1",)),
-        ("token_endpoint", ("2606:4700::1", "fe80::1")),
-        ("issuer", ("::ffff:127.0.0.1",)),
-        ("issuer", ()),
+        ("issuer", "[fd00::1]"),
+        ("token_endpoint", "127.0.0.1"),
+        ("token_endpoint", "[fe80::1]"),
+        ("issuer", "[::ffff:127.0.0.1]"),
     ],
 )
-def test_oidc_registry_requires_public_addresses_on_write(oidc_configuration, oidc_dns, field, answers):
-    oidc_dns["restricted.example"] = answers
-    row = {**_oidc_row("alpha"), field: "https://restricted.example"}
-    with pytest.raises(ValueError, match=rf"OIDC provider 'alpha' {field}: host must resolve to public IP addresses"):
+def test_oidc_registry_refuses_nonpublic_literals_on_write(oidc_configuration, field, literal):
+    row = {**_oidc_row("alpha"), field: f"https://{literal}"}
+    with pytest.raises(ValueError, match=rf"OIDC provider 'alpha' {field}: host must use a public IP address"):
         oidc_configuration.create_profile(
             family=OIDC_PROVIDER_FAMILY, payload=_oidc_profile({"alpha": row}),
             created_by="operator", publish=True,
         )
     assert oidc_configuration.store.list_profiles(family=OIDC_PROVIDER_FAMILY) == []
+
+
+def test_oidc_revision_validation_preserves_responses_without_dns(oidc_configuration, monkeypatch):
+    from baloot_platform.security import oidc_transport
+    from baloot_platform.service import api
+
+    monkeypatch.setenv("BALOOT_API_KEY", "synthetic-test-key")
+    lookups = []
+
+    def offline(host, *_args, **_kwargs):
+        lookups.append(host)
+        raise OSError("fixture resolver unavailable")
+
+    monkeypatch.setattr(oidc_transport, "getaddrinfo", offline)
+    good = _oidc_profile({"alpha": _oidc_row("alpha")})
+    draft = oidc_configuration.create_profile(family=OIDC_PROVIDER_FAMILY, payload=good, created_by="operator")
+    profile = oidc_configuration.update_profile(
+        draft["revisionId"], payload=good, expected_etag=draft["etag"], actor_id="operator",
+    )
+    profile = oidc_configuration.publish_profile(profile["revisionId"], expected_etag=profile["etag"], actor_id="operator")
+    invalid = oidc_configuration.store.create_profile(
+        family=OIDC_PROVIDER_FAMILY, profile_id="invalid", version="1.0.0", scope="global", scope_key="*",
+        payload=_oidc_profile({"alpha": {**_oidc_row("alpha"), "issuer": "http://alpha.example"}}),
+        status="draft", created_by="operator",
+    )
+    prior_literal = oidc_configuration.store.create_profile(
+        family=OIDC_PROVIDER_FAMILY, profile_id="prior-literal", version="1.0.0", scope="global", scope_key="*",
+        payload=_oidc_profile({"alpha": {**_oidc_row("alpha"), "token_endpoint": "https://127.0.0.1"}}),
+        status="draft", created_by="operator",
+    )
+    probe = security_probe_app()
+    probe.include_router(build_configuration_router(
+        oidc_configuration, api.IDENTITY, api.AUTHORIZATION_POLICY, api.CONFIGURATION_PROFILE, api.PERFORMANCE_PROFILE,
+    ))
+    headers = {"x-api-key": "synthetic-test-key", "x-baloot-role": "admin"}
+    path = "/api/v1/configuration-registry/profiles/"
+    with TestClient(probe) as client:
+        valid = client.post(f"{path}{profile['revisionId']}:validate", headers=headers)
+        assert valid.status_code == 200
+        assert valid.json() == {
+            **{key: profile[key] for key in ("revisionId", "family", "profileId", "version", "payloadSha256", "etag", "status")},
+            "valid": True, "automaticProductionApply": False,
+        }
+        refused = client.post(f"{path}{invalid.revision_id}:validate", headers=headers)
+        assert refused.status_code == 422
+        assert refused.json() == {
+            "detail": "OIDC provider 'alpha' issuer: Value error, must be an absolute HTTPS URL without user info or a fragment",
+        }
+        assert client.post(f"{path}{prior_literal.revision_id}:validate", headers=headers).status_code == 200
+        denied = client.post(f"{path}{prior_literal.revision_id}:publish", headers=headers, json={
+            "expectedEtag": prior_literal.etag,
+        })
+        assert denied.status_code == 422 and "host must use a public IP address" in denied.json()["detail"]
+    assert lookups == []
 
 def test_oidc_provider_dns_is_not_an_api_startup_dependency(monkeypatch, oidc_configuration):
     from baloot_platform.security import oidc_transport
@@ -855,7 +901,7 @@ def test_oidc_provider_dns_is_not_an_api_startup_dependency(monkeypatch, oidc_co
         assert client.get("/readyz").status_code == 200
 
 
-def test_oidc_cold_callbacks_keep_independent_discovery_deadlines(monkeypatch):
+def test_oidc_cold_callbacks_keep_independent_discovery_deadlines(monkeypatch, oidc_verifier_clock):
     import jwt
 
     from baloot_platform.security import oidc_transport
@@ -876,12 +922,7 @@ def test_oidc_cold_callbacks_keep_independent_discovery_deadlines(monkeypatch):
     states = {code: transactions.create("demo") for code in ("spent", "healthy", "cached")}
     jwt_now = 1_800_000_000
 
-    class FixtureTime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls.fromtimestamp(jwt_now, tz)
-
-    monkeypatch.setattr(jwt.api_jwt, "datetime", FixtureTime)
+    oidc_verifier_clock(jwt_now)
 
     def provider_request(request):
         nonlocal clock
@@ -955,8 +996,8 @@ def test_oidc_late_discovery_keeps_newer_cached_document(rotate):
         service = OidcCallbackService({"demo": provider}, PkceTransactionStore(), http_client=http)
 
         def lookup():
-            with oidc_io_budget(provider.http_timeout_seconds):
-                return service._jwks_client(provider)
+            with oidc_io_budget(provider.http_timeout_seconds) as deadline:
+                return service._jwks_client(provider, deadline)
 
         late = callers.submit(lookup)
         try:

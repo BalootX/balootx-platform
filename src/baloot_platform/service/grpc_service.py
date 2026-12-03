@@ -1501,8 +1501,7 @@ async def serve() -> None:  # pragma: no cover - optional runtime
         async def CreateProfile(self, request, context):
             identity = await _identity(context)
             try:
-                value = await asyncio.to_thread(
-                    CONFIGURATION.create_profile,
+                value = CONFIGURATION.create_profile(
                     family=request.family, payload=_payload(request.canonical_json), created_by=identity.subject_id,
                     scope=request.scope or "global", tenant_id=request.tenant_id or self._tenant(context),
                     supersedes_revision_id=request.supersedes_revision_id or None, publish=request.publish,
@@ -1518,12 +1517,10 @@ async def serve() -> None:  # pragma: no cover - optional runtime
         async def PublishProfile(self, request, context):
             identity = await _identity(context)
             try:
-                value = await asyncio.to_thread(
-                    CONFIGURATION.publish_profile,
+                return self._result(CONFIGURATION.publish_profile(
                     request.value, expected_etag=request.expected_etag or 1, actor_id=identity.subject_id,
                     reason=request.reason if request.HasField("reason") else None,
-                )
-                return self._result(value)
+                ))
             except KeyError:
                 await context.abort(grpc.StatusCode.NOT_FOUND, "profile revision not found")
             except RuntimeError as exc:

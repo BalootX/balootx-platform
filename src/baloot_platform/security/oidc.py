@@ -9,8 +9,7 @@ import secrets
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
-from functools import partial
+from dataclasses import asdict, dataclass, field, replace
 from itertools import count
 from time import monotonic
 from typing import TYPE_CHECKING, Annotated, Any, Callable, Iterator, Literal
@@ -32,8 +31,8 @@ from baloot_platform.version import PROFILE_VERSION_PATTERN
 from baloot_platform.storage.request_context import CURRENT_DATABASE_IDENTITY, DatabaseIdentityContext
 
 from .oidc_transport import (
-    OidcHttpClient, OidcResolutionDeadline, oidc_http_client, oidc_io_budget, oidc_remaining,
-    process_oidc_response, require_public_oidc_host,
+    OidcDeadline, OidcHttpClient, OidcResolutionDeadline, current_oidc_deadline, oidc_http_client,
+    oidc_io_budget, read_oidc_json, require_public_oidc_literal,
 )
 
 if TYPE_CHECKING:
@@ -50,6 +49,9 @@ DEFAULT_OIDC_HTTP_TIMEOUT = 15
 _DEFAULT_SCOPES = ("openid", "profile", "email")
 _DEFAULT_CLOCK_SKEW = 30
 _DEFAULT_DISCOVERY_TTL = 300
+_MAX_ID_TOKEN_BYTES = 32 * 1024
+_MAX_JWKS_KEYS = 32
+_MAX_JWK_FIELD_BYTES = 2048
 _LEGACY_PROVIDER_FIELDS = (
     "PROVIDER_ID",
     "ISSUER",
@@ -193,33 +195,27 @@ def _validate_oidc_url(value: str, *, allow_loopback: bool = False) -> None:
         raise ValueError("must be an absolute HTTPS URL without user info or a fragment")
 
 
-def _provider_json(response: httpx.Response) -> Any:
-    try:
-        return process_oidc_response(response.json)
-    except RecursionError:
-        raise ValueError("OIDC response JSON is too deeply nested") from None
-
-
-def discover_oidc_issuer(client: httpx.Client | OidcHttpClient, issuer: str, *, timeout: int) -> tuple[str, str]:
+def discover_oidc_issuer(
+    client: httpx.Client | OidcHttpClient, issuer: str, *, deadline: OidcDeadline,
+) -> tuple[str, str]:
     _validate_oidc_url(issuer)
     if "?" in issuer:
         raise ValueError("OIDC issuer must not contain a query")
     discovery_url = issuer.rstrip("/") + "/.well-known/openid-configuration"
-    with oidc_io_budget(timeout):
-        try:
-            response = client.get(discovery_url, follow_redirects=False, timeout=oidc_remaining())
-            response.raise_for_status()
-            metadata = _provider_json(response)
-        except (httpcore.TimeoutException, httpx.TimeoutException):
-            raise OidcResolutionDeadline("OIDC issuer discovery deadline expired") from None
-        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
-            raise ValueError("OIDC issuer discovery failed") from None
-        if not isinstance(metadata, dict) or not isinstance(metadata.get("issuer"), str):
-            raise ValueError("OIDC discovery requires an issuer")
-        jwks_uri = metadata.get("jwks_uri")
-        if not isinstance(jwks_uri, str):
-            raise ValueError("OIDC discovery requires a jwks_uri")
-        _validate_oidc_url(jwks_uri)
+    try:
+        response = client.get(discovery_url, follow_redirects=False, timeout=deadline.remaining())
+        response.raise_for_status()
+        metadata = deadline.process(read_oidc_json, response.content)
+    except (httpcore.TimeoutException, httpx.TimeoutException):
+        raise OidcResolutionDeadline("OIDC issuer discovery deadline expired") from None
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+        raise ValueError("OIDC issuer discovery failed") from None
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("issuer"), str):
+        raise ValueError("OIDC discovery requires an issuer")
+    jwks_uri = metadata.get("jwks_uri")
+    if not isinstance(jwks_uri, str):
+        raise ValueError("OIDC discovery requires a jwks_uri")
+    _validate_oidc_url(jwks_uri)
     return metadata["issuer"], jwks_uri
 
 
@@ -241,7 +237,7 @@ class OidcProviderProfile(BaseModel):
     providers: dict[_ProviderId, _OidcProviderRow]
 
 
-def parse_oidc_provider_profile(payload: dict[str, Any]) -> OidcProviderProfile:
+def validate_oidc_provider_profile(payload: dict[str, Any] | OidcProviderProfile) -> OidcProviderProfile:
     try:
         return OidcProviderProfile.model_validate(payload)
     except ValidationError as exc:
@@ -260,27 +256,13 @@ def parse_oidc_provider_profile(payload: dict[str, Any]) -> OidcProviderProfile:
         raise ValueError("; ".join(problems)) from None
 
 
-def validate_oidc_provider_hosts(profile: OidcProviderProfile) -> None:
-    checked_urls = set()
-    timeout = max((row.http_timeout_seconds for row in profile.providers.values()), default=DEFAULT_OIDC_HTTP_TIMEOUT)
-    with oidc_io_budget(timeout):
-        for key, row in profile.providers.items():
-            for field, value in (("issuer", row.issuer), ("token_endpoint", row.token_endpoint)):
-                url = httpx.URL(value)
-                authority = (url.host, url.port)
-                if authority in checked_urls:
-                    continue
-                try:
-                    require_public_oidc_host(url, row.http_timeout_seconds)
-                except ValueError as exc:
-                    raise ValueError(f"OIDC provider {key!r} {field}: {exc}") from None
-                checked_urls.add(authority)
-
-
-def validate_oidc_provider_profile(payload: dict[str, Any]) -> OidcProviderProfile:
-    profile = parse_oidc_provider_profile(payload)
-    validate_oidc_provider_hosts(profile)
-    return profile
+def validate_oidc_provider_literals(profile: OidcProviderProfile) -> None:
+    for key, row in profile.providers.items():
+        for field in ("issuer", "token_endpoint"):
+            try:
+                require_public_oidc_literal(httpx.URL(getattr(row, field)).host)
+            except ValueError as exc:
+                raise ValueError(f"OIDC provider {key!r} {field}: {exc}") from None
 
 
 def _configured_profile() -> str | None:
@@ -387,7 +369,7 @@ def resolve_oidc_client_secrets(
 
 
 def _resolved_providers(revision: dict[str, Any]) -> dict[str, OidcProviderConfig]:
-    profile = parse_oidc_provider_profile(revision["payload"])
+    profile = validate_oidc_provider_profile(revision["payload"])
     secrets_by_provider = resolve_oidc_client_secrets(profile)
     providers: dict[str, OidcProviderConfig] = {}
     for key, row in profile.providers.items():
@@ -531,6 +513,60 @@ class OidcSigningKeyError(ValueError):
     """OIDC discovery or signing-key verification failed."""
 
 
+@dataclass(frozen=True, slots=True)
+class _VerificationKey:
+    key_id: str | None
+    public_key_use: str | None
+    algorithm: str
+    pem: bytes | None
+
+
+def _read_jwk_set(content: bytes) -> list[_VerificationKey]:
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    from jwt import PyJWKSet
+
+    data = read_oidc_json(content)
+    keys = data.get("keys") if isinstance(data, dict) else None
+    if not isinstance(keys, list) or len(keys) > _MAX_JWKS_KEYS:
+        raise ValueError("OIDC signing key set exceeds the workload limit or is invalid")
+    for key in keys:
+        if isinstance(key, dict):
+            if "d" in key or "k" in key:
+                raise ValueError("OIDC signing keys must contain public key material")
+            if any(
+                isinstance(key.get(field), str) and len(key[field]) > _MAX_JWK_FIELD_BYTES
+                for field in ("n", "e", "x", "y")
+            ):
+                raise ValueError("OIDC signing key exceeds the workload limit")
+    return [
+        _VerificationKey(
+            key.key_id, key.public_key_use, key.algorithm_name,
+            key.key.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+            if hasattr(key.key, "public_bytes") else None,
+        )
+        for key in PyJWKSet.from_dict(data).keys
+    ]
+
+
+def _read_jwt_header(token: str) -> dict[str, Any]:
+    import jwt
+
+    return jwt.get_unverified_header(token)
+
+
+def _verify_jwt(token: str, key: _VerificationKey, provider: OidcProviderConfig, nonce: str) -> dict[str, Any]:
+    import jwt
+
+    if key.pem is None:
+        raise ValueError("OIDC ID token validation failed")
+    claims = jwt.decode(
+        token, key.pem, algorithms=(key.algorithm,) if key.algorithm in provider.allowed_algorithms else (),
+        audience=provider.client_id, issuer=provider.issuer, leeway=provider.clock_skew_seconds,
+        options={"require": ["exp", "iat", "iss", "aud", "sub"]},
+    )
+    return OidcCallbackService._validate_claims(claims, provider, nonce)
+
+
 class OidcCallbackService:
     """Completes Authorization Code + PKCE and validates ID-token claims.
 
@@ -550,98 +586,96 @@ class OidcCallbackService:
         self._discovery_lock = threading.Lock()
         self._discovery_order = count()
 
-    def _jwks_client(self, provider: OidcProviderConfig) -> jwt.PyJWKClient:
+    def _jwks_client(self, provider: OidcProviderConfig, deadline: OidcDeadline) -> jwt.PyJWKClient:
         key = provider.provider_id
-        with self._discovery_lock:
+        timeout = OidcSigningKeyError("OIDC discovery cache deadline expired")
+        with deadline.locked(self._discovery_lock, timeout):
             cached = self._jwks_clients.get(key)
             if cached is not None and monotonic() < cached[1]:
                 return cached[2]
             order = next(self._discovery_order)
         try:
             issuer, jwks_uri = discover_oidc_issuer(
-                self._client, provider.issuer, timeout=provider.http_timeout_seconds,
+                self._client, provider.issuer, deadline=deadline,
             )
             if issuer != provider.issuer:
                 raise ValueError("OIDC discovery issuer mismatch")
-            with self._discovery_lock:
+            candidate = self._new_jwks_client(jwks_uri)
+            with deadline.locked(self._discovery_lock, timeout):
                 latest = self._jwks_clients.get(key)
                 if latest is not None and latest[2].uri == jwks_uri:
                     client = latest[2]
                 else:
-                    client = self._new_jwks_client(jwks_uri, provider.http_timeout_seconds)
+                    client = candidate
                 if latest is None or order > latest[0]:
                     self._jwks_clients[key] = (order, monotonic() + provider.discovery_cache_seconds, client)
             return client
         except ValueError as exc:
             raise OidcSigningKeyError(str(exc)) from None
 
-    def _new_jwks_client(self, uri: str, timeout: int) -> jwt.PyJWKClient:
+    def _new_jwks_client(self, uri: str) -> jwt.PyJWKClient:
         from jwt import PyJWKClient, PyJWKSet
         from jwt.exceptions import PyJWKClientConnectionError, PyJWKClientError
 
         http = self._client
         lookup = threading.Lock()
 
+        class CheckedKeySet(PyJWKSet):
+            def __init__(self, keys):
+                # Keep only public serializable keys across the processing boundary.
+                self.keys = keys
+
         class OidcJwksClient(PyJWKClient):
             def get_signing_key(self, kid):
                 # PyJWT's key cache can hold its lock during a network fetch.
-                if not lookup.acquire(timeout=oidc_remaining()):
-                    raise OidcSigningKeyError("OIDC signing key lookup deadline expired")
-                try:
-                    oidc_remaining()
+                deadline = current_oidc_deadline()
+                timeout = OidcSigningKeyError("OIDC signing key lookup deadline expired")
+                with deadline.locked(lookup, timeout):
                     return super().get_signing_key(kid)
-                finally:
-                    lookup.release()
 
             def fetch_data(self):
+                deadline = current_oidc_deadline()
                 try:
-                    response = http.get(self.uri, timeout=oidc_remaining(), follow_redirects=False)
+                    response = http.get(self.uri, timeout=deadline.remaining(), follow_redirects=False)
                     response.raise_for_status()
-                    data = _provider_json(response)
-                    if not isinstance(data, dict):
-                        raise ValueError("expected a JSON object")
-                    keys = process_oidc_response(partial(PyJWKSet.from_dict, data))
+                    keys = deadline.process(_read_jwk_set, response.content)
                 except (httpcore.TimeoutException, httpx.HTTPError):
                     raise PyJWKClientConnectionError("OIDC signing keys unavailable") from None
                 except (ValueError, TypeError, AttributeError, KeyError):
                     raise PyJWKClientError("OIDC signing keys are invalid") from None
                 # PyJWT caches the parsed set and uses this timestamp to throttle unknown-key refreshes.
                 self._last_successful_fetch = time.monotonic()
-                return keys
+                return CheckedKeySet(keys)
 
-        return OidcJwksClient(uri, timeout=timeout)
+        return OidcJwksClient(uri)
 
-    def _verify_id_token(self, token: str, provider: OidcProviderConfig, nonce: str) -> dict[str, Any]:
+    def _verify_id_token(
+        self, token: str, provider: OidcProviderConfig, nonce: str, deadline: OidcDeadline,
+    ) -> dict[str, Any]:
+        if len(token) > _MAX_ID_TOKEN_BYTES or not token.isascii():
+            raise ValueError("OIDC ID token validation failed")
         if self.claims_verifier is not None:
-            claims = process_oidc_response(lambda: dict(self.claims_verifier(token, provider, nonce)))
-        else:
+            claims = dict(deadline.trusted_verifier(self.claims_verifier, token, provider, nonce))
+            return deadline.process(self._validate_claims, claims, replace(provider, client_secret=None), nonce)
+        try:
+            import jwt
+        except ImportError as exc:  # pragma: no cover
+            raise RuntimeError('OIDC callback verification requires "baloot-platform[security]"') from exc
+        try:
+            header = deadline.process(_read_jwt_header, token)
+            if header.get("alg") not in provider.allowed_algorithms:
+                raise ValueError("OIDC ID token signing algorithm is not allowed")
+            kid = header.get("kid")
+            if not isinstance(kid, str) or not kid:
+                raise ValueError("OIDC ID token signing key ID is missing")
+            key_client = self._jwks_client(provider, deadline)
             try:
-                import jwt
-            except ImportError as exc:  # pragma: no cover
-                raise RuntimeError('OIDC callback verification requires "baloot-platform[security]"') from exc
-            try:
-                header = process_oidc_response(partial(jwt.get_unverified_header, token))
-                if header.get("alg") not in provider.allowed_algorithms:
-                    raise ValueError("OIDC ID token signing algorithm is not allowed")
-                kid = header.get("kid")
-                if not isinstance(kid, str) or not kid:
-                    raise ValueError("OIDC ID token signing key ID is missing")
-                key_client = self._jwks_client(provider)
-                try:
-                    signing_key = key_client.get_signing_key(kid)
-                except (httpcore.TimeoutException, jwt.PyJWTError):
-                    raise OidcSigningKeyError("OIDC ID token validation failed") from None
-                claims = process_oidc_response(partial(
-                    jwt.decode, token, signing_key,
-                    algorithms=provider.allowed_algorithms,
-                    audience=provider.client_id,
-                    issuer=provider.issuer,
-                    leeway=provider.clock_skew_seconds,
-                    options={"require": ["exp", "iat", "iss", "aud", "sub"]},
-                ))
-            except jwt.PyJWTError:
-                raise ValueError("OIDC ID token validation failed") from None
-        return process_oidc_response(partial(self._validate_claims, claims, provider, nonce))
+                signing_key = key_client.get_signing_key(kid)
+            except (httpcore.TimeoutException, jwt.PyJWTError):
+                raise OidcSigningKeyError("OIDC ID token validation failed") from None
+            return deadline.process(_verify_jwt, token, signing_key, replace(provider, client_secret=None), nonce)
+        except (jwt.PyJWTError, RecursionError):
+            raise ValueError("OIDC ID token validation failed") from None
 
     @staticmethod
     def _validate_claims(claims: dict[str, Any], provider: OidcProviderConfig, nonce: str) -> dict[str, Any]:
@@ -682,14 +716,14 @@ class OidcCallbackService:
         }
         if provider.client_secret:
             body["client_secret"] = provider.client_secret
-        with oidc_io_budget(provider.http_timeout_seconds):
+        with oidc_io_budget(provider.http_timeout_seconds) as deadline:
             response = self._client.post(
                 provider.token_endpoint, data=body, headers={"Accept": "application/json"},
-                timeout=oidc_remaining(), follow_redirects=False,
+                timeout=deadline.remaining(), follow_redirects=False,
             )
             response.raise_for_status()
             try:
-                tokens = _provider_json(response)
+                tokens = deadline.process(read_oidc_json, response.content)
             except httpcore.TimeoutException:
                 raise httpx.ReadTimeout("OIDC provider response deadline expired", request=response.request) from None
             if not isinstance(tokens, dict):
@@ -698,7 +732,7 @@ class OidcCallbackService:
             if not isinstance(id_token, str) or not id_token:
                 raise ValueError("OIDC provider did not return an ID token")
             try:
-                claims = self._verify_id_token(id_token, provider, transaction.nonce)
+                claims = self._verify_id_token(id_token, provider, transaction.nonce, deadline)
             except httpcore.TimeoutException:
                 raise OidcSigningKeyError("OIDC verification deadline expired") from None
         return {

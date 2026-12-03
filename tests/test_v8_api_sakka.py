@@ -451,25 +451,20 @@ def _grpc_probe(tmp_path, monkeypatch, probe, *, stub_type=None):
     grpc_probe(tmp_path, monkeypatch, probe, stub_type=stub_type or sakka_pb2_grpc.SakkaPlatformStub)
 
 
-def test_grpc_oidc_profile_dns_does_not_stall_other_rpcs(tmp_path, monkeypatch, oidc_dns):
-    import asyncio
-    from threading import Event
-
+def test_grpc_oidc_profile_writes_do_not_resolve_provider_hosts(tmp_path, monkeypatch):
     from service_test_client import grpc_probe
 
     from baloot_platform.generated import configuration_pb2, configuration_pb2_grpc
     from baloot_platform.security import oidc_transport
 
     monkeypatch.setenv("BALOOT_API_KEY", _SERVICE_KEY)
-    lookup = oidc_transport.getaddrinfo
-    started, unblock = Event(), Event()
+    lookups = []
 
-    def held_dns(host, port, *, type):
-        started.set()
-        assert unblock.wait(6)
-        return lookup(host, port, type=type)
+    def offline(host, *_args, **_kwargs):
+        lookups.append(host)
+        raise OSError("fixture resolver unavailable")
 
-    monkeypatch.setattr(oidc_transport, "getaddrinfo", held_dns)
+    monkeypatch.setattr(oidc_transport, "getaddrinfo", offline)
     payload = _oidc_test_payload("grpc-oidc-dns")
     payload["providers"]["fixture"] = {
         "issuer": "https://issuer.example",
@@ -486,27 +481,16 @@ def test_grpc_oidc_profile_dns_does_not_stall_other_rpcs(tmp_path, monkeypatch, 
     async def probe(_grpc, stub):
         metadata = (("x-api-key", _SERVICE_KEY), ("x-baloot-role", "admin"))
 
-        async def while_resolving(call):
-            try:
-                assert await asyncio.to_thread(started.wait, 3)
-                result = await stub.GetCapabilities(configuration_pb2.Empty(), metadata=metadata, timeout=2)
-                assert json.loads(result.canonical_json)["rowVersioned"]
-                assert not call.done()
-            finally:
-                unblock.set()
-            return json.loads((await call).canonical_json)
-
-        draft = await while_resolving(stub.CreateProfile(profile, metadata=metadata, timeout=8))
+        draft = json.loads((await stub.CreateProfile(profile, metadata=metadata, timeout=8)).canonical_json)
         assert draft["status"] == "draft"
-        started.clear()
-        unblock.clear()
-        published = await while_resolving(stub.PublishProfile(
+        published = json.loads((await stub.PublishProfile(
             configuration_pb2.Identifier(value=draft["revisionId"], expected_etag=draft["etag"]),
             metadata=metadata, timeout=8,
-        ))
+        )).canonical_json)
         assert published["status"] == "published"
 
     grpc_probe(tmp_path, monkeypatch, probe, stub_type=configuration_pb2_grpc.ConfigurationControlStub)
+    assert lookups == []
 
 
 def test_grpc_oidc_profile_lifecycle_requires_config_admin(tmp_path, monkeypatch):

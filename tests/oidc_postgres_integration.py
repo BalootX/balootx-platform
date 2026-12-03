@@ -725,7 +725,7 @@ def test_sqlite_oidc_recovers_across_super_journal_commit(root, tmp_path, monkey
                 assert retried == owner["local_subject_id"]
 
 
-def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog, capsys, oidc_dns):
+def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog, capsys, oidc_dns, oidc_verifier_clock):
     import httpx
     import jwt
     import psycopg
@@ -875,6 +875,7 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
             return cls.fromtimestamp(now, tz)
 
     monkeypatch.setattr(jwt.api_jwt, "datetime", FixedDateTime)
+    oidc_verifier_clock(now)
     monkeypatch.setattr(oidc, "time", SimpleNamespace(time=lambda: now, monotonic=oidc.time.monotonic))
     monkeypatch.setattr(old_oidc, "time", SimpleNamespace(time=lambda: now))
 
@@ -1159,6 +1160,22 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
         with migration_connection() as conn:
             configuration = bind(conn)
             assert configuration.store.get_profile(revision_id).payload["change_reason"] == payload["change_reason"]
+            with conn.transaction(force_rollback=True):
+                padded = deepcopy(payload)
+                padded["profile"]["id"] = "  normalized-fixture  "
+                row = padded["providers"].pop("default")
+                padded["providers"]["unbound-fixture"] = {
+                    **row, "client_id": "unbound-fixture", "client_secret_env": None,
+                }
+                normalized = migrate_legacy_oidc(
+                    conn, configuration, payload=padded, legacy_issuer=legacy, actor="operator-1",
+                )
+                assert configuration._seen_epoch == configuration.store.get_invalidation_epoch()
+                assert configuration.store.get_profile(normalized["revisionId"]).profile_id == "normalized-fixture"
+                assert conn.execute(
+                    "SELECT profile_id FROM security.oidc_issuer_transitions WHERE revision_id=%s",
+                    (normalized["revisionId"],),
+                ).fetchone()["profile_id"] == "normalized-fixture"
             changed = deepcopy(payload)
             changed["providers"]["default"]["client_id"] = "different-fixture-client"
             with monkeypatch.context() as reapproved:

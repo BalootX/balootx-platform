@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from pydantic import BaseModel
+
 from baloot_platform.config import (
     PROFILE_FAMILIES,
     ProfileBundle,
@@ -160,7 +162,7 @@ class VersionedConfigurationService:
                 self._cache.popitem(last=False)
 
     @staticmethod
-    def _profile_identity(payload: dict[str, Any]) -> tuple[str, str]:
+    def profile_identity(payload: dict[str, Any]) -> tuple[str, str]:
         meta = dict(payload.get("profile") or {})
         profile_id = str(meta.get("id") or "").strip()
         version = str(meta.get("version") or "").strip()
@@ -246,13 +248,19 @@ class VersionedConfigurationService:
             instant.isoformat() if instant is not None else None,
         )
 
-    def validate_profile(self, family: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if len(str(payload).encode("utf-8")) > self.maximum_payload_bytes:
+    def validate_profile(
+        self, family: str, payload: dict[str, Any] | BaseModel, *, for_write: bool = False,
+    ) -> dict[str, Any]:
+        source = payload.model_dump(mode="json", exclude_none=True) if isinstance(payload, BaseModel) else payload
+        if len(str(source).encode("utf-8")) > self.maximum_payload_bytes:
             raise ValueError("configuration profile payload exceeds maximum size")
         definition = PROFILE_FAMILY_DEFINITIONS.get(family)
         if definition is not None:
-            return definition.validate(payload).model_dump(mode="json", exclude_none=True)
-        return validate_profile_payload(family, payload, root=self.root)
+            profile = definition.validate(payload)
+            if for_write and definition.validate_write is not None:
+                definition.validate_write(profile)
+            return profile.model_dump(mode="json", exclude_none=True)
+        return validate_profile_payload(family, source, root=self.root)
 
     def profile_schema(self, family: str) -> dict[str, Any]:
         """Return the same closed schema used by row validation."""
@@ -275,7 +283,7 @@ class VersionedConfigurationService:
         self,
         *,
         family: str,
-        payload: dict[str, Any],
+        payload: dict[str, Any] | BaseModel,
         created_by: str,
         scope: str = ConfigScope.GLOBAL.value,
         tenant_id: str | None = None,
@@ -291,8 +299,8 @@ class VersionedConfigurationService:
         require_matching_schedule: bool = True,
         reason: str | None = None,
     ) -> dict[str, Any]:
-        validated = self.validate_profile(str(family), payload)
-        profile_id, version = self._profile_identity(validated)
+        validated = self.validate_profile(str(family), payload, for_write=True)
+        profile_id, version = self.profile_identity(validated)
         scope, key, tenant_id, environment = self._scope(
             scope, scope_key=scope_key, tenant_id=tenant_id, environment=environment
         )
@@ -339,8 +347,8 @@ class VersionedConfigurationService:
             raise KeyError(revision_id)
         if current.status != RevisionStatus.DRAFT.value:
             raise ValueError("only draft profile revisions can be edited")
-        validated = self.validate_profile(current.family, payload)
-        profile_id, version = self._profile_identity(validated)
+        validated = self.validate_profile(current.family, payload, for_write=True)
+        profile_id, version = self.profile_identity(validated)
         result = self.store.update_profile_draft(
             revision_id,
             expected_etag=expected_etag,
@@ -357,7 +365,7 @@ class VersionedConfigurationService:
         if current is None:
             raise KeyError(revision_id)
         validated = self.validate_profile(current.family, dict(current.payload))
-        profile_id, version = self._profile_identity(validated)
+        profile_id, version = self.profile_identity(validated)
         return {
             "revisionId": revision_id,
             "family": current.family,
@@ -376,7 +384,7 @@ class VersionedConfigurationService:
         current = self.store.get_profile(revision_id)
         if current is None:
             raise KeyError(revision_id)
-        self.validate_profile(current.family, dict(current.payload))
+        self.validate_profile(current.family, dict(current.payload), for_write=True)
         result = self.store.publish_profile(
             revision_id,
             expected_etag=expected_etag,

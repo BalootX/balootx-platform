@@ -38,6 +38,10 @@ The keys in `providers` are the `providerId` values clients send. Each row decla
 
 Use HTTPS URLs throughout. Redirect URIs may use HTTP on localhost or loopback. A public client omits `client_secret_env`. Leave the registry unconfigured with no legacy variables, or publish an empty `providers` object, to disable OIDC sign-in.
 
+Registry writes and revision validation work without DNS. Writes reject nonpublic issuer and token IP literals. The API needs direct HTTPS access to the issuer, token endpoint, and discovered signing-key host. Provider hostname lookups at connection time must return only public addresses. The API dials one of those addresses and verifies TLS for the original hostname. Environment proxy settings do not route these requests. During legacy onboarding, the migration also checks the discovered signing-key host before acquiring database write locks. The connection pool expires idle connections after five seconds so the next connection checks DNS again.
+
+Each callback shares the configured provider timeout across token exchange, Discovery, signing-key retrieval, and response processing. Use UTF-8 JSON and identity, gzip, or deflate encoding. Provider replies have a 1 MiB limit on both wire and decoded bytes. The service also limits a compact ID token to 32 KiB and a signing-key set to 32 keys, with bounded JSON nesting and entry counts. Providers should return their active signing keys and the overlapping keys needed during rotation. The limits leave room for discovery metadata, certificate chains, and multiple keys alongside the RS256 and EdDSA fixture responses. Four response workers bound per-service CPU concurrency and isolate provider processing from callback threads.
+
 ### Approve confidential registrations in the deployment
 
 Set `BALOOT_OIDC_CREDENTIAL_BINDINGS` to a JSON array in the deployment environment. Each entry approves the exact provider key, issuer, client ID, full token endpoint URL and secret environment variable. The array contains references. Supply the secret values separately through the deployment secret store. Workers and MCP do not need these settings.

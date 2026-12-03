@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import ipaddress
+import json
+import re
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
+from dataclasses import dataclass
+from multiprocessing import get_context
 from socket import SOCK_STREAM, getaddrinfo
 from threading import BoundedSemaphore
 from time import monotonic
@@ -16,12 +20,14 @@ import httpx
 _DNS_WORKERS = 4
 _PROCESSING_WORKERS = 4
 _POOL_CONNECTIONS = 10
+_KEEPALIVE_SECONDS = 5
 _MAX_RESPONSE_BYTES = 1024 * 1024
+_MAX_JSON_DEPTH = 32
+_MAX_JSON_MEMBERS = 4096
 _resolver = ThreadPoolExecutor(max_workers=_DNS_WORKERS, thread_name_prefix="oidc-dns")
 _resolver_slots = BoundedSemaphore(_DNS_WORKERS)
-_processor = ThreadPoolExecutor(max_workers=_PROCESSING_WORKERS, thread_name_prefix="oidc-parse")
+_processor = ProcessPoolExecutor(max_workers=_PROCESSING_WORKERS, mp_context=get_context("spawn"))
 _processor_slots = BoundedSemaphore(_PROCESSING_WORKERS)
-_io_deadline: ContextVar[float | None] = ContextVar("oidc_io_deadline", default=None)
 
 _IPV6_TRANSLATION_AND_DOCUMENTATION = tuple(map(ipaddress.IPv6Network, (
     "::/96", "::ffff:0:0/96", "::ffff:0:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48",
@@ -29,12 +35,50 @@ _IPV6_TRANSLATION_AND_DOCUMENTATION = tuple(map(ipaddress.IPv6Network, (
 )))
 
 
+@dataclass(frozen=True, slots=True)
+class OidcDeadline:
+    expires_at: float
+
+    def remaining(self) -> float:
+        seconds = self.expires_at - monotonic()
+        if seconds <= 0:
+            raise httpcore.ConnectTimeout("OIDC provider deadline expired")
+        return seconds
+
+    @contextmanager
+    def locked(self, lock, timeout_error):
+        if not lock.acquire(timeout=self.remaining()):
+            raise timeout_error
+        try:
+            self.remaining()
+            yield
+        finally:
+            lock.release()
+
+    def process(self, work, *args):
+        return _bounded_work(
+            _processor, _processor_slots, self, work, args,
+            httpcore.ReadTimeout("OIDC provider response processing deadline expired"),
+        )
+
+    def trusted_verifier(self, work, *args):
+        # Host-supplied adapters can be closures and must stay in the application process.
+        return _bounded_work(
+            _resolver, _resolver_slots, self, copy_context().run, (work, *args),
+            httpcore.ReadTimeout("OIDC trusted verifier deadline expired"),
+        )
+
+
+_io_deadline: ContextVar[OidcDeadline | None] = ContextVar("oidc_io_deadline", default=None)
+
+
 @contextmanager
 def oidc_io_budget(timeout: float):
-    deadline = monotonic() + timeout
     existing = _io_deadline.get()
     if existing is not None:
-        deadline = min(existing, deadline)
+        yield existing
+        return
+    deadline = OidcDeadline(monotonic() + timeout)
     token = _io_deadline.set(deadline)
     try:
         yield deadline
@@ -42,25 +86,15 @@ def oidc_io_budget(timeout: float):
         _io_deadline.reset(token)
 
 
-def _remaining(deadline: float) -> float:
-    seconds = deadline - monotonic()
-    if seconds <= 0:
-        raise httpcore.ConnectTimeout("OIDC provider connection deadline expired")
-    return seconds
-
-
-def oidc_remaining() -> float:
+def current_oidc_deadline() -> OidcDeadline:
     deadline = _io_deadline.get()
     if deadline is None:
         raise RuntimeError("OIDC provider operations require a deadline")
-    return _remaining(deadline)
+    return deadline
 
 
-def _io_timeout(timeout: float | None) -> float | None:
-    deadline = _io_deadline.get()
-    if deadline is None:
-        return timeout
-    remaining = _remaining(deadline)
+def _io_timeout(timeout: float | None) -> float:
+    remaining = current_oidc_deadline().remaining()
     return remaining if timeout is None else min(timeout, remaining)
 
 
@@ -73,41 +107,74 @@ def _is_public_address(address: str) -> bool:
     return True
 
 
-def _bounded_work(executor, slots, work, deadline, timeout_error):
-    if not slots.acquire(timeout=_remaining(deadline)):
+def require_public_oidc_literal(host: str) -> None:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return
+    if not _is_public_address(host):
+        raise ValueError("host must use a public IP address")
+
+
+def _bounded_work(executor, slots, deadline, work, args, timeout_error):
+    if not slots.acquire(timeout=deadline.remaining()):
         raise timeout_error
     try:
-        answer = executor.submit(copy_context().run, work)
+        deadline.remaining()
+        answer = executor.submit(work, *args)
     except BaseException:
         slots.release()
         raise
     answer.add_done_callback(lambda _: slots.release())
     try:
-        result = answer.result(timeout=_remaining(deadline))
+        result = answer.result(timeout=deadline.remaining())
+    except httpcore.TimeoutException:
+        answer.cancel()
+        raise
     except TimeoutError:
+        answer.cancel()
         raise timeout_error from None
-    _remaining(deadline)
+    deadline.remaining()
     return result
 
 
-def _resolve(host: str, port: int, deadline: float):
+def _resolve_host(host: str, port: int):
+    return getaddrinfo(host, port, type=SOCK_STREAM)
+
+
+def _resolve(host: str, port: int, deadline: OidcDeadline):
     return _bounded_work(
-        _resolver, _resolver_slots, lambda: getaddrinfo(host, port, type=SOCK_STREAM), deadline,
+        _resolver, _resolver_slots, deadline, _resolve_host, (host, port),
         httpcore.ConnectTimeout("OIDC provider name resolution deadline expired"),
     )
 
 
-def process_oidc_response(work):
-    deadline = _io_deadline.get()
-    if deadline is None:
-        raise RuntimeError("OIDC provider operations require a deadline")
-    return _bounded_work(
-        _processor, _processor_slots, work, deadline,
-        httpcore.ReadTimeout("OIDC provider response processing deadline expired"),
-    )
+def read_oidc_json(body: bytes):
+    # Cap JSON structure before handing the document to the native decoder.
+    if len(body) > _MAX_RESPONSE_BYTES:
+        raise ValueError("OIDC provider response exceeds the byte limit")
+    if body.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")) or b"\x00" in body:
+        raise ValueError("OIDC provider JSON must be UTF-8")
+    depth = members = 0
+    for match in re.finditer(rb'"(?:[^"\\]*\\.)*[^"\\]*"|[\[\]{},:]', body):
+        char = match[0][:1]
+        if char in (b"{", b"["):
+            depth += 1
+        elif char in (b"}", b"]"):
+            depth -= 1
+        elif char in (b",", b":"):
+            members += 1
+        if depth > _MAX_JSON_DEPTH or members > _MAX_JSON_MEMBERS:
+            raise ValueError("OIDC provider JSON exceeds the structure limit")
+    try:
+        return json.loads(body)
+    except RecursionError:
+        raise ValueError("OIDC response JSON is too deeply nested") from None
 
 
-def _decode_response(body: bytes, encodings: list[bytes]) -> bytes:
+def _decode_response(body: bytes, encodings: list[bytes], max_bytes: int) -> bytes:
+    if len(encodings) > 2:
+        raise ValueError("OIDC provider response has too many content encodings")
     for encoding in reversed(encodings):
         if encoding in {b"", b"identity"}:
             continue
@@ -117,12 +184,12 @@ def _decode_response(body: bytes, encodings: list[bytes]) -> bytes:
         for mode in modes:
             decoder = zlib.decompressobj(mode)
             try:
-                decoded = decoder.decompress(body, _MAX_RESPONSE_BYTES + 1)
+                decoded = decoder.decompress(body, max_bytes + 1)
                 break
             except zlib.error:
                 if mode == modes[-1]:
                     raise ValueError("Invalid OIDC provider response encoding") from None
-        if len(decoded) > _MAX_RESPONSE_BYTES or decoder.unconsumed_tail:
+        if len(decoded) > max_bytes or decoder.unconsumed_tail:
             raise ValueError("OIDC provider response exceeds the byte limit")
         if not decoder.eof:
             raise ValueError("Incomplete OIDC provider response encoding")
@@ -130,7 +197,7 @@ def _decode_response(body: bytes, encodings: list[bytes]) -> bytes:
     return body
 
 
-def _public_addresses(host: str, port: int, deadline: float) -> tuple[str, ...]:
+def _public_addresses(host: str, port: int, deadline: OidcDeadline) -> tuple[str, ...]:
     error = "host must resolve to public IP addresses"
     try:
         answers = _resolve(host, port, deadline)
@@ -146,25 +213,22 @@ class OidcResolutionDeadline(ValueError):
     pass
 
 
-def require_public_oidc_host(url: httpx.URL, timeout: float) -> None:
+def require_public_oidc_host(url: httpx.URL, deadline: OidcDeadline) -> None:
     try:
-        with oidc_io_budget(timeout) as deadline:
-            _public_addresses(url.raw_host.decode("ascii"), url.port or 443, deadline)
-            _remaining(deadline)
+        _public_addresses(url.raw_host.decode("ascii"), url.port or 443, deadline)
+        deadline.remaining()
     except httpcore.ConnectTimeout:
         raise OidcResolutionDeadline("host resolution exceeded the provider timeout") from None
 
 
 class _OidcDialStream(httpcore.NetworkStream):
-    def __init__(self, stream: httpcore.NetworkStream, deadline: float | None):
+    def __init__(self, stream: httpcore.NetworkStream):
         self._stream = stream
-        self._deadline = deadline
 
     def start_tls(self, ssl_context, server_hostname=None, timeout=None):
         try:
-            remaining = _remaining(self._deadline) if self._deadline is not None else _io_timeout(timeout)
-            stream = self._stream.start_tls(ssl_context, server_hostname, remaining)
-            return _OidcDialStream(stream, None)
+            stream = self._stream.start_tls(ssl_context, server_hostname, _io_timeout(timeout))
+            return _OidcDialStream(stream)
         except BaseException:
             self._stream.close()
             raise
@@ -184,24 +248,21 @@ class _OidcDialStream(httpcore.NetworkStream):
 
 class _OidcNetworkBackend(httpcore.SyncBackend):
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
-        if timeout is None:
-            raise httpcore.ConnectTimeout("OIDC provider connections require a deadline")
-        with oidc_io_budget(timeout) as deadline:
+        deadline = current_oidc_deadline()
+        try:
+            addresses = _public_addresses(host, port, deadline)
+        except ValueError as exc:
+            raise httpcore.ConnectError(str(exc)) from exc
+        # Keep the original origin and TLS name. Only the TCP dial uses the checked address.
+        for index, address in enumerate(addresses):
+            allowance = deadline.remaining() / (len(addresses) - index)
             try:
-                addresses = _public_addresses(host, port, deadline)
-            except ValueError as exc:
-                raise httpcore.ConnectError(str(exc)) from exc
-            # Keep the original origin and TLS name. Only the TCP dial uses the checked address.
-            for address in addresses:
-                try:
-                    stream = super().connect_tcp(
-                        address, port, _remaining(deadline), local_address, socket_options,
-                    )
-                except (httpcore.ConnectError, httpcore.ConnectTimeout):
-                    if address == addresses[-1]:
-                        raise
-                else:
-                    return _OidcDialStream(stream, deadline)
+                stream = super().connect_tcp(address, port, allowance, local_address, socket_options)
+            except (httpcore.ConnectError, httpcore.ConnectTimeout):
+                if index == len(addresses) - 1:
+                    raise
+            else:
+                return _OidcDialStream(stream)
 
 
 class _OidcTransport(httpx.BaseTransport):
@@ -211,6 +272,7 @@ class _OidcTransport(httpx.BaseTransport):
             ssl_context=httpx.create_ssl_context(),
             network_backend=_OidcNetworkBackend(),
             max_connections=_POOL_CONNECTIONS,
+            keepalive_expiry=_KEEPALIVE_SECONDS,
         )
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
@@ -226,10 +288,10 @@ class _OidcTransport(httpx.BaseTransport):
         try:
             with oidc_io_budget(timeout) as deadline:
                 # Admit one request per available HTTP/1.1 connection before entering HTTPcore's queue.
-                if not self._slots.acquire(timeout=_remaining(deadline)):
+                if not self._slots.acquire(timeout=deadline.remaining()):
                     raise httpcore.PoolTimeout("OIDC provider connection pool deadline expired")
                 try:
-                    remaining = _remaining(deadline)
+                    remaining = deadline.remaining()
                     timeouts = {
                         phase: remaining if value is None else min(value, remaining)
                         for phase, value in request.extensions["timeout"].items()
@@ -255,7 +317,7 @@ class _OidcTransport(httpx.BaseTransport):
                         content = bytes(body)
                         if encodings:
                             try:
-                                content = process_oidc_response(lambda: _decode_response(content, encodings))
+                                content = deadline.process(_decode_response, content, encodings, _MAX_RESPONSE_BYTES)
                             except ValueError as exc:
                                 raise httpx.DecodingError(str(exc), request=request) from None
                         result = httpx.Response(
@@ -265,7 +327,7 @@ class _OidcTransport(httpx.BaseTransport):
                             ],
                             content=content, extensions=response.extensions,
                         )
-                        _remaining(deadline)
+                        deadline.remaining()
                         return result
                 finally:
                     self._slots.release()
