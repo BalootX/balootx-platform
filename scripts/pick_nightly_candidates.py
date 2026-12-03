@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from baloot_platform.research.calibration.score import engine_interest_rank_key_v1
 from baloot_platform.research.slot_sequencer import (
@@ -28,6 +28,7 @@ from scripts.nightly_candidates import CANDIDATE_ID, MINIMUM_POOL_SIZE, notice
 
 ARTIFACT = "nightly-synthetic-candidates"
 WORKFLOW = "nightly-candidates.yml"
+PUBLIC_HOST = "github.com"
 PUBLIC_REPO = "BalootX/balootx-platform"
 SEAL = "SHA256SUMS.txt"
 INDEX = "candidate-index.json"
@@ -94,17 +95,23 @@ def download_pool(repo, output, now):
 
 def fetch_public_pool(output):
     output = output.resolve()
+    checkout = render_kickoff.TRUSTED_ROOT
+    require(not output.is_relative_to(checkout.resolve()), "PUBLIC_POOL_OUTPUT_OUTSIDE_CHECKOUT_REQUIRED")
     require(not output.exists(), "PUBLIC_POOL_OUTPUT_ALREADY_EXISTS")
+    policy = render_kickoff.load_policy()
+    remote = urlunsplit(("https", PUBLIC_HOST, f"/{PUBLIC_REPO}.git", "", ""))
+    require(
+        (policy["publicRemote"], policy["mainRef"]) == (remote, "refs/heads/main"),
+        "PUBLIC_POOL_PICKUP_SOURCE_INVALID",
+    )
     with TemporaryDirectory(prefix=".public-pool-", dir=output.parent) as temporary:
         bundle = Path(temporary) / "handoff"
         bundle.mkdir()
         pool = bundle / "pool"
-        run = download_pool(PUBLIC_REPO, pool, datetime.now(UTC))
-        policy = render_kickoff.load_policy()
+        run = download_pool(f"{PUBLIC_HOST}/{PUBLIC_REPO}", pool, datetime.now(UTC))
         main = render_kickoff.public_main_head(policy)
         checked_at = datetime.now(UTC)
         require(run["headSha"] == main, "PUBLIC_POOL_NOT_CURRENT_MAIN")
-        checkout = render_kickoff.TRUSTED_ROOT
         timeout = policy["gitTimeoutSeconds"]["local"]
         try:
             tree = render_kickoff.git(checkout, "rev-parse", "--verify", f"{main}^{{tree}}", timeout=timeout)

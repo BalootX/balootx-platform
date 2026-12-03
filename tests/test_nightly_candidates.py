@@ -1001,7 +1001,7 @@ def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nig
     now = datetime(2026, 1, 1, tzinfo=UTC)
 
     def download(repo, output, observed_at):
-        assert (repo, observed_at) == ("BalootX/balootx-platform", now)
+        assert (repo, observed_at) == ("github.com/BalootX/balootx-platform", now)
         shutil.copytree(nightly_pick.artifact, output)
         return {**nightly_pick.run, "createdAt": "2025-12-31T23:50:00Z"}
 
@@ -1062,6 +1062,39 @@ def test_public_pickup_rejects_a_different_repository(tmp_path, monkeypatch, cap
     assert error.value.code == 2
     assert f"--fetch-public-pool requires {picker.PUBLIC_REPO}" in capsys.readouterr().err
     assert not bundle.exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("publicRemote", "https://example.invalid/BalootX/balootx-platform.git"),
+        ("publicRemote", "https://github.com/fixture/other.git"),
+        ("mainRef", "refs/heads/other"),
+    ],
+)
+def test_public_pickup_rejects_changed_source_before_lookup(tmp_path, monkeypatch, key, value):
+    policy = {**render_kickoff.load_policy(), key: value}
+    monkeypatch.setattr(render_kickoff, "load_policy", lambda: policy)
+
+    def unexpected_io(*args, **kwargs):
+        pytest.fail("Unapproved pickup sources must be refused before staging or lookup")
+
+    monkeypatch.setattr(picker, "TemporaryDirectory", unexpected_io)
+    monkeypatch.setattr(picker, "download_pool", unexpected_io)
+    monkeypatch.setattr(render_kickoff, "public_main_head", unexpected_io)
+    with pytest.raises(picker.PlanError, match="PUBLIC_POOL_PICKUP_SOURCE_INVALID"):
+        picker.fetch_public_pool(tmp_path / "public-handover")
+
+
+def test_public_pickup_rejects_checkout_output_before_staging(tmp_path, monkeypatch):
+    monkeypatch.setattr(render_kickoff, "TRUSTED_ROOT", tmp_path)
+
+    def unexpected_stage(*args, **kwargs):
+        pytest.fail("Pickup must never write into the trusted checkout")
+
+    monkeypatch.setattr(picker, "TemporaryDirectory", unexpected_stage)
+    with pytest.raises(picker.PlanError, match="PUBLIC_POOL_OUTPUT_OUTSIDE_CHECKOUT_REQUIRED"):
+        picker.fetch_public_pool(tmp_path / "public-handover")
 
 
 @pytest.mark.parametrize(
