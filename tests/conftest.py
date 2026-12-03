@@ -90,38 +90,6 @@ def oidc_dns(oidc_dns_answers):
     oidc_dns_answers.clear()
 
 
-def _init_oidc_verifier_clock(timestamp):
-    from datetime import datetime
-
-    import jwt
-
-    class FixtureTime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls.fromtimestamp(timestamp, tz)
-
-    jwt.api_jwt.datetime = FixtureTime
-
-
-@pytest.fixture
-def oidc_verifier_clock(monkeypatch):
-    from concurrent.futures import ProcessPoolExecutor
-    from contextlib import ExitStack
-    from multiprocessing import get_context
-
-    from baloot_platform.security import oidc_transport
-
-    with ExitStack() as resources:
-        def configure(timestamp):
-            workers = resources.enter_context(ProcessPoolExecutor(
-                max_workers=2, mp_context=get_context("spawn"),
-                initializer=_init_oidc_verifier_clock, initargs=(timestamp,),
-            ))
-            monkeypatch.setattr(oidc_transport, "_processor", workers)
-
-        yield configure
-
-
 @pytest.fixture(scope="session")
 def convention(root: Path):
     return yaml.safe_load((root / "configs/conventions/conservative_v1.yaml").read_text())

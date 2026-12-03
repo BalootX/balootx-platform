@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from email.message import Message
 from io import BytesIO
 from pathlib import Path
@@ -556,7 +557,7 @@ def test_v20_oidc_registry_preserves_provider_keys(oidc_dns_answers, keys):
 
 
 @pytest.mark.parametrize("algorithm", ["EdDSA", "RS256"])
-def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, algorithm, oidc_verifier_clock):
+def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, algorithm):
     import jwt
 
     provider = OidcProviderConfig(
@@ -572,7 +573,12 @@ def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, 
     )
     timestamp = 1_767_225_600
 
-    oidc_verifier_clock(timestamp)
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(timestamp, tz)
+
+    monkeypatch.setattr(jwt.api_jwt, "datetime", FixedDateTime)
     if algorithm == "EdDSA":
         private_key = Ed25519PrivateKey.from_private_bytes(b"a" * 32)
         other_key = Ed25519PrivateKey.from_private_bytes(b"b" * 32)
@@ -832,11 +838,15 @@ def test_oidc_revision_validation_preserves_responses_without_dns(oidc_configura
 
     monkeypatch.setattr(oidc_transport, "getaddrinfo", offline)
     good = _oidc_profile({"alpha": _oidc_row("alpha")})
+    redirect_uri = "https://app.example/callback?state=" + "a" * 65_536
+    good["providers"]["alpha"]["redirect_uri"] = redirect_uri
     draft = oidc_configuration.create_profile(family=OIDC_PROVIDER_FAMILY, payload=good, created_by="operator")
     profile = oidc_configuration.update_profile(
         draft["revisionId"], payload=good, expected_etag=draft["etag"], actor_id="operator",
     )
     profile = oidc_configuration.publish_profile(profile["revisionId"], expected_etag=profile["etag"], actor_id="operator")
+    monkeypatch.setenv("BALOOT_OIDC_PROVIDERS_PROFILE", "signin")
+    assert load_oidc_providers(oidc_configuration)["alpha"].redirect_uri == redirect_uri
     invalid = oidc_configuration.store.create_profile(
         family=OIDC_PROVIDER_FAMILY, profile_id="invalid", version="1.0.0", scope="global", scope_key="*",
         payload=_oidc_profile({"alpha": {**_oidc_row("alpha"), "issuer": "http://alpha.example"}}),
@@ -901,7 +911,7 @@ def test_oidc_provider_dns_is_not_an_api_startup_dependency(monkeypatch, oidc_co
         assert client.get("/readyz").status_code == 200
 
 
-def test_oidc_cold_callbacks_keep_independent_discovery_deadlines(monkeypatch, oidc_verifier_clock):
+def test_oidc_cold_callbacks_keep_independent_discovery_deadlines(monkeypatch):
     import jwt
 
     from baloot_platform.security import oidc_transport
@@ -922,7 +932,12 @@ def test_oidc_cold_callbacks_keep_independent_discovery_deadlines(monkeypatch, o
     states = {code: transactions.create("demo") for code in ("spent", "healthy", "cached")}
     jwt_now = 1_800_000_000
 
-    oidc_verifier_clock(jwt_now)
+    class FixtureTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(jwt_now, tz)
+
+    monkeypatch.setattr(jwt.api_jwt, "datetime", FixtureTime)
 
     def provider_request(request):
         nonlocal clock

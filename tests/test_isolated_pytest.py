@@ -702,7 +702,6 @@ def test_oidc_transport_has_hosted_timing_and_exactly_once_fast_coverage():
     scheduled = [file for group in lane.split_files(lane.fast_files(history), history) for file in group]
     assert scheduled.count(path) == 1
     assert history["seconds"][path] > 0 and history["shardSeconds"][path] > 0
-    assert "47066050558" in history["additionalSources"][path]
 
 
 def test_timeout_boundary_files_keep_weights_serial_isolation_and_exactly_once_coverage():

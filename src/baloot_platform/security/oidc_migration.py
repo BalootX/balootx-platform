@@ -29,7 +29,7 @@ from .oidc import (
     resolve_oidc_client_secrets,
     validate_oidc_provider_profile,
 )
-from .oidc_transport import OidcHttpClient, oidc_io_budget, require_public_oidc_host
+from .oidc_transport import OidcHttpClient, oidc_io_budget
 from .state_v20 import oidc_identity_rls_active
 
 
@@ -60,12 +60,11 @@ def legacy_oidc_profile(
     with oidc_io_budget(DEFAULT_OIDC_HTTP_TIMEOUT) as deadline:
         if "BALOOT_OIDC_JWKS_URI" in os.environ:
             logging.getLogger(__name__).warning("The legacy JWKS override is ignored; OIDC Discovery is required")
-        issuer, jwks_uri = discover_oidc_issuer(client, legacy_issuer, deadline=deadline)
+        issuer, _ = discover_oidc_issuer(client, legacy_issuer, deadline=deadline)
         if issuer.rstrip("/") != legacy_issuer.rstrip("/"):
             raise _OIDCMigrationRefusal("discovered issuer differs from legacy issuer beyond a trailing slash")
         payload["providers"][provider_id]["issuer"] = issuer
         resolve_oidc_client_secrets(validate_oidc_provider_profile(payload))
-        require_public_oidc_host(httpx.URL(jwks_uri), deadline)
     return legacy_issuer, payload
 
 
@@ -86,8 +85,8 @@ def migrate_legacy_oidc(
     if issuer.rstrip("/") != legacy_issuer.rstrip("/"):
         raise _OIDCMigrationRefusal("issuer migration must preserve the legacy issuer identity")
     resolve_oidc_client_secrets(local)
-    payload = configuration.validate_profile(OIDC_PROVIDER_FAMILY, local, for_write=True)
-    profile_id, _ = configuration.profile_identity(payload)
+    prepared = configuration.prepare_profile(OIDC_PROVIDER_FAMILY, local)
+    profile_id = prepared.profile_id
     _lock_migration(conn)
     prior = conn.execute(
         "SELECT * FROM security.oidc_issuer_transitions WHERE rolled_back_at IS NULL "
@@ -101,7 +100,7 @@ def migrate_legacy_oidc(
         revision = configuration.store.get_profile(transition["revision_id"])
         if (
             revision is None
-            or revision.payload != {**payload, "change_reason": revision.payload["change_reason"]}
+            or revision.payload != {**prepared.payload, "change_reason": revision.payload["change_reason"]}
             or transition["legacy_issuer"] != legacy_issuer
         ):
             raise _OIDCMigrationRefusal("existing OIDC migration has a different binding")
@@ -120,12 +119,12 @@ def migrate_legacy_oidc(
         raise _OIDCMigrationRefusal("discovered issuer already has identity links for this provider")
 
     revision = configuration.create_profile(
-        family=OIDC_PROVIDER_FAMILY, payload=local, created_by=actor, publish=True,
+        family=OIDC_PROVIDER_FAMILY, payload=prepared, created_by=actor, publish=True,
     )
     revision_id = revision["revisionId"]
     if revision["status"] == "draft":
         revision = configuration.publish_profile(
-            revision_id, expected_etag=revision["etag"], actor_id=actor,
+            revision_id, expected_etag=revision["etag"], actor_id=actor, prepared=prepared,
         )
     if revision["status"] != "published":
         raise _OIDCMigrationRefusal("migration requires a new profile version")

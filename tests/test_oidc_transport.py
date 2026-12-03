@@ -1,11 +1,9 @@
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from ipaddress import IPv4Address
-from multiprocessing import get_context
-from os import getpid
 import socket
 import ssl
 from threading import Barrier, Event, Lock, Thread
@@ -341,7 +339,7 @@ def test_oidc_shared_client_ignores_provider_cookies_on_both_authorities(oidc_tl
     assert set(handshakes) == {issuer, keys}
 
 
-def test_oidc_cold_callback_resolves_the_key_host_only_at_dial(oidc_tls_server, monkeypatch, oidc_verifier_clock):
+def test_oidc_cold_callback_resolves_the_key_host_only_at_dial(oidc_tls_server, monkeypatch):
     import jwt
 
     port, _, requests, responses, _ = oidc_tls_server
@@ -356,7 +354,12 @@ def test_oidc_cold_callback_resolves_the_key_host_only_at_dial(oidc_tls_server, 
     key = Ed25519PrivateKey.generate()
     jwt_now = 1_800_000_000
 
-    oidc_verifier_clock(jwt_now)
+    class FixtureTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(jwt_now, tz)
+
+    monkeypatch.setattr(jwt.api_jwt, "datetime", FixtureTime)
     claims = {"nonce": started.nonce, "iss": issuer, "aud": provider.client_id, "sub": "fixture",
               "iat": jwt_now, "exp": jwt_now + 60}
     jwt_token = jwt.encode(claims, key, algorithm="EdDSA", headers={"kid": "fixture"})
@@ -389,7 +392,7 @@ def test_oidc_cold_callback_resolves_the_key_host_only_at_dial(oidc_tls_server, 
     ]
 
 
-def test_legacy_oidc_discovery_and_signing_key_resolution_share_the_deadline(oidc_tls_server, monkeypatch):
+def test_legacy_oidc_resolves_only_its_discovery_connection(oidc_tls_server, monkeypatch):
     from baloot_platform.security.oidc_migration import legacy_oidc_profile
 
     port, _, requests, responses, _ = oidc_tls_server
@@ -404,25 +407,28 @@ def test_legacy_oidc_discovery_and_signing_key_resolution_share_the_deadline(oid
         "REDIRECT_URI": "https://app.example/callback",
     }.items():
         monkeypatch.setenv("BALOOT_OIDC_" + name, value)
+    monkeypatch.delenv("BALOOT_OIDC_PROVIDER_ID", raising=False)
     monkeypatch.delenv("BALOOT_OIDC_CLIENT_SECRET", raising=False)
     monkeypatch.setenv("BALOOT_OIDC_CREDENTIAL_BINDINGS", "[]")
     now = 10.0
-    deadlines = []
+    lookups = []
     resolve = oidc_transport._resolve
 
     def advancing(host, port, deadline):
         nonlocal now
         answers = resolve(host, port, deadline)
-        deadlines.append(deadline)
-        now += 14 if len(deadlines) == 1 else 1
+        lookups.append((host, deadline.expires_at))
+        now += 14
         return answers
 
     monkeypatch.setattr(oidc_transport, "monotonic", lambda: now)
     monkeypatch.setattr(oidc_transport, "_resolve", advancing)
-    with oidc_transport.oidc_http_client() as client, pytest.raises(ValueError, match="host resolution exceeded"):
-        legacy_oidc_profile(client, profile_id="fixture", version="1.0.0", reason="Fixture", algorithms=["EdDSA"])
-    assert len(deadlines) == 2 and deadlines[0] is deadlines[1]
-    assert deadlines[0].expires_at == 25
+    with oidc_transport.oidc_http_client() as client:
+        legacy, profile = legacy_oidc_profile(
+            client, profile_id="fixture", version="1.0.0", reason="Fixture", algorithms=["EdDSA"],
+        )
+    assert profile["providers"]["default"]["issuer"] == legacy == issuer
+    assert lookups == [("issuer.example", 25)]
     assert requests == [("issuer.example", discovery_path)]
 
 
@@ -496,117 +502,62 @@ def test_oidc_pool_admission_uses_the_budget_remaining_after_token_exchange(oidc
 @pytest.mark.parametrize("encoding", ["identity", "gzip"])
 def test_oidc_transport_limits_provider_bytes_before_buffering(oidc_tls_server, monkeypatch, encoding):
     port, _, requests, responses, _ = oidc_tls_server
-    raw = json.dumps({"fixture": "a" * 80}).encode()
-    body = gzip.compress(raw) if encoding == "gzip" else raw
-    responses["issuer.example", "/probe"] = lambda: (200, {"Content-Encoding": encoding}, body)
+    raw = b"a" * 96
+    body = gzip.compress(raw[:48]) + gzip.compress(raw[48:]) if encoding == "gzip" else raw
+    clock = 10.0
+
+    def oversized():
+        nonlocal clock
+        clock += 4.75
+        return 200, {"Content-Encoding": encoding}, body
+
+    responses["issuer.example", "/probe"] = oversized
     monkeypatch.setattr(oidc_transport, "_MAX_RESPONSE_BYTES", 64)
+    monkeypatch.setattr(oidc_transport, "_POOL_CONNECTIONS", 1)
+    monkeypatch.setattr(oidc_transport, "monotonic", lambda: clock)
 
     def unbounded_read(*_args, **_kwargs):
         pytest.fail("Provider response must be streamed through the byte limit")
 
     monkeypatch.setattr(httpcore.Response, "read", unbounded_read)
-    with oidc_transport.oidc_http_client() as client, pytest.raises(httpx.DecodingError, match="exceeds the byte limit"):
-        client.get(f"https://issuer.example:{port}/probe")
+    with oidc_transport.oidc_io_budget(5) as deadline, oidc_transport.oidc_http_client() as client:
+        def decode(content, encodings):
+            assert client._transport._slots.acquire(blocking=False)
+            client._transport._slots.release()
+            return original_decode(content, encodings)
+
+        original_decode = oidc_transport._decode_response
+        monkeypatch.setattr(oidc_transport, "_decode_response", decode)
+        with pytest.raises(httpx.DecodingError, match="exceeds the byte limit"):
+            client.get(f"https://issuer.example:{port}/probe")
+        assert deadline.remaining() == 0.25
     assert requests == [("issuer.example", "/probe")]
 
 
-def test_oidc_transport_preserves_compressed_provider_json(oidc_tls_server):
+@pytest.mark.parametrize("split", [False, True])
+def test_oidc_transport_preserves_compressed_provider_json(oidc_tls_server, split):
     port, _, _, responses, _ = oidc_tls_server
+    raw = b'{"fixture":true}'
+    compressed = gzip.compress(raw[:7]) + gzip.compress(raw[7:]) if split else gzip.compress(raw)
     responses["issuer.example", "/probe"] = lambda: (
-        200, {"Content-Encoding": "gzip"}, gzip.compress(b'{"fixture":true}'),
+        200, {"Content-Encoding": "gzip"}, compressed,
     )
     with oidc_transport.oidc_http_client() as client:
         assert client.get(f"https://issuer.example:{port}/probe").json() == {"fixture": True}
 
 
-_processing_gate = None
-
-
-def _init_processing_gate(entered, release):
-    global _processing_gate
-    _processing_gate = entered, release
-
-
-def _hold_processing_gate():
-    entered, release = _processing_gate
-    entered.set()
-    assert release.wait(15)
-
-
-def _controlled_parser(content):
-    if b'"blocked"' in content:
-        _hold_processing_gate()
-    return oidc_transport.read_oidc_json(content)
-
-
-def _controlled_verifier(token, key, provider, nonce):
-    from baloot_platform.security.oidc import _verify_jwt
-
-    if provider.provider_id == "blocked":
-        _hold_processing_gate()
-    return _verify_jwt(token, key, provider, nonce)
-
-
-@pytest.mark.parametrize("stage", ["parse", "verify"])
-def test_oidc_processing_timeout_releases_callback_while_another_provider_succeeds(monkeypatch, stage):
-    import jwt
-    from urllib.parse import parse_qs
-
-    from baloot_platform.security import oidc
-
-    issuer = "https://issuer.example"
-    providers = {
-        name: OidcProviderConfig(
-            name, issuer, issuer + "/authorize", issuer + "/token", "fixture-client",
-            "https://app.example/callback", allowed_algorithms=("EdDSA",), http_timeout_seconds=timeout,
-        )
-        for name, timeout in (("blocked", 2), ("healthy", 5))
-    }
-    transactions = PkceTransactionStore()
-    states = {name: transactions.create(name) for name in providers}
-    key = Ed25519PrivateKey.from_private_bytes(b"a" * 32)
-    jwk = {**json.loads(jwt.algorithms.OKPAlgorithm.to_jwk(key.public_key())), "kid": "fixture"}
-
-    def respond(request):
-        if request.method == "POST":
-            name, = parse_qs(request.content.decode())["code"]
-            token = jwt.encode({
-                "iss": issuer, "sub": "fixture", "aud": "fixture-client", "nonce": states[name].nonce,
-                "iat": 1_767_225_600, "exp": 4_102_444_800,
-            }, key, algorithm="EdDSA", headers={"kid": "fixture"})
-            return httpx.Response(200, json={"id_token": token, "case": name})
-        if request.url.path == "/keys":
-            return httpx.Response(200, json={"keys": [jwk]})
-        return httpx.Response(200, json={"issuer": issuer, "jwks_uri": issuer + "/keys"})
-
-    context = get_context("spawn")
-    entered, release = context.Event(), context.Event()
-    attribute, operation = (
-        ("read_oidc_json", _controlled_parser) if stage == "parse" else ("_verify_jwt", _controlled_verifier)
+@pytest.mark.parametrize(("encoding", "error"), [
+    ("gzip", "Invalid OIDC provider gzip response"),
+    ("deflate", "Unsupported OIDC provider response encoding"),
+])
+def test_oidc_transport_rejects_invalid_or_unsupported_encoding(oidc_tls_server, encoding, error):
+    port, _, _, responses, _ = oidc_tls_server
+    responses["issuer.example", "/probe"] = lambda: (
+        200, {"Content-Encoding": encoding}, gzip.compress(b"{}") + b"fixture-provider-tail",
     )
-    monkeypatch.setattr(oidc, attribute, operation)
-    with ProcessPoolExecutor(
-        max_workers=2, mp_context=context, initializer=_init_processing_gate, initargs=(entered, release),
-    ) as workers, httpx.Client(transport=httpx.MockTransport(respond)) as client, ThreadPoolExecutor(max_workers=1) as callers:
-        assert workers.submit(getpid).result(timeout=10) != getpid()
-        monkeypatch.setattr(oidc_transport, "_processor", workers)
-        service = OidcCallbackService(providers, transactions, http_client=client)
-
-        def finish(name):
-            return service.complete(provider_id=name, state=states[name].state, code=name)
-
-        pending = callers.submit(finish, "blocked")
-        error = httpx.ReadTimeout if stage == "parse" else OidcSigningKeyError
-        try:
-            assert entered.wait(3)
-            with pytest.raises(error, match="deadline expired"):
-                pending.result(timeout=3)
-            assert not release.is_set()
-            assert finish("healthy")["externalSubject"] == "fixture"
-            with pytest.raises(ValueError, match="reused OIDC state"):
-                finish("blocked")
-        finally:
-            release.set()
+    with oidc_transport.oidc_http_client() as client, pytest.raises(httpx.DecodingError) as refused:
+        client.get(f"https://issuer.example:{port}/probe")
+    assert str(refused.value) == error
 
 
 @pytest.mark.parametrize("stage", ["read", "publish"])
@@ -633,8 +584,6 @@ def test_oidc_held_discovery_cache_lock_fails_within_callback_deadline(stage):
         assert release_discovery.wait(5)
         return httpx.Response(200, json={"issuer": issuer, "jwks_uri": issuer + "/keys"})
 
-    # Warm process startup outside the callback being measured.
-    assert oidc_transport._processor.submit(int, 1).result(timeout=10) == 1
     with httpx.Client(transport=httpx.MockTransport(respond)) as client, ThreadPoolExecutor(max_workers=1) as callers:
         service = OidcCallbackService({"demo": provider}, transactions, http_client=client)
         lock = service._discovery_lock
@@ -656,15 +605,10 @@ def test_oidc_held_discovery_cache_lock_fails_within_callback_deadline(stage):
         assert discovery_entered.is_set() == (stage == "publish")
 
 
-def test_oidc_provider_json_and_keys_are_bounded_before_native_parsing(monkeypatch):
+def test_oidc_keys_are_bounded_before_native_parsing(monkeypatch):
     import jwt
 
     from baloot_platform.security import oidc
-
-    nested = b"[" * 33 + b"0" + b"]" * 33
-    with pytest.raises(ValueError, match="structure limit"):
-        oidc_transport.read_oidc_json(nested)
-    assert oidc_transport.read_oidc_json(b'{"value":"[[]]{},:"}') == {"value": "[[]]{},:"}
 
     monkeypatch.setattr(jwt.PyJWKSet, "from_dict", lambda *_args: pytest.fail("oversized JWK reached PyJWT"))
     for keys in ([{}] * 33, [{"n": "a" * 2049}]):
@@ -679,11 +623,12 @@ def test_oidc_operator_guide_records_the_deployment_limits(root):
 
     guide = (root / "docs/OIDC_OPERATIONS.md").read_text(encoding="utf-8")
     assert "Registry writes and revision validation work without DNS" in guide
-    assert "direct HTTPS access" in guide and "only public addresses" in guide
-    assert "identity, gzip, or deflate encoding" in guide
-    assert f"{oidc_transport._MAX_RESPONSE_BYTES // (1024 * 1024)} MiB limit" in guide
+    assert "direct HTTPS access" in guide and "public addresses" in guide
+    assert "identity or gzip encoding" in guide
+    assert f"{oidc_transport._MAX_RESPONSE_BYTES // 1024} KiB limit" in guide
     assert f"{oidc._MAX_ID_TOKEN_BYTES // 1024} KiB" in guide
     assert f"{oidc._MAX_JWKS_KEYS} keys" in guide
+    assert f"{oidc._MAX_JWK_FIELD_BYTES // 1024} KiB per key parameter" in guide
 
 
 def test_oidc_signing_key_lock_uses_the_budget_remaining_after_token_exchange(oidc_dns, monkeypatch):

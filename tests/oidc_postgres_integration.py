@@ -725,7 +725,7 @@ def test_sqlite_oidc_recovers_across_super_journal_commit(root, tmp_path, monkey
                 assert retried == owner["local_subject_id"]
 
 
-def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog, capsys, oidc_dns, oidc_verifier_clock):
+def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog, capsys, oidc_dns):
     import httpx
     import jwt
     import psycopg
@@ -875,7 +875,6 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
             return cls.fromtimestamp(now, tz)
 
     monkeypatch.setattr(jwt.api_jwt, "datetime", FixedDateTime)
-    oidc_verifier_clock(now)
     monkeypatch.setattr(oidc, "time", SimpleNamespace(time=lambda: now, monotonic=oidc.time.monotonic))
     monkeypatch.setattr(old_oidc, "time", SimpleNamespace(time=lambda: now))
 
@@ -1131,7 +1130,6 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
             ).fetchone()["count"] == 0
         discovered_issuer = canonical
         lock_migration = oidc_migration._lock_migration
-        resolve_host = oidc_transport.getaddrinfo
         locked = False
 
         def track_lock(conn):
@@ -1139,13 +1137,12 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
             lock_migration(conn)
             locked = True
 
-        def lookup_before_lock(*args, **kwargs):
-            assert not locked, "Provider DNS ran after taking the migration write locks"
-            return resolve_host(*args, **kwargs)
+        def unexpected_lookup(*_args, **_kwargs):
+            pytest.fail("Migration attempted standalone DNS with a mocked Discovery connection")
 
         with monkeypatch.context() as ordering:
             ordering.setattr(oidc_migration, "_lock_migration", track_lock)
-            ordering.setattr(oidc_transport, "getaddrinfo", lookup_before_lock)
+            ordering.setattr(oidc_transport, "getaddrinfo", unexpected_lookup)
             migration = command("--version", "1.0.0", "--algorithm", "EdDSA")
         assert locked
         assert migration["status"] == "applied" and migration["links"] == 1
@@ -1167,9 +1164,22 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
                 padded["providers"]["unbound-fixture"] = {
                     **row, "client_id": "unbound-fixture", "client_secret_env": None,
                 }
-                normalized = migrate_legacy_oidc(
-                    conn, configuration, payload=padded, legacy_issuer=legacy, actor="operator-1",
-                )
+                draft = configuration.create_profile(family=oidc.OIDC_PROVIDER_FAMILY, payload=padded, created_by="operator-1")
+                calls = []
+                validate = configuration.validate_profile
+
+                def record_preparation(family, model, *, for_write=False):
+                    calls.append((family, for_write))
+                    return validate(family, model, for_write=for_write)
+
+                with monkeypatch.context() as preparation:
+                    preparation.setattr(configuration, "validate_profile", record_preparation)
+                    preparation.setattr(oidc_transport, "getaddrinfo", unexpected_lookup)
+                    normalized = migrate_legacy_oidc(
+                        conn, configuration, payload=padded, legacy_issuer=legacy, actor="operator-1",
+                    )
+                assert calls == [(oidc.OIDC_PROVIDER_FAMILY, True)]
+                assert normalized["revisionId"] == draft["revisionId"]
                 assert configuration._seen_epoch == configuration.store.get_invalidation_epoch()
                 assert configuration.store.get_profile(normalized["revisionId"]).profile_id == "normalized-fixture"
                 assert conn.execute(
