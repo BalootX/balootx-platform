@@ -880,7 +880,7 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
             return cls.fromtimestamp(now, tz)
 
     monkeypatch.setattr(jwt.api_jwt, "datetime", FixedDateTime)
-    monkeypatch.setattr(oidc, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(oidc, "time", SimpleNamespace(time=lambda: now, monotonic=oidc.time.monotonic))
     monkeypatch.setattr(old_oidc, "time", SimpleNamespace(time=lambda: now))
 
     def fetch_keys(_opener, request, timeout=None):

@@ -735,7 +735,7 @@ def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, 
     jwks_reads = []
     metadata = {"issuer": provider.issuer, "jwks_uri": jwks_url}
     token = ""
-    redirect_keys = False
+    keys_status = 200
 
     def exchange(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
@@ -744,8 +744,8 @@ def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, 
                 return httpx.Response(200, json=metadata)
             jwks_reads.append(str(request.url))
             assert str(request.url) == metadata["jwks_uri"]
-            if redirect_keys:
-                return httpx.Response(302, headers={"Location": "https://other.example/keys"})
+            if keys_status != 200:
+                return httpx.Response(keys_status, headers={"Location": "https://other.example/keys"})
             return httpx.Response(200, json={"keys": keys})
         assert str(request.url) == provider.token_endpoint
         params = parse_qs(request.content.decode())
@@ -793,12 +793,12 @@ def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, 
         assert jwks_reads == []
         del oidc_dns["keys.example"]
         discovery_reads.clear()
-        redirect_keys = True
+        keys_status = 302
         with pytest.raises(ValueError, match="OIDC ID token validation failed"):
             complete()
         assert jwks_reads == [jwks_url]
         jwks_reads.clear()
-        redirect_keys = False
+        keys_status = 200
         assert complete()["externalSubject"] == "external-1"
         assert complete(azp=provider.client_id)["externalSubject"] == "external-1"
         trusted_audiences = [provider.client_id, "trusted-client"]
@@ -827,6 +827,14 @@ def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, 
             with pytest.raises(ValueError, match="OIDC ID token validation failed"):
                 complete(**overrides)
         assert discovery_reads == [discovery_url]
+        assert jwks_reads == [jwks_url]
+        keys_status = 503
+        from jwt.exceptions import PyJWKClientConnectionError
+        with pytest.raises(PyJWKClientConnectionError):
+            service._jwks_client(provider).get_jwk_set(refresh=True)
+        assert complete()["externalSubject"] == "external-1"
+        assert jwks_reads == [jwks_url, jwks_url]
+        keys_status = 200
         metadata["jwks_uri"] = "https://keys.example/oidc/rotated"
         rotation_clock += provider.discovery_cache_seconds
         assert complete()["externalSubject"] == "external-1"

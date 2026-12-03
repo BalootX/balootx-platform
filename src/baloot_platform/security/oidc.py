@@ -599,24 +599,25 @@ class OidcCallbackService:
             return client
 
     def _new_jwks_client(self, uri: str, timeout: int) -> jwt.PyJWKClient:
-        from jwt import PyJWKClient
-        from jwt.exceptions import PyJWKClientConnectionError
+        from jwt import PyJWKClient, PyJWKSet
+        from jwt.exceptions import PyJWKClientConnectionError, PyJWKClientError
 
         http = self._client
 
         class OidcJwksClient(PyJWKClient):
             def fetch_data(self):
-                data = None
                 try:
                     response = http.get(self.uri, timeout=self.timeout, follow_redirects=False)
                     response.raise_for_status()
-                    data = response.json()
                 except httpx.HTTPError:
                     raise PyJWKClientConnectionError("OIDC signing keys unavailable") from None
-                finally:
-                    if self.jwk_set_cache is not None:
-                        self.jwk_set_cache.put(data)
-                return data
+                data = response.json()
+                if not isinstance(data, dict):
+                    raise PyJWKClientError("OIDC signing keys must be a JSON object")
+                keys = PyJWKSet.from_dict(data)
+                # PyJWT caches the parsed set and uses this timestamp to throttle unknown-key refreshes.
+                self._last_successful_fetch = time.monotonic()
+                return keys
 
         return OidcJwksClient(uri, timeout=timeout)
 
