@@ -5,10 +5,12 @@ import copy
 import hashlib
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from email.message import Message
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPHandler, HTTPSHandler, OpenerDirector
 from urllib.response import addinfourl
@@ -181,7 +183,7 @@ def _oidc_credential_binding(key: str, row: dict) -> dict:
 
 
 @pytest.fixture
-def oidc_configuration(tmp_path):
+def oidc_configuration(tmp_path, oidc_dns):
     from baloot_platform.storage.request_context import CURRENT_DATABASE_IDENTITY, DatabaseIdentityContext
 
     root = platform_root()
@@ -547,7 +549,7 @@ def test_v20_oidc_registry_refuses_rollout_conditions(monkeypatch, oidc_configur
 
 
 @given(st.lists(st.from_regex(r"[a-z][a-z0-9-]{0,10}", fullmatch=True), max_size=4, unique=True))
-def test_v20_oidc_registry_preserves_provider_keys(keys):
+def test_v20_oidc_registry_preserves_provider_keys(oidc_dns_answers, keys):
     validated = validate_oidc_provider_profile(
         _oidc_profile({key: _oidc_row(key) for key in keys})
     )
@@ -598,19 +600,18 @@ def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, 
     jwks_reads = []
     metadata = {"issuer": provider.issuer, "jwks_uri": jwks_url}
     token = ""
-
-    def fetch_jwks(_opener, request, timeout=None):
-        jwks_reads.append(request.full_url)
-        assert request.full_url == metadata["jwks_uri"]
-        return BytesIO(json.dumps({"keys": keys}).encode())
-
-    monkeypatch.setattr(OpenerDirector, "open", fetch_jwks)
+    keys_status = 200
 
     def exchange(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
-            discovery_reads.append(str(request.url))
-            assert str(request.url) == discovery_url
-            return httpx.Response(200, json=metadata)
+            if str(request.url) == discovery_url:
+                discovery_reads.append(str(request.url))
+                return httpx.Response(200, json=metadata)
+            jwks_reads.append(str(request.url))
+            assert str(request.url) == metadata["jwks_uri"]
+            if keys_status != 200:
+                return httpx.Response(keys_status, headers={"Location": "https://other.example/keys"})
+            return httpx.Response(200, json={"keys": keys})
         assert str(request.url) == provider.token_endpoint
         params = parse_qs(request.content.decode())
         assert params["client_id"] == [provider.client_id]
@@ -646,6 +647,7 @@ def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, 
         metadata["issuer"] = provider.issuer.rstrip("/")
         with pytest.raises(ValueError, match="discovery issuer mismatch"):
             complete()
+        assert discovery_reads == [discovery_url]
         metadata["issuer"] = provider.issuer
         metadata["jwks_uri"] = "http://keys.example/oidc/public"
         with pytest.raises(ValueError, match="absolute HTTPS URL"):
@@ -653,6 +655,20 @@ def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, 
         metadata["jwks_uri"] = jwks_url
         assert jwks_reads == []
         discovery_reads.clear()
+        keys_status = 302
+        with pytest.raises(ValueError, match="OIDC ID token validation failed"):
+            complete()
+        assert jwks_reads == [jwks_url]
+        jwks_reads.clear()
+        keys_status = 200
+        saved_keys = keys[:]
+        keys[:] = [{"kty": "RSA", "alg": ["fixture"]}]
+        with pytest.raises(TypeError, match="unhashable type"):
+            jwt.PyJWKSet.from_dict({"keys": keys})
+        with pytest.raises(ValueError, match="OIDC ID token validation failed"):
+            complete()
+        keys[:] = saved_keys
+        jwks_reads.clear()
         assert complete()["externalSubject"] == "external-1"
         assert complete(azp=provider.client_id)["externalSubject"] == "external-1"
         trusted_audiences = [provider.client_id, "trusted-client"]
@@ -681,6 +697,17 @@ def test_v20_oidc_callback_uses_real_signature_and_discovered_keys(monkeypatch, 
             with pytest.raises(ValueError, match="OIDC ID token validation failed"):
                 complete(**overrides)
         assert discovery_reads == [discovery_url]
+        assert jwks_reads == [jwks_url]
+        keys_status = 503
+        from jwt.exceptions import PyJWKClientConnectionError
+
+        from baloot_platform.security.oidc_transport import oidc_io_budget
+
+        with oidc_io_budget(provider.http_timeout_seconds), pytest.raises(PyJWKClientConnectionError):
+            service._jwks_client(provider).get_jwk_set(refresh=True)
+        assert complete()["externalSubject"] == "external-1"
+        assert jwks_reads == [jwks_url, jwks_url]
+        keys_status = 200
         metadata["jwks_uri"] = "https://keys.example/oidc/rotated"
         rotation_clock += provider.discovery_cache_seconds
         assert complete()["externalSubject"] == "external-1"
@@ -777,3 +804,168 @@ def test_v20_security_contract_removes_query_bearer_and_forces_rls():
     context = (root / 'src/baloot_platform/storage/request_context.py').read_text(encoding='utf-8')
     for setting in ('app.tenant_id', 'app.subject_id', 'app.role'):
         assert setting in context
+
+
+@pytest.mark.parametrize(
+    ("field", "answers"),
+    [
+        ("issuer", ("fd00::1",)),
+        ("token_endpoint", ("127.0.0.1",)),
+        ("token_endpoint", ("2606:4700::1", "fe80::1")),
+        ("issuer", ("::ffff:127.0.0.1",)),
+        ("issuer", ()),
+    ],
+)
+def test_oidc_registry_requires_public_addresses_on_write(oidc_configuration, oidc_dns, field, answers):
+    oidc_dns["restricted.example"] = answers
+    row = {**_oidc_row("alpha"), field: "https://restricted.example"}
+    with pytest.raises(ValueError, match=rf"OIDC provider 'alpha' {field}: host must resolve to public IP addresses"):
+        oidc_configuration.create_profile(
+            family=OIDC_PROVIDER_FAMILY, payload=_oidc_profile({"alpha": row}),
+            created_by="operator", publish=True,
+        )
+    assert oidc_configuration.store.list_profiles(family=OIDC_PROVIDER_FAMILY) == []
+
+def test_oidc_provider_dns_is_not_an_api_startup_dependency(monkeypatch, oidc_configuration):
+    from baloot_platform.security import oidc_transport
+    from baloot_platform.service import api
+
+    monkeypatch.setenv("BALOOT_OIDC_PROVIDERS_PROFILE", "signin")
+    oidc_configuration.create_profile(
+        family=OIDC_PROVIDER_FAMILY, payload=_oidc_profile({"alpha": _oidc_row("alpha")}),
+        created_by="operator", publish=True,
+    )
+    monkeypatch.setattr(api, "CONFIGURATION", oidc_configuration)
+    monkeypatch.setattr(api, "_recover_local_foundry_work", lambda: None)
+    lookups = []
+
+    def offline(host, *_args, **_kwargs):
+        lookups.append(host)
+        raise OSError("fixture resolver unavailable")
+
+    monkeypatch.setattr(oidc_transport, "getaddrinfo", offline)
+    with TestClient(api.app, base_url="https://app.example", raise_server_exceptions=False) as client:
+        assert client.get("/readyz").status_code == 200
+        started = client.post("/api/v1/security/oidc:begin", json={"providerId": "alpha"})
+        assert started.status_code == 200 and lookups == []
+        callback = client.post("/api/v1/security/oidc:callback", json={
+            "providerId": "alpha", "state": started.json()["state"], "code": "fixture-code",
+        })
+        assert callback.status_code == 500 and lookups == ["alpha.example"]
+        assert client.get("/readyz").status_code == 200
+
+
+def test_oidc_cold_callbacks_keep_independent_discovery_deadlines(monkeypatch):
+    import jwt
+
+    from baloot_platform.security import oidc_transport
+    from baloot_platform.security.oidc import OidcSigningKeyError
+
+    provider = OidcProviderConfig(
+        "demo", "https://issuer.example", "https://issuer.example/auth",
+        "https://issuer.example/token", "fixture-client", "https://app.example/callback",
+        allowed_algorithms=("EdDSA",), http_timeout_seconds=5,
+    )
+    clock = 10.0
+    monkeypatch.setattr(oidc_transport, "monotonic", lambda: clock)
+    first_entered, second_entered, release_first, release_second = (Event() for _ in range(4))
+    discovery_budgets = []
+    key = Ed25519PrivateKey.generate()
+    jwk = {**json.loads(jwt.algorithms.OKPAlgorithm.to_jwk(key.public_key())), "kid": "fixture"}
+    transactions = PkceTransactionStore()
+    states = {code: transactions.create("demo") for code in ("spent", "healthy", "cached")}
+    jwt_now = 1_800_000_000
+
+    class FixtureTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(jwt_now, tz)
+
+    monkeypatch.setattr(jwt.api_jwt, "datetime", FixtureTime)
+
+    def provider_request(request):
+        nonlocal clock
+        if request.method == "POST":
+            code = parse_qs(request.read().decode())["code"][0]
+            if code == "spent":
+                clock += 4
+            claims = {
+                "nonce": states[code].nonce, "iss": provider.issuer, "aud": provider.client_id,
+                "sub": "fixture", "iat": jwt_now, "exp": jwt_now + 60,
+            }
+            token = jwt.encode(claims, key, algorithm="EdDSA", headers={"kid": "fixture"})
+            return httpx.Response(200, json={"id_token": token})
+        if request.url.host == "keys.example":
+            return httpx.Response(200, json={"keys": [jwk]})
+        discovery_budgets.append(request.extensions["timeout"]["read"])
+        if len(discovery_budgets) == 1:
+            first_entered.set()
+            assert release_first.wait(5)
+        else:
+            second_entered.set()
+            assert release_second.wait(5)
+        return httpx.Response(200, json={"issuer": provider.issuer, "jwks_uri": "https://keys.example/keys"})
+
+    with httpx.Client(transport=httpx.MockTransport(provider_request)) as http, ThreadPoolExecutor(max_workers=2) as callers:
+        service = OidcCallbackService({"demo": provider}, transactions, http_client=http)
+
+        def finish(code):
+            return service.complete(provider_id="demo", state=states[code].state, code=code)
+
+        spent = callers.submit(finish, "spent")
+        try:
+            assert first_entered.wait(3)
+            healthy = callers.submit(finish, "healthy")
+            assert second_entered.wait(3)
+            clock = 16.0
+            release_first.set()
+            with pytest.raises(OidcSigningKeyError, match="discovery deadline expired"):
+                spent.result(timeout=2)
+        finally:
+            release_first.set()
+            release_second.set()
+        assert healthy.result(timeout=3)["externalSubject"] == "fixture"
+        assert finish("cached")["externalSubject"] == "fixture"
+        assert discovery_budgets == [1, 5]
+
+
+@pytest.mark.parametrize("rotate", [False, True])
+def test_oidc_late_discovery_keeps_newer_cached_document(rotate):
+    from baloot_platform.security.oidc_transport import oidc_io_budget
+
+    provider = OidcProviderConfig(
+        "demo", "https://issuer.example", "https://issuer.example/auth",
+        "https://issuer.example/token", "fixture-client", "https://app.example/callback",
+        allowed_algorithms=("EdDSA",),
+    )
+    original = "https://keys.example/first"
+    second = "https://keys.example/rotated" if rotate else original
+    entered, release = Event(), Event()
+    calls = []
+
+    def discover(_request):
+        calls.append(1)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(5)
+            return httpx.Response(200, json={"issuer": provider.issuer, "jwks_uri": original})
+        return httpx.Response(200, json={"issuer": provider.issuer, "jwks_uri": second})
+
+    with httpx.Client(transport=httpx.MockTransport(discover)) as http, ThreadPoolExecutor(max_workers=2) as callers:
+        service = OidcCallbackService({"demo": provider}, PkceTransactionStore(), http_client=http)
+
+        def lookup():
+            with oidc_io_budget(provider.http_timeout_seconds):
+                return service._jwks_client(provider)
+
+        late = callers.submit(lookup)
+        try:
+            assert entered.wait(3)
+            fresh = callers.submit(lookup).result(timeout=3)
+            assert fresh.uri == second
+        finally:
+            release.set()
+        previous = late.result(timeout=3)
+        assert (previous is fresh) == (not rotate)
+        assert lookup() is fresh
+        assert len(calls) == 2

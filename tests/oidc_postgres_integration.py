@@ -329,7 +329,7 @@ def test_oidc_migration_replay_is_atomic_and_preserves_data(root, tmp_path, hist
     assert snapshot() == original_data
     assert_access()
 
-def test_sqlite_oidc_storage_survives_release_roundtrip(root, tmp_path, monkeypatch):
+def test_sqlite_oidc_storage_survives_release_roundtrip(root, tmp_path, monkeypatch, oidc_dns):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -725,7 +725,7 @@ def test_sqlite_oidc_recovers_across_super_journal_commit(root, tmp_path, monkey
                 assert retried == owner["local_subject_id"]
 
 
-def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog, capsys):
+def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog, capsys, oidc_dns):
     import httpx
     import jwt
     import psycopg
@@ -740,7 +740,7 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
     from baloot_platform.configuration import PostgresConfigurationStore, VersionedConfigurationService
     from baloot_platform.identity import IdentityService
     from baloot_platform.identity.store import PostgresIdentityStore
-    from baloot_platform.security import oidc
+    from baloot_platform.security import oidc, oidc_migration, oidc_transport
     from baloot_platform.security.access import Scope
     from baloot_platform.security.oidc_migration import (
         finalize_legacy_oidc,
@@ -875,7 +875,7 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
             return cls.fromtimestamp(now, tz)
 
     monkeypatch.setattr(jwt.api_jwt, "datetime", FixedDateTime)
-    monkeypatch.setattr(oidc, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(oidc, "time", SimpleNamespace(time=lambda: now, monotonic=oidc.time.monotonic))
     monkeypatch.setattr(old_oidc, "time", SimpleNamespace(time=lambda: now))
 
     def fetch_keys(_opener, request, timeout=None):
@@ -887,6 +887,8 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
     def provider_http(request):
         outbound_requests.append((request.method, str(request.url)))
         if request.method == "GET":
+            if str(request.url) == keys_uri:
+                return httpx.Response(200, json={"keys": [jwk]})
             assert str(request.url) == discovery_url
             return httpx.Response(200, json={"issuer": discovered_issuer, "jwks_uri": keys_uri})
         form = parse_qs(request.content.decode())
@@ -1008,7 +1010,11 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
         monkeypatch.setenv("BALOOT_API_KEY", service_key)
         monkeypatch.setenv("BALOOT_ENFORCE_SESSION_CSRF", "true")
         monkeypatch.setenv("BALOOT_RATE_LIMIT_PER_MINUTE", "0")
-        monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda _self, request: provider_http(request))
+        def provider_client_factory():
+            return httpx.Client(transport=httpx.MockTransport(provider_http), follow_redirects=False)
+
+        monkeypatch.setattr(oidc, "oidc_http_client", provider_client_factory)
+        monkeypatch.setattr(oidc_migration, "oidc_http_client", provider_client_factory)
         from baloot_platform.service import api
 
         stack.callback(api.CONTAINER.shutdown)
@@ -1123,7 +1129,24 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
                 (oidc.OIDC_PROVIDER_FAMILY, "signin"),
             ).fetchone()["count"] == 0
         discovered_issuer = canonical
-        migration = command("--version", "1.0.0", "--algorithm", "EdDSA")
+        lock_migration = oidc_migration._lock_migration
+        resolve_host = oidc_transport.getaddrinfo
+        locked = False
+
+        def track_lock(conn):
+            nonlocal locked
+            lock_migration(conn)
+            locked = True
+
+        def lookup_before_lock(*args, **kwargs):
+            assert not locked, "Provider DNS ran after taking the migration write locks"
+            return resolve_host(*args, **kwargs)
+
+        with monkeypatch.context() as ordering:
+            ordering.setattr(oidc_migration, "_lock_migration", track_lock)
+            ordering.setattr(oidc_transport, "getaddrinfo", lookup_before_lock)
+            migration = command("--version", "1.0.0", "--algorithm", "EdDSA")
+        assert locked
         assert migration["status"] == "applied" and migration["links"] == 1
         assert outbound_requests == [*before_onboarding, ("GET", discovery_url), ("GET", discovery_url)]
         revision_id = migration["revisionId"]
