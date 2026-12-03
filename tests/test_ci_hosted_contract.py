@@ -3032,6 +3032,21 @@ def test_python_job_deadline_and_ortools_wheelhouse_follow_the_matrix(root, monk
     assert any(step.get("with", {}).get("name") == "python-runtime-${{ matrix.python }}" for step in heavy["steps"])
 
 
+def test_foundry_installs_the_full_runtime_without_the_shared_transfer(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    foundry = jobs["foundry"]
+    assert foundry["needs"] == "plan" and foundry["timeout-minutes"] == 10
+    assert not any(step.get("with", {}).get("name") == "python-runtime-3.13" for step in foundry["steps"])
+    install = next(step for step in foundry["steps"] if step.get("name") == "Install the full Foundry Python runtime")
+    assert install["if"] == "needs.plan.outputs.full == 'true'"
+    assert install["working-directory"] == "."
+    for proof in ('"$GITHUB_SHA"', '"$runtime/bin/python" -I -m pip install', '>> "$GITHUB_PATH"'):
+        assert proof in install["run"]
+    for consumer in ("python-fast-run", "python-heavy", "media-inputs", "media-render", "media-release-smoke"):
+        assert any(step.get("name") == "Activate installed Python runtime" for step in jobs[consumer]["steps"])
+    assert {"foundry", "python-wheelhouse"}.issubset(jobs["ci-gate"]["needs"])
+
+
 def test_only_exact_pr_merge_diff_can_select_scoped_work(tmp_path, monkeypatch):
     def git(*args):
         return subprocess.check_output(["git", "-C", str(tmp_path), *args], timeout=10)
