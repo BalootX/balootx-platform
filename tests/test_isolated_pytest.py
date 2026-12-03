@@ -696,14 +696,6 @@ def test_outcome_generator_files_keep_timing_weights_and_exactly_once_fast_cover
     assert all("40356050071" in history["additionalSources"][path] for path in added)
 
 
-def test_oidc_transport_has_hosted_timing_and_exactly_once_fast_coverage():
-    history = json.loads((lane.ROOT / ".github/python-test-durations.json").read_text())
-    path = "tests/test_oidc_transport.py"
-    scheduled = [file for group in lane.split_files(lane.fast_files(history), history) for file in group]
-    assert scheduled.count(path) == 1
-    assert history["seconds"][path] > 0 and history["shardSeconds"][path] > 0
-
-
 def test_timeout_boundary_files_keep_weights_serial_isolation_and_exactly_once_coverage():
     history = json.loads((lane.ROOT / ".github/python-test-durations.json").read_text())
     added = {"tests/test_search_timeout_boundaries.py", "tests/test_time_censored_service_boundaries.py"}

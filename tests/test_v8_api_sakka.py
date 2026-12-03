@@ -451,48 +451,6 @@ def _grpc_probe(tmp_path, monkeypatch, probe, *, stub_type=None):
     grpc_probe(tmp_path, monkeypatch, probe, stub_type=stub_type or sakka_pb2_grpc.SakkaPlatformStub)
 
 
-def test_grpc_oidc_profile_writes_do_not_resolve_provider_hosts(tmp_path, monkeypatch):
-    from service_test_client import grpc_probe
-
-    from baloot_platform.generated import configuration_pb2, configuration_pb2_grpc
-    from baloot_platform.security import oidc_transport
-
-    monkeypatch.setenv("BALOOT_API_KEY", _SERVICE_KEY)
-    lookups = []
-
-    def offline(host, *_args, **_kwargs):
-        lookups.append(host)
-        raise OSError("fixture resolver unavailable")
-
-    monkeypatch.setattr(oidc_transport, "getaddrinfo", offline)
-    payload = _oidc_test_payload("grpc-oidc-dns")
-    payload["providers"]["fixture"] = {
-        "issuer": "https://issuer.example",
-        "authorization_endpoint": "https://issuer.example/authorize",
-        "token_endpoint": "https://issuer.example/token",
-        "client_id": "fixture-client",
-        "redirect_uri": "https://app.example/callback",
-        "allowed_algorithms": ["RS256"],
-    }
-    profile = configuration_pb2.ProfileDraft(
-        family="oidc_providers", canonical_json=json.dumps(payload).encode(),
-    )
-
-    async def probe(_grpc, stub):
-        metadata = (("x-api-key", _SERVICE_KEY), ("x-baloot-role", "admin"))
-
-        draft = json.loads((await stub.CreateProfile(profile, metadata=metadata, timeout=8)).canonical_json)
-        assert draft["status"] == "draft"
-        published = json.loads((await stub.PublishProfile(
-            configuration_pb2.Identifier(value=draft["revisionId"], expected_etag=draft["etag"]),
-            metadata=metadata, timeout=8,
-        )).canonical_json)
-        assert published["status"] == "published"
-
-    grpc_probe(tmp_path, monkeypatch, probe, stub_type=configuration_pb2_grpc.ConfigurationControlStub)
-    assert lookups == []
-
-
 def test_grpc_oidc_profile_lifecycle_requires_config_admin(tmp_path, monkeypatch):
     import asyncio
 

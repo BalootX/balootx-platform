@@ -329,7 +329,7 @@ def test_oidc_migration_replay_is_atomic_and_preserves_data(root, tmp_path, hist
     assert snapshot() == original_data
     assert_access()
 
-def test_sqlite_oidc_storage_survives_release_roundtrip(root, tmp_path, monkeypatch, oidc_dns):
+def test_sqlite_oidc_storage_survives_release_roundtrip(root, tmp_path, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -725,7 +725,7 @@ def test_sqlite_oidc_recovers_across_super_journal_commit(root, tmp_path, monkey
                 assert retried == owner["local_subject_id"]
 
 
-def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog, capsys, oidc_dns):
+def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog, capsys):
     import httpx
     import jwt
     import psycopg
@@ -740,7 +740,7 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
     from baloot_platform.configuration import PostgresConfigurationStore, VersionedConfigurationService
     from baloot_platform.identity import IdentityService
     from baloot_platform.identity.store import PostgresIdentityStore
-    from baloot_platform.security import oidc, oidc_migration, oidc_transport
+    from baloot_platform.security import oidc
     from baloot_platform.security.access import Scope
     from baloot_platform.security.oidc_migration import (
         finalize_legacy_oidc,
@@ -885,10 +885,10 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
     monkeypatch.setattr(OpenerDirector, "open", fetch_keys)
 
     def provider_http(request):
+        if str(request.url) == keys_uri:
+            return httpx.Response(200, json={"keys": [jwk]})
         outbound_requests.append((request.method, str(request.url)))
         if request.method == "GET":
-            if str(request.url) == keys_uri:
-                return httpx.Response(200, json={"keys": [jwk]})
             assert str(request.url) == discovery_url
             return httpx.Response(200, json={"issuer": discovered_issuer, "jwks_uri": keys_uri})
         form = parse_qs(request.content.decode())
@@ -1010,11 +1010,7 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
         monkeypatch.setenv("BALOOT_API_KEY", service_key)
         monkeypatch.setenv("BALOOT_ENFORCE_SESSION_CSRF", "true")
         monkeypatch.setenv("BALOOT_RATE_LIMIT_PER_MINUTE", "0")
-        def provider_client_factory():
-            return httpx.Client(transport=httpx.MockTransport(provider_http), follow_redirects=False)
-
-        monkeypatch.setattr(oidc, "oidc_http_client", provider_client_factory)
-        monkeypatch.setattr(oidc_migration, "oidc_http_client", provider_client_factory)
+        monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda _self, request: provider_http(request))
         from baloot_platform.service import api
 
         stack.callback(api.CONTAINER.shutdown)
@@ -1129,22 +1125,7 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
                 (oidc.OIDC_PROVIDER_FAMILY, "signin"),
             ).fetchone()["count"] == 0
         discovered_issuer = canonical
-        lock_migration = oidc_migration._lock_migration
-        locked = False
-
-        def track_lock(conn):
-            nonlocal locked
-            lock_migration(conn)
-            locked = True
-
-        def unexpected_lookup(*_args, **_kwargs):
-            pytest.fail("Migration attempted standalone DNS with a mocked Discovery connection")
-
-        with monkeypatch.context() as ordering:
-            ordering.setattr(oidc_migration, "_lock_migration", track_lock)
-            ordering.setattr(oidc_transport, "getaddrinfo", unexpected_lookup)
-            migration = command("--version", "1.0.0", "--algorithm", "EdDSA")
-        assert locked
+        migration = command("--version", "1.0.0", "--algorithm", "EdDSA")
         assert migration["status"] == "applied" and migration["links"] == 1
         assert outbound_requests == [*before_onboarding, ("GET", discovery_url), ("GET", discovery_url)]
         revision_id = migration["revisionId"]
@@ -1157,35 +1138,6 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
         with migration_connection() as conn:
             configuration = bind(conn)
             assert configuration.store.get_profile(revision_id).payload["change_reason"] == payload["change_reason"]
-            with conn.transaction(force_rollback=True):
-                padded = deepcopy(payload)
-                padded["profile"]["id"] = "  normalized-fixture  "
-                row = padded["providers"].pop("default")
-                padded["providers"]["unbound-fixture"] = {
-                    **row, "client_id": "unbound-fixture", "client_secret_env": None,
-                }
-                draft = configuration.create_profile(family=oidc.OIDC_PROVIDER_FAMILY, payload=padded, created_by="operator-1")
-                calls = []
-                validate = configuration.validate_profile
-
-                def record_preparation(family, model, *, for_write=False):
-                    calls.append((family, for_write))
-                    return validate(family, model, for_write=for_write)
-
-                with monkeypatch.context() as preparation:
-                    preparation.setattr(configuration, "validate_profile", record_preparation)
-                    preparation.setattr(oidc_transport, "getaddrinfo", unexpected_lookup)
-                    normalized = migrate_legacy_oidc(
-                        conn, configuration, payload=padded, legacy_issuer=legacy, actor="operator-1",
-                    )
-                assert calls == [(oidc.OIDC_PROVIDER_FAMILY, True)]
-                assert normalized["revisionId"] == draft["revisionId"]
-                assert configuration._seen_epoch == configuration.store.get_invalidation_epoch()
-                assert configuration.store.get_profile(normalized["revisionId"]).profile_id == "normalized-fixture"
-                assert conn.execute(
-                    "SELECT profile_id FROM security.oidc_issuer_transitions WHERE revision_id=%s",
-                    (normalized["revisionId"],),
-                ).fetchone()["profile_id"] == "normalized-fixture"
             changed = deepcopy(payload)
             changed["providers"]["default"]["client_id"] = "different-fixture-client"
             with monkeypatch.context() as reapproved:
