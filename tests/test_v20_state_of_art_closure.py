@@ -855,6 +855,73 @@ def test_oidc_provider_dns_is_not_an_api_startup_dependency(monkeypatch, oidc_co
         assert client.get("/readyz").status_code == 200
 
 
+@pytest.mark.parametrize(("failure", "status", "event", "error_type"), [
+    ("status", 502, "oidc.exchange_failed", "HTTPStatusError"),
+    ("transport", 502, "oidc.exchange_failed", "ReadTimeout"),
+    ("signing", 400, "oidc.signing_keys_failed", "OidcSigningKeyError"),
+    ("claims", 400, None, None),
+])
+def test_oidc_restart_reply_keeps_state_consumed(caplog, capture_service_events, failure, status, event, error_type):
+    import json
+    import logging
+
+    from fastapi import HTTPException, Request
+
+    from baloot_platform.observability import EVENT_LOGGER
+    from baloot_platform.security.oidc import OidcSigningKeyError
+    from baloot_platform.service.routes.security import _verify_oidc_callback
+
+    provider = OidcProviderConfig(
+        "demo", "https://issuer.example", "https://issuer.example/auth", "https://issuer.example/token",
+        "fixture-client", "https://app.example/callback", allowed_algorithms=("EdDSA",),
+    )
+    marker = "fixture-provider-only-detail"
+    store = PkceTransactionStore()
+    first = store.create("demo")
+    fresh = store.create("demo")
+    requests = []
+
+    def exchange(request):
+        code = parse_qs(request.read().decode())["code"][0]
+        requests.append(code)
+        if code == "first":
+            if failure == "status":
+                return httpx.Response(503, text=marker)
+            if failure == "transport":
+                raise httpx.ReadTimeout(marker, request=request)
+        return httpx.Response(200, json={"id_token": code})
+
+    def verify(token, config, nonce):
+        if token == "first":
+            if failure == "signing":
+                raise OidcSigningKeyError(marker)
+            raise ValueError(marker)
+        return {"sub": "fixture", "nonce": nonce, "iss": config.issuer, "aud": config.client_id}
+
+    request = Request({"type": "http", "state": {"request_id": "fixture-request"}})
+    with httpx.Client(transport=httpx.MockTransport(exchange)) as http:
+        service = OidcCallbackService({"demo": provider}, store, http_client=http, claims_verifier=verify)
+
+        def callback(state, code):
+            return _verify_oidc_callback(
+                lambda: service.complete(provider_id="demo", state=state, code=code), request, restart_reply=True,
+            )
+
+        with capture_service_events(), caplog.at_level(logging.INFO, logger=EVENT_LOGGER.name):
+            with pytest.raises(HTTPException) as reply:
+                callback(first.state, "first")
+        records = [record for record in caplog.records if record.name == EVENT_LOGGER.name]
+        expected = [] if event is None else [{"event": event, "request_id": "fixture-request", "error_type": error_type}]
+        assert [json.loads(record.getMessage()) for record in records] == expected
+        assert all(record.exc_info is None and record.stack_info is None for record in records)
+        assert reply.value.status_code == status and marker not in reply.value.detail
+        assert "Start a new sign-in" in reply.value.detail
+        with pytest.raises(HTTPException) as replay:
+            callback(first.state, "first")
+        assert replay.value.status_code == 400 and requests == ["first"]
+        assert callback(fresh.state, "fresh")["externalSubject"] == "fixture"
+
+
 def test_oidc_cold_callbacks_keep_independent_discovery_deadlines(monkeypatch):
     import jwt
 

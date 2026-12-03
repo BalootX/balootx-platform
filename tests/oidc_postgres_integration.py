@@ -27,7 +27,7 @@ from scripts import migrate_postgres
 def _previous_module(root, monkeypatch, ref, module_name):
     path = f"src/{module_name.replace('.', '/')}.py"
     source = subprocess.check_output(["git", "show", f"{ref}:{path}"], cwd=root)
-    module = ModuleType(f"{module_name}_previous")
+    module = ModuleType(f"{module_name}_previous_{ref[:12]}")
     module.__package__ = module_name.rpartition(".")[0]
     monkeypatch.setitem(sys.modules, module.__name__, module)
     exec(compile(source, path, "exec"), module.__dict__)
@@ -43,6 +43,117 @@ def _previous_middleware(root, ref, api, identities):
     namespace = {**vars(api), "IDENTITY": identities}
     exec(compile(ast.Module(body=[middleware], type_ignores=[]), path, "exec"), namespace)
     return namespace["platform_security"]
+
+
+def test_oidc_v1_callback_matches_registry_predecessor(root, monkeypatch, caplog, capture_service_events):
+    import httpx
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from baloot_platform.observability import EVENT_LOGGER, RequestLoggingMiddleware
+    from baloot_platform.security import oidc
+    from baloot_platform.service.routes import security
+
+    ref = os.environ["BALOOT_TEST_OIDC_REGISTRY_PREDECESSOR_REF"]
+    assert re.fullmatch(r"[0-9a-f]{40}", ref)
+    previous = _previous_module(root, monkeypatch, ref, "baloot_platform.security.oidc")
+    legacy_routes = _previous_module(root, monkeypatch, ref, "baloot_platform.service.routes.security")
+    key = Ed25519PrivateKey.generate()
+    keys = {"keys": [{**json.loads(jwt.algorithms.OKPAlgorithm.to_jwk(key.public_key())), "kid": "fixture"}]}
+    issuer = "https://issuer.example"
+    keys_url = "https://keys.example/keys"
+    jwt_now = 1_800_000_000
+
+    class FixtureTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(jwt_now, tz)
+
+    def legacy_keys(_opener, request, timeout=None):
+        assert request.full_url == keys_url
+        return BytesIO(json.dumps(keys).encode())
+
+    monkeypatch.setattr(jwt.api_jwt, "datetime", FixtureTime)
+    monkeypatch.setattr(OpenerDirector, "open", legacy_keys)
+
+    def journey(service_module, routes_module):
+        provider = service_module.OidcProviderConfig(
+            "demo", issuer, issuer + "/authorize", issuer + "/token", "fixture-client",
+            "https://app.example/callback", allowed_algorithms=("EdDSA",),
+        )
+        stage = ""
+        nonce = ""
+        attempts = []
+
+        def exchange(request):
+            if str(request.url) == keys_url:
+                return httpx.Response(200, json=keys)
+            if request.method == "GET":
+                assert request.url.path == "/.well-known/openid-configuration"
+                if stage == "discovery":
+                    return httpx.Response(503, json={"detail": "fixture upstream detail"})
+                return httpx.Response(200, json={"issuer": issuer, "jwks_uri": keys_url})
+            attempts.append(stage)
+            if stage == "status":
+                return httpx.Response(503, json={"detail": "fixture upstream detail"})
+            if stage == "transport":
+                raise httpx.ReadTimeout("fixture upstream detail", request=request)
+            claims = {"nonce": nonce, "iss": issuer, "aud": provider.client_id, "sub": "fixture",
+                      "iat": jwt_now, "exp": jwt_now + 60}
+            return httpx.Response(200, json={
+                "id_token": jwt.encode(claims, key, algorithm="EdDSA", headers={"kid": "fixture"}),
+            })
+
+        app = FastAPI()
+        app.add_middleware(RequestLoggingMiddleware)
+        def finish(*_args, **_kwargs):
+            if stage == "persistence":
+                raise RuntimeError("fixture persistence detail")
+            return {"identity": {"subjectId": "fixture"}, "session": {"sessionId": "SES-fixture"}}
+
+        monkeypatch.setattr(routes_module, "complete_oidc_sign_in", finish)
+        app.include_router(routes_module.build_security_router(None, None, None, None, None, None))
+        observations = []
+        with httpx.Client(transport=httpx.MockTransport(exchange)) as outbound, TestClient(
+            app, base_url="https://app.example", raise_server_exceptions=False,
+        ) as browser:
+            service = service_module.OidcCallbackService(
+                {"demo": provider}, service_module.PkceTransactionStore(), http_client=outbound,
+            )
+            app.state.oidc = SimpleNamespace(current=lambda: service)
+            for stage in ("status", "transport", "discovery", "persistence", "healthy"):
+                started = browser.post("/api/v1/security/oidc:begin", json={"providerId": "demo", "returnTo": "/app"})
+                assert started.status_code == 200 and "set-cookie" not in started.headers
+                nonce = parse_qs(urlsplit(started.json()["authorizationUrl"]).query)["nonce"][0]
+                body = {"providerId": "demo", "state": started.json()["state"], "code": stage}
+                path = "/api/v1/security/oidc:callback"
+                first_record = len(caplog.records)
+                with capture_service_events():
+                    response = browser.post(path, json=body)
+                if stage == "persistence":
+                    record, = (record for record in caplog.records[first_record:] if record.name == EVENT_LOGGER.name
+                               and json.loads(record.getMessage())["event"] == "oidc.link_failed")
+                    assert json.loads(record.getMessage()) == {
+                        "event": "oidc.link_failed", "request_id": response.headers["x-request-id"],
+                        "error_type": "RuntimeError",
+                    }
+                    assert record.exc_info is None and record.stack_info is None
+                observations.append((response.status_code, response.text if response.status_code == 500 else response.json()))
+                replay = browser.post(path, json=body)
+                assert (replay.status_code, replay.json()) == (400, {"detail": "unknown or reused OIDC state"})
+                assert "set-cookie" not in response.headers
+            assert attempts == ["status", "transport", "discovery", "persistence", "healthy"]
+        return observations
+
+    assert journey(oidc, security) == journey(previous, legacy_routes) == [
+        (500, "Internal Server Error"), (500, "Internal Server Error"),
+        (400, {"detail": "OIDC issuer discovery failed"}),
+        (503, {"detail": "Sign-in is temporarily unavailable. Start a new sign-in and try again."}),
+        (200, {"identity": {"subjectId": "fixture"}, "session": {"sessionId": "SES-fixture"},
+               "returnTo": "/app", "providerId": "demo"}),
+    ]
 
 
 @pytest.mark.parametrize("history", ["current-main", "pre-receipt", "original-receipts", "corrected-pre-receipt"])

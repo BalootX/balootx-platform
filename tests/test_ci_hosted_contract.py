@@ -2405,7 +2405,9 @@ def test_oidc_postgres_proof_uses_hosted_database_before_the_shard(root):
     assert re.fullmatch(r"[0-9a-f]{40}", proof["env"]["BALOOT_TEST_OIDC_LEGACY_REF"])
     assert re.fullmatch(r"[0-9a-f]{40}", proof["env"]["BALOOT_TEST_OIDC_PRE_REGISTRY_REF"])
     assert re.fullmatch(r"[0-9a-f]{40}", proof["env"]["BALOOT_TEST_OIDC_PRE_CORRECTION_REF"])
+    assert re.fullmatch(r"[0-9a-f]{40}", proof["env"]["BALOOT_TEST_OIDC_REGISTRY_PREDECESSOR_REF"])
     assert "python -m scripts.run_required_pytest" in proof["run"]
+    assert "tests/oidc_postgres_integration.py::test_oidc_v1_callback_matches_registry_predecessor" in proof["run"]
     assert "tests/oidc_postgres_integration.py::test_oidc_issuer_transition_on_postgres" in proof["run"]
     replay = "tests/oidc_postgres_integration.py::test_oidc_migration_replay_is_atomic_and_preserves_data"
     selections = shlex.split(proof["run"])
