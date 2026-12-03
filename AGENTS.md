@@ -52,6 +52,8 @@ In hosted CI, run `python -m pytest -q tests/test_package_resources.py` from the
 
 ## Critical paths
 
+Critical paths get one independent review; every other change merges on green CI with no review.
+
 Use [Delivery's independent review procedure](DELIVERY.md#merge) for the [critical paths](ci/critical-paths.json). Those paths cover production, credentials, personal or customer data, uncovered safety rules, publication, hosts that hold real data, rules that open outside access, and repository protection, CI and release controls. DEV, CI and test host changes use passing tests and a ready rollback when none of the critical classes apply. The r8 clip release gate requires its independent review. Once every project safety rule has end-to-end coverage recorded here, covered rules merge on green CI. A new safety rule needs review until its test lands.
 
 ## Data safety

@@ -943,8 +943,7 @@ def test_hosted_ci_contract(root):
         "github.event_name == 'workflow_dispatch' && 'CI diagnostic result' || 'ci-gate' }}"
     )
     assert " ".join(jobs["plan"]["if"].split()) == (
-        "${{ !inputs.viewer-seat-proof && " + NO_QA_JOURNEY +
-        " && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}"
+        "${{ !inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}"
     )
     assert jobs["plan"]["steps"][0]["with"]["fetch-depth"] == 2
     assert jobs["plan"]["steps"][-1]["env"] == {
@@ -954,7 +953,10 @@ def test_hosted_ci_contract(root):
     assert jobs["dependency-review"]["if"] == "github.event_name == 'pull_request'"
     smoke = jobs["python-version-smoke"]
     assert smoke["needs"] == "plan"
-    assert smoke["if"] == "github.event_name == 'pull_request'"
+    assert smoke["if"] == (
+        "github.event_name == 'pull_request' && "
+        "(needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]')"
+    )
     assert smoke["steps"][1]["with"]["python-version"] == "3.12"
     assert "python -m pytest" in smoke["steps"][-1]["run"]
     assert set(jobs["python-affected"]["needs"]) == {"plan", *ci_scope.TEST_SETUP}
@@ -965,9 +967,8 @@ def test_hosted_ci_contract(root):
         assert jobs[job]["if"] == predicate
     gate_step, nightly_receipt = jobs["ci-gate"]["steps"][-2:]
     assert gate_step["id"] == "validate-results"
-    assert gate_step["env"]["IS_DRAFT"] == "${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}"
-    draft_guard, gate_command = gate_step["run"].split("python3 -P scripts/ci_scope.py gate")
-    assert "exit 1" in draft_guard and not gate_command.strip()
+    assert gate_step["env"] == {"CI_RESULTS": "${{ toJSON(needs) }}"}
+    assert gate_step["run"] == "python3 -P scripts/ci_scope.py gate"
     assert nightly_receipt["if"] == (
         "${{ !cancelled() && github.event_name == 'schedule' && steps.validate-results.outcome != 'skipped' }}"
     )
@@ -2821,13 +2822,18 @@ def test_nightly_rollup_retains_exact_source_and_available_producer_results(tmp_
     ({f"docs/{__name__}.md"}, set()),
     ({ci_scope.FOUNDRY + "main.tsx"}, {"foundry", "remotion-image-parity", "python-affected", *ci_scope.TEST_SETUP}),
     ({"sdk/go/client.go"}, {"sdks", "python-affected", *ci_scope.TEST_SETUP}),
+    ({"sdk/go/go.mod"}, {"sdks", "python-affected", *ci_scope.TEST_SETUP}),
+    ({"sdk/go/go.sum"}, {"sdks", "python-affected", *ci_scope.TEST_SETUP}),
+    ({"sdk/typescript/tsconfig.json"}, {"sdks", "python-affected", *ci_scope.TEST_SETUP}),
     ({f"docs/{__name__}.md", ci_scope.FOUNDRY + "main.tsx", "sdk/typescript/src/client.ts"},
      {"foundry", "sdks", "remotion-image-parity", "python-affected", *ci_scope.TEST_SETUP}),
 ])
 def test_gate_requires_exact_scoped_producers(root, paths, producers):
     selection = ci_scope.scoped_plan(paths)
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
-    required = producers | {"plan", "preflight", "commit-screen", "dependency-review", "python-version-smoke"}
+    required = producers | {"plan", "preflight", "commit-screen", "dependency-review"}
+    if "python-affected" in producers:
+        required.add("python-version-smoke")
     results = {job: {"result": "success" if job in required else "skipped"} for job in jobs["ci-gate"]["needs"]}
     results["plan"]["outputs"] = {key: json.dumps(value) for key, value in selection.items()}
     ci_scope.validate_results("pull_request", results)
@@ -2847,7 +2853,7 @@ def test_gate_requires_exact_scoped_producers(root, paths, producers):
 
 @pytest.mark.parametrize("path", [
     "ci/TIMINGS.md",
-    "sdk/go/go.mod", "sdk/typescript/package.json", ci_scope.FOUNDRY + "../package-lock.json",
+    "sdk/typescript/package.json", ci_scope.FOUNDRY + "../package-lock.json",
     "tests/conftest.py", "tests/test_ci_hosted_contract.py", "tests/test_core.py",
     "tests/test_research_ortools_unified_executor.py", "tests/test_unmeasured.py",
     "docs/architecture/authority-map.json", "src/baloot_platform/core/rules.py",

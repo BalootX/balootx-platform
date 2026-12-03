@@ -46,9 +46,7 @@ env:
 # Share four runner slots across all repository workflows.
 jobs:
   plan:
-    if: >-
-      ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') &&
-          (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
     concurrency: &hosted-slot-1
       group: balootx-hosted-1
@@ -133,7 +131,9 @@ jobs:
 
   python-version-smoke:
     needs: plan
-    if: github.event_name == 'pull_request'
+    if: >-
+      github.event_name == 'pull_request' &&
+      (needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]')
     runs-on: ubuntu-24.04
     concurrency: &hosted-slot-4
       group: balootx-hosted-4
@@ -1534,13 +1534,7 @@ jobs:
       - id: validate-results
         env:
           CI_RESULTS: ${{ toJSON(needs) }}
-          IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
-        run: |
-          if [[ "$IS_DRAFT" == true ]]; then
-            echo '::error::Draft PR. Mark ready for review to run CI.'
-            exit 1
-          fi
-          python3 -P scripts/ci_scope.py gate
+        run: python3 -P scripts/ci_scope.py gate
       - name: Retain the nightly rollup
         if: ${{ !cancelled() && github.event_name == 'schedule' && steps.validate-results.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
