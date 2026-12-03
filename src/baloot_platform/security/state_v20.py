@@ -62,6 +62,8 @@ class SQLiteSecurityStateStore:
                 CREATE TABLE IF NOT EXISTS security_oidc_transactions_v20(
                   state TEXT PRIMARY KEY, payload_json TEXT NOT NULL, expires_at INTEGER NOT NULL, consumed_at INTEGER
                 );
+                CREATE INDEX IF NOT EXISTS security_oidc_transactions_expiry_v20_idx
+                  ON security_oidc_transactions_v20(expires_at, state);
                 CREATE TABLE IF NOT EXISTS security_websocket_tickets_v20(
                   nonce_hash TEXT PRIMARY KEY, subject_id TEXT NOT NULL, room_id TEXT NOT NULL,
                   audience TEXT NOT NULL, expires_at INTEGER NOT NULL, consumed_at INTEGER
@@ -113,7 +115,14 @@ class SQLiteSecurityStateStore:
         conn=sqlite3.connect(self.path,timeout=30); conn.row_factory=sqlite3.Row; return conn
 
     def save_oidc(self, state: str, payload: dict[str, Any], expires_at: int) -> None:
-        with self._lock,self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute(
+                """DELETE FROM security_oidc_transactions_v20 WHERE state IN (
+                     SELECT state FROM security_oidc_transactions_v20 WHERE expires_at <= ?
+                     ORDER BY expires_at, state LIMIT 64
+                   )""",
+                (payload["created_at"],),
+            )
             conn.execute("INSERT OR REPLACE INTO security_oidc_transactions_v20(state,payload_json,expires_at,consumed_at) VALUES(?,?,?,NULL)",(state,json.dumps(payload,ensure_ascii=False,sort_keys=True),int(expires_at)))
 
     def oidc_browser_proof(self, key: str, proof: str, now: int, expires_at: int) -> str:
@@ -312,7 +321,9 @@ class PostgresSecurityStateStore:
                 )
 
     def save_oidc(self,state,payload,expires_at):
-        with contextual_connection(self.pool) as conn: conn.execute("INSERT INTO security.oidc_transactions(state,payload_json,expires_at) VALUES(%s,%s::jsonb,to_timestamp(%s)) ON CONFLICT(state) DO UPDATE SET payload_json=excluded.payload_json,expires_at=excluded.expires_at,consumed_at=NULL",(state,json.dumps(payload,ensure_ascii=False),expires_at))
+        with contextual_connection(self.pool) as conn:
+            conn.execute("SELECT security.prune_expired_oidc_transactions()")
+            conn.execute("INSERT INTO security.oidc_transactions(state,payload_json,expires_at) VALUES(%s,%s::jsonb,to_timestamp(%s)) ON CONFLICT(state) DO UPDATE SET payload_json=excluded.payload_json,expires_at=excluded.expires_at,consumed_at=NULL",(state,json.dumps(payload,ensure_ascii=False),expires_at))
 
     def oidc_browser_proof(self, key: str, proof: str, now: int, expires_at: int) -> str:
         with contextual_connection(self.pool) as conn:

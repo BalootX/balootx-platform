@@ -26,8 +26,9 @@ from .oidc import (
     OidcCredentialConfigurationError,
     discover_oidc_issuer,
     oidc_http_client,
+    parse_oidc_provider_profile,
     resolve_oidc_client_secrets,
-    validate_oidc_provider_profile,
+    validate_oidc_provider_hosts,
 )
 from .oidc_transport import OidcHttpClient, oidc_io_budget
 from .state_v20 import oidc_identity_rls_active
@@ -54,16 +55,18 @@ def legacy_oidc_profile(
         "providers": {provider_id: {**provider, "allowed_algorithms": algorithms}},
     }
     # The legacy spelling can differ by a trailing slash before Discovery establishes the exact issuer.
+    local = parse_oidc_provider_profile(payload)
+    if provider_id in resolve_oidc_client_secrets(local, legacy_discovery=True):
+        payload["providers"][provider_id]["client_secret_env"] = LEGACY_OIDC_CLIENT_SECRET_ENV
     with oidc_io_budget(DEFAULT_OIDC_HTTP_TIMEOUT):
-        if provider_id in resolve_oidc_client_secrets(validate_oidc_provider_profile(payload), legacy_discovery=True):
-            payload["providers"][provider_id]["client_secret_env"] = LEGACY_OIDC_CLIENT_SECRET_ENV
+        validate_oidc_provider_hosts(local)
         if "BALOOT_OIDC_JWKS_URI" in os.environ:
             logging.getLogger(__name__).warning("The legacy JWKS override is ignored; OIDC Discovery is required")
         issuer, _ = discover_oidc_issuer(client, legacy_issuer, timeout=DEFAULT_OIDC_HTTP_TIMEOUT)
         if issuer.rstrip("/") != legacy_issuer.rstrip("/"):
             raise _OIDCMigrationRefusal("discovered issuer differs from legacy issuer beyond a trailing slash")
         payload["providers"][provider_id]["issuer"] = issuer
-        resolve_oidc_client_secrets(validate_oidc_provider_profile(payload))
+        resolve_oidc_client_secrets(parse_oidc_provider_profile(payload))
     return legacy_issuer, payload
 
 
@@ -78,13 +81,14 @@ def migrate_legacy_oidc(
     conn: Any, configuration: VersionedConfigurationService, *,
     payload: dict[str, Any], legacy_issuer: str, actor: str,
 ) -> dict[str, Any]:
-    payload = configuration.validate_profile(OIDC_PROVIDER_FAMILY, payload)
-    [(provider_id, provider)] = payload["providers"].items()
-    profile_id = payload["profile"]["id"]
-    issuer = provider["issuer"]
+    local = parse_oidc_provider_profile(payload)
+    [(provider_id, provider)] = local.providers.items()
+    profile_id = local.profile.id
+    issuer = provider.issuer
     if issuer.rstrip("/") != legacy_issuer.rstrip("/"):
         raise _OIDCMigrationRefusal("issuer migration must preserve the legacy issuer identity")
-    resolve_oidc_client_secrets(validate_oidc_provider_profile(payload))
+    resolve_oidc_client_secrets(local)
+    payload = configuration.validate_profile(OIDC_PROVIDER_FAMILY, payload)
     _lock_migration(conn)
     prior = conn.execute(
         "SELECT * FROM security.oidc_issuer_transitions WHERE rolled_back_at IS NULL "

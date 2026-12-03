@@ -33,23 +33,23 @@ _OIDC_COOKIE_DESCRIPTION = (
     "The browser must return the sign-in cookie issued by begin, "
     "using the same HTTPS origin and Baloot session."
 )
-_OIDC_NONCE_DESCRIPTION = "A private, random browser nonce shared by overlapping sign-in starts."
+_OIDC_NONCE_DESCRIPTION = (
+    "An optional private, random nonce that coordinates overlapping starts before the browser receives its sign-in cookie."
+)
 
 
 def _oidc_cookie_context() -> bytes:
     return CURRENT_DATABASE_IDENTITY.get().session_id.encode()
 
 
-def _read_oidc_binding(request: Request, state: str, cipher: AesGcmPayloadCipher) -> str | None:
+def _read_oidc_binding(request: Request, context: bytes, cipher: AesGcmPayloadCipher) -> str | None:
     from cryptography.exceptions import InvalidTag
 
-    if not re.fullmatch(r"[A-Za-z0-9_-]{32}", state):
-        return None
     cookie = request.cookies.get(_OIDC_BROWSER_COOKIE)
     if not cookie:
         return None
     try:
-        return cipher.decrypt_json(cookie, aad=_oidc_cookie_context())["binding"]
+        return cipher.decrypt_json(cookie, aad=context)["binding"]
     except (ValueError, KeyError, TypeError, AttributeError, InvalidTag):
         return None
 
@@ -72,7 +72,7 @@ class TokenRequest(BaseModel):
 
 class OidcBeginRequest(BaseModel):
     providerId: str
-    browserNonce: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$", description=_OIDC_NONCE_DESCRIPTION)
+    browserNonce: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{43}$", description=_OIDC_NONCE_DESCRIPTION)
     returnTo: str = "/"
 
 
@@ -167,19 +167,23 @@ def build_security_router(
         if provider is None:
             raise HTTPException(404, "OIDC provider is not configured")
         context = _oidc_cookie_context()
-        key = hmac.digest(proof_index_key, body.browserNonce.encode() + b"." + context, "sha256").hex()
-        proposed = browser_cipher.encrypt_json({"binding": secrets.token_urlsafe(32)}, aad=context)
-        proof, now = oidc.transactions.browser_proof(key, proposed)
-        binding = browser_cipher.decrypt_json(proof, aad=context)["binding"]
+        binding = _read_oidc_binding(request, context, browser_cipher)
+        proof = None
+        now = None
+        if binding is None:
+            binding = secrets.token_urlsafe(32)
+            proof = browser_cipher.encrypt_json({"binding": binding}, aad=context)
+            if body.browserNonce:
+                key = hmac.digest(proof_index_key, body.browserNonce.encode() + b"." + context, "sha256").hex()
+                proof, now = oidc.transactions.browser_proof(key, proof)
+                binding = browser_cipher.decrypt_json(proof, aad=context)["binding"]
         transaction = oidc.transactions.create(
             provider.provider_id, return_to=body.returnTo,
             provider_binding=provider.transaction_binding(),
             browser_binding=binding, now=now,
         )
-        response.set_cookie(
-            _OIDC_BROWSER_COOKIE, proof, max_age=oidc.transactions.ttl_seconds,
-            path="/", secure=True, httponly=True, samesite="lax",
-        )
+        if proof is not None:
+            response.set_cookie(_OIDC_BROWSER_COOKIE, proof, path="/", secure=True, httponly=True, samesite="lax")
         response.headers["Cache-Control"] = "no-store"
         return {
             "authorizationUrl": provider.authorization_url(
@@ -206,7 +210,9 @@ def build_security_router(
         oidc = _current_oidc(request)
         if oidc is None:
             raise HTTPException(400, _OIDC_VERIFICATION_FAILED)
-        binding = _read_oidc_binding(request, body.state, browser_cipher)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{32}", body.state):
+            raise HTTPException(400, _OIDC_VERIFICATION_FAILED)
+        binding = _read_oidc_binding(request, _oidc_cookie_context(), browser_cipher)
         if binding is None:
             raise HTTPException(400, _OIDC_VERIFICATION_FAILED)
         try:

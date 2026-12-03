@@ -4465,9 +4465,9 @@ export type OidcBeginRequest = {
     /**
      * Browsernonce
      *
-     * A private, random browser nonce shared by overlapping sign-in starts.
+     * An optional private, random nonce that coordinates overlapping starts before the browser receives its sign-in cookie.
      */
-    browserNonce: string;
+    browserNonce?: string | null;
     /**
      * Providerid
      */

@@ -7988,10 +7988,17 @@
       "OidcBeginRequest": {
         "properties": {
           "browserNonce": {
-            "description": "A private, random browser nonce shared by overlapping sign-in starts.",
-            "pattern": "^[A-Za-z0-9_-]{43}$",
-            "title": "Browsernonce",
-            "type": "string"
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9_-]{43}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "An optional private, random nonce that coordinates overlapping starts before the browser receives its sign-in cookie.",
+              "title": "Browsernonce"
           },
           "providerId": {
             "title": "Providerid",
@@ -8004,8 +8011,7 @@
           }
         },
         "required": [
-          "providerId",
-          "browserNonce"
+            "providerId"
         ],
         "title": "OidcBeginRequest",
         "type": "object"

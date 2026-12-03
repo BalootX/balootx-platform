@@ -867,7 +867,7 @@ def test_current_migration_stage_freezes_complete_inventory_and_required_tail(
         if item["name"] in proof.REQUIRED_MIGRATION_HASHES
     } == proof.REQUIRED_MIGRATION_HASHES
     assert names.index("029_shared_run_game_access.sql") < names.index("031_identity_list_pagination.sql")
-    assert names[-10:] == [
+    assert names[-11:] == [
         "030_oidc_issuer_transition.sql",
         "031_identity_list_pagination.sql",
         "031_oidc_registry_access.sql",
@@ -878,6 +878,7 @@ def test_current_migration_stage_freezes_complete_inventory_and_required_tail(
         "034_configuration_schedule_handoff.sql",
         "035_oidc_identity_read_scope.sql",
         "036_oidc_issuer_conflict_diagnostic.sql",
+        "037_oidc_transaction_expiry.sql",
     ]
     assert (
         proof.REQUIRED_MIGRATION_HASHES["029_shared_run_game_access.sql"]

@@ -104,6 +104,9 @@ REQUIRED_MIGRATION_HASHES = {
     "036_oidc_issuer_conflict_diagnostic.sql": (
         "9041536b67f162c0c0ea3b54e39df9d8202a084f3c93cb9b48b25b1742747400"
     ),
+    "037_oidc_transaction_expiry.sql": (
+        "a5de5dd91915cae9988632405bdba2dbbaf57c0a9d9b2c3b0fa63058bab042a7"
+    ),
 }
 CONFIGURATION_V25_CONSTRAINTS = frozenset(
     {

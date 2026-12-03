@@ -5,7 +5,8 @@ import json
 from ipaddress import IPv4Address
 import socket
 import ssl
-from threading import Barrier, Thread
+from threading import Barrier, Event, Lock, Thread
+from types import SimpleNamespace
 
 import httpcore
 import httpx
@@ -367,3 +368,134 @@ def test_legacy_oidc_validation_and_discovery_share_the_deadline(oidc_tls_server
         legacy_oidc_profile(client, profile_id="fixture", version="1.0.0", reason="Fixture", algorithms=["EdDSA"])
     assert deadlines == [25, 25]
     assert requests == []
+
+
+def test_legacy_oidc_unapproved_registration_uses_no_dns_or_http(oidc_tls_server, monkeypatch):
+    from baloot_platform.security.oidc import OidcCredentialConfigurationError
+    from baloot_platform.security.oidc_migration import legacy_oidc_profile
+
+    port, handshakes, requests, _, _ = oidc_tls_server
+    issuer = f"https://issuer.example:{port}"
+    for name, value in {
+        "ISSUER": issuer, "AUTHORIZATION_ENDPOINT": issuer + "/authorize",
+        "TOKEN_ENDPOINT": issuer + "/token", "CLIENT_ID": "fixture",
+        "REDIRECT_URI": "https://app.example/callback", "CLIENT_SECRET": "synthetic-fixture",
+        "CREDENTIAL_BINDINGS": "[]",
+    }.items():
+        monkeypatch.setenv("BALOOT_OIDC_" + name, value)
+    lookups = []
+
+    def unavailable(host, *_args, **_kwargs):
+        lookups.append(host)
+        raise OSError("fixture DNS error")
+
+    monkeypatch.setattr(oidc_transport, "getaddrinfo", unavailable)
+    with oidc_transport.oidc_http_client() as client:
+        with pytest.raises(OidcCredentialConfigurationError, match="approve its confidential registration"):
+            legacy_oidc_profile(client, profile_id="fixture", version="1.0.0", reason="Fixture", algorithms=["EdDSA"])
+    assert lookups == handshakes == requests == []
+
+
+def test_oidc_pool_admission_uses_the_budget_remaining_after_token_exchange(oidc_tls_server, monkeypatch):
+    import jwt
+
+    port, _, requests, responses, _ = oidc_tls_server
+    issuer = f"https://issuer.example:{port}"
+    provider = OidcProviderConfig(
+        "demo", issuer, issuer + "/authorize", f"https://token.example:{port}/token", "fixture-client",
+        "https://app.example/callback", allowed_algorithms=("EdDSA",), http_timeout_seconds=5,
+    )
+    transactions = PkceTransactionStore()
+    started = transactions.create("demo")
+    token = jwt.encode({"nonce": started.nonce}, Ed25519PrivateKey.generate(), algorithm="EdDSA",
+                       headers={"kid": "fixture"})
+    clock = 10.0
+
+    def exchange():
+        nonlocal clock
+        clock += 4
+        return 200, {}, {"id_token": token}
+
+    responses["token.example", "/token"] = exchange
+    monkeypatch.setattr(oidc_transport, "monotonic", lambda: clock)
+    waits = []
+
+    class BusyPool:
+        def acquire(self, *, timeout):
+            waits.append(timeout)
+            return len(waits) == 1
+
+        def release(self):
+            pass
+
+    with oidc_transport.oidc_http_client() as client:
+        monkeypatch.setattr(client._transport, "_slots", BusyPool())
+        service = OidcCallbackService({"demo": provider}, transactions, http_client=client)
+        with pytest.raises(OidcSigningKeyError, match="issuer discovery failed"):
+            service.complete(provider_id="demo", state=started.state, code="fixture-code")
+    assert waits == [5, 1]
+    assert requests == [("token.example", "/token")]
+
+
+def test_oidc_signing_key_lock_uses_the_budget_remaining_after_token_exchange(oidc_dns, monkeypatch):
+    import jwt
+
+    from baloot_platform.security import oidc
+
+    provider = OidcProviderConfig(
+        "demo", "https://issuer.example", "https://issuer.example/authorize",
+        "https://token.example/token", "fixture-client", "https://app.example/callback",
+        allowed_algorithms=("EdDSA",), http_timeout_seconds=5,
+    )
+    transactions = PkceTransactionStore()
+    started = {code: transactions.create("demo") for code in ("first", "second")}
+    key = Ed25519PrivateKey.generate()
+    clock = 10.0
+    entered, release = Event(), Event()
+    exchanges, waits = [], []
+    monkeypatch.setattr(oidc_transport, "monotonic", lambda: clock)
+
+    def respond(request):
+        nonlocal clock
+        if request.method == "POST":
+            from urllib.parse import parse_qs
+
+            code = parse_qs(request.read().decode())["code"][0]
+            exchanges.append(code)
+            if code == "second":
+                clock += 4
+            token = jwt.encode({"nonce": started[code].nonce}, key, algorithm="EdDSA", headers={"kid": "fixture"})
+            return httpx.Response(200, json={"id_token": token})
+        if request.url.host == "keys.example":
+            entered.set()
+            assert release.wait(5)
+            return httpx.Response(503)
+        return httpx.Response(200, json={"issuer": provider.issuer, "jwks_uri": "https://keys.example/keys"})
+
+    lock = Lock()
+
+    def acquire(*, timeout):
+        waits.append(timeout)
+        return lock.acquire(blocking=False)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client, ThreadPoolExecutor(max_workers=2) as callers:
+        service = OidcCallbackService({"demo": provider}, transactions, http_client=client)
+        monkeypatch.setattr(oidc, "threading", SimpleNamespace(Lock=lambda: SimpleNamespace(
+            acquire=acquire, release=lock.release,
+        )))
+
+        def finish(code):
+            return service.complete(provider_id="demo", state=started[code].state, code=code)
+
+        first = callers.submit(finish, "first")
+        try:
+            assert entered.wait(3)
+            second = callers.submit(finish, "second")
+            with pytest.raises(OidcSigningKeyError, match="signing key lookup deadline expired"):
+                second.result(timeout=2)
+            assert lock.locked() and waits == [5, 1]
+            assert exchanges == ["first", "second"]
+        finally:
+            release.set()
+        with pytest.raises(OidcSigningKeyError, match="ID token validation failed"):
+            first.result(timeout=3)

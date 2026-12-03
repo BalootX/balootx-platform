@@ -25,8 +25,10 @@ def test_openapi_declares_oidc_browser_cookie_and_restart_errors(monkeypatch):
     assert "__Host-baloot_oidc cookie shared by sign-ins" in cookie
     assert "must return the sign-in cookie" in callback["description"]
     browser_nonce = schema["components"]["schemas"]["OidcBeginRequest"]
-    assert "browserNonce" in browser_nonce["required"]
-    assert browser_nonce["properties"]["browserNonce"]["pattern"] == "^[A-Za-z0-9_-]{43}$"
+    assert browser_nonce["required"] == ["providerId"]
+    assert browser_nonce["properties"]["browserNonce"]["anyOf"] == [
+        {"type": "string", "pattern": "^[A-Za-z0-9_-]{43}$"}, {"type": "null"},
+    ]
     for status in ("400", "502"):
         response = callback["responses"][status]
         assert "Start a new sign-in" in response["description"]

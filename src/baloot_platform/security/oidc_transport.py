@@ -13,6 +13,7 @@ import httpx
 
 
 _DNS_WORKERS = 4
+_POOL_CONNECTIONS = 10
 _resolver = ThreadPoolExecutor(max_workers=_DNS_WORKERS, thread_name_prefix="oidc-dns")
 _resolver_slots = BoundedSemaphore(_DNS_WORKERS)
 _io_deadline: ContextVar[float | None] = ContextVar("oidc_io_deadline", default=None)
@@ -41,6 +42,13 @@ def _remaining(deadline: float) -> float:
     if seconds <= 0:
         raise httpcore.ConnectTimeout("OIDC provider connection deadline expired")
     return seconds
+
+
+def oidc_remaining() -> float:
+    deadline = _io_deadline.get()
+    if deadline is None:
+        raise RuntimeError("OIDC provider operations require a deadline")
+    return _remaining(deadline)
 
 
 def _io_timeout(timeout: float | None) -> float | None:
@@ -146,9 +154,11 @@ class _OidcNetworkBackend(httpcore.SyncBackend):
 
 class _OidcTransport(httpx.BaseTransport):
     def __init__(self):
+        self._slots = BoundedSemaphore(_POOL_CONNECTIONS)
         self._pool = httpcore.ConnectionPool(
             ssl_context=httpx.create_ssl_context(),
             network_backend=_OidcNetworkBackend(),
+            max_connections=_POOL_CONNECTIONS,
         )
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
@@ -162,12 +172,25 @@ class _OidcTransport(httpx.BaseTransport):
         if timeout is None:
             raise httpx.ConnectTimeout("OIDC provider requests require a deadline", request=request)
         try:
-            with oidc_io_budget(timeout):
-                response = self._pool.request(
-                    request.method, url,
-                    headers=[(key, value) for key, value in request.headers.raw if key.lower() != b"cookie"],
-                    content=request.stream, extensions=request.extensions,
-                )
+            with oidc_io_budget(timeout) as deadline:
+                # Admit one request per available HTTP/1.1 connection before entering HTTPcore's queue.
+                if not self._slots.acquire(timeout=_remaining(deadline)):
+                    raise httpcore.PoolTimeout("OIDC provider connection pool deadline expired")
+                try:
+                    remaining = _remaining(deadline)
+                    timeouts = {
+                        phase: remaining if value is None else min(value, remaining)
+                        for phase, value in request.extensions["timeout"].items()
+                    }
+                    response = self._pool.request(
+                        request.method, url,
+                        headers=[(key, value) for key, value in request.headers.raw if key.lower() != b"cookie"],
+                        content=request.stream, extensions={**request.extensions, "timeout": timeouts},
+                    )
+                finally:
+                    self._slots.release()
+        except httpcore.PoolTimeout as exc:
+            raise httpx.PoolTimeout(str(exc), request=request) from exc
         except httpcore.TimeoutException as exc:
             raise httpx.TimeoutException(str(exc), request=request) from exc
         except (httpcore.NetworkError, httpcore.ProtocolError) as exc:

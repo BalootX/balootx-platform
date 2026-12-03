@@ -83,7 +83,7 @@ def test_oidc_migration_replay_is_atomic_and_preserves_data(root, tmp_path, hist
         "035_oidc_identity_read_scope.sql",
     ]
     assert sorted(migrations.keys() - {path.name for path in previous_migrations.iterdir()}) == [
-        *oidc_files, "036_oidc_issuer_conflict_diagnostic.sql",
+        *oidc_files, "036_oidc_issuer_conflict_diagnostic.sql", "037_oidc_transaction_expiry.sql",
     ]
     expected_receipts = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in migrations.items()}
 
@@ -756,7 +756,7 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
     from baloot_platform.identity import IdentityService
     from baloot_platform.identity.store import PostgresIdentityStore
     from baloot_platform.observability import EVENT_LOGGER
-    from baloot_platform.security import oidc, oidc_migration
+    from baloot_platform.security import oidc, oidc_migration, oidc_transport
     from baloot_platform.security.access import Scope
     from baloot_platform.security.oidc_migration import (
         finalize_legacy_oidc,
@@ -1136,8 +1136,16 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
         before_onboarding = list(outbound_requests)
         with monkeypatch.context() as unapproved:
             unapproved.setenv(oidc.OIDC_CREDENTIAL_BINDINGS_ENV, json.dumps([rotated_binding]))
+            def unexpected_lookup(*_args, **_kwargs):
+                pytest.fail("Unapproved OIDC onboarding must not resolve provider hosts")
+
+            unapproved.setattr(oidc_transport, "getaddrinfo", unexpected_lookup)
             with pytest.raises(SystemExit, match="approve its confidential registration"):
                 command("--version", "1.0.0", "--algorithm", "EdDSA")
+            with migration_connection() as conn, pytest.raises(
+                oidc.OidcCredentialConfigurationError, match="approve its confidential registration",
+            ):
+                migrate_legacy_oidc(conn, bind(conn), payload=payload, legacy_issuer=legacy, actor="operator-1")
         assert outbound_requests == before_onboarding
         with monkeypatch.context() as missing_secret:
             missing_secret.setenv(oidc.LEGACY_OIDC_CLIENT_SECRET_ENV, "")
@@ -1310,6 +1318,12 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
         )
         binding_name = "__Host-baloot_oidc"
         flow_cookie = f"{binding_name}={current_client.cookies[binding_name]}"
+        reset_nonce = current_client.post(
+            "/api/v1/security/oidc:begin", json={"providerId": "default", "browserNonce": "b" * 43},
+            headers={"cookie": session_headers["cookie"] + "; " + flow_cookie,
+                     "x-csrf-token": guest.json()["csrfToken"]},
+        )
+        assert reset_nonce.status_code == 200 and "set-cookie" not in reset_nonce.headers
         other_guest = current_client.post("/api/v1/auth/guest", json={"displayName": "Second fixture guest"})
         assert other_guest.status_code == 201
         other_session = current_client.cookies.pop("baloot_session")
@@ -1325,6 +1339,31 @@ def test_oidc_issuer_transition_on_postgres(root, tmp_path, monkeypatch, caplog,
             "cookie": session_headers["cookie"] + "; " + flow_cookie, "x-csrf-token": guest.json()["csrfToken"],
         })
         assert accepted.status_code == 200 and accepted.json()["identity"]["subjectId"] == "local-existing"
+
+        live = begin(current_client, code="expiry-live", subject="existing")
+        with psycopg.connect(dsn) as conn:
+            conn.execute(
+                "INSERT INTO security.oidc_transactions(state, payload_json, expires_at) "
+                "SELECT 'browser.expiry-fixture-' || id, '{}'::jsonb, to_timestamp(1) "
+                "FROM generate_series(1, 66) AS fixture(id)"
+            )
+            conn.execute(
+                "INSERT INTO security.oidc_transactions(state, payload_json, expires_at) "
+                "VALUES ('browser.live-fixture', '{}'::jsonb, statement_timestamp() + interval '10 minutes')"
+            )
+        with psycopg.connect(migration_dsn) as conn, pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("SELECT security.prune_expired_oidc_transactions()")
+        for remaining in (2, 0):
+            cleanup = current_client.post("/api/v1/security/oidc:begin", json={"providerId": "default"})
+            assert cleanup.status_code == 200 and "set-cookie" not in cleanup.headers
+            with psycopg.connect(dsn) as conn:
+                assert conn.execute(
+                    "SELECT count(*) FROM security.oidc_transactions WHERE state LIKE 'browser.expiry-fixture-%'"
+                ).fetchone() == (remaining,)
+                assert conn.execute(
+                    "SELECT count(*) FROM security.oidc_transactions WHERE state = 'browser.live-fixture'"
+                ).fetchone() == (1,)
+        assert complete(current_client, live) == "local-existing"
 
         def assert_registry_boundary(revision):
             prefix = "/api/v1/configuration-registry/profiles"
