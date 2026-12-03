@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
+from unittest.mock import Mock
 import zipfile
 
 import pytest
@@ -46,16 +48,30 @@ def _pid_is_running(pid: int) -> bool:
         finally:
             kernel32.CloseHandle(handle)
     stat = Path(f"/proc/{pid}/stat")
-    if stat.is_file():
-        try:
-            return stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0] != "Z"
-        except (OSError, IndexError):
-            pass
+    try:
+        return stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0] != "Z"
+    except ProcessLookupError:
+        return False
+    except (OSError, IndexError):
+        pass
     try:
         os.kill(pid, 0)
     except OSError:
         return False
     return True
+
+
+def test_pid_is_not_running_when_process_disappears(monkeypatch: pytest.MonkeyPatch):
+    stat = Mock()
+    stat.is_file.side_effect = ProcessLookupError
+    stat.read_text.side_effect = ProcessLookupError
+    kill = Mock()
+    monkeypatch.setitem(globals(), "Path", Mock(return_value=stat))
+    monkeypatch.setitem(globals(), "os", SimpleNamespace(name="posix", kill=kill))
+
+    assert _pid_is_running(123) is False
+    stat.read_text.assert_called_once_with(encoding="utf-8")
+    kill.assert_not_called()
 
 
 def test_current_archive_excludes_local_runtime_and_operator_evidence(root: Path):

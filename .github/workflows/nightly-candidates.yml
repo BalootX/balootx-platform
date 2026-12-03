@@ -7,7 +7,7 @@ on:
 
 concurrency:
   group: nightly-candidates
-  cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -15,6 +15,9 @@ permissions:
 jobs:
   nightly-candidates:
     runs-on: ubuntu-24.04
+    concurrency:
+      group: balootx-hosted-${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}
+      queue: max
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -123,6 +126,9 @@ jobs:
     needs: nightly-candidates
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
+    concurrency:
+      group: balootx-hosted-2
+      queue: max
     timeout-minutes: 6
     env:
       PYTHONPATH: src:.

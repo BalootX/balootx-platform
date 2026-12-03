@@ -17,6 +17,9 @@ permissions:
 jobs:
   proof:
     runs-on: ubuntu-24.04
+    concurrency:
+      group: balootx-hosted-3
+      queue: max
     timeout-minutes: 15
     strategy:
       fail-fast: false

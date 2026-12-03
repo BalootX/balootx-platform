@@ -43,12 +43,16 @@ env:
   CMAKE_BUILD_PARALLEL_LEVEL: '4'
   PYTHONPATH: src
 
+# Share four runner slots across all repository workflows.
 jobs:
   plan:
     if: >-
       ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') &&
           (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-24.04
+    concurrency: &hosted-slot-1
+      group: balootx-hosted-1
+      queue: max
     timeout-minutes: 5
     outputs:
       full: ${{ steps.plan.outputs.full }}
@@ -72,6 +76,9 @@ jobs:
   preflight:
     if: ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
+    concurrency: &hosted-slot-2
+      group: balootx-hosted-2
+      queue: max
     timeout-minutes: 8
     steps:
       - &checkout
@@ -113,6 +120,9 @@ jobs:
   dependency-review:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
+    concurrency: &hosted-slot-3
+      group: balootx-hosted-3
+      queue: max
     timeout-minutes: 5
     steps:
       - *checkout
@@ -125,6 +135,9 @@ jobs:
     needs: plan
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
+    concurrency: &hosted-slot-4
+      group: balootx-hosted-4
+      queue: max
     timeout-minutes: 10
     steps:
       - *checkout
@@ -141,6 +154,7 @@ jobs:
     needs: [plan, commit-screen]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.docker_constraints == 'true' }}
     runs-on: ubuntu-24.04
+    concurrency: *hosted-slot-2
     timeout-minutes: 3
     steps:
       - *checkout
@@ -151,6 +165,7 @@ jobs:
     needs: [plan, identity-postgres]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-slot-4
     timeout-minutes: 5
     services:
       postgres:
@@ -203,6 +218,7 @@ jobs:
     needs: [plan, preflight]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-slot-4
     timeout-minutes: 5
     steps:
       - *checkout
@@ -233,6 +249,7 @@ jobs:
       (needs.python-wheelhouse.result == 'success' ||
        (needs.plan.outputs.full == 'false' && needs.python-wheelhouse.result == 'skipped'))
     runs-on: ubuntu-24.04
+    concurrency: *hosted-slot-3
     timeout-minutes: 10
     defaults:
       run:
@@ -451,6 +468,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.sdk == 'true'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-slot-3
     timeout-minutes: 8
     steps:
       - *checkout
@@ -468,6 +486,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
+    concurrency: &hosted-matrix
+      group: balootx-hosted-${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}
+      queue: max
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -511,6 +532,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-slot-3
     timeout-minutes: 6
     steps:
       - *checkout
@@ -553,6 +575,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-slot-4
     timeout-minutes: 10
     steps:
       - *checkout
@@ -584,6 +607,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-matrix
     timeout-minutes: 12
     env:
       SANITIZER_BUILD_DIR: build/sanitizer
@@ -624,6 +648,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.full == 'true'
     runs-on: windows-latest
+    concurrency: *hosted-slot-1
     timeout-minutes: 10
     steps:
       - *checkout
@@ -664,6 +689,7 @@ jobs:
     needs: [plan, python-wheelhouse, native-build, ffmpeg-packages]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-matrix
     timeout-minutes: &fast-timeout 25
     env:
       BALOOT_PYTEST_JOB_MINUTES: *fast-timeout
@@ -829,6 +855,7 @@ jobs:
     needs: [plan, native-build, ffmpeg-packages]
     if: needs.plan.outputs.tests != '[]'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-matrix
     timeout-minutes: &affected-timeout 18
     env:
       BALOOT_PYTEST_JOB_MINUTES: *affected-timeout
@@ -875,6 +902,7 @@ jobs:
     needs: [plan, python-wheelhouse, native-build, ffmpeg-packages, preflight, sdks, foundry, remotion-checks, native-sanitizers, python-windows, identity-postgres, postgres-configuration]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-matrix
     timeout-minutes: &backend-timeout 30
     env:
       BALOOT_PYTEST_JOB_MINUTES: *backend-timeout
@@ -890,6 +918,7 @@ jobs:
     needs: [plan, python-wheelhouse, native-build, ffmpeg-packages]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-matrix
     timeout-minutes: &heavy-timeout 30
     env:
       BALOOT_PYTEST_JOB_MINUTES: *heavy-timeout
@@ -905,6 +934,7 @@ jobs:
     needs: [plan, python-fast-run, python-backend-run, python-heavy]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-slot-3
     timeout-minutes: 8
     steps:
       - *checkout
@@ -921,6 +951,7 @@ jobs:
     needs: [plan, python-wheelhouse, ffmpeg-packages]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-slot-2
     timeout-minutes: 10
     steps:
       - *checkout
@@ -953,6 +984,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.remotion == 'true'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-slot-4
     timeout-minutes: 10
     defaults:
       run:
@@ -971,6 +1003,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.video_worker == 'true'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-slot-4
     timeout-minutes: 20
     steps:
       - *checkout
@@ -1107,6 +1140,7 @@ jobs:
     needs: [plan, media-inputs, remotion-image-parity]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-matrix
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -1299,6 +1333,7 @@ jobs:
     needs: [plan, media-render]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-slot-1
     timeout-minutes: 25
     env:
       SOURCE_DATE_EPOCH: '315532800'
@@ -1342,6 +1377,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.qa-journey && inputs.qa-journey != 'none' }}
     name: QA journey (${{ inputs.qa-journey }})
     runs-on: ubuntu-24.04
+    concurrency: *hosted-slot-3
     timeout-minutes: 10
     defaults:
       run:
@@ -1467,6 +1503,7 @@ jobs:
     needs: [plan, preflight, commit-screen, dependency-review, python-version-smoke, docker-constraints, identity-postgres, postgres-configuration, foundry, sdks, python-affected, python-wheelhouse, ffmpeg-packages, native-build, native-sanitizers, python-windows, python-fast-run, python-backend-run, python-heavy, python-coverage, media-inputs, remotion-checks, remotion-image-parity, media-render, media-release-smoke]
     if: ${{ always() && !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
+    concurrency: *hosted-slot-2
     timeout-minutes: 5
     permissions:
       contents: read
@@ -1520,6 +1557,7 @@ jobs:
       !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       needs.ci-gate.result == 'success'
     runs-on: ubuntu-24.04
+    concurrency: *hosted-slot-4
     timeout-minutes: 15
     permissions:
       contents: read

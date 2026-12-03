@@ -2121,7 +2121,6 @@ def test_workflow_only_cancels_superseded_runs_of_the_same_pr(root):
         ),
         "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
     }
-    assert all("concurrency" not in job for job in workflow["jobs"].values())
 
 
 def test_foundry_requires_checkout_and_installed_bundle_parity_before_browser_tests(root):
@@ -2641,7 +2640,7 @@ def test_direct_viewer_seat_fixture_requires_exact_protected_main(
 def test_nightly_candidates_serializes_runs_and_retains_failure_evidence(root):
     workflow = yaml.safe_load((root / ".github/workflows/nightly-candidates.yml").read_bytes())
     assert workflow[True] == {"schedule": [{"cron": "17 0 * * *"}], "workflow_dispatch": None}
-    assert workflow["concurrency"] == {"group": "nightly-candidates", "cancel-in-progress": False}
+    assert workflow["concurrency"] == {"group": "nightly-candidates", "queue": "max"}
     assert workflow["permissions"] == {"contents": "read"}
     job = workflow["jobs"]["nightly-candidates"]
     seal = workflow["jobs"]["seal-pool"]
@@ -2956,6 +2955,35 @@ def test_file_receipts_reject_unexpected_skip_xfail_and_xpass(phase):
     receipt["collectionIssues"] = [{"nodeid": "tests/test_sample.py", "outcome": "skipped"}]
     with pytest.raises(ValueError, match="skipped/failed collection"):
         isolated.validate_execution(receipt, allowed)
+
+
+def test_hosted_workflows_share_four_non_cancelling_job_groups(root):
+    workflow_dir = root / ".github/workflows"
+    workflows = sorted([*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")])
+    assert workflows
+    local_workflows = {f"./.github/workflows/{path.name}" for path in workflows}
+    fixed_groups = {f"balootx-hosted-{slot}" for slot in range(1, 5)}
+    matrix_group = "balootx-hosted-${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}"
+    used_groups = set()
+
+    for workflow in workflows:
+        jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
+        for job_id, job in jobs.items():
+            if "uses" in job:
+                assert job["uses"] in local_workflows
+                assert "concurrency" not in job, (workflow.name, job_id)
+                continue
+
+            rule = job["concurrency"]
+            assert rule["queue"] == "max" and not rule.get("cancel-in-progress"), (workflow.name, job_id)
+            group = rule["group"]
+            assert group in fixed_groups or group == matrix_group, (workflow.name, job_id, group)
+            if group == matrix_group:
+                assert "matrix" in job["strategy"], (workflow.name, job_id)
+            else:
+                used_groups.add(group)
+
+    assert used_groups == fixed_groups
 
 
 def test_code_coverage_report_reuses_one_required_shard_artifact(root):
