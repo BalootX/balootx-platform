@@ -12,7 +12,18 @@ Existing `GET /api/v1/friends` and `GET /api/v1/friends/requests` keep their com
 
 Signed access tokens require `baloot.read` for identity lists and search in both versions. A signed token with an unmapped role has no scopes on any policy-guarded route.
 
-The Python SDK adds `friends_page`, `friend_requests`, and `search_users` with optional `cursor` and `limit` keywords. The TypeScript SDK adds `friendsPage`, `friendRequests`, and `searchUsers` with the same options. Existing `friends()` methods keep using v1. The Foundry client and direct HTTP callers use the [OpenAPI contract](../api/openapi.json).
+## Migrate friend reads to v2
+
+**Deprecation notice, 3 December 2026.** Both v1 friend read routes are deprecated in the [OpenAPI contract](../api/openapi.json). Their successful responses include the [Deprecation header](https://www.rfc-editor.org/rfc/rfc9745) and a link to the matching v2 route. Migrate friend reads using the following replacements.
+
+| Read | HTTP | Python SDK | TypeScript SDK | Generated Foundry client |
+| --- | --- | --- | --- | --- |
+| Friends | `GET /api/v2/friends` | `friends_page()` | `friendsPage()` | `friendsPageApiV2FriendsGet()` |
+| Pending requests | `GET /api/v2/friends/requests` | `friend_requests()` | `friendRequests()` | `friendRequestsPageApiV2FriendsRequestsGet()` |
+
+Pass `nextCursor` into the next call until it is `null`. Friend pages are ordered by subject ID. Sort the collected items for a display-name view when the caller needs one. Read pending-request fields such as `requestId` and `recipientId` in camelCase.
+
+Both versions already require `baloot.read` on signed access tokens. The v1 routes and the deprecated SDK `friends()` methods stay available with their complete legacy responses during migration. Confirm downstream adoption before proposing route removal in a separate change. Request creation and response continue to use the existing v1 write routes.
 
 ## Migration notes
 

@@ -20,6 +20,7 @@ from baloot_platform.service.authorization import claims_identity
 from baloot_platform.service.client_identity import service_client_identity
 
 COOKIE_NAME = "baloot_session"
+_FRIEND_READ_DEPRECATION = "@1796256000"  # 2026-12-03 UTC (RFC 9745).
 
 
 class GuestRequest(BaseModel):
@@ -239,14 +240,18 @@ def build_auth_router(
             }])
         return page(partial(service.search_page, maximum_results=pagination.maximum_search_results), query, limit, cursor)
 
-    @router.get("/friends")
-    def friends(request: Request):
+    @router.get("/friends", deprecated=True)
+    def friends(request: Request, response: Response):
         identity = actor(request, Scope.READ)
+        response.headers["Deprecation"] = _FRIEND_READ_DEPRECATION
+        response.headers["Link"] = '</api/v2/friends>; rel="successor-version"'
         return {"items": service.friends(identity.subject_id)}
 
-    @router.get("/friends/requests")
-    def friend_requests(request: Request):
+    @router.get("/friends/requests", deprecated=True)
+    def friend_requests(request: Request, response: Response):
         identity = actor(request, Scope.READ)
+        response.headers["Deprecation"] = _FRIEND_READ_DEPRECATION
+        response.headers["Link"] = '</api/v2/friends/requests>; rel="successor-version"'
         return {"items": service.requests(identity.subject_id)}
 
     @paged_router.get("/friends", response_model=IdentityPage)

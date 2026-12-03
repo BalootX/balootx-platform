@@ -156,6 +156,11 @@ def test_friend_routes_preserve_service_delegation_and_require_read_scope(tmp_pa
                 for headers, owner in (({"x-api-key": key}, legacy), (delegated, "SUB-DELEGATED")):
                     response = client.get(path, headers=headers)
                     assert response.status_code == 200
+                    if version == "v1":
+                        assert response.headers["Deprecation"] == "@1796256000"
+                        assert response.headers["Link"] == f'</api/v2/{resource}>; rel="successor-version"'
+                    else:
+                        assert "Deprecation" not in response.headers
                     row, = response.json()["items"]
                     if resource == "friends":
                         assert row["subjectId"] == "SUB-FRIEND"

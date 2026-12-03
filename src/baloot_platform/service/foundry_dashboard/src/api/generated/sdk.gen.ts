@@ -645,11 +645,15 @@ export const foundryCopyApiV1FoundryCopyGet = <ThrowOnError extends boolean = fa
 
 /**
  * Friends
+ *
+ * @deprecated
  */
 export const friendsApiV1FriendsGet = <ThrowOnError extends boolean = false>(options?: Options<FriendsApiV1FriendsGetData, ThrowOnError>): RequestResult<FriendsApiV1FriendsGetResponses, unknown, ThrowOnError> => (options?.client ?? client).get<FriendsApiV1FriendsGetResponses, unknown, ThrowOnError>({ url: '/api/v1/friends', ...options });
 
 /**
  * Friend Requests
+ *
+ * @deprecated
  */
 export const friendRequestsApiV1FriendsRequestsGet = <ThrowOnError extends boolean = false>(options?: Options<FriendRequestsApiV1FriendsRequestsGetData, ThrowOnError>): RequestResult<FriendRequestsApiV1FriendsRequestsGetResponses, unknown, ThrowOnError> => (options?.client ?? client).get<FriendRequestsApiV1FriendsRequestsGetResponses, unknown, ThrowOnError>({ url: '/api/v1/friends/requests', ...options });
 

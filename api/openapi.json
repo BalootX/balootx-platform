@@ -31698,6 +31698,7 @@
     },
     "/api/v1/friends": {
       "get": {
+        "deprecated": true,
         "operationId": "friends_api_v1_friends_get",
         "responses": {
           "200": {
@@ -31717,6 +31718,7 @@
     },
     "/api/v1/friends/requests": {
       "get": {
+        "deprecated": true,
         "operationId": "friend_requests_api_v1_friends_requests_get",
         "responses": {
           "200": {
