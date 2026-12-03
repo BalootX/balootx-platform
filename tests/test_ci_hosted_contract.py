@@ -3032,6 +3032,32 @@ def test_python_job_deadline_and_ortools_wheelhouse_follow_the_matrix(root, monk
     assert any(step.get("with", {}).get("name") == "python-runtime-${{ matrix.python }}" for step in heavy["steps"])
 
 
+def test_grpc_generators_use_one_pinned_compiler(root, monkeypatch):
+    from importlib.metadata import PackageNotFoundError
+    import sys
+
+    from scripts import generate_grpc, generate_operations_grpc
+
+    pinned, = (
+        line for line in (root / "requirements-docker.txt").read_text(encoding="utf-8").splitlines()
+        if line.startswith("grpcio-tools==")
+    )
+    assert generate_operations_grpc.protoc_command is generate_grpc.protoc_command
+    monkeypatch.setattr(generate_grpc, "version", lambda _: pinned.removeprefix("grpcio-tools=="))
+    assert generate_grpc.protoc_command() == [sys.executable, "-m", "grpc_tools.protoc"]
+
+    monkeypatch.setattr(generate_grpc, "version", lambda _: "0.0.0")
+    with pytest.raises(RuntimeError, match="grpc-dev extra"):
+        generate_operations_grpc.main()
+
+    def missing(name):
+        raise PackageNotFoundError(name)
+
+    monkeypatch.setattr(generate_grpc, "version", missing)
+    with pytest.raises(RuntimeError, match="grpc-dev extra"):
+        generate_grpc.main()
+
+
 def test_only_exact_pr_merge_diff_can_select_scoped_work(tmp_path, monkeypatch):
     def git(*args):
         return subprocess.check_output(["git", "-C", str(tmp_path), *args], timeout=10)
