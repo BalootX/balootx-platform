@@ -191,8 +191,28 @@ def _enforce_local_cpu_ceiling() -> None:
     checkout = Path(__file__).resolve().parents[2]
     if not (checkout / "pyproject.toml").is_file():
         return  # Installed/deployed runtimes have their own host resource limits.
+    trace_dir = os.environ.get("BALOOT_LAUNCHER_TRACE_DIR")
+
+    def trace(phase: str) -> None:
+        if trace_dir:
+            from datetime import datetime, timezone
+
+            try:
+                with (Path(trace_dir) / f"child-{os.getpid()}.txt").open("a", encoding="utf-8") as output:
+                    output.write(f"{datetime.now(timezone.utc).isoformat()} {phase}\n")
+            except (OSError, ValueError) as error:
+                try:
+                    with open(os.environ.get("BALOOT_LAUNCHER_TRACE_ERRORS", ""), "a", encoding="utf-8") as output:
+                        output.write(f"child {os.getpid()} {phase} {type(error).__name__}\n")
+                except (OSError, ValueError):
+                    # The collector checks the retained phase sequence even if both writes fail.
+                    pass
+
+    trace("inherited-cap-check-start")
     if _verified_inherited_cpu_ceiling(checkout):
+        trace("inherited-cap-verified")
         return
+    trace("fallback-attach-request")
     subprocess.run(
         [
             "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-File",
@@ -205,6 +225,7 @@ def _enforce_local_cpu_ceiling() -> None:
             dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=0,
         ),
     )
+    trace("fallback-attach-completed")
 
 
 def platform_root(explicit: str | Path | None = None) -> Path:
