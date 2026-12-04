@@ -597,16 +597,18 @@ def test_remotion_plugin_packages_complete_artifacts_from_bundle(
 
     monkeypatch.setattr(renderer, "_run_renderer", fake_render)
     monkeypatch.setattr(renderer, "_ffprobe", lambda: Path("ffprobe"))
-    audio_evidence = audio_finishing_receipt(
-        hashlib.sha256(b"deterministic-test-video").hexdigest(), video_size=len(b"deterministic-test-video"),
-        bundle_sha256=bundle.bundle_sha256,
-        receipt_changes={"finisher": "balootx_original_foley_v1", "music": False},
-    )
-    monkeypatch.setattr(
-        remotion_renderer_module,
-        "finish_remotion_audio",
-        lambda *_args, **_kwargs: audio_evidence,
-    )
+
+    def finishing_receipt(video: bytes, bundle_sha256: str):
+        return audio_finishing_receipt(
+            hashlib.sha256(video).hexdigest(), video_size=len(video), bundle_sha256=bundle_sha256,
+            receipt_changes={"finisher": "balootx_original_foley_v1", "music": False},
+        )
+
+    def fake_finish(video: Path, render_bundle: RenderBundleV1, *, repository_root: Path):
+        return finishing_receipt(video.read_bytes(), render_bundle.bundle_sha256)
+
+    monkeypatch.setattr(remotion_renderer_module, "finish_remotion_audio", fake_finish)
+    audio_evidence = finishing_receipt(b"deterministic-test-video", bundle.bundle_sha256)
     render_profile = bundle.value["render"]
     monkeypatch.setattr(
         remotion_renderer_module,
@@ -681,6 +683,9 @@ def test_remotion_plugin_packages_complete_artifacts_from_bundle(
         basename="decision-audit-test",
     )
     audit_manifest = json.loads(audit_artifacts.manifest.read_text(encoding="utf-8"))
+    assert audit_manifest["audioFinishing"] == finishing_receipt(
+        b"deterministic-test-video", audit_bundle.bundle_sha256,
+    )
     assert audit_manifest["source"] == audit_bundle.value["source"]
     assert audit_manifest["sourceSha256"] == content_hash(audit_bundle.value["source"])
     assert "exactStateId" not in audit_manifest
