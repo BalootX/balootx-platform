@@ -2,6 +2,7 @@ version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
+    open-pull-requests-limit: 0
     schedule:
       interval: weekly
     groups:
@@ -10,6 +11,7 @@ updates:
         update-types: ["minor", "patch"]
   - package-ecosystem: pip
     directory: /
+    open-pull-requests-limit: 0
     schedule:
       interval: weekly
     ignore:
@@ -22,6 +24,7 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
   - package-ecosystem: npm
+    open-pull-requests-limit: 0
     directories:
       - /src/baloot_platform/service/foundry_dashboard
       - /src/baloot_platform/video/remotion
@@ -33,6 +36,7 @@ updates:
         update-types: ["minor", "patch"]
   - package-ecosystem: gomod
     directory: /sdk/go
+    open-pull-requests-limit: 0
     schedule:
       interval: weekly
     groups:
@@ -40,6 +44,7 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
   - package-ecosystem: docker
+    open-pull-requests-limit: 0
     directories:
       - /
       - /ci
