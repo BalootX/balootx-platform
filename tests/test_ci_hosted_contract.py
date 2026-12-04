@@ -2978,23 +2978,26 @@ def test_file_receipts_reject_unexpected_skip_xfail_and_xpass(phase):
         isolated.validate_execution(receipt, allowed)
 
 
-def test_hosted_workflows_reserve_four_non_cancelling_groups_for_merge_checks(root):
+def test_hosted_workflows_give_main_and_merge_groups_four_separate_slots(root):
     workflow_dir = root / ".github/workflows"
     workflows = sorted([*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")])
     assert workflows
     local_workflows = {f"./.github/workflows/{path.name}" for path in workflows}
     slots = {str(slot) for slot in range(1, 5)}
     matrix_slot = "${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}"
-    merge_namespace = "${{ github.event_name == 'merge_group' && 'merge-' || '' }}"
-    merge_workflows = {"ci.yml", "commit-screen.yml"}
+    protected_namespace = (
+        "${{ github.event_name == 'merge_group' && 'merge-' || "
+        "github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}"
+    )
+    protected_workflows = {"ci.yml", "commit-screen.yml"}
     used_slots = set()
 
     for workflow in workflows:
         if workflow.name == "main-fast.yml":
             continue
         prefix = "balootx-hosted-"
-        if workflow.name in merge_workflows:
-            prefix += merge_namespace
+        if workflow.name in protected_workflows:
+            prefix += protected_namespace
         jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
         for job_id, job in jobs.items():
             if "uses" in job:
