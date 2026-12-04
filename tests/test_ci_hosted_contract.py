@@ -1626,6 +1626,11 @@ def test_preflight_checks_committed_package_resources(root):
         "node-version-file": "ci/source-literal-node-version",
         "package-manager-cache": False,
     }
+    for name in ("python-fast-run", "python-backend-run", "python-heavy", "python-affected"):
+        [shard_node] = [
+            step for step in jobs[name]["steps"] if step.get("uses", "").startswith("actions/setup-node@")
+        ]
+        assert shard_node == node, f"{name} must use the same Node pin as preflight"
     assert not re.search(r"\b(?:npm|npx|pnpm|yarn)\s", commands)
 
 
