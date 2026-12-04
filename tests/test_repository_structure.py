@@ -157,6 +157,34 @@ def test_localization_history_receipt_copies_are_marked_generated(root: Path) ->
     assert attributes == [f"{path}: linguist-generated: set" for path in paths]
 
 
+def test_foundry_served_notices_are_marked_generated(root: Path) -> None:
+    served = "src/baloot_platform/service/static/foundry/THIRD-PARTY-NOTICES.txt"
+    public = "src/baloot_platform/service/foundry_dashboard/public/THIRD-PARTY-NOTICES.txt"
+    attributes = subprocess.check_output(
+        ["git", "check-attr", "linguist-generated", "--", served, public],
+        cwd=root,
+        text=True,
+        timeout=10,
+    ).splitlines()
+    assert attributes == [f"{served}: linguist-generated: set", f"{public}: linguist-generated: unspecified"]
+    assert (root / served).read_bytes() == (root / public).read_bytes()
+
+
+def test_generated_openapi_and_npm_locks_are_marked_generated(root: Path) -> None:
+    paths = (
+        "api/openapi.json",
+        "src/baloot_platform/service/foundry_dashboard/package-lock.json",
+        "src/baloot_platform/video/remotion/package-lock.json",
+    )
+    attributes = subprocess.check_output(
+        ["git", "check-attr", "linguist-generated", "--", *paths],
+        cwd=root,
+        text=True,
+        timeout=10,
+    ).splitlines()
+    assert attributes == [f"{path}: linguist-generated: set" for path in paths]
+
+
 def test_active_engine_video_surfaces_use_responsibility_names(root: Path) -> None:
     required = (
         "src/baloot_platform/benchmark/strength.py",
