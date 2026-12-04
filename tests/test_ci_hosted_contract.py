@@ -2123,6 +2123,21 @@ def test_workflow_only_cancels_superseded_runs_of_the_same_pr(root):
     }
 
 
+def test_main_fast_guard_runs_every_push_without_blocking_pr_slots(root):
+    workflow = yaml.load((root / ".github/workflows/main-fast.yml").read_bytes(), Loader=yaml.BaseLoader)
+    assert workflow["on"] == {"push": {"branches": ["main"]}}
+    assert workflow["concurrency"] == {
+        "group": "main-fast-guard",
+        "cancel-in-progress": "true",
+    }
+    assert workflow["permissions"] == {"contents": "read"}
+    jobs = workflow["jobs"]
+    assert set(jobs) == {"main-python-integration", "main-foundry-build"}
+    for job in jobs.values():
+        assert not {"concurrency", "if", "needs", "continue-on-error"} & job.keys()
+        assert all("if" not in step and "continue-on-error" not in step for step in job["steps"])
+
+
 def test_foundry_requires_checkout_and_installed_bundle_parity_before_browser_tests(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     steps = {step.get("id"): step for step in jobs["foundry"]["steps"]}
@@ -2969,6 +2984,8 @@ def test_hosted_workflows_reserve_four_non_cancelling_groups_for_merge_checks(ro
     used_slots = set()
 
     for workflow in workflows:
+        if workflow.name == "main-fast.yml":
+            continue
         prefix = "balootx-hosted-"
         if workflow.name in merge_workflows:
             prefix += merge_namespace
