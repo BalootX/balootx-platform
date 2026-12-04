@@ -2136,6 +2136,12 @@ def test_main_fast_guard_runs_every_push_without_blocking_pr_slots(root):
     for job in jobs.values():
         assert not {"concurrency", "if", "needs", "continue-on-error"} & job.keys()
         assert all("if" not in step and "continue-on-error" not in step for step in job["steps"])
+    smoke = next(
+        step["run"] for step in jobs["main-python-integration"]["steps"]
+        if step.get("name") == "Check packaged API and run fast integration"
+    )
+    assert "python -I -c" in smoke and "require_verified_configuration()" in smoke
+    assert "python -m scripts.run_required_pytest" in smoke
 
 
 def test_foundry_requires_checkout_and_installed_bundle_parity_before_browser_tests(root):
