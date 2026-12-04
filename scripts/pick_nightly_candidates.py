@@ -102,6 +102,8 @@ def require_approved_dispatch(run, *, run_id, actor_id, main):
         isinstance(run, dict) and type(run.get("id")) is int and run["id"] == run_id,
         "PUBLIC_POOL_DISPATCH_SOURCE_INVALID",
     )
+    attempt = run.get("run_attempt")
+    require(type(attempt) is int and attempt > 0, "PUBLIC_POOL_DISPATCH_ATTEMPT_INVALID")
     actor = run.get("triggering_actor")
     require(
         isinstance(actor, dict)
@@ -139,7 +141,7 @@ def download_dispatch_pool(repo, output, run_id, policy, now):
     current = json.loads(gh("api", "--hostname", PUBLIC_HOST, endpoint))
     require_approved_dispatch(current, run_id=run_id, actor_id=actor_id, main=main)
     require(
-        (current.get("run_attempt"), current["created_at"]) == (run.get("run_attempt"), created),
+        (current["run_attempt"], current["created_at"]) == (run["run_attempt"], created),
         "PUBLIC_POOL_DISPATCH_CHANGED",
     )
     return {"databaseId": run_id, "headSha": run["head_sha"], "createdAt": created}

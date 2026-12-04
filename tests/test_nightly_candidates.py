@@ -68,24 +68,33 @@ def sample(rules, tmp_path_factory):
     )
 
 
-@pytest.mark.parametrize(("override", "error"), [
-    ({}, None),
-    ({"head_branch": "topic"}, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
-    ({"head_sha": "b" * 40}, "PUBLIC_POOL_NOT_CURRENT_MAIN"),
-    ({"triggering_actor": None}, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
-    ({"triggering_actor": {"id": 17, "type": "User"}}, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
-    ({"triggering_actor": {"id": 18, "type": "Bot"}}, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
-    ({"conclusion": "failure"}, "PUBLIC_POOL_DISPATCH_UNSUCCESSFUL"),
-    ({"status": "in_progress"}, "PUBLIC_POOL_DISPATCH_UNSUCCESSFUL"),
-    ({"event": "schedule"}, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
-    ({"path": ".github/workflows/ci.yml"}, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
-    ({"id": 41}, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
+@pytest.mark.parametrize(("override", "change", "error"), [
+    ({}, None, None),
+    ({"head_branch": "topic"}, None, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
+    ({"head_sha": "b" * 40}, None, "PUBLIC_POOL_NOT_CURRENT_MAIN"),
+    ({"triggering_actor": None}, None, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
+    ({"triggering_actor": {"id": 17, "type": "User"}}, None, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
+    ({"triggering_actor": {"id": 18, "type": "Bot"}}, None, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
+    ({"conclusion": "failure"}, None, "PUBLIC_POOL_DISPATCH_UNSUCCESSFUL"),
+    ({"status": "in_progress"}, None, "PUBLIC_POOL_DISPATCH_UNSUCCESSFUL"),
+    ({"event": "schedule"}, None, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
+    ({"path": ".github/workflows/ci.yml"}, None, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
+    ({"id": 41}, None, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
+    ({"run_attempt": None}, None, "PUBLIC_POOL_DISPATCH_ATTEMPT_INVALID"),
+    ({"run_attempt": 0}, None, "PUBLIC_POOL_DISPATCH_ATTEMPT_INVALID"),
+    ({}, "missing-actor-config", "PUBLIC_POOL_DISPATCH_ACTOR_UNCONFIGURED"),
+    ({}, "missing-attempt-on-readback", "PUBLIC_POOL_DISPATCH_ATTEMPT_INVALID"),
+    ({}, "new-attempt", "PUBLIC_POOL_DISPATCH_CHANGED"),
+    ({}, "main-moved", "PUBLIC_POOL_NOT_CURRENT_MAIN"),
 ])
-def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override, error):
+def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override, change, error):
     main = "a" * 40
     tree = "b" * 40
     now = datetime(2026, 1, 1, tzinfo=UTC)
     policy = {**render_kickoff.load_policy(), "nightlyDispatchActorId": 17}
+    if change == "missing-actor-config":
+        del policy["nightlyDispatchActorId"]
+    after_download = change in {"missing-attempt-on-readback", "new-attempt", "main-moved"}
     run = {
         "id": 42,
         "run_attempt": 1,
@@ -106,8 +115,14 @@ def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override,
         calls.append(args)
         if args[0] == "api":
             assert args == ("api", "--hostname", "github.com", f"repos/{picker.PUBLIC_REPO}/actions/runs/42")
-            return json.dumps(run).encode()
-        assert error is None, "Refused runs must never download an artifact"
+            snapshot = dict(run)
+            if len(calls) == 3:
+                if change == "missing-attempt-on-readback":
+                    del snapshot["run_attempt"]
+                elif change == "new-attempt":
+                    snapshot["run_attempt"] += 1
+            return json.dumps(snapshot).encode()
+        assert error is None or after_download
         assert args[:8] == (
             "run", "download", "42", "--repo", f"github.com/{picker.PUBLIC_REPO}", "--name",
             picker.ARTIFACT, "--dir",
@@ -116,21 +131,43 @@ def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override,
         directory.mkdir()
         (directory / picker.SEAL).write_bytes(b"synthetic seal")
 
-    monkeypatch.setattr(picker, "datetime", SimpleNamespace(now=lambda tz: now))
+    monkeypatch.setattr(
+        picker, "datetime", SimpleNamespace(now=lambda tz: now, fromisoformat=datetime.fromisoformat),
+    )
     monkeypatch.setattr(picker, "gh", gh)
     monkeypatch.setattr(render_kickoff, "load_policy", lambda: policy)
-    monkeypatch.setattr(render_kickoff, "public_main_head", lambda _: main)
+    monkeypatch.setattr(
+        render_kickoff, "public_main_head",
+        lambda _: "c" * 40 if change == "main-moved" and len(calls) == 3 else main,
+    )
     monkeypatch.setattr(render_kickoff, "git", lambda *_args, **_kwargs: tree)
     if error:
         with pytest.raises(picker.PlanError, match=error):
             picker.fetch_public_pool(output, dispatch_run_id=42)
         assert not output.exists()
     else:
-        picker.fetch_public_pool(output, dispatch_run_id=42)
+        monkeypatch.setattr(sys, "argv", [
+            "pick", "--fetch-public-pool", str(output), "--dispatch-run-id", "42",
+        ])
+        assert picker.main() == 0
         assert (output / "pool" / picker.SEAL).is_file()
         source = json.loads((output / picker.PUBLIC_SOURCE).read_bytes())
         assert source["runId"] == 42 and source["mainHead"] == main and source["mainTree"] == tree
-        assert [call[0] for call in calls] == ["api", "run", "api"]
+    assert [call[0] for call in calls] == (
+        ["api", "run", "api"] if error is None or after_download else ["api"]
+    )
+
+
+@pytest.mark.parametrize("args", [
+    ["--dispatch-run-id", "42"],
+    ["--fetch-public-pool", "public-output", "--dispatch-run-id", "0"],
+])
+def test_dispatch_run_flag_requires_positive_id_and_public_pickup(monkeypatch, capsys, args):
+    monkeypatch.setattr(sys, "argv", ["pick", *args])
+    with pytest.raises(SystemExit) as error:
+        picker.main()
+    assert error.value.code == 2
+    assert "--dispatch-run-id requires --fetch-public-pool and a positive run ID" in capsys.readouterr().err
 
 
 def test_viewer_score_requires_exact_status_and_matching_rules(sample, rules):
