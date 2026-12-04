@@ -1,10 +1,24 @@
-Follows engineering standard v1.29.47.
+Follows engineering standard v1.29.49.
 
 # BalootX delivery
 
 ## CI
 
 [The CI workflow](.github/workflows/ci.yml) runs on GitHub-hosted runners.
+
+### Three-tier migration
+
+The current checks and merge queue stay in force during the transition. Verify all three replacement tiers, including PR privacy coverage, before a reviewed repository settings change removes the queue and superseded PR rules. Read back the resulting settings and confirm protected squash merges require the new PR gate.
+
+| Tier | Target checks and timing |
+| --- | --- |
+| 1. Pull request | One required fail-closed `ci-gate` with `if: always()`. A change selector chooses affected format, lint, type and unit checks. The gate requires privacy screening and any applicable independent verdict. Measure p95 over the latest 150 first-attempt PR runs and record it in `.github/ci-timings.json`. Target p95 is 1 to 2 minutes. |
+| 2. Main fast guard | Every push to `main` runs build, type checks and fast integration. A shared concurrency group cancels superseded Tier 2 runs. Target is 2 to 4 minutes. |
+| 3. Main full suite | Run the full suite on `main` every six hours. Move browser, end-to-end, compatibility matrix and full CodeQL checks here, preserving their coverage. Only the exact SHA with a fully green suite and no blocking CodeQL findings qualifies as last known good (LKGR) for DEV, release candidates or staging. Production requires an RC from an LKGR SHA and owner approval. |
+
+For a Tier 2 or Tier 3 failure, identify the breaking commit, revert it through a Tier 1 PR within about 15 minutes, file a Bug naming the failing check and verify the tier passes after the revert. Keep the independent commit screen on every push. The nightly candidate pool keeps its separate schedule and must still match protected `main` at pickup.
+
+### Current checks
 
 | Event or lane | Checks |
 | --- | --- |
@@ -248,6 +262,7 @@ The hosted `remotion-image-parity` job exercises this preflight with the built i
 
 | Rule | BalootX reason | Review date |
 | --- | --- | --- |
+| Protected squash without a merge queue | The current queue remains the protected path during the v1.29.49 migration. Remove it after all three tiers and PR privacy coverage have passed hosted verification. | 2026-12-06 |
 | `ci-gate` runs without a skip condition | The manual viewer-seat proof and QA journey lanes run their own proof checks. | 2026-12-22 |
 | Measured per-job limits in `.github/ci-timings.json` | BalootX Delivery needs [current per-job p95 samples](https://github.com/BalootX/balootx-platform/issues/156) before setting measured limits. | 2026-12-04 |
 | Release tags and GitHub Releases | The first release awaits the milestone's approved commit. BalootX Delivery tracks the [tag and GitHub Release](https://github.com/BalootX/balootx-platform/issues/102). Clips follow the [media release path](#media-release). | 2026-12-22 |
