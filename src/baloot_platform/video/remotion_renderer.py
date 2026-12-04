@@ -54,6 +54,8 @@ from .media_validation import (
     compare_source_frame,
     media_tool,
     probe_media,
+    stable_mp4,
+    validate_audio_finishing,
     validate_media_probe,
 )
 from .perspective_adapter import build_perspective_decision_scene_package
@@ -1006,19 +1008,25 @@ class RemotionProfessionalRenderer:
             manifest = output_dir / f"{basename}-manifest.json"
             audio_evidence_path = output_dir / f"{basename}-audio.json"
 
-            shutil.copyfile(work / "render.mp4", video)
-            media_probe = probe_media(video, ffprobe=self._ffprobe())
+            rendered_video = work / "render.mp4"
             expected_frames = int(bundle.value["timeline"]["totalFrames"])
             render_profile = bundle.value["render"]
-            validate_media_probe(
-                media_probe,
-                width=int(render_profile["width"]),
-                height=int(render_profile["height"]),
-                fps=int(render_profile["fps"]),
-                minimum_frames=expected_frames,
-                expected_frames=expected_frames,
-                audio_rate=int(render_profile["audio_rate"]),
-            )
+            with stable_mp4(rendered_video) as snapshot:
+                media_probe = probe_media(snapshot.path, ffprobe=self._ffprobe())
+                validate_media_probe(
+                    media_probe,
+                    width=int(render_profile["width"]),
+                    height=int(render_profile["height"]),
+                    fps=int(render_profile["fps"]),
+                    minimum_frames=expected_frames,
+                    expected_frames=expected_frames,
+                    audio_rate=int(render_profile["audio_rate"]),
+                )
+                validate_audio_finishing(
+                    audio_finishing, video_sha256=snapshot.sha256, video_size=snapshot.size,
+                    bundle_sha256=bundle.bundle_sha256, audio=media_probe["audio"],
+                )
+                shutil.copyfile(snapshot.path, video)
             if layout_evidence is not None:
                 for row in layout_evidence["items"]:
                     phase = row["phase"]

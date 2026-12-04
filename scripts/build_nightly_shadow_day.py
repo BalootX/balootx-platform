@@ -16,7 +16,6 @@ from baloot_platform.research.slot_sequencer import (
     require,
     simulated_post,
 )
-from baloot_platform.video.media_validation import validate_loudness
 from baloot_platform.video.render_bundle import (
     APPROVED_V4_NOTICE_SENTENCE_SHA256,
     RenderBundleV1,
@@ -27,6 +26,7 @@ from scripts.nightly_candidates import (
     check_names,
     file_receipt,
     notice,
+    verified_candidate_media,
     write_json,
 )
 from scripts.pick_nightly_candidates import (
@@ -71,15 +71,6 @@ def check_presentation(bundle):
     require(RenderBundleV1(bundle).verify(), "INVALID_SHADOW_BUNDLE")
 
 
-def check_audio(media):
-    audio = media["mediaProbe"]["audio"]
-    require(
-        media["fullDecode"] == "passed" and audio["channels"] > 0,
-        "SHADOW_AUDIO_MISSING",
-    )
-    validate_loudness(media["loudness"])
-
-
 def check_viewer(proof, *, fixture_sha, source, rules_sha):
     require(
         proof["status"] == "exact_complete"
@@ -94,18 +85,14 @@ def check_viewer(proof, *, fixture_sha, source, rules_sha):
 
 def verify_clip(directory, candidate, source):
     video = directory / "candidate.mp4"
-    require(candidate["video"] == file_receipt(video), "SHADOW_VIDEO_HASH_MISMATCH")
     bundle_path = directory / "bundle.json"
-    media_path = directory / "media.json"
     require(
-        candidate["bundle"] == file_receipt(bundle_path)
-        and candidate["mediaPreflight"] == file_receipt(media_path),
+        candidate["bundle"] == file_receipt(bundle_path),
         "SHADOW_EVIDENCE_HASH_MISMATCH",
     )
     bundle = json.loads(bundle_path.read_bytes())
-    media = json.loads(media_path.read_bytes())
+    media = verified_candidate_media(directory, candidate)
     check_presentation(bundle)
-    check_audio(media)
     viewer_path = directory / "viewer-proof.json"
     require(
         candidate["viewerProof"] == file_receipt(viewer_path)
@@ -120,9 +107,7 @@ def verify_clip(directory, candidate, source):
         rules_sha=bundle["source"]["rulesHash"],
     )
     require(
-        media["status"] == "passed"
-        and media["videoSha256"] == candidate["video"]["sha256"]
-        and media["bundleSha256"] == bundle["bundleSha256"],
+        media["bundleSha256"] == bundle["bundleSha256"],
         "SHADOW_MEDIA_BINDING_MISMATCH",
     )
     files = {

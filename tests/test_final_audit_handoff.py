@@ -10,8 +10,12 @@ from typing import Any
 
 import pytest
 
+from baloot_platform.audit.models import content_hash
+from baloot_platform.video.media_validation import ENCODED_LOUDNESS_METHOD
 from scripts import check_release_readiness as handoff
 from scripts import run_verifier_container, verify_archive
+
+pytestmark = pytest.mark.usefixtures("first_audio_probe_standin")
 
 
 def _write_json(path: Path, value: dict[str, Any]) -> None:
@@ -31,7 +35,9 @@ def _ref(root: Path, path: Path) -> dict[str, str]:
 
 
 def _fixture(
-    root: Path, *, true_peak_dbtp: float = -1.5, include_cpu_ceiling: bool = True
+    root: Path, *, true_peak_dbtp: float = -1.5, include_cpu_ceiling: bool = True,
+    loudness_method: str = ENCODED_LOUDNESS_METHOD,
+    audio_index: int = 1, finishing_changes: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Path]]:
     root.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
@@ -144,9 +150,13 @@ def _fixture(
         video = root / f"outputs/{variant_id}.mp4"
         video.write_bytes(f"video-{index}".encode())
         video_sha = hashlib.sha256(video.read_bytes()).hexdigest()
+        audio = {
+            "index": audio_index, "codec": "aac", "sampleRate": 48_000, "channels": 2, "channelLayout": "stereo",
+        }
         manifest = root / f"outputs/{variant_id}-manifest.json"
         manifest_value = {
             "schemaVersion": 1,
+            "bundleSha256": "a" * 64,
             "observerSafe": True,
             "deterministic": True,
             "source": {
@@ -157,15 +167,29 @@ def _fixture(
                 "auditOnly": False,
             },
             "files": {"video": {"name": video.name, "sha256": video_sha}},
+            "mediaProbe": {"audio": audio},
             "audioFinishing": {
                 "status": "passed",
+                "bundleSha256": "a" * 64,
+                "videoStreamPreserved": True,
+                "sourceVideoStreamSha256": "a" * 64,
+                "outputVideoStreamSha256": "a" * 64,
+                "output": {"sha256": video_sha, "bytes": video.stat().st_size},
                 "loudness": {
+                    "method": loudness_method,
+                    "videoSha256": video_sha,
+                    "audioStream": audio,
+                    "decodedSamplesPerChannel": 48_128,
+                    "audioPackets": 48,
                     "targetLufs": -19.4,
                     "integratedLufs": -20.9,
                     "truePeakDbtp": true_peak_dbtp,
                 },
+                **(finishing_changes or {}),
             },
         }
+        finishing = manifest_value["audioFinishing"]
+        finishing["evidenceSha256"] = content_hash(finishing)
         manifest_value["manifestSha256"] = handoff.canonical_sha256(manifest_value)
         _write_json(manifest, manifest_value)
         variants.append(
@@ -626,4 +650,25 @@ def test_final_handoff_rejects_variant_loudness_outside_limits(
     specification, _ = _fixture(tmp_path, true_peak_dbtp=-1.49)
 
     with pytest.raises(ValueError, match="loudness validation failed"):
+        handoff.build_final_audit_handoff(tmp_path, specification)
+
+
+def test_final_handoff_refuses_current_archive_with_historical_meter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _admit_fixture_results(monkeypatch)
+    specification, _ = _fixture(tmp_path, loudness_method="loudnorm")
+    with pytest.raises(ValueError, match="stale method"):
+        handoff.build_final_audit_handoff(tmp_path, specification)
+
+
+@pytest.mark.parametrize(("options", "error"), [
+    ({"audio_index": 2}, "MP4's first audio stream"),
+    ({"finishing_changes": {"status": "failed"}}, "audio finishing must pass"),
+    ({"finishing_changes": {"videoStreamPreserved": False}}, "preserve the video stream"),
+])
+def test_final_handoff_rejects_resealed_contradictory_media(tmp_path, monkeypatch, options, error):
+    _admit_fixture_results(monkeypatch)
+    specification, _ = _fixture(tmp_path, **options)
+    with pytest.raises(ValueError, match=error):
         handoff.build_final_audit_handoff(tmp_path, specification)

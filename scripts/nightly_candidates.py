@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -44,9 +45,14 @@ from baloot_platform.research.scenario_contracts import (
     canonical_sha256,
 )
 from baloot_platform.video.media_validation import (
+    EncodedLoudnessError,
     approved_layout_table_sha256,
     media_tool,
     run_media_command,
+    stable_mp4,
+    validate_audio_finishing,
+    validate_media_loudness,
+    verify_snapshot_audio_stream,
 )
 
 from scripts import render_research_notice as notice
@@ -119,6 +125,38 @@ def write_json(path, value):
 
 def file_receipt(path):
     return {"file": path.name, "sha256": notice._sha256(path)}
+
+
+def verified_candidate_media(directory, row):
+    video = directory / "candidate.mp4"
+    path = directory / "media.json"
+    video_receipt = row.get("video")
+    if (
+        not video.is_file()
+        or not isinstance(video_receipt, dict)
+        or set(video_receipt) != {"file", "sha256"}
+        or video_receipt["file"] != video.name
+        or not path.is_file()
+    ):
+        raise Rejected("qualified_media_binding_mismatch")
+    raw = path.read_bytes()
+    if row.get("mediaPreflight") != {"file": path.name, "sha256": sha256(raw).hexdigest()}:
+        raise Rejected("qualified_media_binding_mismatch")
+    media = json.loads(raw)
+    video_sha256 = video_receipt["sha256"]
+    if (
+        not isinstance(media, dict)
+        or media.get("status") != "passed"
+        or media.get("fullDecode") != "passed"
+        or media.get("videoSha256") != video_sha256
+    ):
+        raise Rejected("qualified_media_binding_mismatch")
+    with stable_mp4(video) as snapshot:
+        audio = verify_snapshot_audio_stream(
+            snapshot, repository_root=notice.ROOT, media_probe=media.get("mediaProbe"), video_sha256=video_sha256,
+        )
+        validate_media_loudness(media, video_sha256=snapshot.sha256, video_size=snapshot.size, audio=audio)
+    return media
 
 
 def synthetic_identity():
@@ -395,26 +433,25 @@ def render_candidate(bundle, renderer, scratch, ffmpeg):
     layout, evidence_files = notice._release_layout(
         manifest, artifacts.video, bundle.bundle_sha256
     )
-    run_media_command(
-        [
-            str(ffmpeg),
-            "-v",
-            "error",
-            "-xerror",
-            "-i",
-            str(artifacts.video),
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0",
-            "-f",
-            "null",
-            "-",
-        ],
-        check=True,
-        capture_output=True,
-        timeout=120,
-    )
+    audio_finishing = manifest.get("audioFinishing")
+    with stable_mp4(artifacts.video) as video:
+        audio = verify_snapshot_audio_stream(
+            video, repository_root=notice.ROOT, media_probe=manifest.get("mediaProbe"),
+            video_sha256=layout["videoSha256"],
+        )
+        validate_audio_finishing(
+            audio_finishing, video_sha256=video.sha256, video_size=video.size,
+            bundle_sha256=bundle.bundle_sha256, audio=audio,
+        )
+        run_media_command(
+            [
+                str(ffmpeg), "-v", "error", "-xerror", "-i", str(video.path),
+                "-map", "0:v:0", "-map", f"0:{audio['index']}", "-f", "null", "-",
+            ],
+            check=True,
+            capture_output=True,
+            timeout=120,
+        )
     return (
         artifacts.video,
         evidence_files,
@@ -425,7 +462,8 @@ def render_candidate(bundle, renderer, scratch, ffmpeg):
             "fullDecode": "passed",
             "layoutGeometry": layout,
             "mediaProbe": manifest["mediaProbe"],
-            "loudness": manifest["audioFinishing"]["loudness"],
+            "audioFinishing": audio_finishing,
+            "loudness": audio_finishing["loudness"],
             "qrValidation": manifest["qrValidation"]["passed"],
             "playbackCheckpoints": len(manifest["playbackEvidence"]),
         },
@@ -557,6 +595,9 @@ def qualify(
         (directory / "candidate.mp4").unlink(missing_ok=True)
         row.update(status="rejected", stage=stage, reasons=["time_budget"])
         raise
+    except EncodedLoudnessError as error:
+        row.update(status="rejected", stage=stage, reasons=[error.code])
+        return False
     except (
         ValueError,
         KeyError,
@@ -792,7 +833,14 @@ def seal_pool(shards, output, *, source, tree, run_id):
                 or row["status"] != "passed"
             ):
                 raise Rejected("invalid_qualified_candidate")
-            rows[key] = (shard / key, row)
+            directory = shard / key
+            try:
+                verified_candidate_media(directory, row)
+            except EncodedLoudnessError as exc:
+                raise Rejected(f"qualified_media_evidence_invalid {key} {exc.code}") from exc
+            except (OSError, ValueError) as exc:
+                raise Rejected(f"qualified_media_evidence_invalid {key}") from exc
+            rows[key] = (directory, row)
 
     seen = {
         field: {}
@@ -836,10 +884,7 @@ def seal_pool(shards, output, *, source, tree, run_id):
         raise Rejected(", ".join(failures))
 
     output.mkdir(parents=True, exist_ok=False)
-    for key, (directory, row) in admitted.items():
-        video = directory / "candidate.mp4"
-        if row["video"] != file_receipt(video):
-            raise Rejected("qualified_media_binding_mismatch")
+    for key, (directory, _) in admitted.items():
         shutil.copytree(directory, output / key)
     write_json(
         output / "candidate-index.json",
@@ -857,12 +902,19 @@ def seal_pool(shards, output, *, source, tree, run_id):
         },
     )
     seal = output / "SHA256SUMS.txt"
+    members = {
+        path.relative_to(output).as_posix(): notice._sha256(path)
+        for path in sorted(output.rglob("*"))
+        if path.is_file()
+    }
+    for key, (_, row) in admitted.items():
+        if (
+            members.get(f"{key}/candidate.mp4") != row["video"]["sha256"]
+            or members.get(f"{key}/media.json") != row["mediaPreflight"]["sha256"]
+        ):
+            raise Rejected(f"qualified_media_binding_mismatch {key}")
     seal.write_text(
-        "".join(
-            f"{notice._sha256(path)}  {path.relative_to(output).as_posix()}\n"
-            for path in sorted(output.rglob("*"))
-            if path.is_file()
-        ),
+        "".join(f"{digest}  {relative}\n" for relative, digest in members.items()),
         encoding="utf-8",
         newline="\n",
     )

@@ -315,18 +315,20 @@ def test_media_gate_accepts_canonical_vertical_probe(tmp_path: Path) -> None:
     ({"targetLufs": float("-inf")}, "failed"),
     ({"targetLufs": "-19.4"}, "failed"),
 ])
-def test_release_evidence_requires_the_pinned_loudness_target(tmp_path, target_field, status):
+@pytest.mark.usefixtures("first_audio_probe_standin")
+def test_release_evidence_requires_the_pinned_loudness_target(
+    tmp_path, target_field, status, audio_finishing_receipt,
+):
     relative = "release/media-probe.json"
     probe = tmp_path / relative
     probe.parent.mkdir()
-    measurements = {"integratedLufs": -19.4, "truePeakDbtp": -2.0}
+    items = _release_media_items(tmp_path, audio_finishing_receipt)
+    items[-1]["loudness"].pop("targetLufs")
+    items[-1]["loudness"].update(target_field)
     probe.write_text(json.dumps({
         "schemaVersion": 2,
         "status": "passed",
-        "media": [
-            {"loudness": {**measurements, "targetLufs": -19.4}},
-            {"loudness": {**measurements, **target_field}},
-        ],
+        "media": items,
     }), encoding="utf-8")
 
     result = _load()._evidence_artifact(tmp_path, relative)
@@ -345,19 +347,110 @@ def test_release_evidence_requires_the_pinned_loudness_target(tmp_path, target_f
     ],
     ids=["integrated", "true-peak", "missing-peak"],
 )
-def test_release_evidence_rejects_invalid_loudness_measurements(tmp_path, measurements, error):
+@pytest.mark.usefixtures("first_audio_probe_standin")
+def test_release_evidence_rejects_invalid_loudness_measurements(
+    tmp_path, measurements, error, audio_finishing_receipt,
+):
     relative = "release/media-probe.json"
     probe = tmp_path / relative
     probe.parent.mkdir()
+    items = _release_media_items(tmp_path, audio_finishing_receipt)
+    item = items[0]
+    item["loudness"].pop("truePeakDbtp")
+    item["loudness"].update(measurements)
     probe.write_text(
         json.dumps({
             "schemaVersion": 2,
             "status": "passed",
-            "media": [{"loudness": {"targetLufs": -19.4, **measurements}}],
+        "media": items,
         }),
         encoding="utf-8",
     )
 
+    result = _load()._evidence_artifact(tmp_path, relative)
+    assert result["status"] == "failed"
+    assert error in result["reason"]
+
+
+def _release_media_items(root, audio_finishing_receipt):
+    module = _load()
+    items = []
+    for relative in module.REQUIRED_RELEASE_MEDIA:
+        if not relative.endswith(".mp4"):
+            continue
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(path.name.encode("ascii"))
+        item = module._artifact(root, relative)
+        finishing = audio_finishing_receipt(item["sha256"], video_size=item["bytes"])
+        loudness = dict(finishing["loudness"])
+        items.append({
+            **item, "bundleSha256": "synthetic", "loudness": loudness, "audioFinishing": finishing,
+            "mediaProbe": {"audio": dict(loudness["audioStream"])},
+        })
+    return items
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("method", None),
+    ("videoSha256", "0" * 64),
+    ("audioStream", {"index": 9, "codec": "aac", "sampleRate": 48_000,
+                     "channels": 2, "channelLayout": "stereo"}),
+])
+@pytest.mark.usefixtures("first_audio_probe_standin")
+def test_release_evidence_refuses_stale_encoded_receipt(tmp_path, audio_finishing_receipt, field, value):
+    relative = "release/media-probe.json"
+    path = tmp_path / relative
+    path.parent.mkdir()
+    items = _release_media_items(tmp_path, audio_finishing_receipt)
+    items[0]["loudness"][field] = value
+    path.write_text(json.dumps({
+        "schemaVersion": 2, "status": "passed", "media": items,
+    }), encoding="utf-8")
+    result = _load()._evidence_artifact(tmp_path, relative)
+    assert result["status"] == "failed"
+    assert "stale method, MP4 digest, stream or decode binding" in result["reason"]
+
+
+@pytest.mark.usefixtures("first_audio_probe_standin")
+def test_release_evidence_rejects_agreeing_spoofed_second_track(tmp_path, audio_finishing_receipt):
+    relative = "release/media-probe.json"
+    path = tmp_path / relative
+    path.parent.mkdir()
+    items = _release_media_items(tmp_path, audio_finishing_receipt)
+    first = items[0]
+    first["loudness"]["audioStream"]["index"] = 2
+    first["mediaProbe"]["audio"]["index"] = 2
+    path.write_text(json.dumps({"schemaVersion": 2, "status": "passed", "media": items}), encoding="utf-8")
+    result = _load()._evidence_artifact(tmp_path, relative)
+    assert result["status"] == "failed"
+    assert "MP4's first audio stream" in result["reason"]
+
+
+@pytest.mark.usefixtures("first_audio_probe_standin")
+@pytest.mark.parametrize(("failure", "error"), [
+    ("missing", "audio finishing must pass"),
+    ("failed", "audio finishing must pass"),
+    ("seal", "receipt seal mismatch"),
+    ("conflict", "disagrees with the audio finishing receipt"),
+])
+def test_release_evidence_requires_the_bound_finisher_receipt(tmp_path, audio_finishing_receipt, failure, error):
+    relative = "release/media-probe.json"
+    path = tmp_path / relative
+    path.parent.mkdir()
+    items = _release_media_items(tmp_path, audio_finishing_receipt)
+    item = items[0]
+    if failure == "missing":
+        item.pop("audioFinishing")
+    elif failure == "failed":
+        item["audioFinishing"] = audio_finishing_receipt(
+            item["sha256"], video_size=item["bytes"], receipt_changes={"status": "failed"},
+        )
+    elif failure == "seal":
+        item["audioFinishing"]["evidenceSha256"] = "0" * 64
+    else:
+        item["loudness"]["truePeakDbtp"] = -2.1
+    path.write_text(json.dumps({"schemaVersion": 2, "status": "passed", "media": items}), encoding="utf-8")
     result = _load()._evidence_artifact(tmp_path, relative)
     assert result["status"] == "failed"
     assert error in result["reason"]

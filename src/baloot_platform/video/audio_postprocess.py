@@ -14,18 +14,24 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from baloot_platform.audit.models import content_hash
+from baloot_platform.filesystem import acquire_file_lock, atomic_write_text
 
 from .media_validation import (
     MAXIMUM_LOUDNESS_DEVIATION_LUFS,
     MAXIMUM_TRUE_PEAK_DBTP,
     RELEASE_TARGET_LUFS,
+    EncodedLoudnessError,
     loudness_within_limits,
     media_tool,
+    probe_encoded_loudness,
     probe_loudness,
     probe_media,
     run_media_command,
-    validate_loudness,
+    stable_mp4,
+    validate_audio_finishing,
+    validate_encoded_loudness,
     validate_media_probe,
+    verify_first_audio_stream,
 )
 from .render_bundle import RenderBundleV1
 
@@ -398,6 +404,7 @@ def _replace_filtered_audio(
     video: Path,
     output: Path,
     *,
+    audio_index: int,
     filter_value: str,
     plan: Mapping[str, Any],
     ffmpeg: Path,
@@ -413,7 +420,7 @@ def _replace_filtered_audio(
             "-map",
             "0:v:0",
             "-map",
-            "0:a:0",
+            f"0:{audio_index}",
             "-c:v",
             "copy",
             "-c:a",
@@ -457,6 +464,47 @@ def finish_remotion_audio(
     """Add governed original cues and normalize audio without re-encoding video."""
     video = video.resolve()
     root = repository_root.resolve()
+    if evidence_path is None:
+        # The renderer calls this on disposable, invocation-owned scratch media.
+        return _finish_remotion_audio(video, bundle, root=root, evidence_path=None)
+
+    evidence_path = evidence_path.resolve()
+    if evidence_path == video:
+        raise ValueError("audio finishing evidence and video must use distinct paths")
+    lock_name = hashlib.sha256(os.fsencode(os.path.normcase(video))).hexdigest()
+    lock_path = Path(tempfile.gettempdir()) / "balootx-audio-finishing" / lock_name
+    try:
+        lock = acquire_file_lock(lock_path)
+    except OSError as exc:
+        raise RuntimeError("cannot acquire the audio finishing lock") from exc
+    with lock:
+        return _finish_remotion_audio(video, bundle, root=root, evidence_path=evidence_path)
+
+
+def _finish_remotion_audio(
+    video: Path, bundle: RenderBundleV1, *, root: Path, evidence_path: Path | None,
+) -> dict[str, Any]:
+    source_media = {"bytes": video.stat().st_size, "sha256": _sha256(video)}
+    if evidence_path is not None and evidence_path.is_file():
+        previous = json.loads(evidence_path.read_bytes())
+        if not isinstance(previous, dict):
+            raise ValueError("audio finishing evidence must be an object")
+        output = previous.get("output")
+        if isinstance(output, dict) and output.get("sha256") == source_media["sha256"]:
+            if output != source_media:
+                raise EncodedLoudnessError(
+                    "audio_finishing_binding_invalid", "existing audio finishing evidence does not bind this render",
+                )
+            actual = verify_first_audio_stream(
+                video, repository_root=root, media_probe=previous.get("mediaProbe"),
+                video_sha256=source_media["sha256"],
+            )
+            validate_audio_finishing(
+                previous, video_sha256=source_media["sha256"], video_size=source_media["bytes"],
+                bundle_sha256=bundle.bundle_sha256, audio=actual,
+            )
+            return previous
+
     ffmpeg = media_tool(root, "ffmpeg")
     ffprobe = media_tool(root, "ffprobe")
     plan = build_audio_cue_plan(bundle)
@@ -464,7 +512,6 @@ def finish_remotion_audio(
     release_plan = {**plan, "targetLufs": RELEASE_TARGET_LUFS}
     render = bundle.value["render"]
     expected_frames = int(bundle.value["timeline"]["totalFrames"])
-    source_media = {"bytes": video.stat().st_size, "sha256": _sha256(video)}
     with tempfile.TemporaryDirectory(
         prefix="baloot-audio-finish-", dir=video.parent
     ) as temporary:
@@ -599,9 +646,10 @@ def finish_remotion_audio(
         post_encode_loudness_gain_db = 0.0
         post_encode_true_peak_trim_db = 0.0
         post_encode_corrections: list[dict[str, Any]] = []
-        encoded_loudness = probe_loudness(
+        encoded_loudness = probe_encoded_loudness(
             finished,
             ffmpeg=ffmpeg,
+            ffprobe=ffprobe,
         )
         for attempt in range(1, _MAX_POST_ENCODE_CORRECTIONS + 1):
             if loudness_within_limits(encoded_loudness):
@@ -637,6 +685,7 @@ def finish_remotion_audio(
             _replace_filtered_audio(
                 finished,
                 corrected,
+                audio_index=encoded_loudness["audioStream"]["index"],
                 filter_value=(
                     _dynamic_loudnorm_filter(correction_plan)
                     if linear_gain_db is None
@@ -657,14 +706,17 @@ def finish_remotion_audio(
                     ],
                 }
             )
-            encoded_loudness = probe_loudness(
+            encoded_loudness = probe_encoded_loudness(
                 finished,
                 ffmpeg=ffmpeg,
+                ffprobe=ffprobe,
             )
-        output_video_sha = _video_stream_sha256(finished, ffmpeg=ffmpeg, directory=work)
-        if output_video_sha != source_video_sha:
-            raise RuntimeError("audio finishing changed the encoded video stream")
-        final_probe = probe_media(finished, ffprobe=ffprobe)
+        with stable_mp4(finished) as snapshot:
+            output_video_sha = _video_stream_sha256(snapshot.path, ffmpeg=ffmpeg, directory=work)
+            if output_video_sha != source_video_sha:
+                raise RuntimeError("audio finishing changed the encoded video stream")
+            final_probe = probe_media(snapshot.path, ffprobe=ffprobe)
+            output = {"bytes": snapshot.size, "sha256": snapshot.sha256}
         validate_media_probe(
             final_probe,
             width=int(render["width"]),
@@ -674,8 +726,9 @@ def finish_remotion_audio(
             expected_frames=expected_frames,
             audio_rate=int(render.get("audio_rate", 48_000)),
         )
-        final_loudness = encoded_loudness
-        validate_loudness(final_loudness)
+        validate_encoded_loudness(
+            encoded_loudness, video_sha256=output["sha256"], audio=final_probe["audio"],
+        )
         evidence = {
             "schemaVersion": 1,
             "status": "passed",
@@ -698,19 +751,18 @@ def finish_remotion_audio(
             "sourceVideoStreamSha256": source_video_sha,
             "outputVideoStreamSha256": output_video_sha,
             "videoStreamPreserved": True,
-            "loudness": final_loudness,
+            "loudness": encoded_loudness,
             "mediaProbe": final_probe,
-            "output": {
-                "bytes": finished.stat().st_size,
-                "sha256": _sha256(finished),
-            },
+            "output": output,
         }
+        evidence["evidenceSha256"] = content_hash(evidence)
+        if _sha256(video) != source_media["sha256"]:
+            raise EncodedLoudnessError("encoded_media_changed", "source video changed during audio finishing")
+        if evidence_path is not None:
+            # Publish the sealed receipt first. Until the MP4 swap it fails the digest check,
+            # and an interrupted run leaves the original input available to finish again.
+            atomic_write_text(
+                evidence_path, json.dumps(evidence, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            )
         os.replace(finished, video)
-    evidence["evidenceSha256"] = content_hash(evidence)
-    if evidence_path is not None:
-        evidence_path.write_text(
-            json.dumps(evidence, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
     return evidence

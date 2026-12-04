@@ -33,7 +33,11 @@ from baloot_platform.release_scope import (
     SOURCE_SCOPE,
     source_pathspecs,
 )
-from baloot_platform.video.media_validation import validate_loudness
+from baloot_platform.video.media_validation import (
+    validate_audio_finishing,
+    validate_media_loudness,
+    verify_first_audio_stream,
+)
 
 try:
     from scripts.run_verifier_container import verify_receipt as verify_verifier_receipt
@@ -286,11 +290,28 @@ def _evidence_artifact(root: Path, relative: str) -> dict[str, Any]:
             media = value.get("media")
             if not isinstance(media, list) or not media:
                 raise ValueError("media probe has no release media")
+            remaining = {path for path in REQUIRED_RELEASE_MEDIA if path.endswith(".mp4")}
             for item in media:
                 if not isinstance(item, dict):
                     raise ValueError("media probe entry must be an object")
-                validate_loudness(item.get("loudness"))
-            valid = value.get("status") == "passed"
+                bound, video = _bound_artifact(
+                    root, {"path": item.get("path"), "sha256": item.get("sha256")},
+                    "release media probe MP4",
+                )
+                if bound["path"] not in remaining:
+                    raise ValueError("media probe has an unexpected or duplicate release MP4")
+                remaining.remove(bound["path"])
+                audio = verify_first_audio_stream(
+                    video, repository_root=root, media_probe=item.get("mediaProbe"), video_sha256=bound["sha256"],
+                )
+                validate_media_loudness(
+                    item, video_sha256=bound["sha256"], video_size=bound["bytes"], audio=audio,
+                )
+                if item.get("bytes") != bound["bytes"]:
+                    raise ValueError("release media probe MP4 size mismatch")
+            if remaining:
+                raise ValueError("media probe is missing a required release MP4")
+            valid = value.get("schemaVersion") == 2 and value.get("status") == "passed"
         else:
             valid = value.get("status") == "passed"
         if not valid:
@@ -773,9 +794,13 @@ def _variant_handoff(
         raise ValueError(
             f"variant {variant_id} video is not bound to its qualified result"
         )
-    audio_finishing = manifest.get("audioFinishing")
-    validate_loudness(
-        audio_finishing.get("loudness") if isinstance(audio_finishing, dict) else None
+    audio = verify_first_audio_stream(
+        video_path, repository_root=root, media_probe=manifest.get("mediaProbe"),
+        video_sha256=video_artifact["sha256"],
+    )
+    validate_audio_finishing(
+        manifest.get("audioFinishing"), video_sha256=video_artifact["sha256"], video_size=video_artifact["bytes"],
+        bundle_sha256=manifest.get("bundleSha256"), audio=audio,
     )
     seen_ids.add(variant_id)
     seen_results.add(result_hash)
