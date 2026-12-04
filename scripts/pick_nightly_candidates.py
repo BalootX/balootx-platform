@@ -1,4 +1,4 @@
-"""Pick two days of NEVER_POST candidates against PC-local publication inputs."""
+"""Fetch the public nightly pool or select two days of NEVER_POST candidates."""
 
 import argparse
 from datetime import UTC, datetime, timedelta
@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from baloot_platform.research.calibration.score import engine_interest_rank_key_v1
 from baloot_platform.research.slot_sequencer import (
@@ -28,8 +28,11 @@ from scripts.nightly_candidates import CANDIDATE_ID, MINIMUM_POOL_SIZE, notice
 
 ARTIFACT = "nightly-synthetic-candidates"
 WORKFLOW = "nightly-candidates.yml"
+PUBLIC_HOST = "github.com"
+PUBLIC_REPO = "BalootX/balootx-platform"
 SEAL = "SHA256SUMS.txt"
 INDEX = "candidate-index.json"
+PUBLIC_SOURCE = "public-source.json"
 PICKS = 2 * SLOT_COUNT
 MAXIMUM_POOL_AGE = timedelta(hours=36)
 
@@ -88,6 +91,72 @@ def download_pool(repo, output, now):
         timeout=180,
     )
     return run
+
+
+def fetch_public_pool(output):
+    output = output.resolve()
+    checkout = render_kickoff.TRUSTED_ROOT
+    require(not output.is_relative_to(checkout.resolve()), "PUBLIC_POOL_OUTPUT_OUTSIDE_CHECKOUT_REQUIRED")
+    require(not output.exists(), "PUBLIC_POOL_OUTPUT_ALREADY_EXISTS")
+    policy = render_kickoff.load_policy()
+    remote = urlunsplit(("https", PUBLIC_HOST, f"/{PUBLIC_REPO}.git", "", ""))
+    require(
+        (policy["publicRemote"], policy["mainRef"]) == (remote, "refs/heads/main"),
+        "PUBLIC_POOL_PICKUP_SOURCE_INVALID",
+    )
+    with TemporaryDirectory(prefix=".public-pool-", dir=output.parent) as temporary:
+        bundle = Path(temporary) / "handoff"
+        bundle.mkdir()
+        pool = bundle / "pool"
+        run = download_pool(f"{PUBLIC_HOST}/{PUBLIC_REPO}", pool, datetime.now(UTC))
+        main = render_kickoff.public_main_head(policy)
+        checked_at = datetime.now(UTC)
+        require(run["headSha"] == main, "PUBLIC_POOL_NOT_CURRENT_MAIN")
+        timeout = policy["gitTimeoutSeconds"]["local"]
+        try:
+            tree = render_kickoff.git(checkout, "rev-parse", "--verify", f"{main}^{{tree}}", timeout=timeout)
+        except ValueError as exc:
+            raise PlanError("PUBLIC_POOL_PICKUP_CHECKOUT_STALE") from exc
+        try:
+            render_kickoff.verify_public_authority(checkout, main, Path(__file__).resolve(), timeout=timeout)
+        except ValueError as exc:
+            raise PlanError("PUBLIC_POOL_PICKUP_AUTHORITY_STALE") from exc
+        write_handoff(bundle / PUBLIC_SOURCE, {
+            "runId": run["databaseId"],
+            "runCreatedAt": run["createdAt"],
+            "mainHead": main,
+            "mainTree": tree,
+            "checkedAt": checked_at.isoformat(timespec="seconds"),
+            "poolSealSha256": sha256((pool / SEAL).read_bytes()).hexdigest(),
+        })
+        bundle.rename(output)
+
+
+def verify_public_source(path, index, seal, now):
+    record = render_kickoff.read_object(path, "public pool source record")
+    require(
+        record.keys() == {"runId", "runCreatedAt", "mainHead", "mainTree", "checkedAt", "poolSealSha256"}
+        and type(record["runId"]) is int
+        and type(index["runId"]) is int
+        and all(
+            isinstance(record[key], str) and render_kickoff.SOURCE_SHA.fullmatch(record[key])
+            for key in ("mainHead", "mainTree")
+        ),
+        "PUBLIC_POOL_SOURCE_RECORD_INVALID",
+    )
+    require(
+        (record["runId"], record["mainHead"], record["mainTree"], record["poolSealSha256"])
+        == (index["runId"], index["sourceCommit"], index["sourceTree"], seal),
+        "PUBLIC_POOL_SOURCE_MISMATCH",
+    )
+    checked_at = datetime.fromisoformat(record["checkedAt"])
+    run_created_at = datetime.fromisoformat(record["runCreatedAt"])
+    max_age = timedelta(seconds=render_kickoff.load_policy()["maxReceiptAgeSeconds"])
+    require(
+        run_created_at <= checked_at <= now
+        and now - checked_at <= max_age and now - run_created_at <= MAXIMUM_POOL_AGE,
+        "PUBLIC_POOL_SOURCE_STALE",
+    )
 
 
 def verified_pool(directory, run=None):
@@ -339,7 +408,9 @@ def prepare(args, gate):
         else:
             run, artifact = None, args.artifact.resolve()
         index, seal = verified_pool(artifact, run)
-        if run is None:
+        if args.public_source_record is not None:
+            verify_public_source(args.public_source_record, index, seal, now)
+        elif run is None:
             try:
                 render_kickoff.verify_source_freshness(
                     render_kickoff.TRUSTED_ROOT, index.get("sourceCommit"),
@@ -401,14 +472,28 @@ def prepare(args, gate):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("ledger", "caption-pool", "gate", "policy", "output", "artifact"):
-        parser.add_argument(f"--{name}", type=Path, required=name != "artifact")
-    parser.add_argument("--repo", default="BalootX/balootx-platform")
+    inputs = ("ledger", "caption-pool", "gate", "policy", "output")
+    for name in (*inputs, "artifact", "public-source-record", "fetch-public-pool"):
+        parser.add_argument(f"--{name}", type=Path)
+    parser.add_argument("--repo", default=PUBLIC_REPO)
     args = parser.parse_args()
+    private_inputs = [getattr(args, name.replace("-", "_")) for name in inputs]
+    if args.fetch_public_pool is not None:
+        if args.repo != PUBLIC_REPO:
+            parser.error(f"--fetch-public-pool requires {PUBLIC_REPO}")
+        if any(private_inputs) or args.artifact is not None or args.public_source_record is not None:
+            parser.error("--fetch-public-pool cannot be combined with picker inputs")
+    elif not all(private_inputs) or (args.public_source_record is not None and args.artifact is None):
+        parser.error("picking requires --ledger, --caption-pool, --gate, --policy and --output; "
+                     "--public-source-record also requires --artifact")
+    marker = "PUBLIC_POOL" if args.fetch_public_pool is not None else "NIGHTLY_PICK"
     try:
-        prepare(args, load_gate(args.gate, args.policy))
+        if args.fetch_public_pool is not None:
+            fetch_public_pool(args.fetch_public_pool)
+        else:
+            prepare(args, load_gate(args.gate, args.policy))
     except PlanError as error:
-        print(f"NIGHTLY_PICK_HELD {error.reason}")
+        print(f"{marker}_HELD {error.reason}")
         return 1
     except (
         OSError,
@@ -420,9 +505,9 @@ def main():
         subprocess.SubprocessError,
     ):
         # The local gate and downloader may include private values in exceptions.
-        print("NIGHTLY_PICK_HELD")
+        print(f"{marker}_HELD")
         return 1
-    print("NIGHTLY_PICK_READY")
+    print(f"{marker}_READY")
     return 0
 
 
