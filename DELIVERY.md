@@ -16,6 +16,8 @@ The current checks and merge queue stay in force during the transition. Verify a
 | 2. Main fast guard | Every push to `main` runs build, type checks and fast integration. A shared concurrency group cancels superseded Tier 2 runs. Target is 2 to 4 minutes. |
 | 3. Main full suite | Run the full suite on `main` every six hours. Move browser, end-to-end, compatibility matrix and full CodeQL checks here, preserving their coverage. Only the exact SHA with a fully green suite and no blocking CodeQL findings qualifies as last known good (LKGR) for DEV, release candidates or staging. Production requires an RC from an LKGR SHA and owner approval. |
 
+#### DEV promotion and revert-first
+
 For a Tier 2 or Tier 3 failure, identify the breaking commit, revert it through a Tier 1 PR within about 15 minutes, file a Bug naming the failing check and verify the tier passes after the revert. Keep the independent commit screen on every push. The nightly candidate pool keeps its separate schedule and must still match protected `main` at pickup.
 
 ### Current checks
@@ -172,6 +174,7 @@ The PostgreSQL migration runner keeps the OIDC policy transition and its filenam
 - The `main` merge queue is the only path to trunk and uses squash merges only. Workers push their own short-lived branches without rewriting history and open PRs under the project's App identity. Merge, split or close an open PR within two days of its first push. The ruleset requires zero human approvals.
 - Branch from protected `main` and target `main` in every PR. For dependent changes, keep the follow-up unpublished until its prerequisite merges, then apply the follow-up to a fresh branch from protected `main`. Stacked PRs are unsupported because GitHub can omit commits already on another branch from the push payload, while the commit screen requires coverage of all commits outside trusted base history.
 - Changes in the [critical classes](AGENTS.md#critical-paths) require one independent full-diff review in parallel with CI. The reviewer reports all findings together and posts `VERDICT: GO <full SHA>` or `VERDICT: NO_GO <full SHA>` through the configured reviewer route. Fix every finding and its affected cases before pushing again. The same reviewer checks only the delta after a NO_GO or a change to reviewed critical files. Verify repairs with affected tests. When posting a comment verdict, use the scoped App with `pull_requests=write`, retain the publication result and check the live comments before repeating an uncertain write. A reviewer who posts new verdict input re-runs a failed `ci-gate` on that head with `gh run rerun <run-id> --failed`.
+- Include this instruction in the review-delegate brief. “Post the exact-head verdict as soon as the independent full-diff review is complete. CI runs in parallel, and `ci-gate` requires both results.”
 - For changes covered by the live verdict gate, enable auto-merge and let the gate control admission. The engineering standard's `VERDICT.md` rule gives only the automated check authority to carry a GO forward. It uses the base-owned verdict logic and [critical path configuration](ci/critical-paths.json) on PRs and merge groups, requires the latest eligible verdict to be a GO, and compares the presence and blob IDs of every changed critical path between the reviewed SHA and the current head.
 - The same verdict evaluator checks test coverage for PRs, merge groups and the reviewer status poster. It checks the provider's file list against the watched changes in the exact PR comparison trees. Test removals, renames and ambiguous changes to tests, fixtures, collection, support or the test toolchain require review. New or appended plain pytest assertions can pass when existing module bytes and declarations are preserved. npm manifest description and keyword edits can pass when all other fields stay the same. Missing or inconsistent comparison evidence blocks admission.
 - For manual admission, including workflow edits until the App-bound cutover, require a configured reviewer's GO naming the current head before enabling auto-merge. Before pushing again, disable auto-merge and remove any queue entry. Require a GO naming the new head before re-enabling auto-merge. Any test deletion, skip or weakening requires independent review, including changes to safety-rule tests and the test-file guard allowlist. Use manual admission when the live gate misses the change.
@@ -180,7 +183,7 @@ The PostgreSQL migration runner keeps the OIDC policy transition and its filenam
 - For non-critical changes, the thread that made the change opens its own PR and enables auto-merge at once. The PR merges through the queue once the required CI checks are green, with no review.
 - Main requires `ci-gate` and the CodeQL ruleset check. At verified reviewer cutover, add `review-verdict` as a required status bound to the designated reviewer App after verifying trusted statuses on PR heads and merge-group commits.
 - Delivery owns the queue, admission gates, pipeline faults, CI health and speed, releases, deploys, rollback and alerts. Workers handle each PR.
-- Act on CI and review results as they arrive. Keep host watches within the project budget and use them for queued pull requests, approved priority jumps awaiting checks, or critical pull requests whose verdict awaits checks. Read other PR states through the App. Queue a green PR at its checked head when the ruleset allows it. Update its branch only for a merge conflict or an explicit up-to-date requirement.
+- Act on CI and review results as they arrive. Keep host watches within the project budget and use them for queued pull requests, approved priority jumps awaiting checks, or critical pull requests with a posted verdict and pending required checks. Read other PR states through the App. Queue a green PR at its checked head when the ruleset allows it. Update its branch only for a merge conflict or an explicit up-to-date requirement.
 
 ### Pull request format
 
@@ -258,7 +261,7 @@ The hosted `remotion-image-parity` job exercises this preflight with the built i
 
 ## Rollback
 
-- Revert the change that broke main or the queue if the failure remains after 30 minutes. For a bad code release, start a revert branch at current `main`, run `git revert <squash-merge-sha>` and submit the revert through the [merge queue](#merge).
+- Apply the [revert-first procedure](#dev-promotion-and-revert-first) to Tier 2 and Tier 3 failures. For other failures on `main` or in the merge queue, revert the breaking change if the failure persists for 30 minutes. For a bad code release, start a revert branch at current `main`, run `git revert <squash-merge-sha>` and submit the revert through the [merge queue](#merge).
 - For a media release regression, stop affected releases and restore the last approved release configuration and artifact pins. Reconcile any completed or uncertain publish in the audit ledger before resuming.
 
 ## Deviations
