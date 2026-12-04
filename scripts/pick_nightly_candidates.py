@@ -78,10 +78,15 @@ def download_pool(repo, output, now):
         <= MAXIMUM_POOL_AGE,
         "SCHEDULED_POOL_STALE",
     )
+    download_run_artifact(repo, output, run["databaseId"])
+    return run
+
+
+def download_run_artifact(repo, output, run_id):
     gh(
         "run",
         "download",
-        str(run["databaseId"]),
+        str(run_id),
         "--repo",
         repo,
         "--name",
@@ -90,10 +95,59 @@ def download_pool(repo, output, now):
         str(output),
         timeout=180,
     )
-    return run
 
 
-def fetch_public_pool(output):
+def require_approved_dispatch(run, *, run_id, actor_id, main):
+    require(
+        isinstance(run, dict) and type(run.get("id")) is int and run["id"] == run_id,
+        "PUBLIC_POOL_DISPATCH_SOURCE_INVALID",
+    )
+    attempt = run.get("run_attempt")
+    require(type(attempt) is int and attempt > 0, "PUBLIC_POOL_DISPATCH_ATTEMPT_INVALID")
+    actor = run.get("triggering_actor")
+    require(
+        isinstance(actor, dict)
+        and actor.get("type") == "Bot"
+        and type(actor.get("id")) is int
+        and actor["id"] == actor_id,
+        "PUBLIC_POOL_DISPATCH_ACTOR_INVALID",
+    )
+    require(
+        run.get("event") == "workflow_dispatch"
+        and run.get("path") == f".github/workflows/{WORKFLOW}"
+        and run.get("head_branch") == "main",
+        "PUBLIC_POOL_DISPATCH_SOURCE_INVALID",
+    )
+    require(run.get("head_sha") == main, "PUBLIC_POOL_NOT_CURRENT_MAIN")
+    require(
+        run.get("status") == "completed" and run.get("conclusion") == "success",
+        "PUBLIC_POOL_DISPATCH_UNSUCCESSFUL",
+    )
+
+
+def download_dispatch_pool(repo, output, run_id, policy, now):
+    endpoint = f"repos/{PUBLIC_REPO}/actions/runs/{run_id}"
+    run = json.loads(gh("api", "--hostname", PUBLIC_HOST, endpoint))
+    main = render_kickoff.public_main_head(policy)
+    actor_id = policy.get("nightlyDispatchActorId")
+    require(type(actor_id) is int and actor_id > 0, "PUBLIC_POOL_DISPATCH_ACTOR_UNCONFIGURED")
+    require_approved_dispatch(run, run_id=run_id, actor_id=actor_id, main=main)
+    created = run["created_at"]
+    require(
+        timedelta() <= now - datetime.fromisoformat(created) <= MAXIMUM_POOL_AGE,
+        "PUBLIC_POOL_DISPATCH_STALE",
+    )
+    download_run_artifact(repo, output, run_id)
+    current = json.loads(gh("api", "--hostname", PUBLIC_HOST, endpoint))
+    require_approved_dispatch(current, run_id=run_id, actor_id=actor_id, main=main)
+    require(
+        (current["run_attempt"], current["created_at"]) == (run["run_attempt"], created),
+        "PUBLIC_POOL_DISPATCH_CHANGED",
+    )
+    return {"databaseId": run_id, "headSha": run["head_sha"], "createdAt": created}
+
+
+def fetch_public_pool(output, *, dispatch_run_id=None):
     output = output.resolve()
     checkout = render_kickoff.TRUSTED_ROOT
     require(not output.is_relative_to(checkout.resolve()), "PUBLIC_POOL_OUTPUT_OUTSIDE_CHECKOUT_REQUIRED")
@@ -108,7 +162,12 @@ def fetch_public_pool(output):
         bundle = Path(temporary) / "handoff"
         bundle.mkdir()
         pool = bundle / "pool"
-        run = download_pool(f"{PUBLIC_HOST}/{PUBLIC_REPO}", pool, datetime.now(UTC))
+        repo = f"{PUBLIC_HOST}/{PUBLIC_REPO}"
+        now = datetime.now(UTC)
+        if dispatch_run_id is None:
+            run = download_pool(repo, pool, now)
+        else:
+            run = download_dispatch_pool(repo, pool, dispatch_run_id, policy, now)
         main = render_kickoff.public_main_head(policy)
         checked_at = datetime.now(UTC)
         require(run["headSha"] == main, "PUBLIC_POOL_NOT_CURRENT_MAIN")
@@ -476,7 +535,10 @@ def main():
     for name in (*inputs, "artifact", "public-source-record", "fetch-public-pool"):
         parser.add_argument(f"--{name}", type=Path)
     parser.add_argument("--repo", default=PUBLIC_REPO)
+    parser.add_argument("--dispatch-run-id", type=int)
     args = parser.parse_args()
+    if args.dispatch_run_id is not None and (args.fetch_public_pool is None or args.dispatch_run_id < 1):
+        parser.error("--dispatch-run-id requires --fetch-public-pool and a positive run ID")
     private_inputs = [getattr(args, name.replace("-", "_")) for name in inputs]
     if args.fetch_public_pool is not None:
         if args.repo != PUBLIC_REPO:
@@ -489,7 +551,7 @@ def main():
     marker = "PUBLIC_POOL" if args.fetch_public_pool is not None else "NIGHTLY_PICK"
     try:
         if args.fetch_public_pool is not None:
-            fetch_public_pool(args.fetch_public_pool)
+            fetch_public_pool(args.fetch_public_pool, dispatch_run_id=args.dispatch_run_id)
         else:
             prepare(args, load_gate(args.gate, args.policy))
     except PlanError as error:
