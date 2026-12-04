@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -1028,7 +1028,7 @@ def nightly_pick(tmp_path, monkeypatch, capsys, sealed_nightly_pool):
         monkeypatch.setattr(module, "datetime", clock)
     monkeypatch.setattr(picker, "load_gate", lambda *args: gate)
 
-    def pick(*, download=False, verify_source=False):
+    def pick(*, download=False, verify_source=False, public_bundle=None):
         capsys.readouterr()
         flags = {
             "ledger": ledger,
@@ -1039,6 +1039,9 @@ def nightly_pick(tmp_path, monkeypatch, capsys, sealed_nightly_pool):
         }
         if not download:
             flags["artifact"] = artifact
+        if public_bundle is not None:
+            flags["artifact"] = public_bundle / "pool"
+            flags["public-source-record"] = public_bundle / picker.PUBLIC_SOURCE
         monkeypatch.setattr(
             sys,
             "argv",
@@ -1080,6 +1083,110 @@ def nightly_pick(tmp_path, monkeypatch, capsys, sealed_nightly_pool):
         artifact=artifact,
         run=run,
     )
+
+
+@pytest.mark.parametrize("case", ["match", "tree-mismatch", "expired", "stale-code", "stale-policy", "missing-main"])
+def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nightly_pick, case):
+    index = json.loads((nightly_pick.artifact / picker.INDEX).read_bytes())
+    main = index["sourceCommit"]
+    tree = index["sourceTree"]
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def download(repo, output, observed_at):
+        assert (repo, observed_at) == ("github.com/BalootX/balootx-platform", now)
+        shutil.copytree(nightly_pick.artifact, output)
+        return {**nightly_pick.run, "createdAt": "2025-12-31T23:50:00Z"}
+
+    monkeypatch.setattr(picker, "download_pool", download)
+    monkeypatch.setattr(render_kickoff, "public_main_head", lambda policy: main)
+
+    def git(checkout, command, *args, **kwargs):
+        assert command in ("rev-parse", "hash-object")
+        if case == "missing-main":
+            raise ValueError("missing main tree")
+        stale = {"stale-code": "pick_nightly_candidates.py", "stale-policy": "render-kickoff.json"}
+        if command == "hash-object" and Path(args[-1]).name == stale.get(case):
+            return "f" * 40
+        return tree
+
+    monkeypatch.setattr(render_kickoff, "git", git)
+    handover = tmp_path / "public-handover"
+    if case in ("stale-code", "stale-policy", "missing-main"):
+        reason = "CHECKOUT" if case == "missing-main" else "AUTHORITY"
+        with pytest.raises(picker.PlanError, match=f"PUBLIC_POOL_PICKUP_{reason}_STALE"):
+            picker.fetch_public_pool(handover)
+        assert not handover.exists()
+        return
+    picker.fetch_public_pool(handover)
+    record = handover / picker.PUBLIC_SOURCE
+    body = json.loads(record.read_bytes())
+    assert body["mainHead"] == main and body["mainTree"] == tree
+    if case == "tree-mismatch":
+        body["mainTree"] = "f" * 40
+        record.write_text(json.dumps(body), encoding="utf-8")
+    elif case == "expired":
+        index_age_seconds = render_kickoff.load_policy()["maxReceiptAgeSeconds"]
+        body["runCreatedAt"] = (now - timedelta(hours=1)).isoformat()
+        body["checkedAt"] = (now - timedelta(seconds=index_age_seconds + 1)).isoformat()
+        record.write_text(json.dumps(body), encoding="utf-8")
+
+    def unexpected_network(*args, **kwargs):
+        pytest.fail("An offline scheduled pick must not fetch Git data or an Actions artifact")
+
+    monkeypatch.setattr(render_kickoff, "git", unexpected_network)
+    monkeypatch.setattr(render_kickoff, "public_main_head", unexpected_network)
+    monkeypatch.setattr(picker, "download_pool", unexpected_network)
+    status, message = nightly_pick.pick(verify_source=True, public_bundle=handover)
+    if case == "match":
+        assert (status, message) == (0, "NIGHTLY_PICK_READY")
+        assert json.loads(nightly_pick.handoff.read_bytes())["status"] == "NEVER_POST"
+    else:
+        reason = "MISMATCH" if case == "tree-mismatch" else "STALE"
+        assert (status, message) == (1, f"NIGHTLY_PICK_HELD PUBLIC_POOL_SOURCE_{reason}")
+        assert not nightly_pick.handoff.exists()
+
+
+def test_public_pickup_rejects_a_different_repository(tmp_path, monkeypatch, capsys):
+    bundle = tmp_path / "public-handover"
+    monkeypatch.setattr(sys, "argv", ["picker", "--fetch-public-pool", str(bundle), "--repo", "fixture/other"])
+    with pytest.raises(SystemExit) as error:
+        picker.main()
+    assert error.value.code == 2
+    assert f"--fetch-public-pool requires {picker.PUBLIC_REPO}" in capsys.readouterr().err
+    assert not bundle.exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("publicRemote", "https://example.invalid/BalootX/balootx-platform.git"),
+        ("publicRemote", "https://github.com/fixture/other.git"),
+        ("mainRef", "refs/heads/other"),
+    ],
+)
+def test_public_pickup_rejects_changed_source_before_lookup(tmp_path, monkeypatch, key, value):
+    policy = {**render_kickoff.load_policy(), key: value}
+    monkeypatch.setattr(render_kickoff, "load_policy", lambda: policy)
+
+    def unexpected_io(*args, **kwargs):
+        pytest.fail("Unapproved pickup sources must be refused before staging or lookup")
+
+    monkeypatch.setattr(picker, "TemporaryDirectory", unexpected_io)
+    monkeypatch.setattr(picker, "download_pool", unexpected_io)
+    monkeypatch.setattr(render_kickoff, "public_main_head", unexpected_io)
+    with pytest.raises(picker.PlanError, match="PUBLIC_POOL_PICKUP_SOURCE_INVALID"):
+        picker.fetch_public_pool(tmp_path / "public-handover")
+
+
+def test_public_pickup_rejects_checkout_output_before_staging(tmp_path, monkeypatch):
+    monkeypatch.setattr(render_kickoff, "TRUSTED_ROOT", tmp_path)
+
+    def unexpected_stage(*args, **kwargs):
+        pytest.fail("Pickup must never write into the trusted checkout")
+
+    monkeypatch.setattr(picker, "TemporaryDirectory", unexpected_stage)
+    with pytest.raises(picker.PlanError, match="PUBLIC_POOL_OUTPUT_OUTSIDE_CHECKOUT_REQUIRED"):
+        picker.fetch_public_pool(tmp_path / "public-handover")
 
 
 @pytest.mark.parametrize(
