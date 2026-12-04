@@ -34,9 +34,10 @@ from baloot_platform.release_scope import (
     source_pathspecs,
 )
 from baloot_platform.video.media_validation import (
+    stable_mp4,
     validate_audio_finishing,
     validate_media_loudness,
-    verify_first_audio_stream,
+    verify_snapshot_loudness,
 )
 
 try:
@@ -97,14 +98,17 @@ def _sha256(path: Path) -> str:
 
 def _artifact(root: Path, relative: str) -> dict[str, Any]:
     path = root / relative
-    if not path.is_file():
-        return {"path": relative, "status": "pending"}
-    return {
-        "path": relative,
-        "status": "passed",
-        "bytes": path.stat().st_size,
-        "sha256": _sha256(path),
-    }
+    try:
+        if not path.is_file():
+            return {"path": relative, "status": "pending"}
+        return {
+            "path": relative,
+            "status": "passed",
+            "bytes": path.stat().st_size,
+            "sha256": _sha256(path),
+        }
+    except OSError:
+        return {"path": relative, "status": "failed", "reason": "could not read release artifact"}
 
 
 def _closed(value: Any, keys: set[str], label: str) -> dict[str, Any]:
@@ -121,21 +125,21 @@ def _bound_artifact(root: Path, value: Any, label: str) -> tuple[dict[str, Any],
         raise ValueError(f"{label} path must be repository-relative")
     if not isinstance(expected, str) or not _SHA256.fullmatch(expected):
         raise ValueError(f"{label} sha256 is invalid")
-    path = (root / relative).resolve()
     try:
-        canonical = path.relative_to(root.resolve()).as_posix()
-    except ValueError as exc:
-        raise ValueError(f"{label} path escapes the repository") from exc
-    if canonical != Path(relative).as_posix() or not path.is_file():
-        raise ValueError(f"{label} is missing or non-canonical: {relative}")
-    actual = _sha256(path)
+        path = (root / relative).resolve()
+        try:
+            canonical = path.relative_to(root.resolve()).as_posix()
+        except ValueError as exc:
+            raise ValueError(f"{label} path escapes the repository") from exc
+        if canonical != Path(relative).as_posix() or not path.is_file():
+            raise ValueError(f"{label} is missing or non-canonical: {relative}")
+        actual = _sha256(path)
+        size = path.stat().st_size
+    except OSError as exc:
+        raise ValueError(f"could not read {label}") from exc
     if actual != expected:
         raise ValueError(f"{label} hash substitution detected: {relative}")
-    return {
-        "path": canonical,
-        "bytes": path.stat().st_size,
-        "sha256": actual,
-    }, path
+    return {"path": canonical, "bytes": size, "sha256": actual}, path
 
 
 def _json_artifact(
@@ -301,14 +305,17 @@ def _evidence_artifact(root: Path, relative: str) -> dict[str, Any]:
                 if bound["path"] not in remaining:
                     raise ValueError("media probe has an unexpected or duplicate release MP4")
                 remaining.remove(bound["path"])
-                audio = verify_first_audio_stream(
-                    video, repository_root=root, media_probe=item.get("mediaProbe"), video_sha256=bound["sha256"],
-                )
-                validate_media_loudness(
-                    item, video_sha256=bound["sha256"], video_size=bound["bytes"], audio=audio,
-                )
-                if item.get("bytes") != bound["bytes"]:
-                    raise ValueError("release media probe MP4 size mismatch")
+                with stable_mp4(video) as snapshot:
+                    measured = verify_snapshot_loudness(
+                        snapshot, repository_root=root, media_probe=item.get("mediaProbe"),
+                        video_sha256=bound["sha256"],
+                    )
+                    validate_media_loudness(
+                        item, video_sha256=snapshot.sha256, video_size=snapshot.size,
+                        audio=measured["audioStream"], measured=measured,
+                    )
+                    if item.get("bytes") != snapshot.size:
+                        raise ValueError("release media probe MP4 size mismatch")
             if remaining:
                 raise ValueError("media probe is missing a required release MP4")
             valid = value.get("schemaVersion") == 2 and value.get("status") == "passed"
@@ -316,11 +323,11 @@ def _evidence_artifact(root: Path, relative: str) -> dict[str, Any]:
             valid = value.get("status") == "passed"
         if not valid:
             raise ValueError("artifact does not declare an accepted evidence status")
-    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+    except (OSError, TypeError, ValueError) as exc:
         return {
             **artifact,
             "status": "failed",
-            "reason": str(exc),
+            "reason": "could not read release evidence" if isinstance(exc, OSError) else str(exc),
         }
     return artifact
 
@@ -563,8 +570,8 @@ def _media_gate(root: Path, width: int, height: int) -> dict[str, Any]:
     artifacts = [_artifact(root, relative) for relative in REQUIRED_RELEASE_MEDIA]
     probe_path = root / "release/media-probe.json"
     invalid: list[str] = []
-    if probe_path.is_file():
-        try:
+    try:
+        if probe_path.is_file():
             probe = json.loads(probe_path.read_text(encoding="utf-8"))
             if probe.get("schemaVersion") != 2 or probe.get("status") != "passed":
                 raise ValueError("media probe is not the accepted schema or status")
@@ -578,9 +585,12 @@ def _media_gate(root: Path, width: int, height: int) -> dict[str, Any]:
                     height,
                 ):
                     invalid.append(str(item.get("path", "unknown")))
-        except (json.JSONDecodeError, TypeError, ValueError) as exc:
-            invalid.append(f"invalid media probe: {exc}")
-    pending = [item["path"] for item in artifacts if item["status"] != "passed"]
+    except OSError:
+        invalid.append("could not read release media probe")
+    except (TypeError, ValueError) as exc:
+        invalid.append(f"invalid media probe: {exc}")
+    invalid.extend(item["path"] for item in artifacts if item["status"] == "failed")
+    pending = [item["path"] for item in artifacts if item["status"] == "pending"]
     status = "failed" if invalid else ("pending" if pending else "passed")
     return {
         "status": status,
@@ -794,14 +804,15 @@ def _variant_handoff(
         raise ValueError(
             f"variant {variant_id} video is not bound to its qualified result"
         )
-    audio = verify_first_audio_stream(
-        video_path, repository_root=root, media_probe=manifest.get("mediaProbe"),
-        video_sha256=video_artifact["sha256"],
-    )
-    validate_audio_finishing(
-        manifest.get("audioFinishing"), video_sha256=video_artifact["sha256"], video_size=video_artifact["bytes"],
-        bundle_sha256=manifest.get("bundleSha256"), audio=audio,
-    )
+    with stable_mp4(video_path) as snapshot:
+        measured = verify_snapshot_loudness(
+            snapshot, repository_root=root, media_probe=manifest.get("mediaProbe"),
+            video_sha256=video_artifact["sha256"],
+        )
+        validate_audio_finishing(
+            manifest.get("audioFinishing"), video_sha256=snapshot.sha256, video_size=snapshot.size,
+            bundle_sha256=manifest.get("bundleSha256"), audio=measured["audioStream"], measured=measured,
+        )
     seen_ids.add(variant_id)
     seen_results.add(result_hash)
     seen_videos.add(video_artifact["sha256"])

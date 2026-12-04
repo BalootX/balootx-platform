@@ -15,7 +15,9 @@ from baloot_platform.video.media_validation import ENCODED_LOUDNESS_METHOD
 from scripts import check_release_readiness as handoff
 from scripts import run_verifier_container, verify_archive
 
-pytestmark = pytest.mark.usefixtures("first_audio_probe_standin")
+@pytest.fixture(autouse=True)
+def measure_variant_fixture(first_audio_probe_standin):
+    first_audio_probe_standin.update(integratedLufs=-20.9, truePeakDbtp=-1.5)
 
 
 def _write_json(path: Path, value: dict[str, Any]) -> None:
@@ -666,6 +668,7 @@ def test_final_handoff_refuses_current_archive_with_historical_meter(
     ({"audio_index": 2}, "MP4's first audio stream"),
     ({"finishing_changes": {"status": "failed"}}, "audio finishing must pass"),
     ({"finishing_changes": {"videoStreamPreserved": False}}, "preserve the video stream"),
+    ({"true_peak_dbtp": -2.0}, "disagrees with the measured MP4"),
 ])
 def test_final_handoff_rejects_resealed_contradictory_media(tmp_path, monkeypatch, options, error):
     _admit_fixture_results(monkeypatch)

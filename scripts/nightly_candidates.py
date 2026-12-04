@@ -53,6 +53,7 @@ from baloot_platform.video.media_validation import (
     validate_audio_finishing,
     validate_media_loudness,
     verify_snapshot_audio_stream,
+    verify_snapshot_loudness,
 )
 
 from scripts import render_research_notice as notice
@@ -152,10 +153,13 @@ def verified_candidate_media(directory, row):
     ):
         raise Rejected("qualified_media_binding_mismatch")
     with stable_mp4(video) as snapshot:
-        audio = verify_snapshot_audio_stream(
+        measured = verify_snapshot_loudness(
             snapshot, repository_root=notice.ROOT, media_probe=media.get("mediaProbe"), video_sha256=video_sha256,
         )
-        validate_media_loudness(media, video_sha256=snapshot.sha256, video_size=snapshot.size, audio=audio)
+        validate_media_loudness(
+            media, video_sha256=snapshot.sha256, video_size=snapshot.size,
+            audio=measured["audioStream"], measured=measured,
+        )
     return media
 
 

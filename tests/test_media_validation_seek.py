@@ -210,7 +210,7 @@ def test_verify_media_pins_loudness_and_compares_checkpoints(
     ],
 )
 def test_encoded_aac_release_admission(
-    root, tmp_path, monkeypatch, amplitude, alternate_audio, admitted, audio_finishing_receipt,
+    root, tmp_path, monkeypatch, capsys, request, amplitude, alternate_audio, admitted, audio_finishing_receipt,
 ):
     ffmpeg = media_validation.media_tool(root, "ffmpeg", system_only=True)
     ffprobe = media_validation.media_tool(root, "ffprobe", system_only=True)
@@ -252,13 +252,15 @@ def test_encoded_aac_release_admission(
         verify=lambda: True,
     ))
     video_sha = generate_media_probe.sha256(video)
-    measurement = media_validation.probe_encoded_loudness(video, ffmpeg=ffmpeg, ffprobe=ffprobe) if admitted else {}
+    measurement = _paired_meter_readings(video, ffmpeg, ffprobe, capsys, request.node.name)
+    assert media_validation.loudness_within_limits(measurement) is admitted
     manifest = tmp_path / "manifest.json"
     manifest.write_text(json.dumps({
         "bundleSha256": "synthetic-bundle",
         "video": {"sha256": video_sha, "bytes": video.stat().st_size},
         "audioFinishing": audio_finishing_receipt(
-            video_sha, video_size=video.stat().st_size, bundle_sha256="synthetic-bundle", **measurement,
+            video_sha, video_size=video.stat().st_size, bundle_sha256="synthetic-bundle",
+            **(measurement if admitted else {}),
         ),
     }), encoding="utf-8")
     item = {"video": video, "bundle": bundle, "manifest": manifest, "checkpoints": ()}
@@ -278,7 +280,29 @@ def test_encoded_aac_release_admission(
             generate_media_probe.verify_media(item, ffmpeg=ffmpeg, ffprobe=ffprobe)
 
 
-def test_true_peak_in_final_partial_ebu_block_and_truncated_aac(root, tmp_path):
+def _paired_meter_readings(video, ffmpeg, ffprobe, capsys, case):
+    with media_validation.stable_mp4(video) as snapshot:
+        measured = media_validation.measure_encoded_loudness(snapshot, ffmpeg=ffmpeg, ffprobe=ffprobe)
+        legacy = media_validation.probe_loudness(
+            snapshot.path, ffmpeg=ffmpeg, stream_index=measured["audioStream"]["index"],
+        )
+    version = media_validation.run_media_command(
+        [str(ffmpeg), "-version"], check=True, capture_output=True, text=True, timeout=10,
+    )
+    evidence = {
+        "case": case,
+        "ffmpegVersion": version.stdout.splitlines()[0],
+        "ffmpegSha256": generate_media_probe.sha256(ffmpeg),
+        "loudnorm": legacy,
+        "finiteAac": measured,
+    }
+    # The owning hosted Python shard retains this stdout in its uploaded test log.
+    with capsys.disabled():
+        print("PAIRED_AAC_METER " + json.dumps(evidence, sort_keys=True, allow_nan=False))
+    return measured
+
+
+def test_true_peak_in_final_partial_ebu_block_and_truncated_aac(root, tmp_path, capsys, request):
     video = tmp_path / "partial-block.mp4"
     ffmpeg = media_validation.media_tool(root, "ffmpeg", system_only=True)
     ffprobe = media_validation.media_tool(root, "ffprobe", system_only=True)
@@ -290,7 +314,7 @@ def test_true_peak_in_final_partial_ebu_block_and_truncated_aac(root, tmp_path):
         ],
         check=True, capture_output=True, timeout=30,
     )
-    receipt = media_validation.probe_encoded_loudness(video, ffmpeg=ffmpeg, ffprobe=ffprobe)
+    receipt = _paired_meter_readings(video, ffmpeg, ffprobe, capsys, request.node.name)
     assert receipt["audioStream"]["index"] == 0
     assert receipt["decodedSamplesPerChannel"] // 4_800 == 80
     assert -20.9 <= receipt["integratedLufs"] <= -17.9

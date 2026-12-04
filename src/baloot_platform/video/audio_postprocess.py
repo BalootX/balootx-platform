@@ -31,7 +31,7 @@ from .media_validation import (
     validate_audio_finishing,
     validate_encoded_loudness,
     validate_media_probe,
-    verify_first_audio_stream,
+    verify_snapshot_loudness,
 )
 from .render_bundle import RenderBundleV1
 
@@ -495,14 +495,15 @@ def _finish_remotion_audio(
                 raise EncodedLoudnessError(
                     "audio_finishing_binding_invalid", "existing audio finishing evidence does not bind this render",
                 )
-            actual = verify_first_audio_stream(
-                video, repository_root=root, media_probe=previous.get("mediaProbe"),
-                video_sha256=source_media["sha256"],
-            )
-            validate_audio_finishing(
-                previous, video_sha256=source_media["sha256"], video_size=source_media["bytes"],
-                bundle_sha256=bundle.bundle_sha256, audio=actual,
-            )
+            with stable_mp4(video) as snapshot:
+                measured = verify_snapshot_loudness(
+                    snapshot, repository_root=root, media_probe=previous.get("mediaProbe"),
+                    video_sha256=source_media["sha256"],
+                )
+                validate_audio_finishing(
+                    previous, video_sha256=snapshot.sha256, video_size=snapshot.size,
+                    bundle_sha256=bundle.bundle_sha256, audio=measured["audioStream"], measured=measured,
+                )
             return previous
 
     ffmpeg = media_tool(root, "ffmpeg")

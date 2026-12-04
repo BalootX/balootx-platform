@@ -330,7 +330,10 @@ def test_failed_post_encode_audio_is_normalized_until_admission(
         lambda *_args, **_kwargs: "a" * 64,
     )
     monkeypatch.setattr(
-        audio_postprocess, "verify_first_audio_stream", lambda *_args, **_kwargs: valid_probe["audio"],
+        audio_postprocess, "verify_snapshot_loudness",
+        lambda snapshot, **_kwargs: encoded_aac_receipt(
+            snapshot.sha256, integratedLufs=-19.4, truePeakDbtp=-1.72,
+        ),
     )
 
     def finish():

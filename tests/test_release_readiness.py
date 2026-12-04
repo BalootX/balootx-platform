@@ -433,6 +433,7 @@ def test_release_evidence_rejects_agreeing_spoofed_second_track(tmp_path, audio_
     ("failed", "audio finishing must pass"),
     ("seal", "receipt seal mismatch"),
     ("conflict", "disagrees with the audio finishing receipt"),
+    ("agreeing-false-receipts", "disagrees with the measured MP4"),
 ])
 def test_release_evidence_requires_the_bound_finisher_receipt(tmp_path, audio_finishing_receipt, failure, error):
     relative = "release/media-probe.json"
@@ -448,12 +449,44 @@ def test_release_evidence_requires_the_bound_finisher_receipt(tmp_path, audio_fi
         )
     elif failure == "seal":
         item["audioFinishing"]["evidenceSha256"] = "0" * 64
+    elif failure == "agreeing-false-receipts":
+        item["audioFinishing"] = audio_finishing_receipt(
+            item["sha256"], video_size=item["bytes"],
+            audioPackets=1, decodedSamplesPerChannel=19_200, integratedLufs=-19.8,
+        )
+        item["loudness"] = dict(item["audioFinishing"]["loudness"])
     else:
         item["loudness"]["truePeakDbtp"] = -2.1
     path.write_text(json.dumps({"schemaVersion": 2, "status": "passed", "media": items}), encoding="utf-8")
     result = _load()._evidence_artifact(tmp_path, relative)
     assert result["status"] == "failed"
     assert error in result["reason"]
+
+
+def test_release_evidence_records_a_media_read_failure(tmp_path, monkeypatch, audio_finishing_receipt):
+    module = _load()
+    relative = "release/media-probe.json"
+    path = tmp_path / relative
+    path.parent.mkdir()
+    items = _release_media_items(tmp_path, audio_finishing_receipt)
+    path.write_text(json.dumps({"schemaVersion": 2, "status": "passed", "media": items}), encoding="utf-8")
+    failing_video = tmp_path / items[0]["path"]
+    real_sha256 = module._sha256
+
+    def sha256(source):
+        if source == failing_video:
+            raise FileNotFoundError(str(source))
+        return real_sha256(source)
+
+    monkeypatch.setattr(module, "_sha256", sha256)
+    result = module._evidence_artifact(tmp_path, relative)
+    assert result["status"] == "failed"
+    assert result["reason"] == "could not read release media probe MP4"
+    gate = module._media_gate(tmp_path, 32, 64)
+    assert gate["status"] == "failed"
+    assert next(item for item in gate["artifacts"] if item["path"] == items[0]["path"]) == {
+        "path": items[0]["path"], "status": "failed", "reason": "could not read release artifact",
+    }
 
 
 def test_release_evidence_rejects_present_but_pending_artifact(

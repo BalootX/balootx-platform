@@ -823,6 +823,7 @@ def test_pool_refuses_to_seal_bytes_replaced_during_copy(tmp_path, monkeypatch, 
     ("missing-finisher", "audio_finishing_failed"),
     ("failed-finisher", "audio_finishing_failed"),
     ("conflicting-measurement", "audio_finishing_measurement_conflict"),
+    ("agreeing-false-receipts", "encoded_measurement_mismatch"),
 ])
 def test_pool_seal_and_picker_refuse_invalid_audio_with_recomputed_seals(
     tmp_path, pool_binding, sealed_nightly_pool, audio_finishing_receipt, failure, reason,
@@ -849,6 +850,12 @@ def test_pool_seal_and_picker_refuse_invalid_audio_with_recomputed_seals(
                 media["videoSha256"], video_size=(path.parent / "candidate.mp4").stat().st_size,
                 receipt_changes={"videoStreamPreserved": False},
             )
+        elif failure == "agreeing-false-receipts":
+            media["audioFinishing"] = audio_finishing_receipt(
+                media["videoSha256"], video_size=(path.parent / "candidate.mp4").stat().st_size,
+                audioPackets=1, decodedSamplesPerChannel=19_200, integratedLufs=-19.8,
+            )
+            media["loudness"] = dict(media["audioFinishing"]["loudness"])
         else:
             media["loudness"]["truePeakDbtp"] = -2.1
         row["mediaPreflight"] = nightly.write_json(path, media)

@@ -156,12 +156,18 @@ def audio_finishing_receipt(encoded_aac_receipt):
 
 @pytest.fixture
 def first_audio_probe_standin(monkeypatch, encoded_aac_receipt):
-    """Stub FFprobe output for tests whose MP4s are byte stand-ins."""
+    """Stub independent measurements for tests whose MP4s are byte stand-ins."""
     from baloot_platform.video import media_validation
 
+    measurements = {}
     audio = encoded_aac_receipt("")["audioStream"]
-    monkeypatch.setattr(media_validation, "media_tool", lambda *_args, **_kwargs: Path("ffprobe"))
+    monkeypatch.setattr(media_validation, "media_tool", lambda _root, name, **_kwargs: Path(name))
     monkeypatch.setattr(media_validation, "probe_first_audio_stream", lambda *_args, **_kwargs: dict(audio))
+    monkeypatch.setattr(
+        media_validation, "measure_encoded_loudness",
+        lambda snapshot, **_kwargs: encoded_aac_receipt(snapshot.sha256, **measurements),
+    )
+    return measurements
 
 
 def pytest_sessionfinish(session, exitstatus):  # type: ignore[no-untyped-def]
