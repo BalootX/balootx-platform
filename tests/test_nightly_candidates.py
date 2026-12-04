@@ -68,6 +68,71 @@ def sample(rules, tmp_path_factory):
     )
 
 
+@pytest.mark.parametrize(("override", "error"), [
+    ({}, None),
+    ({"head_branch": "topic"}, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
+    ({"head_sha": "b" * 40}, "PUBLIC_POOL_NOT_CURRENT_MAIN"),
+    ({"triggering_actor": None}, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
+    ({"triggering_actor": {"id": 17, "type": "User"}}, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
+    ({"triggering_actor": {"id": 18, "type": "Bot"}}, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
+    ({"conclusion": "failure"}, "PUBLIC_POOL_DISPATCH_UNSUCCESSFUL"),
+    ({"status": "in_progress"}, "PUBLIC_POOL_DISPATCH_UNSUCCESSFUL"),
+    ({"event": "schedule"}, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
+    ({"path": ".github/workflows/ci.yml"}, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
+    ({"id": 41}, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
+])
+def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override, error):
+    main = "a" * 40
+    tree = "b" * 40
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    policy = {**render_kickoff.load_policy(), "nightlyDispatchActorId": 17}
+    run = {
+        "id": 42,
+        "run_attempt": 1,
+        "event": "workflow_dispatch",
+        "path": f".github/workflows/{picker.WORKFLOW}",
+        "head_branch": "main",
+        "head_sha": main,
+        "status": "completed",
+        "conclusion": "success",
+        "triggering_actor": {"id": 17, "type": "Bot"},
+        "created_at": "2025-12-31T23:50:00Z",
+        **override,
+    }
+    output = tmp_path / "public-handover"
+    calls = []
+
+    def gh(*args, **kwargs):
+        calls.append(args)
+        if args[0] == "api":
+            assert args == ("api", "--hostname", "github.com", f"repos/{picker.PUBLIC_REPO}/actions/runs/42")
+            return json.dumps(run).encode()
+        assert error is None, "Refused runs must never download an artifact"
+        assert args[:8] == (
+            "run", "download", "42", "--repo", f"github.com/{picker.PUBLIC_REPO}", "--name",
+            picker.ARTIFACT, "--dir",
+        )
+        directory = Path(args[8])
+        directory.mkdir()
+        (directory / picker.SEAL).write_bytes(b"synthetic seal")
+
+    monkeypatch.setattr(picker, "datetime", SimpleNamespace(now=lambda tz: now))
+    monkeypatch.setattr(picker, "gh", gh)
+    monkeypatch.setattr(render_kickoff, "load_policy", lambda: policy)
+    monkeypatch.setattr(render_kickoff, "public_main_head", lambda _: main)
+    monkeypatch.setattr(render_kickoff, "git", lambda *_args, **_kwargs: tree)
+    if error:
+        with pytest.raises(picker.PlanError, match=error):
+            picker.fetch_public_pool(output, dispatch_run_id=42)
+        assert not output.exists()
+    else:
+        picker.fetch_public_pool(output, dispatch_run_id=42)
+        assert (output / "pool" / picker.SEAL).is_file()
+        source = json.loads((output / picker.PUBLIC_SOURCE).read_bytes())
+        assert source["runId"] == 42 and source["mainHead"] == main and source["mainTree"] == tree
+        assert [call[0] for call in calls] == ["api", "run", "api"]
+
+
 def test_viewer_score_requires_exact_status_and_matching_rules(sample, rules):
     assert (
         nightly.exact_viewer_inputs(sample.receipt, rules_sha=rules.sha256)
