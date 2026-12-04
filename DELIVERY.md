@@ -1,4 +1,4 @@
-Follows engineering standard v1.29.45.
+Follows engineering standard v1.29.46.
 
 # BalootX delivery
 
@@ -155,7 +155,7 @@ The PostgreSQL migration runner keeps the OIDC policy transition and its filenam
 
 ## Merge
 
-- The `main` merge queue is the only path to trunk and uses squash merges only. Workers push their own short-lived branches without rewriting history and open PRs under the project's App identity. Merge, split or close an open PR within two days of its first push. The ruleset requires zero human approvals. Start watching the PR when it opens and act on CI and review results as they arrive. Queue a green PR at its checked head when the ruleset allows it. Update its branch only for a merge conflict or an explicit up-to-date requirement.
+- The `main` merge queue is the only path to trunk and uses squash merges only. Workers push their own short-lived branches without rewriting history and open PRs under the project's App identity. Merge, split or close an open PR within two days of its first push. The ruleset requires zero human approvals.
 - Changes in the [critical classes](AGENTS.md#critical-paths) require one independent full-diff review in parallel with CI. The reviewer reports all findings together and posts `VERDICT: GO <full SHA>` or `VERDICT: NO_GO <full SHA>` through the configured reviewer route. Fix every finding and its affected cases before pushing again. The same reviewer checks only the delta after a NO_GO or a change to reviewed critical files. Verify repairs with affected tests. When posting a comment verdict, use the scoped App with `pull_requests=write`, retain the publication result and check the live comments before repeating an uncertain write. A reviewer who posts new verdict input re-runs a failed `ci-gate` on that head with `gh run rerun <run-id> --failed`.
 - For changes covered by the live verdict gate, enable auto-merge and let the gate control admission. The engineering standard's `VERDICT.md` rule gives only the automated check authority to carry a GO forward. It uses the base-owned verdict logic and [critical path configuration](ci/critical-paths.json) on PRs and merge groups, requires the latest eligible verdict to be a GO, and compares the presence and blob IDs of every changed critical path between the reviewed SHA and the current head.
 - The same verdict evaluator checks test coverage for PRs, merge groups and the reviewer status poster. It checks the provider's file list against the watched changes in the exact PR comparison trees. Test removals, renames and ambiguous changes to tests, fixtures, collection, support or the test toolchain require review. New or appended plain pytest assertions can pass when existing module bytes and declarations are preserved. npm manifest description and keyword edits can pass when all other fields stay the same. Missing or inconsistent comparison evidence blocks admission.
@@ -165,6 +165,7 @@ The PostgreSQL migration runner keeps the OIDC policy transition and its filenam
 - For non-critical changes, the thread that made the change opens its own PR and enables auto-merge at once. The PR merges through the queue once the required CI checks are green, with no review.
 - Main requires `ci-gate` and the CodeQL ruleset check. At verified reviewer cutover, add `review-verdict` as a required status bound to the designated reviewer App after verifying trusted statuses on PR heads and merge-group commits.
 - Delivery owns the queue, admission gates, pipeline faults, CI health and speed, releases, deploys, rollback and alerts. Workers handle each PR.
+- Act on CI and review results as they arrive. Keep host watches within the project budget and use them for queued pull requests, approved priority jumps awaiting checks, or critical pull requests whose verdict awaits checks. Read other PR states through the App. Queue a green PR at its checked head when the ruleset allows it. Update its branch only for a merge conflict or an explicit up-to-date requirement.
 
 ### Pull request format
 
