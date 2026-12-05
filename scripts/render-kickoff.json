@@ -3,6 +3,11 @@
   "mainRef": "refs/heads/main",
   "maxReceiptAgeSeconds": 900,
   "nightlyDispatchActorId": 357558349,
+  "offlineGate": {
+    "schemaVersion": 1,
+    "gateSha256": "93cba7d122c9d4148651600e5c14ab76a68fa4caf31652578cf7b2ef6157f128",
+    "policySha256": "eda2d41b7ed47baf121d26456f94c3e6ec017bc78822608a7b180ad3f3f02c1f"
+  },
   "gitTimeoutSeconds": {
     "local": 10,
     "discovery": 30,

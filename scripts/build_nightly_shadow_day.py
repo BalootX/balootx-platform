@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from baloot_platform.research.slot_sequencer import (
     PlanError,
     SLOT_COUNT,
-    load_gate,
     require,
     simulated_post,
 )
@@ -33,6 +32,8 @@ from scripts.pick_nightly_candidates import (
     SEAL,
     candidate_binding,
     history,
+    load_nightly_gate,
+    nightly_gate_inputs,
     verify_handoff,
 )
 
@@ -300,6 +301,7 @@ def build_day(
     *,
     gate,
     caption_pool,
+    bound_inputs=None,
 ):
     require(
         not output.exists()
@@ -313,15 +315,14 @@ def build_day(
     )
     reference_plan = json.loads(reference_raw)
     slots = checked_slots(reference_plan)
-    require(ledger.resolve() == gate.LEDGER.resolve(), "CANONICAL_LEDGER_PATH_REQUIRED")
+    inputs, private_path, gate_binding = nightly_gate_inputs(gate, ledger, bound_inputs)
     ledger_raw = ledger.read_bytes()
     ledger_digest = sha256(ledger_raw).hexdigest()
     ledger_value = gate.parse(ledger_raw)
-    inputs = gate.Inputs()
     live = history(gate, ledger_value, datetime.now(UTC), inputs)
     captions_raw = inputs.read(caption_pool, gate.CAPTION_POOL_SHA)
     captions = gate.parse(captions_raw)
-    private = gate.parse(inputs.read(gate.PRIVATE, gate.PRIVATE_SHA))
+    private = gate.parse(inputs.read(private_path, gate.PRIVATE_SHA))
     approved = {
         row["sha256"]
         for row in captions["captions"]
@@ -335,6 +336,7 @@ def build_day(
         ledger_digest,
         gate.CAPTION_POOL_SHA,
         day_indices=(day_index,),
+        gate_binding=gate_binding,
     )
     seal = pick["poolSealSha256"]
     primaries, reserves = pick["days"][day_index], pick["fallbacks"]
@@ -440,9 +442,14 @@ def main():
     ):
         parser.add_argument(f"--{key}", type=Path, required=True)
     parser.add_argument("--reference-sha", required=True)
+    parser.add_argument("--locations", type=Path)
+    parser.add_argument("--locations-sha")
     parser.add_argument("--day-index", type=int, choices=(0, 1), default=0)
     args = parser.parse_args()
+    if (args.locations is None) != (args.locations_sha is None):
+        parser.error("--locations and --locations-sha must be used together")
     try:
+        gate, bound_inputs = load_nightly_gate(args)
         blockers = build_day(
             args.pick,
             args.ledger,
@@ -450,8 +457,9 @@ def main():
             args.reference_sha,
             args.day_index,
             args.output.resolve(),
-            gate=load_gate(args.gate, args.policy),
+            gate=gate,
             caption_pool=args.caption_pool,
+            bound_inputs=bound_inputs,
         )
     except PlanError as error:
         print(f"SHADOW_HELD {error.reason}")

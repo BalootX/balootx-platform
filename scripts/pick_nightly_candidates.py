@@ -17,6 +17,7 @@ from baloot_platform.research.slot_sequencer import (
     PlanError,
     SLOT_COUNT,
     load_gate,
+    load_portable_gate,
     pinned_bytes,
     require,
     write_handoff,
@@ -297,14 +298,16 @@ def verified_pool(directory, run=None):
 
 
 def verify_handoff(
-    path, pick, ledger_digest, caption_pool_digest, *, day_indices, expected=None
+    path, pick, ledger_digest, caption_pool_digest, *,
+    day_indices, expected=None, gate_binding=None,
 ):
     require(
         pick["schemaVersion"] == 1
         and pick["status"] == "NEVER_POST"
         and pick["postingAuthorized"] is False
         and pick["ledgerSha256"] == ledger_digest
-        and pick["captionPoolSha256"] == caption_pool_digest,
+        and pick["captionPoolSha256"] == caption_pool_digest
+        and pick.get("gateBinding") == gate_binding,
         "SHADOW_PICK_BINDING_MISMATCH",
     )
     pool = path.parent / pick["pool"]
@@ -449,7 +452,24 @@ def select(gate, rows, captions, live):
     return [picks[:SLOT_COUNT], picks[SLOT_COUNT:]], fallbacks
 
 
-def prepare(args, gate):
+def load_nightly_gate(args):
+    if args.locations is None:
+        return load_gate(args.gate, args.policy), None
+    pins = render_kickoff.load_policy().get("offlineGate")
+    require(pins is not None, "OFFLINE_GATE_UNCONFIGURED")
+    return load_portable_gate(args, pins)
+
+
+def nightly_gate_inputs(gate, ledger, bound_inputs):
+    if bound_inputs is not None:
+        return bound_inputs
+    require(
+        ledger.resolve() == gate.LEDGER.resolve(), "CANONICAL_LEDGER_PATH_REQUIRED"
+    )
+    return gate.Inputs(), gate.PRIVATE, None
+
+
+def prepare(args, gate, *, bound_inputs=None):
     output = args.output.resolve()
     require(
         output.is_dir()
@@ -457,16 +477,13 @@ def prepare(args, gate):
         and not output.is_relative_to(args.policy.parent.resolve()),
         "PRIVATE_OUTPUT_DIRECTORY_REQUIRED",
     )
-    require(
-        args.ledger.resolve() == gate.LEDGER.resolve(), "CANONICAL_LEDGER_PATH_REQUIRED"
-    )
     now = datetime.now(UTC)
-    inputs = gate.Inputs()
+    inputs, private_path, gate_binding = nightly_gate_inputs(gate, args.ledger, bound_inputs)
     ledger_raw = args.ledger.read_bytes()
     ledger_digest = sha256(ledger_raw).hexdigest()
     live = history(gate, gate.parse(ledger_raw), now, inputs)
     pool = gate.parse(inputs.read(args.caption_pool, gate.CAPTION_POOL_SHA))
-    private = gate.parse(inputs.read(gate.PRIVATE, gate.PRIVATE_SHA))
+    private = gate.parse(inputs.read(private_path, gate.PRIVATE_SHA))
     captions = caption_options(gate, pool, private, live[1])
     with TemporaryDirectory(prefix=".nightly-pick-", dir=output) as temporary:
         artifact = Path(temporary) / "pool"
@@ -509,6 +526,8 @@ def prepare(args, gate):
             "days": days,
             "fallbacks": fallbacks,
         }
+        if gate_binding is not None:
+            expected["gateBinding"] = gate_binding
         result = output / f"pick-{index['runId']}"
         pick_path = result / "candidate-pick.json"
         if not result.exists():
@@ -533,6 +552,7 @@ def prepare(args, gate):
             gate.CAPTION_POOL_SHA,
             day_indices=range(len(days)),
             expected=expected,
+            gate_binding=gate_binding,
         )
         pinned_bytes(args.ledger, ledger_digest, "LEDGER_CHANGED_DURING_PICK")
 
@@ -542,26 +562,38 @@ def main():
     inputs = ("ledger", "caption-pool", "gate", "policy", "output")
     for name in (*inputs, "artifact", "public-source-record", "fetch-public-pool"):
         parser.add_argument(f"--{name}", type=Path)
+    parser.add_argument("--locations", type=Path)
+    parser.add_argument("--locations-sha")
     parser.add_argument("--repo", default=PUBLIC_REPO)
     parser.add_argument("--dispatch-run-id", type=int)
     args = parser.parse_args()
     if args.dispatch_run_id is not None and (args.fetch_public_pool is None or args.dispatch_run_id < 1):
         parser.error("--dispatch-run-id requires --fetch-public-pool and a positive run ID")
+    if (args.locations is None) != (args.locations_sha is None):
+        parser.error("--locations and --locations-sha must be used together")
     private_inputs = [getattr(args, name.replace("-", "_")) for name in inputs]
     if args.fetch_public_pool is not None:
         if args.repo != PUBLIC_REPO:
             parser.error(f"--fetch-public-pool requires {PUBLIC_REPO}")
-        if any(private_inputs) or args.artifact is not None or args.public_source_record is not None:
+        if (
+            any(private_inputs)
+            or args.artifact is not None
+            or args.public_source_record is not None
+            or args.locations is not None
+        ):
             parser.error("--fetch-public-pool cannot be combined with picker inputs")
     elif not all(private_inputs) or (args.public_source_record is not None and args.artifact is None):
         parser.error("picking requires --ledger, --caption-pool, --gate, --policy and --output; "
                      "--public-source-record also requires --artifact")
+    elif args.locations is not None and args.public_source_record is None:
+        parser.error("--locations requires --artifact and --public-source-record for offline picking")
     marker = "PUBLIC_POOL" if args.fetch_public_pool is not None else "NIGHTLY_PICK"
     try:
         if args.fetch_public_pool is not None:
             fetch_public_pool(args.fetch_public_pool, dispatch_run_id=args.dispatch_run_id)
         else:
-            prepare(args, load_gate(args.gate, args.policy))
+            gate, bound_inputs = load_nightly_gate(args)
+            prepare(args, gate, bound_inputs=bound_inputs)
     except PlanError as error:
         print(f"{marker}_HELD {error.reason}")
         return 1

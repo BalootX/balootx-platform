@@ -37,15 +37,48 @@ def pinned_bytes(path, expected, reason):
     return raw
 
 
-def load_gate(script, policy):
-    source = pinned_bytes(script, GATE_SHA, "GATE_SCRIPT_DIGEST_MISMATCH")
-    pinned_bytes(policy, POLICY_SHA, "GATE_POLICY_DIGEST_MISMATCH")
+def _load_gate_module(script, policy, gate_sha, policy_sha):
+    script = script.resolve(strict=True)
+    source = pinned_bytes(script, gate_sha, "GATE_SCRIPT_DIGEST_MISMATCH")
+    pinned_bytes(policy, policy_sha, "GATE_POLICY_DIGEST_MISMATCH")
     # Use the checked bytes and avoid creating Python cache files in the gate installation.
     gate = ModuleType("approved_release_gate")
-    gate.__file__ = str(script.resolve())
+    gate.__file__ = str(script)
     exec(compile(source, "<approved release gate>", "exec"), gate.__dict__)
+    return gate
+
+
+def load_gate(script, policy):
+    gate = _load_gate_module(script, policy, GATE_SHA, POLICY_SHA)
     require(gate.POLICY.resolve() == policy.resolve(), "GATE_POLICY_PATH_MISMATCH")
     return gate
+
+
+def load_portable_gate(args, pins):
+    gate = _load_gate_module(
+        args.gate, args.policy, pins["gateSha256"], pins["policySha256"]
+    )
+    inputs = gate.Inputs()
+    try:
+        locations = gate.load_locations(args, inputs)
+        gate.ledger_location(args, locations)
+        policy = inputs.path(locations["policy"])
+        captions = inputs.path(locations["captionPool"])
+        private = inputs.path(locations["privateCaptionRules"])
+    except gate.Reject as error:
+        raise PlanError("INVALID_OFFLINE_GATE_LOCATIONS") from error
+    require(policy == args.policy.resolve(strict=True), "GATE_POLICY_PATH_MISMATCH")
+    require(
+        captions == args.caption_pool.resolve(strict=True),
+        "GATE_CAPTION_POOL_PATH_MISMATCH",
+    )
+    pinned_bytes(policy, pins["policySha256"], "GATE_POLICY_DIGEST_MISMATCH")
+    binding = {
+        "gateSha256": pins["gateSha256"],
+        "policySha256": pins["policySha256"],
+        "locationsSha256": args.locations_sha,
+    }
+    return gate, (inputs, private, binding)
 
 
 @dataclass(frozen=True)

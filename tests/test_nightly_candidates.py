@@ -15,6 +15,182 @@ from scripts import pick_nightly_candidates as picker
 from scripts import render_kickoff
 
 
+@pytest.fixture
+def portable_gate(tmp_path, monkeypatch):
+    archive = tmp_path / "custody"
+    archive.mkdir()
+    policy = archive / "policy.md"
+    policy.write_bytes(b"approved policy")
+    ledger = archive / "ledger.json"
+    ledger.write_bytes(b"{}")
+    captions = archive / "captions.json"
+    captions.write_bytes(b"{}")
+    private = archive / "private.json"
+    private.write_bytes(b"{}")
+    script = tmp_path / "gate.py"
+    script.write_text(
+        """
+from hashlib import sha256
+import json
+from pathlib import Path
+
+class Reject(ValueError):
+    pass
+
+class Inputs:
+    def path(self, name):
+        root = Path(self.locations["archiveRoot"])
+        member = (root / name).resolve(strict=True)
+        if not member.is_relative_to(root):
+            raise Reject("outside archive")
+        return member
+
+def load_locations(args, inputs):
+    raw = args.locations.read_bytes()
+    if not args.locations.is_absolute() or sha256(raw).hexdigest() != args.locations_sha:
+        raise Reject("invalid locations")
+    locations = json.loads(raw)
+    if locations["schemaVersion"] != 2:
+        raise Reject("unsupported locations")
+    locations["archiveRoot"] = (args.locations.parent / locations["archiveRoot"]).resolve().as_posix()
+    inputs.locations = locations
+    return locations
+
+def ledger_location(args, locations):
+    if not args.ledger.is_absolute() or args.ledger.resolve() != (
+        Path(locations["archiveRoot"]) / locations["canonicalLedger"]
+    ):
+        raise Reject("wrong ledger")
+    return args.ledger.resolve()
+""",
+        encoding="utf-8",
+    )
+    locations = tmp_path / "locations.json"
+    locations.write_text(json.dumps({
+        "schemaVersion": 2,
+        "archiveRoot": archive.name,
+        "canonicalLedger": ledger.name,
+        "policy": policy.name,
+        "privateCaptionRules": private.name,
+        "captionPool": captions.name,
+    }), encoding="utf-8")
+    pins = {
+        "schemaVersion": 1,
+        "gateSha256": sha256(script.read_bytes()).hexdigest(),
+        "policySha256": sha256(policy.read_bytes()).hexdigest(),
+    }
+    monkeypatch.setattr(render_kickoff, "load_policy", lambda: {"offlineGate": pins})
+    args = SimpleNamespace(
+        gate=script,
+        policy=policy,
+        ledger=ledger,
+        caption_pool=captions,
+        locations=locations,
+        locations_sha=sha256(locations.read_bytes()).hexdigest(),
+    )
+    return args, private
+
+
+@pytest.mark.parametrize("command", ["pick", "shadow"])
+def test_offline_entry_points_bind_portable_gate(command, portable_gate, monkeypatch, tmp_path):
+    args, private = portable_gate
+    seen = []
+
+    def check(gate, bound_inputs):
+        inputs, private_path, binding = bound_inputs
+        assert inputs.path(inputs.locations["canonicalLedger"]) == args.ledger
+        assert private_path == private
+        assert binding["locationsSha256"] == args.locations_sha
+        assert not hasattr(gate, "PRIVATE")
+        seen.append(True)
+        return []
+
+    module = picker if command == "pick" else shadow
+    if command == "pick":
+        monkeypatch.setattr(
+            picker, "prepare", lambda args, gate, *, bound_inputs: check(gate, bound_inputs)
+        )
+        extra = [
+            "--artifact", str(tmp_path / "pool"),
+            "--public-source-record", str(tmp_path / "public-source.json"),
+        ]
+    else:
+        monkeypatch.setattr(
+            shadow,
+            "build_day",
+            lambda *args, gate, caption_pool, bound_inputs: check(gate, bound_inputs),
+        )
+        extra = [
+            "--pick", str(tmp_path / "pick.json"),
+            "--reference", str(tmp_path / "reference.json"),
+            "--reference-sha", "a" * 64,
+        ]
+    monkeypatch.setattr(sys, "argv", [
+        command,
+        "--gate", str(args.gate),
+        "--policy", str(args.policy),
+        "--ledger", str(args.ledger),
+        "--caption-pool", str(args.caption_pool),
+        "--locations", str(args.locations),
+        "--locations-sha", args.locations_sha,
+        "--output", str(tmp_path / "out"),
+        *extra,
+    ])
+    assert module.main() == 0
+    assert seen == [True]
+
+
+@pytest.mark.parametrize(("mutation", "reason"), [
+    ("gate", "GATE_SCRIPT_DIGEST_MISMATCH"),
+    ("policy", "GATE_POLICY_DIGEST_MISMATCH"),
+    ("locations", "INVALID_OFFLINE_GATE_LOCATIONS"),
+    ("windows-ledger", "INVALID_OFFLINE_GATE_LOCATIONS"),
+    ("policy-copy", "GATE_POLICY_PATH_MISMATCH"),
+    ("caption-copy", "GATE_CAPTION_POOL_PATH_MISMATCH"),
+])
+def test_portable_gate_rejects_wrong_pins_or_bindings(mutation, reason, portable_gate, tmp_path):
+    args, _ = portable_gate
+    if mutation == "gate":
+        args.gate.write_text("raise AssertionError('unapproved gate executed')", encoding="utf-8")
+    elif mutation == "policy":
+        args.policy.write_bytes(b"changed policy")
+    elif mutation == "locations":
+        args.locations_sha = "0" * 64
+    elif mutation == "windows-ledger":
+        args.ledger = Path("D:/custody/ledger.json")
+    elif mutation == "policy-copy":
+        args.policy = Path(shutil.copyfile(args.policy, tmp_path / "policy-copy.md"))
+    elif mutation == "caption-copy":
+        args.caption_pool = Path(shutil.copyfile(args.caption_pool, tmp_path / "caption-copy.json"))
+    with pytest.raises(picker.PlanError, match=f"^{reason}$"):
+        picker.load_nightly_gate(args)
+
+
+def test_shadow_rejects_a_pick_bound_to_different_gate_locations(tmp_path):
+    binding = {
+        "gateSha256": "1" * 64,
+        "policySha256": "2" * 64,
+        "locationsSha256": "3" * 64,
+    }
+    pick = {
+        "schemaVersion": 1,
+        "status": "NEVER_POST",
+        "postingAuthorized": False,
+        "ledgerSha256": "4" * 64,
+        "captionPoolSha256": "5" * 64,
+        "gateBinding": {**binding, "locationsSha256": "6" * 64},
+    }
+    with pytest.raises(picker.PlanError, match="^SHADOW_PICK_BINDING_MISMATCH$"):
+        picker.verify_handoff(
+            tmp_path / "candidate-pick.json",
+            pick,
+            pick["ledgerSha256"],
+            pick["captionPoolSha256"],
+            day_indices=(0,),
+            gate_binding=binding,
+        )
+
+
 @pytest.fixture(scope="module")
 def sample(rules, tmp_path_factory):
     engine = nightly.BalootEngine(rules)
