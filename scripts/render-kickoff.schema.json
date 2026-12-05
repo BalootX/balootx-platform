@@ -16,6 +16,10 @@
       "type": "integer",
       "minimum": 1
     },
+    "nightlyDispatchActorId": {
+      "type": "integer",
+      "minimum": 1
+    },
     "gitTimeoutSeconds": {
       "type": "object",
       "additionalProperties": false,
