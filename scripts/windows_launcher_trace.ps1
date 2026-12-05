@@ -92,3 +92,77 @@ function Assert-StoppedLauncherTrace(
     }
     if (-not $ErrorPath -or (Test-Path -LiteralPath $ErrorPath)) { throw 'Trace writer evidence is incomplete.' }
 }
+
+function Assert-TraceTimestamp($Value, [string]$Field) {
+    # ConvertFrom-Json in Windows PowerShell 5.1 can decode fractions as Decimal.
+    if ($Value -isnot [double] -and $Value -isnot [decimal] -and $Value -isnot [long] -and $Value -isnot [int]) {
+        $kind = if ($null -eq $Value) { 'null' } else { $Value.GetType().Name }
+        throw "Trace timestamp $Field must be a JSON number. Received $kind."
+    }
+    if ($Value -lt 0 -or [double]::IsInfinity($Value) -or [double]::IsNaN($Value)) {
+        throw "Trace timestamp $Field must be finite and nonnegative."
+    }
+}
+
+function Test-ZeroExitCode($Value) {
+    ($Value -is [long] -or $Value -is [int]) -and $Value -eq 0
+}
+
+function Assert-PassingLauncherParentTrace($Parent) {
+    foreach ($field in @('launcherPid', 'launcherCreated', 'windowStarted', 'deadline', 'capturedAt', 'timedOut',
+        'exitTiming', 'exitObservation', 'sampleStarted', 'sampleFinished', 'sampleExitCode', 'pipeEof', 'pipeErrors')) {
+        if ($null -eq $Parent.PSObject.Properties[$field]) { throw "Missing parent receipt field $field." }
+    }
+    foreach ($field in @('windowStarted', 'deadline', 'capturedAt', 'sampleStarted', 'sampleFinished')) {
+        Assert-TraceTimestamp $Parent.$field $field
+    }
+    $deadline = $Parent.deadline
+    $windowStart = $Parent.windowStarted
+    $capturedAt = $Parent.capturedAt
+    if ($Parent.exitTiming -isnot [string] -or $Parent.timedOut -isnot [bool] -or $Parent.timedOut -or
+        ($Parent.launcherPid -isnot [int] -and $Parent.launcherPid -isnot [long]) -or $Parent.launcherPid -le 0 -or
+        $Parent.launcherPid -gt [int]::MaxValue -or
+        ($Parent.launcherCreated -isnot [long] -and $Parent.launcherCreated -isnot [int]) -or
+        $Parent.launcherCreated -le 0 -or $null -ne $Parent.launcherIdentityError -or
+        [Math]::Abs(($deadline - $windowStart) - 45) -gt 0.000001 -or
+        $Parent.sampleStarted -lt $windowStart -or $Parent.sampleStarted -gt $Parent.sampleFinished -or
+        $Parent.sampleFinished -gt $capturedAt -or
+        $null -ne $Parent.sampleError -or -not (Test-ZeroExitCode $Parent.sampleExitCode)) {
+        throw 'Invalid parent exit sample in a passing test.'
+    }
+    if ($null -eq $Parent.pipeErrors -or $null -eq $Parent.pipeEof) { throw 'Missing parent pipe evidence.' }
+    foreach ($stream in @('stdout', 'stderr')) {
+        $errorField = $Parent.pipeErrors.PSObject.Properties[$stream]
+        $eofField = $Parent.pipeEof.PSObject.Properties[$stream]
+        if ($null -eq $errorField -or $null -ne $errorField.Value -or $null -eq $eofField) {
+            throw "Missing pipe evidence or a read error for $stream."
+        }
+        Assert-TraceTimestamp $eofField.Value "pipeEof.$stream"
+        if ($eofField.Value -gt $deadline -or $eofField.Value -lt $windowStart -or
+            $eofField.Value -gt $Parent.sampleStarted) {
+            throw "Invalid by-deadline pipe evidence for $stream."
+        }
+    }
+    $exit = $Parent.exitObservation
+    if ($null -ne $exit) {
+        Assert-TraceTimestamp $exit.at 'exitObservation.at'
+        $hasCode = $null -ne $exit.PSObject.Properties['code']
+        $hasError = $null -ne $exit.PSObject.Properties['error']
+        if ($exit -isnot [pscustomobject] -or $hasCode -eq $hasError -or
+            $exit.at -lt $windowStart -or $exit.at -gt $capturedAt -or
+            ($hasCode -and -not (Test-ZeroExitCode $exit.code)) -or
+            ($hasError -and ($exit.error -isnot [string] -or [string]::IsNullOrWhiteSpace($exit.error)))) {
+            throw 'Invalid launcher exit observer evidence.'
+        }
+    }
+    $exitTiming = if ($null -ne $exit.code -and $exit.at -le $deadline) {
+        'observer_by_deadline'
+    } elseif ($Parent.sampleFinished -le $deadline) {
+        'poll_by_deadline'
+    } else {
+        'unproved'
+    }
+    if ($exitTiming -ceq 'unproved' -or $Parent.exitTiming -cne $exitTiming) {
+        throw 'Passing test did not retain consistent by-deadline exit evidence.'
+    }
+}
