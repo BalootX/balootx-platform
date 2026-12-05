@@ -88,7 +88,7 @@ Fix failed checks at the source and link the reproduction, log, trace or measure
 
 ### Nightly full suite
 
-The [CI workflow](.github/workflows/ci.yml) schedules the full profile about every six hours on GitHub-hosted runners, including the daily 20:00 UTC occurrence. The plan requires protected `main` and binds the checkout to the scheduled event SHA. It uses both Python versions, the existing platform-specific owners and the same expected skip manifest as main push CI. The `Nightly full suite result` check is outside the merge gate.
+The [CI workflow](.github/workflows/ci.yml) schedules the full profile every six hours on GitHub-hosted runners. The cron starts after the top of each scheduled hour to reduce exposure to peak scheduling load. The plan requires protected `main` and binds the checkout to the scheduled event SHA. It uses both Python versions, the existing platform-specific owners and the same expected skip manifest as main push CI. The `Nightly full suite result` check is outside the merge gate.
 
 BalootX QA records the start time from Actions and verifies the attempt, commit and tree using the digest-verified `nightly-full-result-<attempt>` artifact. The artifact retains the rollup result and producer conclusions for seven days, including when required work failed or was incomplete. Use the same run's Python shard receipts and coverage result to reconcile node and phase totals, and the producer logs and artifacts to identify failures. Record absent runs and absent rollup artifacts as missing evidence. Mark incomplete producer evidence as partial and keep unverified totals `UNKNOWN`.
 

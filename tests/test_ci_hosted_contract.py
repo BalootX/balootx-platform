@@ -916,7 +916,7 @@ def test_commit_screen_workflow_loads_only_trusted_evaluator(root, tmp_path, scr
 def test_hosted_ci_contract(root):
     workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
     triggers = workflow[True]  # PyYAML's YAML 1.1 spelling of on.
-    assert triggers["schedule"] == [{"cron": "0 20 * * *"}, {"cron": "7 2,8,14 * * *"}]
+    assert triggers["schedule"] == [{"cron": "7 2,8,14,20 * * *"}]
     assert triggers["push"] == {"branches": ["main"]}
     assert triggers["merge_group"] == {"types": ["checks_requested"], "branches": ["main"]}
     assert "pull_request_target" not in triggers
