@@ -31,7 +31,7 @@ For a Tier 2 or Tier 3 failure, identify the breaking commit, revert it through 
 | [Nightly at 00:17 UTC or manual trigger](.github/workflows/nightly-candidates.yml) | Generates and proves synthetic deals on GitHub-hosted runners. The [pool seal](docs/RESEARCH_SCENARIO_V4.md#nightly-synthetic-pool) excludes repeated candidates, requires at least 14 admitted clips across at least three mechanisms, and retains a successful pool for three days. The [viewer-seat proof cohort](.github/workflows/viewer-seat-proof.yml) also runs and retains one receipt per pinned fixture for 30 days. The [daily private variety and caption checks](#media-release) await scheduled-run qualification. |
 | Media verification | The full profile builds the governed inputs, renders shards, checks repeatability and playback parity, decodes the sample media, and generates media and supply-chain evidence. The trick-collection sample spans the frame before the first collection through the first frame of the next play in the replay. |
 
-Merge-group CI and its reusable commit screen share four dedicated job-level slots. PR, main, branch-screening and nightly work use the four standard slots. Each group queues jobs with `queue: max` and GitHub cancels arrivals beyond its 100-waiting-job limit. GitHub-managed CodeQL and dependency jobs run separately from these groups. Measure first-job wait, total gate time and active job overlap on merge-group runs to verify the slot allocation.
+Merge-group CI and protected main push CI each have four dedicated job-level slots, including their commit screens. PR, feature-branch screening and nightly work use the four standard slots. Each group queues jobs with `queue: max` and GitHub cancels arrivals beyond its 100-waiting-job limit. GitHub-managed CodeQL and dependency jobs run separately from these groups. Measure first-job wait, total gate time and active job overlap to verify the slot allocation.
 
 The required **ci-gate** check compares the producer results to the plan and fails on missing, failed, cancelled or unexpectedly skipped work. See [the current limits in the workflow](.github/workflows/ci.yml) and the [historical timing samples](ci/TIMINGS.md).
 
@@ -81,6 +81,10 @@ The main ruleset's CodeQL rule evaluates each PR at admission and blocks new hig
 The concurrency key uses the PR number to keep same-named branches from different forks in separate groups. A new run supersedes only the same PR's older run. Every other CI run has its own group.
 
 Fix failed checks at the source and link the reproduction, log, trace or measurement that identifies the cause in the issue or PR. Do not rerun failures, widen deadlines or skip tests to get CI green. Keep real defects out of quarantine lists and known-failure entries. Keep authorization, privacy, migration and concurrency tests. Removing a test that only detects change requires two weeks of evidence. Follow the [test data and service rules](AGENTS.md#data-safety). Pin actions by full commit SHA, keep workflow defaults read-only, and grant writes only to jobs that need them. Keep secrets off fork runs and untrusted code off privileged triggers. A new `tests/test_*.py` file needs both `seconds` and `shardSeconds` entries in [.github/python-test-durations.json](.github/python-test-durations.json).
+
+### Main fast guard
+
+[The main fast guard](.github/workflows/main-fast.yml) runs on every push to protected `main`. One job builds and installs the Python wheel, verifies its packaged configuration and requires the selected integration nodes to pass. The other type-checks and builds Foundry from its lockfile. A newer push cancels the superseded fast guard. First verify that a main push uses only the dedicated main slots for legacy full CI and its commit screens, while a concurrent PR uses the standard slots. Legacy full CI writes the existing dependency caches until scheduled Tier 3 takes over the full profile.
 
 ### Nightly full suite
 

@@ -2123,6 +2123,27 @@ def test_workflow_only_cancels_superseded_runs_of_the_same_pr(root):
     }
 
 
+def test_main_fast_guard_runs_every_push_without_blocking_pr_slots(root):
+    workflow = yaml.load((root / ".github/workflows/main-fast.yml").read_bytes(), Loader=yaml.BaseLoader)
+    assert workflow["on"] == {"push": {"branches": ["main"]}}
+    assert workflow["concurrency"] == {
+        "group": "main-fast-guard",
+        "cancel-in-progress": "true",
+    }
+    assert workflow["permissions"] == {"contents": "read"}
+    jobs = workflow["jobs"]
+    assert set(jobs) == {"main-python-integration", "main-foundry-build"}
+    for job in jobs.values():
+        assert not {"concurrency", "if", "needs", "continue-on-error"} & job.keys()
+        assert all("if" not in step and "continue-on-error" not in step for step in job["steps"])
+    smoke = next(
+        step["run"] for step in jobs["main-python-integration"]["steps"]
+        if step.get("name") == "Check packaged API and run fast integration"
+    )
+    assert "python -I -c" in smoke and "require_verified_configuration()" in smoke
+    assert "python -m scripts.run_required_pytest" in smoke
+
+
 def test_foundry_requires_checkout_and_installed_bundle_parity_before_browser_tests(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     steps = {step.get("id"): step for step in jobs["foundry"]["steps"]}
@@ -2957,21 +2978,26 @@ def test_file_receipts_reject_unexpected_skip_xfail_and_xpass(phase):
         isolated.validate_execution(receipt, allowed)
 
 
-def test_hosted_workflows_reserve_four_non_cancelling_groups_for_merge_checks(root):
+def test_hosted_workflows_give_main_and_merge_groups_four_separate_slots(root):
     workflow_dir = root / ".github/workflows"
     workflows = sorted([*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")])
     assert workflows
     local_workflows = {f"./.github/workflows/{path.name}" for path in workflows}
     slots = {str(slot) for slot in range(1, 5)}
     matrix_slot = "${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}"
-    merge_namespace = "${{ github.event_name == 'merge_group' && 'merge-' || '' }}"
-    merge_workflows = {"ci.yml", "commit-screen.yml"}
+    protected_namespace = (
+        "${{ github.event_name == 'merge_group' && 'merge-' || "
+        "github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}"
+    )
+    protected_workflows = {"ci.yml", "commit-screen.yml"}
     used_slots = set()
 
     for workflow in workflows:
+        if workflow.name == "main-fast.yml":
+            continue
         prefix = "balootx-hosted-"
-        if workflow.name in merge_workflows:
-            prefix += merge_namespace
+        if workflow.name in protected_workflows:
+            prefix += protected_namespace
         jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
         for job_id, job in jobs.items():
             if "uses" in job:
