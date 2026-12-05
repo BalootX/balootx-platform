@@ -8,7 +8,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime
 from fractions import Fraction
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from importlib.resources import files
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -72,11 +72,11 @@ def portable_gate_pins():
     return pins
 
 
-def load_portable_gate(args, pins):
+def load_portable_gate(args, pins, *, input_files=None):
     gate = _load_gate_module(
         args.gate, args.policy, pins["gateSha256"], pins["policySha256"]
     )
-    inputs = gate.Inputs()
+    inputs = gate.Inputs() if input_files is None else input_files.gate_inputs(gate)
     try:
         locations = gate.load_locations(args, inputs)
         gate.ledger_location(args, locations)
@@ -97,6 +97,135 @@ def load_portable_gate(args, pins):
         "locationsSha256": args.locations_sha,
     }
     return gate, (inputs, private, binding)
+
+
+class PlanningFiles:
+    """Track both locator resolutions and the native reader's observed bytes."""
+
+    def __init__(self):
+        self.paths = {}
+
+    def bind(self, locator, resolved):
+        require(
+            self.paths.setdefault(locator, resolved) == resolved,
+            "PLANNING_INPUT_PATH_CHANGED",
+        )
+        return resolved
+
+    def resolve(self, locator):
+        return self.bind(locator, locator.resolve(strict=True))
+
+    def gate_inputs(self, gate):
+        files = self
+
+        class Inputs(gate.Inputs):
+            def path(self, relative):
+                target = super().path(relative)
+                return files.bind(
+                    Path(self.locations["archiveRoot"]) / relative, target
+                )
+
+            def local_path(self, path):
+                return files.bind(Path(path), super().local_path(path))
+
+            def read(self, path, expected=None, size=None):
+                return super().read(files.resolve(Path(path)), expected, size)
+
+        return Inputs()
+
+    def verify(self, args, gate, bound_inputs, handoff):
+        inputs, _, binding = bound_inputs
+        ledger = self.paths[args.ledger]
+        digests = {
+            Path(path): (sha, "PLANNING_INPUT_CHANGED")
+            for path, sha in inputs.hashes.items()
+        }
+        digests.update(
+            {
+                args.gate: (binding["gateSha256"], "GATE_SCRIPT_DIGEST_MISMATCH"),
+                args.policy: (binding["policySha256"], "GATE_POLICY_DIGEST_MISMATCH"),
+                args.locations: (
+                    binding["locationsSha256"],
+                    "GATE_LOCATIONS_CHANGED_DURING_PLANNING",
+                ),
+                ledger: (
+                    handoff["canonicalLedgerSha256"],
+                    "CANONICAL_LEDGER_CHANGED_DURING_PLANNING",
+                ),
+            }
+        )
+        for path, (expected, reason) in digests.items():
+            require(path.resolve(strict=True) == path, "PLANNING_INPUT_PATH_CHANGED")
+            with path.open("rb") as source:
+                require(file_digest(source, "sha256").hexdigest() == expected, reason)
+        locations = gate.load_locations(args, gate.Inputs())
+        require(locations == inputs.locations, "PLANNING_INPUT_PATH_CHANGED")
+        require(
+            gate.ledger_location(args, locations) == ledger,
+            "PLANNING_INPUT_PATH_CHANGED",
+        )
+        for locator in self.paths:
+            self.resolve(locator)
+
+
+def check_standing_catalog(gate, inputs, evidence):
+    # R2 keeps the catalog shape checks inside its standing admission routine.
+    gate.keys(evidence, "schemaVersion scope packets files publicMain", "a2Hosted")
+    require(
+        type(evidence["schemaVersion"]) is int
+        and evidence["schemaVersion"] == 2
+        and evidence["scope"] == "STANDING_TIKTOK",
+        "INVALID_GATE_EVIDENCE_SCOPE",
+    )
+    pins = gate.keys(
+        evidence["files"],
+        "releaseRequests candidateIndex a2Index a2InputIndex renderInputIndex "
+        "renderReview syntheticNames saudiProfile sourceReceipt towerQa",
+    )
+    main = evidence["publicMain"]
+    require(
+        type(main) is dict
+        and main.get("remote") == inputs.locations["publicRepository"]
+        and main.get("ref") == "refs/remotes/origin/main"
+        and main.get("status") == "VERIFIED_ANCESTOR_AND_TREE"
+        and all(
+            isinstance(main.get(key), str) and re.fullmatch(r"[0-9a-f]{40}", main[key])
+            for key in ("tip", "head", "tree")
+        ),
+        "INVALID_PUBLIC_MAIN_EVIDENCE",
+    )
+    require(type(evidence["packets"]) is dict, "INVALID_PACKET_CATALOG")
+    for name, pin in pins.items():
+        if name not in {"releaseRequests", "candidateIndex", "a2Index"}:
+            inputs.pinned(pin, decode=False)
+
+
+def check_released_media(gate, inputs, packet, binding, clip, slot):
+    receipt = clip["opusMediaQa"]["receipt"]
+    qa = inputs.pinned(receipt, retained=True)
+    gate.check_qa(qa, clip, slot, reviewer=gate.MEDIA_QA_REVIEWER)
+
+    media_ref = inputs.retained_relative(binding["mediaPath"])
+    media_path = inputs.path(media_ref)
+    manifest = gate.bound_asset(inputs, packet, binding, "manifestPath")
+    media_pin = {
+        "path": media_ref,
+        "bytes": binding["mediaBytes"],
+        "sha256": binding["mediaSha256"],
+    }
+    require(
+        media_path.is_relative_to(packet)
+        and Path(media_ref).suffix == ".mp4"
+        and binding["inputPins"][binding["mediaPath"]] == media_pin["sha256"]
+        and manifest["files"]["video"]
+        == {
+            "name": Path(media_ref).name,
+            "bytes": media_pin["bytes"],
+            "sha256": media_pin["sha256"],
+        },
+        "RELEASED_MEDIA_BINDING_MISMATCH",
+    )
+    inputs.pinned(media_pin, path=media_path, decode=False)
 
 
 @dataclass(frozen=True)
@@ -187,6 +316,8 @@ def released_routes(gate, inputs, buffer, evidence, pool, private, account):
             and days.setdefault(b["exactStateId"], day) == day,
             "RELEASED_CLIP_BINDING_MISMATCH",
         )
+        if locations is not None:
+            check_released_media(gate, inputs, packet, b, clip, slot)
         seen.add(packet)
         caption = gate.bound_asset(inputs, packet, b, "captionPath")["caption"]
         require(
@@ -391,7 +522,6 @@ def gate_args(args, route, *, ledger_path=None, inputs=None):
     if inputs is not None:
         result.update(
             {
-                "evidence": str(args.evidence.resolve(strict=True)),
                 "qa": str(inputs.retained_path(result["qa"])),
                 "proof": str(inputs.retained_path(result["proof"])),
                 "locations": str(args.locations),
@@ -420,18 +550,18 @@ def build_plan(args, gate, *, bound_inputs=None):
         and not any((parent / ".git").exists() for parent in output.parents),
         "INVALID_OUTPUT_PATH",
     )
-    ledger_bytes = ledger_path.read_bytes()
+    ledger_bytes = (
+        ledger_path.read_bytes() if bound_inputs is None else inputs.read(ledger_path)
+    )
     ledger_sha = sha256(ledger_bytes).hexdigest()
     ledger = gate.parse(ledger_bytes)
     pool = gate.parse(inputs.read(args.caption_pool, gate.CAPTION_POOL_SHA))
     private = gate.parse(inputs.read(private_path, gate.PRIVATE_SHA))
     evidence = gate.parse(inputs.read(args.evidence, args.evidence_sha))
-    require(evidence["scope"] == "STANDING_TIKTOK", "INVALID_GATE_EVIDENCE_SCOPE")
-    if bound_inputs is not None:
-        require(
-            type(evidence["schemaVersion"]) is int and evidence["schemaVersion"] == 2,
-            "INVALID_GATE_EVIDENCE_SCOPE",
-        )
+    if bound_inputs is None:
+        require(evidence["scope"] == "STANDING_TIKTOK", "INVALID_GATE_EVIDENCE_SCOPE")
+    else:
+        check_standing_catalog(gate, inputs, evidence)
     buffer = gate.parse(inputs.read(args.buffer, args.buffer_sha))
     routes = released_routes(
         gate, inputs, buffer, evidence, pool, private, args.account
@@ -469,8 +599,11 @@ def build_plan(args, gate, *, bound_inputs=None):
     except PlanError as exc:
         exc.details["coverageByReleasedDay"] = coverage_by_day(routes, [])
         raise
-    pinned_bytes(args.policy, policy_sha, "GATE_POLICY_DIGEST_MISMATCH")
-    pinned_bytes(ledger_path, ledger_sha, "CANONICAL_LEDGER_CHANGED_DURING_PLANNING")
+    if bound_inputs is None:
+        pinned_bytes(args.policy, policy_sha, "GATE_POLICY_DIGEST_MISMATCH")
+        pinned_bytes(
+            ledger_path, ledger_sha, "CANONICAL_LEDGER_CHANGED_DURING_PLANNING"
+        )
     report = {
         "status": "PLAN_READY",
         "platform": "TikTok",
@@ -483,18 +616,15 @@ def build_plan(args, gate, *, bound_inputs=None):
     }
     portable_inputs = inputs if bound_inputs is not None else None
     if bound_inputs is not None:
-        pinned_bytes(args.gate, gate_sha, "GATE_SCRIPT_DIGEST_MISMATCH")
-        locations_sha = binding["locationsSha256"]
-        pinned_bytes(
-            args.locations, locations_sha, "GATE_LOCATIONS_CHANGED_DURING_PLANNING"
+        report.update(
+            locationsSha256=binding["locationsSha256"], postingAuthorized=False
         )
-        report.update(locationsSha256=locations_sha, postingAuthorized=False)
     handoff = {
         **report,
         "schemaVersion": 1 if bound_inputs is None else 2,
         "canonicalLedgerSha256": ledger_sha,
         "bufferSha256": args.buffer_sha,
-        "gateScript": str(args.gate.resolve()),
+        "gateScript": str(args.gate.resolve() if bound_inputs is None else args.gate),
         "slots": [
             {
                 "slotUtc": primary.binding["slotUtc"],
@@ -511,13 +641,15 @@ def build_plan(args, gate, *, bound_inputs=None):
     return report, handoff
 
 
-def write_handoff(path, handoff):
+def write_handoff(path, handoff, *, before_link=None):
     payload = json.dumps(handoff, sort_keys=True, allow_nan=False).encode() + b"\n"
     with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
         scratch = Path(temporary.name)
         try:
             temporary.write(payload)
             temporary.close()
+            if before_link is not None:
+                before_link()
             os.link(scratch, path)
         finally:
             temporary.close()
@@ -555,15 +687,39 @@ def main(argv=None):
         if args.locations is None:
             gate, bound_inputs = load_gate(args.gate, args.policy), None
         else:
-            require(args.locations.is_absolute(), "INVALID_OFFLINE_GATE_LOCATIONS")
-            args.locations = args.locations.resolve(strict=True)
-            args.gate = args.gate.resolve(strict=True)
-            gate, bound_inputs = load_portable_gate(args, portable_gate_pins())
+            require(
+                args.locations.is_absolute()
+                and not any(char in str(args.locations) for char in "\x00\r\n"),
+                "INVALID_OFFLINE_GATE_LOCATIONS",
+            )
+            input_files = PlanningFiles()
+            for name in (
+                "gate",
+                "locations",
+                "policy",
+                "caption_pool",
+                "buffer",
+                "evidence",
+            ):
+                setattr(args, name, input_files.resolve(getattr(args, name)))
+            input_files.resolve(args.ledger)
+            gate, bound_inputs = load_portable_gate(
+                args, portable_gate_pins(), input_files=input_files
+            )
         try:
             report, handoff = build_plan(args, gate, bound_inputs=bound_inputs)
+            if bound_inputs is None:
+                write_handoff(args.output, handoff)
+            else:
+                write_handoff(
+                    args.output,
+                    handoff,
+                    before_link=lambda: input_files.verify(
+                        args, gate, bound_inputs, handoff
+                    ),
+                )
         except gate.Reject as exc:
             raise PlanError(str(exc)) from exc
-        write_handoff(args.output, handoff)
     except PlanError as exc:
         print(
             json.dumps(

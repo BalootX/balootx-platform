@@ -20,3 +20,4 @@ setup tests/test_slot_sequencer.py::test_r7_caption_window[nine-later] # approve
 setup tests/test_slot_sequencer.py::test_r7_caption_window[cross-platform-consecutive] # approved external gate installation is required for the r7 compatibility tests
 setup tests/test_slot_sequencer.py::test_r7_caption_window[latest-tiktok] # approved external gate installation is required for the r7 compatibility tests
 setup tests/test_slot_sequencer.py::test_r7_builds_four_slots_with_valid_primary_and_fallback # approved external gate installation is required for the r7 compatibility tests
+setup tests/test_slot_sequencer.py::test_verified_r2_portable_plan_fails_closed # approved code-only gate source is required for the R2 integration test

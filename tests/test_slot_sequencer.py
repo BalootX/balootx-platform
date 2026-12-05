@@ -177,7 +177,9 @@ def test_repeated_clip_at_separate_slots_counts_once_in_buffer_coverage():
 
 
 @pytest.mark.parametrize("portable", [False, True], ids=["r7", "portable"])
-def test_released_buffer_checks_packet_binding_and_status(tmp_path, portable):
+def test_released_buffer_checks_packet_binding_and_status(
+    tmp_path, monkeypatch, portable
+):
     deal_number = "000000001-01" if portable else "test"
     packet = tmp_path / f"0900-{deal_number}"
     packet.mkdir()
@@ -258,6 +260,7 @@ def test_released_buffer_checks_packet_binding_and_status(tmp_path, portable):
 
     inputs = SimpleNamespace(pinned=read_pin)
     if portable:
+        monkeypatch.setattr(sequencer, "check_released_media", lambda *args: None)
         del gate.LEDGER
         legacy_ledger = "X:/synthetic/ledger.json"
         binding.update(
@@ -471,6 +474,10 @@ def test_portable_cli_binds_planning_receipt(
     evidence = root / "evidence"
     evidence.touch()
     argv[argv.index("--evidence") + 1] = str(evidence)
+    for flag, name in (("--buffer", "buffer"), ("--caption-pool", "pool")):
+        path = root / name
+        path.touch()
+        argv[argv.index(flag) + 1] = str(path)
     gate = sequencer.load_gate()
     del gate.LEDGER, gate.PRIVATE
     inputs = gate.Inputs()
@@ -478,22 +485,29 @@ def test_portable_cli_binds_planning_receipt(
         "canonicalLedger": ledger.name,
         "tiktokOrigin": "https://example.test",
     }
+    inputs.hashes = {}
     inputs.path = inputs.retained_path = lambda relative: root / relative
+    gate.load_locations = lambda *args: inputs.locations
     gate.ledger_location = lambda args, locations: inputs.path(
         locations["canonicalLedger"]
     )
     read = inputs.read
-    inputs.read = lambda path, expected: (
-        b'{"schemaVersion": 2, "scope": "STANDING_TIKTOK"}'
-        if path == evidence
-        else read(path, expected)
-    )
+
+    def read_input(path, expected=None):
+        if path == evidence:
+            return b'{"schemaVersion": 2, "scope": "STANDING_TIKTOK"}'
+        if path == ledger:
+            return path.read_bytes()
+        return read(path, expected)
+
+    inputs.read = read_input
+    monkeypatch.setattr(sequencer, "check_standing_catalog", lambda *args: None)
     pins = {"gateSha256": sequencer.GATE_SHA, "policySha256": sequencer.POLICY_SHA}
     monkeypatch.setattr(sequencer, "GATE_SHA", "0" * 64)
     monkeypatch.setattr(sequencer, "POLICY_SHA", "0" * 64)
     monkeypatch.setattr(sequencer, "portable_gate_pins", lambda: pins)
 
-    def load(args, expected):
+    def load(args, expected, *, input_files):
         assert expected == pins
         assert args.locations == manifest and args.locations_sha == manifest_sha
         return gate, (
@@ -920,3 +934,596 @@ def test_r7_builds_four_slots_with_valid_primary_and_fallback(
             candidate = inventory[2 * i + j]
             assert slot[mode] == sequencer.gate_args(args, candidate)
             assert r7.check_caption(captions[2 * i + j], private_data, pool_data) == []
+
+
+@pytest.fixture
+def r2_source():
+    path = os.environ.get("BALOOT_R2_GATE_TEST")
+    if not path:
+        pytest.skip(
+            "approved code-only gate source is required for the R2 integration test"
+        )
+    return Path(path)
+
+
+def native_viewer_evidence(gate, local, fixture):
+    root_sha = gate.sha_text("synthetic-viewer-root")
+    summary = {
+        "status": "COMPLETE",
+        "cliStatus": "exact_complete",
+        "coverageComplete": True,
+        "eligibleUnderRequestedRGate": True,
+        "fixtureSha256": fixture,
+        "selectedAction": "H7",
+        "worldsCovered": 10,
+        "worldsTotal": 10,
+        "bestDeals": 10,
+        "strictBestDeals": 10,
+        "meanGapNumerator": 200,
+        "dealRootValuesSha256": root_sha,
+    }
+    proof = {
+        "schemaVersion": 1,
+        "status": "exact_complete",
+        "allocationMethod": "exhaustive_constrained_hidden_deals",
+        "scope": "exhaustive_dealwise_double_dummy",
+        "utility": "awarded_point_margin",
+        "backend": "native_dd_mtdf_v1",
+        "coverageComplete": True,
+        "uniqueBest": True,
+        "selectedAction": "H7",
+        "scenarioSha256": fixture,
+        "dealsTotal": 10,
+        "dealsSolved": 10,
+        "allocationsAttempted": 10,
+        "budget": {"maximumAllocations": 10},
+        "moves": [
+            {
+                "action": "H7",
+                "bestDeals": 10,
+                "strictBestDeals": 10,
+                "meanGapNumerator": 200,
+                "uniqueBest": True,
+                "bestShare": 1.0,
+                "strictShare": 1.0,
+                "meanGap": 20.0,
+            }
+        ],
+        "dealRootValuesSha256": root_sha,
+        "scorerInputs": {
+            "bestShare": 1.0,
+            "strictShare": 1.0,
+            "worldsComplete": True,
+            "worldMeanGap": 20.0,
+        },
+        "R": 1.0,
+        "D": 20.0,
+    }
+    viewer = {
+        "localActorInformationSetEvidence": local,
+        "worlds": 10,
+        "bestWorlds": 10,
+        "strictBestWorlds": 10,
+        "share": 1.0,
+    }
+    return summary, proof, viewer
+
+
+@pytest.fixture
+def native_portable_plan(r2_source, tmp_path, monkeypatch, capsys):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+
+    def put(relative, payload):
+        path = archive / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        path.write_bytes(raw)
+        return {"path": relative, "sha256": sha256(raw).hexdigest()}
+
+    policy = put("policy.md", b"synthetic policy\n")
+    pins = {**sequencer.portable_gate_pins(), "policySha256": policy["sha256"]}
+    gate = sequencer._load_gate_module(
+        r2_source, archive / policy["path"], pins["gateSha256"], pins["policySha256"]
+    )
+    historical = {}
+
+    def retained(pin):
+        alias = "X:/synthetic/" + pin["path"]
+        historical[gate.sha_text(alias)] = pin["path"]
+        return {**pin, "path": alias}
+
+    history = synthetic_caption_history(gate)
+    origin = "https://example.test"
+    for record in history:
+        record["url"] = f"{origin}/@synthetic-user/video/{record['id']}"
+    ledger_target = (
+        archive
+        / put("ledger-original.json", {"schemaVersion": 1, "records": history})["path"]
+    )
+    ledger = archive / "ledger.json"
+    ledger.symlink_to(ledger_target)
+    ledger_ref = retained({"path": ledger.name})["path"]
+    family = retained(put("family.json", {"fixture": "synthetic"}))
+    lead, capture = MECHANISMS
+    underplay = "FOLLOW_SUIT_UNDERPLAY"
+    pairs = [
+        (lead, underplay),
+        (underplay, lead),
+        (capture, underplay),
+        (lead, capture),
+    ]
+    predecessors = [(history[2]["deal"], history[2]["visibleOpener"])]
+    clips, ranks, summaries, routes, captions = [], [], [], [], []
+    packets, qa_rows = {}, {}
+    fixture = gate.sha_text("synthetic-viewer-fixture")
+    local = {
+        "status": "exact_complete",
+        "selectedAction": "H7",
+        "coverage": {
+            "complete": True,
+            "count": 10,
+            "coverage": {"method": "exhaustive_cp_sat_hidden_allocations_v1"},
+        },
+        "publishedProfileFailures": [],
+        "roots": [],
+    }
+    for i, (slot, pair) in enumerate(zip(SLOTS, pairs, strict=True)):
+        primary = None
+        for j, mechanism in enumerate(pair):
+            index = i * 2 + j
+            label = f"fixture-{index}"
+            deal = f"{index + 1:09d}-01"
+            packet_id = f"{slot[11:13]}00-{deal}"
+            packet = f"packets/{packet_id}"
+            opener = {
+                "hand": [f"H{('7', '8', '9', '10', 'J', 'Q', 'K', 'A')[index]}"],
+                "table": [],
+                "family": label,
+                "mechanism": mechanism,
+            }
+            opener["sha256"] = gate.opener_hash(opener)
+            caption = f"Synthetic candidate {index}."
+            captions.append({"text": caption, "sha256": gate.sha_text(caption)})
+            cap = retained(put(f"{packet}/caption.json", {"caption": caption}))
+            media = f"Synthetic media {index}.".encode()
+            video = retained(put(f"{packet}/clip.mp4", media))
+            manifest = retained(
+                put(
+                    f"{packet}/manifest.json",
+                    {
+                        "files": {
+                            "video": {
+                                "name": "clip.mp4",
+                                "bytes": len(media),
+                                "sha256": video["sha256"],
+                            }
+                        },
+                    },
+                )
+            )
+            binding = {
+                "packetId": packet_id,
+                "dealNumber": deal,
+                "slotUtc": slot,
+                "account": "synthetic-user",
+                "canonicalLedgerReadOnly": ledger_ref,
+                "platforms": ["TikTok"],
+                "authorizedPlatforms": ["TikTok"],
+                "rendererKind": "native-manifest-v1",
+                "opener": opener,
+                "deal": label,
+                "dealHash": gate.sha_text(label),
+                "exactStateId": label,
+                "contract": "hokum",
+                "trickBand": "9-16",
+                "familyEvidence": {"selectedAction": "H7"},
+                "familyCases": [
+                    {
+                        "deal": previous,
+                        "visibleFingerprintSha256": old["sha256"],
+                        "mechanism": old["mechanism"],
+                        "family": old["family"],
+                        "visibleOpener": old,
+                        "fixture": family,
+                    }
+                    for previous, old in predecessors
+                ],
+                "knownMinimumIds": [row["id"] for row in history],
+                "captionPath": cap["path"],
+                "captionSha256": captions[-1]["sha256"],
+                "mediaPath": video["path"],
+                "mediaBytes": len(media),
+                "mediaSha256": video["sha256"],
+                "manifestPath": manifest["path"],
+                "inputPins": {
+                    pin["path"]: pin["sha256"] for pin in (cap, video, manifest)
+                },
+            }
+            packets[packet_id] = put(f"{packet}/binding.json", binding)
+            if j == 0:
+                primary = (label, opener)
+            summary, proof, viewer = native_viewer_evidence(gate, local, fixture)
+            viewer["receipt"] = retained(put(f"proof/{label}.json", proof))
+            summaries.append(
+                {"id": deal, "receiptSha256": viewer["receipt"]["sha256"], **summary}
+            )
+            ranks.append(
+                {
+                    "shortId": deal,
+                    "best": "H7",
+                    "fixtureSha256": fixture,
+                    "R": {"localActorProof": local},
+                    "baselineRegret": 20,
+                    "naiveRegret": 20,
+                    "outcomeFlip": True,
+                    "ddSwing": 50,
+                    "legal": ["H7", "H8", "H9"],
+                    "B": {"difficultyPrior": 50},
+                }
+            )
+            clips.append(
+                {
+                    "clipId": deal,
+                    "slots": [{"slotUtc": slot, "packetId": packet_id}],
+                    "family": label,
+                    "mechanism": mechanism,
+                    "visibleOpenerSha256": opener["sha256"],
+                    "mp4Sha256": video["sha256"],
+                    "unroundedScore": {"baseExact": "85"},
+                    "R": viewer,
+                    **{
+                        key: binding[key]
+                        for key in ("deal", "dealHash", "exactStateId", "captionSha256")
+                    },
+                }
+            )
+            qa_rows[label] = {
+                "verdict": "RELEASE_OK",
+                "holdReasons": [],
+                "representativeFrame": {},
+                "checks": {
+                    "identity": {"pass": True, "dealIdentifier": label},
+                    "container": {
+                        "pass": True,
+                        "mp4Sha256": video["sha256"],
+                        "allClipFilesMatchReturnSums": True,
+                        "streams": 2,
+                    },
+                },
+            }
+            routes.append(
+                {
+                    "status": "RELEASED",
+                    "releasedDay": "2030-01-01",
+                    "packet": str(archive / packet),
+                }
+            )
+        predecessors.append(primary)
+
+    qa = {
+        "reviewer": gate.MEDIA_QA_REVIEWER,
+        "reviewedAt": "2030-01-02",
+        "batchVerdict": f"RELEASE_OK ({len(qa_rows)}/{len(qa_rows)})",
+        "exclusions": [],
+        "clips": qa_rows,
+    }
+
+    def save_qa_receipt():
+        receipt = retained(put("qa.json", qa))
+        for clip in clips:
+            clip["opusMediaQa"] = {"receipt": receipt}
+
+    save_qa_receipt()
+    pool = put(
+        "pool.json",
+        {
+            **dict.fromkeys(
+                "status recordedAtUtcDateU ownerVerbatim source derivedFromApprovals rules".split()
+            ),
+            "transform": '"retired term" to "replacement term"',
+            "captions": captions,
+        },
+    )
+    private = put(
+        "private.json",
+        {
+            **dict.fromkeys(
+                "LICENSE_only_allow_input_ids common_generic_synthetic_pool_not_denied old_ID_hash_prefix_policy".split()
+            ),
+            "entries": [
+                {
+                    "input_id": "synthetic",
+                    "origins": [],
+                    "value": "excluded term",
+                    "variants": [],
+                }
+            ],
+        },
+    )
+    repository = "https://github.com/example/synthetic.git"
+    catalog = {
+        "schemaVersion": 2,
+        "scope": "STANDING_TIKTOK",
+        "packets": packets,
+        "files": {
+            "releaseRequests": put("requests.json", {"clips": clips}),
+            "candidateIndex": put("candidate-index.json", {"ranking": ranks}),
+            "a2Index": put("a2-index.json", {"receipts": summaries}),
+            **{
+                name: put(f"{name}.json", {})
+                for name in (
+                    "a2InputIndex",
+                    "renderInputIndex",
+                    "renderReview",
+                    "syntheticNames",
+                    "saudiProfile",
+                    "sourceReceipt",
+                    "towerQa",
+                )
+            },
+        },
+        "publicMain": {
+            "remote": repository,
+            "ref": "refs/remotes/origin/main",
+            "status": "VERIFIED_ANCESTOR_AND_TREE",
+            "tip": "1" * 40,
+            "head": "1" * 40,
+            "tree": "2" * 40,
+        },
+    }
+    locations = tmp_path / "locations.json"
+    locations.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 2,
+                "archiveRoot": archive.name,
+                "canonicalLedger": ledger.name,
+                "policy": policy["path"],
+                "privateCaptionRules": private["path"],
+                "captionPool": pool["path"],
+                "historicalPaths": historical,
+                "publicRepository": repository,
+                "tiktokOrigin": origin,
+                "controllerExports": {
+                    slot: {
+                        "rootExecutionPin": f"unused/{packet}/ROOT-EXECUTION-PIN.json",
+                        "terminal": "unused/terminal.json",
+                    }
+                    for (_, slot), (packet, _) in gate.CONTROLLER_EXPORTS.items()
+                },
+                "prepareFailedExport": {
+                    "view": "unused/view.json",
+                    "terminal": "unused/TERMINAL.json",
+                },
+            }
+        )
+    )
+    locations_sha = sha256(locations.read_bytes()).hexdigest()
+    evidence = tmp_path / "evidence.json"
+    evidence_target = archive / "catalog.json"
+    evidence.symlink_to(evidence_target)
+    output = tmp_path / "plan.json"
+    load = sequencer.load_portable_gate
+
+    def load_with_synthetic_inputs(args, pinset, **kwargs):
+        native, bound = load(args, pinset, **kwargs)
+        native.CAPTION_POOL_SHA = pool["sha256"]
+        native.PRIVATE_SHA = private["sha256"]
+        return native, bound
+
+    monkeypatch.setattr(sequencer, "portable_gate_pins", lambda: pins)
+    monkeypatch.setattr(sequencer, "load_portable_gate", load_with_synthetic_inputs)
+
+    def run(
+        *,
+        buffer_routes=None,
+        catalog_override=None,
+        manifest_sha=locations_sha,
+        portable=True,
+    ):
+        evidence_pin = put(
+            "catalog.json", catalog if catalog_override is None else catalog_override
+        )
+        buffer = put(
+            "buffer.json",
+            {
+                "schemaVersion": 1,
+                "routes": [
+                    *(routes if buffer_routes is None else buffer_routes),
+                    {"status": "NEVER_POST"},
+                ],
+            },
+        )
+        argv = [
+            "--gate",
+            str(r2_source),
+            "--policy",
+            str(archive / policy["path"]),
+            "--ledger",
+            str(ledger),
+            "--caption-pool",
+            str(archive / pool["path"]),
+            "--account",
+            "synthetic-user",
+            "--evidence",
+            str(evidence),
+            "--evidence-sha",
+            evidence_pin["sha256"],
+            "--buffer",
+            str(archive / buffer["path"]),
+            "--buffer-sha",
+            buffer["sha256"],
+            "--locations",
+            str(locations),
+            "--locations-sha",
+            manifest_sha,
+            "--output",
+            str(output),
+            "--slots",
+            *SLOTS,
+        ]
+        if not portable:
+            start = argv.index("--locations")
+            del argv[start : start + 4]
+        status = sequencer.main(argv)
+        return status, json.loads(capsys.readouterr().out)
+
+    return SimpleNamespace(
+        archive=archive,
+        catalog=catalog,
+        evidence=evidence,
+        evidence_target=evidence_target,
+        ledger=ledger,
+        ledger_target=ledger_target,
+        locations=locations,
+        locations_sha=locations_sha,
+        output=output,
+        pins=pins,
+        routes=routes,
+        qa=qa,
+        clips=clips,
+        put=put,
+        save_qa_receipt=save_qa_receipt,
+        run=run,
+    )
+
+
+def test_verified_r2_portable_plan_fails_closed(native_portable_plan, monkeypatch):
+    fixture = native_portable_plan
+
+    def rejected(reason, **options):
+        status, report = fixture.run(**options)
+        assert status == 1 and report["status"] == "PLAN_REJECTED", report
+        assert report["reason"] == reason, report
+        assert not fixture.output.exists()
+        return report
+
+    status, report = fixture.run()
+    assert status == 0 and report["plannedSlots"] == 4
+    raw = fixture.output.read_bytes()
+    plan = json.loads(raw)
+    assert plan["schemaVersion"] == 2 and plan["postingAuthorized"] is False
+    assert plan["gateScriptSha256"] == fixture.pins["gateSha256"]
+    assert plan["gatePolicySha256"] == fixture.pins["policySha256"]
+    assert plan["locationsSha256"] == fixture.locations_sha
+    assert plan["coverageByReleasedDay"][0]["releasedClips"] == 8
+    for slot in plan["slots"]:
+        for label in ("primary", "fallback"):
+            args = slot[label]
+            assert args["evidence"] == str(fixture.evidence_target)
+            assert args["ledger"] == str(fixture.ledger_target)
+            assert args["qa"] == str(fixture.archive / "qa.json")
+            assert "media-qa-approval" not in args
+    assert fixture.run()[0] == 1 and fixture.output.read_bytes() == raw
+    fixture.output.unlink()
+    rejected("GATE_SCRIPT_DIGEST_MISMATCH", portable=False)
+
+    for missing in ("publicMain", "towerQa"):
+        catalog = json.loads(json.dumps(fixture.catalog))
+        del (catalog if missing == "publicMain" else catalog["files"])[missing]
+        assert "coverageByReleasedDay" not in rejected(
+            "UNKNOWN_OR_MISSING_FIELD", catalog_override=catalog
+        )
+    catalog = {
+        **fixture.catalog,
+        "publicMain": {**fixture.catalog["publicMain"], "head": ""},
+    }
+    rejected("INVALID_PUBLIC_MAIN_EVIDENCE", catalog_override=catalog)
+
+    qa = fixture.archive / "qa.json"
+    video = Path(fixture.routes[0]["packet"]) / "clip.mp4"
+    required_file = fixture.archive / fixture.catalog["files"]["towerQa"]["path"]
+    for path in (qa, video, required_file):
+        original = path.read_bytes()
+        path.unlink()
+        assert "coverageByReleasedDay" not in rejected(
+            "MISSING_OR_INVALID_PLANNING_INPUT"
+        )
+        path.write_bytes(b"tampered")
+        assert "coverageByReleasedDay" not in rejected("INPUT_SHA_MISMATCH")
+        path.write_bytes(original)
+
+    packet_id = video.parent.name
+    damaged_catalog = json.loads(json.dumps(fixture.catalog))
+    relative = damaged_catalog["packets"][packet_id]["path"]
+    binding_path = fixture.archive / relative
+    original_binding = binding_path.read_bytes()
+    packet_binding = json.loads(original_binding)
+    packet_binding["inputPins"][packet_binding["mediaPath"]] = "0" * 64
+    damaged_catalog["packets"][packet_id] = fixture.put(relative, packet_binding)
+    assert "coverageByReleasedDay" not in rejected(
+        "RELEASED_MEDIA_BINDING_MISMATCH", catalog_override=damaged_catalog
+    )
+    binding_path.write_bytes(original_binding)
+
+    first_qa = next(iter(fixture.qa["clips"].values()))
+    first_qa["verdict"] = "HELD"
+    fixture.save_qa_receipt()
+    fixture.catalog["files"]["releaseRequests"] = fixture.put(
+        "requests.json", {"clips": fixture.clips}
+    )
+    assert "coverageByReleasedDay" not in rejected("QA_NOT_RELEASE_OK")
+    first_qa["verdict"] = "RELEASE_OK"
+    fixture.save_qa_receipt()
+    fixture.catalog["files"]["releaseRequests"] = fixture.put(
+        "requests.json", {"clips": fixture.clips}
+    )
+
+    rejected("INVALID_OFFLINE_GATE_LOCATIONS", manifest_sha="0" * 64)
+    rejected(
+        "INSUFFICIENT_DISTINCT_MECHANISMS",
+        buffer_routes=[fixture.routes[index] for index in (0, 3, 6)],
+    )
+    rejected("SLOT_NO_DIFFERENT_MECHANISM_FALLBACK", buffer_routes=fixture.routes[1:])
+
+    write = sequencer.write_handoff
+
+    def change_before_link(change, reason):
+        def write_after_change(path, handoff, *, before_link):
+            def check():
+                change()
+                before_link()
+
+            write(path, handoff, before_link=check)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sequencer, "write_handoff", write_after_change)
+            rejected(reason)
+
+    for alias, target in (
+        (fixture.ledger, fixture.ledger_target),
+        (fixture.evidence, fixture.evidence_target),
+    ):
+        alternate = target.with_suffix(".alternate.json")
+
+        def redirect():
+            alternate.write_bytes(target.read_bytes())
+            alias.unlink()
+            alias.symlink_to(alternate)
+
+        change_before_link(redirect, "PLANNING_INPUT_PATH_CHANGED")
+        alias.unlink()
+        alias.symlink_to(target)
+
+    for path, reason in (
+        (fixture.ledger_target, "CANONICAL_LEDGER_CHANGED_DURING_PLANNING"),
+        (fixture.locations, "GATE_LOCATIONS_CHANGED_DURING_PLANNING"),
+        (fixture.archive / "policy.md", "GATE_POLICY_DIGEST_MISMATCH"),
+        (fixture.archive / "pool.json", "PLANNING_INPUT_CHANGED"),
+        (fixture.archive / "private.json", "PLANNING_INPUT_CHANGED"),
+        (fixture.evidence_target, "PLANNING_INPUT_CHANGED"),
+        (fixture.archive / "buffer.json", "PLANNING_INPUT_CHANGED"),
+        (qa, "PLANNING_INPUT_CHANGED"),
+        (video, "PLANNING_INPUT_CHANGED"),
+    ):
+        original = path.read_bytes()
+        change_before_link(lambda: path.write_bytes(b"tampered"), reason)
+        path.write_bytes(original)
+    raw_ledger = fixture.ledger_target.read_bytes()
+    ledger = json.loads(raw_ledger)
+    ledger["records"].append({"platform": "TikTok", "status": "UNRESOLVED_SYNTHETIC"})
+    fixture.ledger_target.write_text(json.dumps(ledger))
+    rejected("LEDGER_HISTORY_UNRESOLVED")
+    fixture.ledger_target.write_bytes(raw_ledger)
+    assert not list(fixture.output.parent.glob("tmp*"))
