@@ -53,6 +53,7 @@ jobs:
         shell: powershell
         run: Copy-Item -LiteralPath ci/windows-ci-local-cpu.json -Destination configs/runtime/local_cpu.json
       - name: Verify launcher receipt validation with synthetic phases
+        id: synthetic
         shell: powershell
         run: |
           . ./scripts/windows_launcher_trace.ps1
@@ -237,6 +238,14 @@ jobs:
               throw 'Passing test did not retain the exact inherited-cap phases.'
             }
           }
+      - name: Distinguish controlled launcher timeout states
+        if: ${{ !cancelled() && steps.synthetic.outcome == 'success' }}
+        env: *trace-env
+        shell: powershell
+        run: >-
+          python -m scripts.run_required_pytest
+          'tests/test_local_cpu_launcher.py::test_trace_launcher_distinguishes_timeout_states[launcher-running]'
+          'tests/test_local_cpu_launcher.py::test_trace_launcher_distinguishes_timeout_states[descendant-holds-stdout]'
       - name: Retain diagnostic receipts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
