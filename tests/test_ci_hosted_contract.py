@@ -29,6 +29,9 @@ NO_QA_JOURNEY = "(!inputs.qa-journey || inputs.qa-journey == 'none')"
 
 
 SYNTHETIC_ENDPOINT = "https://service.source-literal-fixture.internal/v1"
+SYNTHETIC_RELATIVE = SYNTHETIC_ENDPOINT.removeprefix("https:")
+SYNTHETIC_HTML_URL = "&#47;&#47;" + SYNTHETIC_RELATIVE[2:]
+SVG_XML_NAMESPACE = "http://www.w3.org/2000/svg"
 SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
 ATTESTATION_TYPE = "https://in-toto.io/Statement/v1"
 # RFC 2544 and RFC 5180 reserve these ranges for benchmarking.
@@ -57,6 +60,23 @@ samples = [
 // https://fixture.internal/line
 /* https://fixture.internal/block */
 '''),
+    ("native/CMakeLists.txt", """
+# https://fixture.internal/line
+#[=[
+https://fixture.internal/block
+]=]
+"""),
+    ("native/options.cmake", "set(LABEL 'sample) # https://fixture.internal/comment 'ignored"),
+    ("src/view.html", "<p> //service.source-literal-fixture.internal/v1</p>"),
+    ("src/view.html", '<textarea><img src="//fixture.internal/v1"></textarea>'),
+    ("src/view.html", '<title><img src=//fixture.internal/v1></title>'),
+    ("src/client.py", f'url = "https://example.com/({SYNTHETIC_IP})"'),
+    ("src/client.py", f'''url = "https://example.com/it's/{SYNTHETIC_IP}"'''),
+    ("src/client.js", f"""const url = 'custom://fixture.internal/say"hi/{SYNTHETIC_IPV6}';"""),
+    ("native/options.cmake", rf"set(ENDPOINT https://example.com\#{SYNTHETIC_IP})"),
+    ("src/client.js", f'const url = "async:cache:https://example.com/{SYNTHETIC_IP}";'),
+    ("src/client.js", f'const url = "crypto+file:///tmp/{SYNTHETIC_IP}";'),
+    ("src/client.js", f'const url = "zmq:ipc:///tmp/{SYNTHETIC_IP}";'),
     ("schemas/probe.schema.json", json.dumps({
         "$id": SYNTHETIC_ENDPOINT,
         "$schema": SCHEMA_DIALECT,
@@ -87,36 +107,438 @@ def test_source_literal_standard_exclusions(path, source):
      [(1, "//service.source-literal-fixture.internal/v1")]),
     ("migrations/001.sql", f"SELECT '[{SYNTHETIC_IPV6}]'::text;\n", [(1, SYNTHETIC_IPV6)]),
     ("src/view.html", f'<a href="{SYNTHETIC_ENDPOINT}">service</a>\n', [(1, SYNTHETIC_ENDPOINT)]),
+    ("src/view.html", '<img src =\n //service.source-literal-fixture.internal/(one(two))/v1>',
+     [(2, "//service.source-literal-fixture.internal/(one(two))/v1")]),
+    ("src/view.html", '<a href=" //fixture.internal/v1">service</a>', [(1, "//fixture.internal/v1")]),
+    ("src/view.html", '<img srcset="&#47;&#47;one.internal/a 1x, //two.internal/b 2x">',
+     [(1, "&#47;&#47;one.internal/a"), (1, "//two.internal/b")]),
+    ("src/view.html", f"<img src={SYNTHETIC_ENDPOINT}?a=b&amp;c=d>",
+     [(1, f"{SYNTHETIC_ENDPOINT}?a=b&amp;c=d")]),
+    ("src/client.py", f'launch("{SYNTHETIC_ENDPOINT}/(one(two))/v1")\n',
+     [(1, f"{SYNTHETIC_ENDPOINT}/(one(two))/v1")]),
+    ("src/style.css", f'url({SYNTHETIC_ENDPOINT}/(one)/v1)\n',
+     [(1, f"{SYNTHETIC_ENDPOINT}/(one)/v1")]),
+    ("src/client.py", f'first = "{SYNTHETIC_ENDPOINT}/a)b"\nsecond = "{SYNTHETIC_ENDPOINT}/c(d"\n',
+     [(1, f"{SYNTHETIC_ENDPOINT}/a)b"), (2, f"{SYNTHETIC_ENDPOINT}/c(d")]),
+    ("native/CMakeLists.txt", f'set(ENDPOINT [=[# {SYNTHETIC_ENDPOINT} ]=])\n', [(1, SYNTHETIC_ENDPOINT)]),
+    ("native/config.cmake", f'set(ENDPOINT "\n# {SYNTHETIC_ENDPOINT}\n")', [(2, SYNTHETIC_ENDPOINT)]),
+    ("native/config.cmake", f'set(ESCAPED \\# {SYNTHETIC_ENDPOINT} )', [(1, SYNTHETIC_ENDPOINT)]),
+    ("native/config.cmake", f"set(ESCAPED 'dummy' ) # https://fixture.internal/comment\n"
+     f"set(SECOND {SYNTHETIC_ENDPOINT} )", [(2, SYNTHETIC_ENDPOINT)]),
     ("src/record.json", f'{{"endpoint": "{SYNTHETIC_ENDPOINT}"}}\n', [(1, SYNTHETIC_ENDPOINT)]),
 ])
 def test_source_literal_reports_network_values_in_source(path, source, expected):
+    assert source_literals.is_source(path)
     assert list(source_literals.find_literals(path, source)) == expected
 
 
-@pytest.mark.parametrize(("path", "source", "match_count"), [
-    ("src/client.py", f'entry = {{"$ref": "{SYNTHETIC_ENDPOINT}", "predicateType": "{SYNTHETIC_ENDPOINT}"}}\n', 2),
+@pytest.mark.parametrize("scheme", (
+    "amqp", "dtls", "ffrtmpcrypt", "ffrtmphttp", "ftp", "gopher", "gophers", "http", "httpproxy", "https",
+    "icecast", "ipfs", "ipns", "libcurl", "mmsh", "mmst", "prompeg", "rist", "rtmp", "rtmpe", "rtmps", "rtmpt", "rtmpte",
+    "rtmpts", "rtp", "rtsp", "rtsps", "sap", "sctp", "sftp", "smb", "srt", "srtp", "tcp", "tls", "udp", "udplite",
+    "zmq", "libcurl:https", "zmq:tcp", "async:cache:http", "shared:https", "crypto+https",
+))
+def test_source_literal_reports_ffmpeg_network_urls(scheme):
+    url = f"{scheme}:{SYNTHETIC_RELATIVE}"
+    assert list(source_literals.find_literals("src/client.js", f'const endpoint = "{url}";')) == [(1, url)]
+
+
+@pytest.mark.parametrize(("url", "screened"), [
+    (f"concat:file:///tmp/a b|https://example.com/local|{SYNTHETIC_ENDPOINT}", True),
+    (f"concat:https://example.com/{SYNTHETIC_IP}|file:///tmp/{SYNTHETIC_IP}", False),
+    (f"concatf:{SYNTHETIC_ENDPOINT}/manifest", True),
+    (f"concatf:https://example.com/{SYNTHETIC_IP}", False),
+    (f"tee:[f=mpegts]file:///tmp/out|[f=mpegts]{SYNTHETIC_ENDPOINT}", True),
+    (f"tee:'file:///tmp/a|{SYNTHETIC_ENDPOINT}'|file:///tmp/b", False),
+    (f"tee:file:///tmp/a\\\\|{SYNTHETIC_ENDPOINT}|file:///tmp/b", False),
+    (f"async:tee:[f=mpegts]https://example.com/local|crypto+{SYNTHETIC_ENDPOINT}", True),
+])
+def test_source_literal_classifies_ffmpeg_members_as_one_exact_wrapper(url, screened):
+    source = f'const endpoint = "{url}";'
+    assert list(source_literals.find_literals("src/client.js", source)) == ([(1, url)] if screened else [])
+
+
+@pytest.mark.parametrize("wrapper", ("concatf:crypto+", "concat:", "tee:", "concat:tee:concatf:crypto+"))
+def test_source_literal_handles_long_single_member_ffmpeg_chains(wrapper):
+    prefix = wrapper * 2048
+    url = f"{prefix}{SYNTHETIC_ENDPOINT}"
+    excluded = f"{prefix}file:///tmp/{SYNTHETIC_IP}"
+    source = f'const endpoint = "{url}"; const local = "{excluded}";'
+    assert list(source_literals.find_literals("src/client.js", source)) == [(1, url)]
+
+
+@pytest.mark.parametrize("wrapper", ("concat:", "tee:"))
+def test_source_literal_splits_compound_member_after_long_ffmpeg_chain(wrapper):
+    url = f"{wrapper * 2048}file:///tmp/local|{SYNTHETIC_ENDPOINT}"
+    assert list(source_literals.find_literals("src/client.js", f'const endpoint = "{url}";')) == [(1, url)]
+
+
+@pytest.mark.parametrize(("outer", "suffix"), [
+    ('"', r"""/a\"b'c)"""),
+    ("'", r'''/a\'b"c)'''),
+    ("`", r"""/a\`b'"c)"""),
+])
+def test_source_literal_uses_the_enclosing_quote(outer, suffix):
+    url = f"{SYNTHETIC_ENDPOINT}{suffix}"
+    source = f"const endpoint = {outer}{url}{outer};"
+    assert list(source_literals.find_literals("src/client.js", source)) == [(1, url)]
+
+
+@pytest.mark.parametrize(("path", "template", "newline"), [
+    ("src/client.js", 'const endpoint = "{}";', "\n"),
+    ("src/client.mjs", "const endpoint = '{}';", "\r\n"),
+    ("src/client.ts", 'const endpoint = "{}";', "\r"),
+    ("src/client.js", 'const endpoint = "{}";', "\u2028"),
+    ("src/client.js", 'const endpoint = "{}";', "\u2029"),
+    ("src/view.html", '<script>const endpoint = "{}";</script>', "\r\n"),
+    ("native/CMakeLists.txt", 'set(ENDPOINT "{}")', "\n"),
+    ("native/options.cmake", 'set(ENDPOINT "{}")', "\r\n"),
+])
+def test_source_literal_joins_quoted_continuations_with_raw_spans(path, template, newline):
+    continuation = "\\" + newline
+    raw = f"ht{continuation}tps:/{continuation}/{SYNTHETIC_RELATIVE[2:]}{continuation}"
+    assert list(source_literals.find_literals(path, template.format(raw))) == [(1, raw)]
+
+    relative = f"/{continuation}{SYNTHETIC_RELATIVE[1:]}"
+    assert list(source_literals.find_literals(path, template.format(relative))) == [(1, relative)]
+
+    excluded = f"https://ex{continuation}ample.com/{continuation}{SYNTHETIC_IP}"
+    assert list(source_literals.find_literals(path, template.format(excluded))) == []
+
+
+@pytest.mark.parametrize(("tag", "attribute"), [("img", "srcset"), ("link", "imagesrcset")])
+def test_source_literal_maps_decoded_srcset_boundaries_to_raw_spans(tag, attribute):
+    first = f"{SYNTHETIC_HTML_URL}/a?label=&quot;hi&quot;"
+    second = f"{SYNTHETIC_RELATIVE}/b&nbsp;detail"
+    third = f"{SYNTHETIC_HTML_URL}/c"
+    source = (
+        f'<{tag} {attribute}="data:image/png;base64,sample/{SYNTHETIC_IP}&#44;&#32;'
+        f'{first}&Tab;1x&#44;'
+        f'&#10;{second}&#44;&#32;{third}&#32;3x">'
+    )
+    assert list(source_literals.find_literals("src/view.html", source)) == [(1, first), (1, second), (1, third)]
+
+
+def test_source_literal_uses_markup_context_for_comments():
+    source = (
+        f"<!-- {SYNTHETIC_ENDPOINT}/ignored -->\n"
+        "<textarea><!--</textarea>\n"
+        f'<img src="{SYNTHETIC_HTML_URL}">\n'
+        f'<script>const marker = "<!--"; const endpoint = "{SYNTHETIC_ENDPOINT}";</script>\n'
+        f"<!-- {SYNTHETIC_ENDPOINT}/ignored -->\n"
+    )
+    assert list(source_literals.find_literals("src/view.html", source)) == [
+        (3, SYNTHETIC_HTML_URL), (4, SYNTHETIC_ENDPOINT),
+    ]
+
+
+def test_source_literal_html_textarea_ignores_self_closing_flag():
+    source = (
+        '<textarea/>\n'
+        f'<img src="{SYNTHETIC_HTML_URL}/text"><!--</textarea>\n'
+        f'<img src="{SYNTHETIC_HTML_URL}">\n'
+        f'<!-- {SYNTHETIC_ENDPOINT}/comment -->'
+    )
+    assert list(source_literals.find_literals("src/view.html", source)) == [(3, SYNTHETIC_HTML_URL)]
+
+
+@pytest.mark.parametrize("path", ("src/view.svg", "src/view.html", "src/view.xml"))
+def test_source_literal_masks_svg_title_comments(path):
+    source = (
+        f'<svg><title><!-- {SYNTHETIC_ENDPOINT}/comment --></title>'
+        f'<image href="{SYNTHETIC_ENDPOINT}"/></svg>'
+    )
+    assert list(source_literals.find_literals(path, source)) == [(1, SYNTHETIC_ENDPOINT)]
+
+
+def test_source_literal_uses_javascript_comment_context_inside_script():
+    raw = f"{SYNTHETIC_ENDPOINT}/a/*kept*/"
+    source = (
+        f"<script>// {SYNTHETIC_ENDPOINT}/line-comment\n"
+        f"/* {SYNTHETIC_IP} {SYNTHETIC_ENDPOINT}/block-comment */\n"
+        f'const endpoint = "{raw}"; // {SYNTHETIC_ENDPOINT}/trailing-comment\n'
+        f'const relative = "{SYNTHETIC_RELATIVE}";</script>'
+    )
+    assert list(source_literals.find_literals("src/view.html", source)) == [(3, raw), (4, SYNTHETIC_RELATIVE)]
+
+
+@pytest.mark.parametrize(("path", "template"), [
+    ("src/client.js", "{}"),
+    ("src/client.tsx", "{}"),
+    ("src/view.html", "<script>{}</script>"),
+    ("src/view.html", "<svg><script><![CDATA[{}]]></script></svg>"),
+    ("src/view.svg", f"<svg xmlns='{SVG_XML_NAMESPACE}'><script><![CDATA[{{}}]]></script></svg>"),
+])
+def test_source_literal_uses_javascript_tokens_in_script_context(path, template):
+    body = (
+        f'const label = "\U0001f680"; if (ready) /[//{SYNTHETIC_IP}]/.test(text); '
+        f'const endpoint = "{SYNTHETIC_ENDPOINT}";\n'
+        f'const ratio = 10 / 2; const second = "{SYNTHETIC_ENDPOINT}/division";\n'
+        "const value = `a ${(() => {\n"
+        f"  // {SYNTHETIC_ENDPOINT}/template-comment\n"
+        f"  const nested = `prefix ${{'{SYNTHETIC_ENDPOINT}/nested'}}`;\n"
+        "  return nested;\n"
+        "})()} tail`;\n"
+    )
+    assert list(source_literals.find_literals(path, template.format(body))) == [
+        (1, SYNTHETIC_ENDPOINT), (2, f"{SYNTHETIC_ENDPOINT}/division"), (5, f"{SYNTHETIC_ENDPOINT}/nested"),
+    ]
+
+
+@pytest.mark.parametrize(("path", "template"), [
+    ("src/view.svg", f"<svg xmlns='{SVG_XML_NAMESPACE}'><script>{{}}</script></svg>"),
+    ("src/view.xml", f"<root><svg xmlns='{SVG_XML_NAMESPACE}'><script>{{}}</script></svg></root>"),
+    ("src/view.xml", f"<root xmlns:s='{SVG_XML_NAMESPACE}'><s:script>{{}}</s:script></root>"),
+    ("src/view.html", "<svg><script>{}</script></svg>"),
+])
+def test_source_literal_decodes_svg_script_text_at_raw_offsets(path, template):
+    raw = f"// {SYNTHETIC_ENDPOINT}/comment&#10;const endpoint = &quot;{SYNTHETIC_HTML_URL}&quot;;"
+    source = template.format(raw)
+    assert list(source_literals.find_literals(path, source)) == [(1, SYNTHETIC_HTML_URL)]
+    cdata = f'<![CDATA[const endpoint = "{SYNTHETIC_HTML_URL}";]]>'
+    assert list(source_literals.find_literals(path, template.format(cdata))) == []
+
+
+def test_source_literal_resolves_and_restores_xml_script_namespaces():
+    raw = f"const endpoint = &quot;{SYNTHETIC_HTML_URL}&quot;;"
+    source = (
+        f'<root xmlns:s="{SVG_XML_NAMESPACE}">'
+        f'<inner xmlns:s="urn:other"><s:script>{raw}</s:script></inner>\n'
+        f'<s:script>{raw}</s:script></root>'
+    )
+    assert list(source_literals.find_literals("src/view.xml", source)) == [(2, SYNTHETIC_HTML_URL)]
+
+
+def test_source_literal_omits_xml_processing_instructions_outside_cdata():
+    source = (
+        f'<svg xmlns="{SVG_XML_NAMESPACE}"><script>'
+        f'<?audit check > "{SYNTHETIC_ENDPOINT}/instruction" ?>\n'
+        f'<![CDATA[const label = "<?audit {SYNTHETIC_ENDPOINT}/cdata ?>";]]>\n'
+        f'const endpoint = &quot;{SYNTHETIC_HTML_URL}&quot;;</script></svg>'
+    )
+    assert list(source_literals.find_literals("src/view.svg", source)) == [
+        (2, f"{SYNTHETIC_ENDPOINT}/cdata"), (3, SYNTHETIC_HTML_URL),
+    ]
+
+
+@pytest.mark.parametrize(("attributes", "executable"), [
+    ("", True),
+    (' language=""', True),
+    (' language="JavaScript"', True),
+    (' type="" language="anything"', True),
+    (' type=" text/javascript "', True),
+    (' type="MODULE"', True),
+    (' type=" module "', False),
+    (' type="text/javascript; charset=utf-8"', False),
+    (' language="javascript; charset=utf-8"', False),
+    (' type=" " language="javascript"', False),
+    (' type="application/json"', False),
+])
+def test_source_literal_classifies_html_script_type_and_language(attributes, executable):
+    source = f"<script{attributes}>// {SYNTHETIC_ENDPOINT}</script>"
+    expected = [] if executable else [(1, SYNTHETIC_ENDPOINT)]
+    assert list(source_literals.find_literals("src/view.html", source)) == expected
+
+
+@pytest.mark.parametrize(("path", "template"), [
+    ("src/view.html", "<svg>{}</svg>"),
+    ("src/view.svg", f'<svg xmlns="{SVG_XML_NAMESPACE}">{{}}</svg>'),
+])
+def test_source_literal_svg_script_ignores_legacy_language(path, template):
+    source = template.format(
+        f'<script language="unknown">// {SYNTHETIC_ENDPOINT}/comment\n'
+        f'const endpoint = "{SYNTHETIC_ENDPOINT}";</script>'
+    )
+    assert list(source_literals.find_literals(path, source)) == [(2, SYNTHETIC_ENDPOINT)]
+
+
+def test_source_literal_passes_classic_and_module_modes_explicitly():
+    raw = f'export default "{SYNTHETIC_ENDPOINT}";'
+    assert list(source_literals.find_literals("src/view.html", f'<script type="module">{raw}</script>')) == [
+        (1, SYNTHETIC_ENDPOINT),
+    ]
+    with pytest.raises(source_literals.ScreenError, match="Could not parse a committed JavaScript"):
+        list(source_literals.find_literals("src/view.html", f"<script>{raw}</script>"))
+
+
+@pytest.mark.parametrize("separator", ("\r", "\r\n", "\u2028", "\u2029"))
+def test_source_literal_counts_raw_javascript_line_separators(separator):
+    source = f'let ready = true;{separator}const endpoint = "{SYNTHETIC_ENDPOINT}";'
+    assert list(source_literals.find_literals("src/client.js", source)) == [(2, SYNTHETIC_ENDPOINT)]
+
+
+@pytest.mark.parametrize(("separator", "line"), [("\r", 2), ("\r\n", 2), ("\u2028", 1), ("\u2029", 1)])
+def test_source_literal_counts_document_line_endings_in_markup(separator, line):
+    source = f'<p>Label{separator}<a href="{SYNTHETIC_ENDPOINT}">Link</a></p>'
+    assert list(source_literals.find_literals("src/view.html", source)) == [(line, SYNTHETIC_ENDPOINT)]
+
+
+def test_source_literal_preserves_react_client_jsx_namespaces():
+    source = (
+        f'<><svg><desc><g xmlns="{SYNTHETIC_ENDPOINT}/desc" /></desc>'
+        f'<title><g xmlns="{SYNTHETIC_ENDPOINT}/title" /></title>'
+        f'<foreignObject><div xmlns="{SYNTHETIC_ENDPOINT}/html" /></foreignObject></svg>'
+        f'<math><mi><mrow xmlns="{SYNTHETIC_ENDPOINT}/math" /></mi></math></>'
+    )
+    assert list(source_literals.find_literals("src/view.tsx", source)) == [(1, f"{SYNTHETIC_ENDPOINT}/html")]
+
+
+def test_source_literal_requires_a_known_react_host_context_for_namespaces():
+    source = (
+        f'<svg><><g xmlns="{SYNTHETIC_ENDPOINT}/fragment" /></>'
+        f'{{<g xmlns="{SYNTHETIC_ENDPOINT}/child" />}}'
+        f'{{createPortal(<div xmlns="{SYNTHETIC_ENDPOINT}/portal" />, document.body)}}'
+        f'<Wrapper><div xmlns="{SYNTHETIC_ENDPOINT}/component" /></Wrapper>'
+        f'<g xmlns:custom="{SYNTHETIC_ENDPOINT}/ordinary" /></svg>'
+    )
+    assert list(source_literals.find_literals("src/view.tsx", source)) == [
+        (1, f"{SYNTHETIC_ENDPOINT}/{suffix}") for suffix in ("portal", "component", "ordinary")
+    ]
+
+
+def test_source_literal_uses_babel_jsx_numeric_entity_dialect():
+    digits = SYNTHETIC_RELATIVE[2:]
+    lower = f"&#x2F;&#x2F;{digits}"
+    upper = f"&#X2F;&#X2F;{digits}"
+    source = f'<><img src="{lower}" /><img src="{upper}" /></>'
+    assert list(source_literals.find_literals("src/view.tsx", source)) == [(1, lower)]
+
+
+def test_source_literal_uses_babel_jsx_named_entity_dialect():
+    source = f'<img title="&lang;marker&rang; &apos;" src="{SYNTHETIC_HTML_URL}" />'
+    assert list(source_literals.find_literals("src/view.tsx", source)) == [(1, SYNTHETIC_HTML_URL)]
+
+
+def test_source_literal_parses_foundry_tsx_generic_arrow_before_comments_and_continuation():
+    raw = f"{SYNTHETIC_ENDPOINT}\\\n/continued"
+    source = (
+        "const longApi = <T,>(path: string, init?: RequestInit) => api<T>(path, init, fetchWithLongDeadline);\n"
+        f"// {SYNTHETIC_ENDPOINT}/comment\n"
+        f'const view = <Panel endpoint="{SYNTHETIC_HTML_URL}/attribute" />;\n'
+        f'const endpoint = "{raw}";\n'
+    )
+    assert list(source_literals.find_literals("src/main.tsx", source)) == [
+        (3, f"{SYNTHETIC_HTML_URL}/attribute"), (4, raw),
+    ]
+
+
+@pytest.mark.parametrize(("path", "template"), [
+    ("src/view.svg", '<svg xmlns:ns="{namespace}"><image href="{endpoint}"/></svg>'),
+    ("src/view.xml", '<svg xmlns:ns="{namespace}"><image href="{endpoint}"/></svg>'),
+    ("src/view.tsx", 'const view = <svg xmlnsXlink="{namespace}"><image href="{endpoint}"/></svg>;'),
+])
+def test_source_literal_preserves_decoded_attribute_spans_and_namespace_exclusions(path, template):
+    namespace = f"https&#58;//{SYNTHETIC_IP}/schema"
+    endpoint = f"{SYNTHETIC_HTML_URL}/a?x=1&amp;y=2"
+    assert list(source_literals.find_literals(path, template.format(namespace=namespace, endpoint=endpoint))) == [
+        (1, endpoint),
+    ]
+
+
+@pytest.mark.parametrize("newline", ("\n", "\r\n"))
+def test_source_literal_uses_python_string_continuation_semantics(newline):
+    continuation = "\\" + newline
+    raw = f"ht{continuation}tps:{SYNTHETIC_RELATIVE}"
+    excluded = f"https://ex{continuation}ample.com/{continuation}{SYNTHETIC_IP}"
+    source = f'endpoint = """{raw}"""\n'
+    assert list(source_literals.find_literals("src/probe.py", source)) == [(1, raw)]
+    assert list(source_literals.find_literals("src/probe.py", f'endpoint = f"{raw}"\n')) == [(1, raw)]
+    assert list(source_literals.find_literals("src/probe.py", f'endpoint = r"{raw}"\n')) == []
+    assert list(source_literals.find_literals("src/probe.py", f'endpoint = "{excluded}"\n')) == []
+
+
+@pytest.mark.parametrize(("body", "source_text", "diagnostic"), [
+    ("startup", "", "Could not initialize the trusted JavaScript parser"),
+    ("threading.Event().wait()", "x" * (512 * 1024), "parser exchange timed out"),
+    ("sys.stdin.buffer.readline(); sys.stdin.buffer.read()", "", "parser exchange timed out"),
+    ("sys.stdin.buffer.readline(); print('invalid', flush=True)", "", "Could not parse a committed JavaScript"),
+    ("sys.stdin.buffer.readline(); print(' ' * 8192, flush=True)", "", "Could not parse a committed JavaScript"),
+    (
+        "sys.stdin.buffer.readline(); print('[]', flush=True); threading.Event().wait()",
+        "", "parser did not shut down cleanly",
+    ),
+])
+def test_source_literal_parser_bounds_io_and_reaps_failures(monkeypatch, body, source_text, diagnostic):
+    processes = []
+    popen = subprocess.Popen
+
+    def capture(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    status = (json.dumps("startup" if body == "startup" else "ready") + "\n").encode("ascii")
+    command = [
+        sys.executable, "-I", "-B", "-c",
+        f"import sys, threading; sys.stdout.buffer.write({status!r}); sys.stdout.buffer.flush()",
+    ]
+    if body != "startup":
+        command[-1] += f"; {body}"
+    monkeypatch.setattr(source_literals, "javascript_command", lambda: command)
+    monkeypatch.setattr(source_literals.subprocess, "Popen", capture)
+    monkeypatch.setattr(source_literals, "JS_EXCHANGE_TIMEOUT", 1)
+    monkeypatch.setattr(source_literals, "JS_CLEANUP_TIMEOUT", 1)
+    monkeypatch.setattr(source_literals, "JS_RESPONSE_LIMIT", 4096)
+    with pytest.raises(source_literals.ScreenError, match=diagnostic):
+        with source_literals.javascript_tokenizer() as spans:
+            spans(source_text, ".js")
+    assert len(processes) == 1
+    assert processes[0].poll() is not None
+
+
+@pytest.mark.parametrize("path", ("native/CMakeLists.txt", "native/options.cmake"))
+def test_source_literal_cmake_uses_argument_and_comment_boundaries(path):
+    escaped = rf"{SYNTHETIC_ENDPOINT}\#fragment\(raw\)"
+    bracket = f"{SYNTHETIC_ENDPOINT}/a)b"
+    quoted = f"{SYNTHETIC_ENDPOINT}/c'd)"
+    legacy = f"{SYNTHETIC_ENDPOINT}/c'd"
+    source = (
+        f"set(COMPACT {SYNTHETIC_ENDPOINT})\n"
+        f"set(ESCAPED {escaped})\n"
+        f"set(BRACKET [==[{bracket}]==])\n"
+        f'set(QUOTED "\n# {quoted}\n")\n'
+        f"set(EMBEDDED prefix[=[value# {SYNTHETIC_ENDPOINT}/ignored\n"
+        f"    {SYNTHETIC_RELATIVE})\n"
+        "# ]=]\n"
+        f"#[==[\n]=] {SYNTHETIC_ENDPOINT}/ignored\n]==]\n"
+        f'set(LEGACY -DKEY="{legacy}")\n'
+    )
+    assert list(source_literals.find_literals(path, source)) == [
+        (1, SYNTHETIC_ENDPOINT), (2, escaped), (3, bracket), (5, quoted),
+        (8, SYNTHETIC_RELATIVE), (13, legacy),
+    ]
+
+
+@pytest.mark.parametrize("newline", ("\n", "\r\n"))
+def test_source_literal_cmake_brackets_discard_the_initial_newline(newline):
+    source = f"set(ENDPOINT [==[{newline}{SYNTHETIC_RELATIVE}]==])"
+    assert list(source_literals.find_literals("native/options.cmake", source)) == [(2, SYNTHETIC_RELATIVE)]
+
+
+@pytest.mark.parametrize(("path", "source", "suffixes"), [
+    ("src/client.py", f'entry = {{"$ref": "{SYNTHETIC_ENDPOINT}", "predicateType": "{SYNTHETIC_ENDPOINT}"}}\n', ("", "")),
     ("src/application.json", json.dumps({
         key: SYNTHETIC_ENDPOINT for key in ("$id", "$schema", "$ref", "_type", "predicateType")
-    }), 5),
+    }), ("",) * 5),
     ("schemas/probe.schema.json", json.dumps({
         "$schema": SCHEMA_DIALECT,
         "$defs": {"item": {"$ref": SYNTHETIC_ENDPOINT}},
         "examples": [{"$ref": SYNTHETIC_ENDPOINT}],
-    }), 1),
+    }), ("",)),
     ("src/statement.json", json.dumps({
         "_type": ATTESTATION_TYPE,
         "subject": [{"name": "sample", "digest": {"sha256": "0" * 64}}],
         "predicateType": SYNTHETIC_ENDPOINT,
         "predicate": {"predicateType": SYNTHETIC_ENDPOINT},
-    }), 1),
+    }), ("",)),
     ("src/view.html", (
         f'<script>const s = "<svg xmlns=\'{SYNTHETIC_ENDPOINT}\'/>";</script>'
         f'<div data-note="xmlns=\'{SYNTHETIC_ENDPOINT}\'"></div>'
         f'<div xmlns="{SYNTHETIC_ENDPOINT}"></div><svg xmlns="{SYNTHETIC_ENDPOINT}"></svg>'
-    ), 3),
+    ), ("'/", "'", "")),
 ])
-def test_source_literal_requires_real_identifier_context(path, source, match_count):
-    assert list(source_literals.find_literals(path, source)) == [(1, SYNTHETIC_ENDPOINT)] * match_count
+def test_source_literal_requires_real_identifier_context(path, source, suffixes):
+    assert list(source_literals.find_literals(path, source)) == [(1, SYNTHETIC_ENDPOINT + suffix) for suffix in suffixes]
 
 
 @pytest.mark.parametrize(("path", "source", "expected"), [
@@ -145,6 +567,68 @@ def test_source_literal_requires_valid_identifier_uri(path, source, expected):
     assert list(source_literals.find_literals(path, source)) == [(1, literal) for literal in expected]
 
 
+@pytest.mark.parametrize(("path", "tag"), [("src/view.html", "svg"), ("src/view.svg", "svg"), ("src/schema.xml", "schema")])
+def test_source_literal_masks_decoded_namespace_identifiers(path, tag):
+    identifier = f"https&#58;//{SYNTHETIC_IP}/schema?x=1&amp;y=2"
+    source = f'<{tag} xmlns:xlink="{identifier}" data-endpoint="{SYNTHETIC_IP}"/>'
+    assert list(source_literals.find_literals(path, source)) == [(1, SYNTHETIC_IP)]
+
+
+@pytest.mark.parametrize(("prefix", "valid"), [
+    ("\u00e9cran", True),
+    ("\u0628\u064a\u0627\u0646", True),
+    ("\u200cpart\u00b7\u203f\u0301", True),
+    ("\U00010400x", True),
+    ("\u0301mark", False),
+    ("\u00d7symbol", False),
+    ("x:extra", False),
+    ("9prefix", False),
+])
+@pytest.mark.parametrize("path", ("src/view.svg", "src/view.xml"))
+def test_source_literal_namespace_prefix_uses_xml_ncname(path, prefix, valid):
+    source = f'<svg xmlns:{prefix}="{SYNTHETIC_ENDPOINT}"/>'
+    assert list(source_literals.find_literals(path, source)) == ([] if valid else [(1, SYNTHETIC_ENDPOINT)])
+
+
+@pytest.mark.parametrize("tag", ("\u03b4elta", "\u0628\u064a\u0627\u0646", "\U00010400element", "_element"))
+def test_source_literal_uses_xml_unicode_element_start_names(tag):
+    source = f'<{tag} xmlns:ns="{SYNTHETIC_ENDPOINT}" data-endpoint="{SYNTHETIC_IP}"/>'
+    assert list(source_literals.find_literals("src/view.xml", source)) == [(1, SYNTHETIC_IP)]
+
+
+@pytest.mark.parametrize(("before", "element"), [
+    ("<svg><g>", "p"),
+    ("<math><mrow>", 'font face="sample"'),
+    ("<svg><g></p>", "x-widget"),
+    ("<svg><g></br>", "x-widget"),
+])
+def test_source_literal_applies_html_foreign_breakout_before_namespace_checks(before, element):
+    source = f'{before}<{element} xmlns="{SYNTHETIC_ENDPOINT}">'
+    assert list(source_literals.find_literals("src/view.html", source)) == [(1, SYNTHETIC_ENDPOINT)]
+
+
+def test_source_literal_foreign_integration_keeps_html_children_and_svg_siblings():
+    source = (
+        "<svg><title></p><br></title><foreignObject>"
+        f'<p xmlns="{SYNTHETIC_ENDPOINT}/html">text</p><br>'
+        f'</foreignObject><image xmlns="{SYNTHETIC_ENDPOINT}/namespace" href="{SYNTHETIC_HTML_URL}"/></svg>'
+    )
+    assert list(source_literals.find_literals("src/view.html", source)) == [
+        (1, f"{SYNTHETIC_ENDPOINT}/html"), (1, SYNTHETIC_HTML_URL),
+    ]
+
+
+def test_source_literal_treats_unquoted_svg_namespace_attributes_in_context():
+    source = (
+        f"<svg xmlns={SYNTHETIC_ENDPOINT}/namespace xmlns:xlink={SYNTHETIC_ENDPOINT}/xlink>"
+        f"<image xmlns:custom={SYNTHETIC_ENDPOINT}/attribute href={SYNTHETIC_HTML_URL} /></svg>"
+        f"<div xmlns={SYNTHETIC_ENDPOINT}/html></div>"
+    )
+    assert list(source_literals.find_literals("src/view.html", source)) == [
+        (1, f"{SYNTHETIC_ENDPOINT}/attribute"), (1, SYNTHETIC_HTML_URL), (1, f"{SYNTHETIC_ENDPOINT}/html"),
+    ]
+
+
 @pytest.mark.parametrize("rows", [
     [{"path": "src/client.py", "literal": SYNTHETIC_ENDPOINT}],
     [{"path": "src/client.py", "literal": SYNTHETIC_ENDPOINT, "reason": " \t"}],
@@ -167,6 +651,89 @@ def test_source_literal_requires_valid_exact_allowlist_rows(root, monkeypatch, r
     with pytest.raises(source_literals.ScreenError, match="allowlist or its base schema is invalid") as error:
         source_literals.load_allowlist(base, candidate)
     assert SYNTHETIC_ENDPOINT not in str(error.value)
+
+
+@pytest.mark.parametrize(("path", "template", "prefix", "suffix"), [
+    ("src/client.py", 'endpoint = "{}"', f"{SYNTHETIC_ENDPOINT}/a", ")b"),
+    ("src/client.py", 'endpoint = "{}"', f"{SYNTHETIC_ENDPOINT}/c", "(d"),
+    ("src/client.py", 'endpoint = "{}"', f"{SYNTHETIC_ENDPOINT}/a", "'b"),
+    ("src/client.py", "endpoint = '{}'", f"{SYNTHETIC_ENDPOINT}/a", '"b'),
+    ("src/client.py", 'endpoint = "{}"', f"{SYNTHETIC_ENDPOINT}/a", r"""\"b'c"""),
+    ("src/client.py", "endpoint = '{}'", f"{SYNTHETIC_ENDPOINT}/a", r'''\'b"c'''),
+    ("src/view.html", "<a href={}>service</a>", SYNTHETIC_RELATIVE, "/(one(two))/v1"),
+    ("src/view.html", "<a href={}>service</a>", SYNTHETIC_HTML_URL, "/(one(two))/v1"),
+    ("src/view.html", '<a href="{}">service</a>', SYNTHETIC_ENDPOINT, "/a>b"),
+    ("src/view.html", '<link imagesrcset="{}&#32;2x">', SYNTHETIC_HTML_URL, "/a?label=&quot;hi&quot;"),
+    ("src/view.html", '<script>const endpoint = "{}";</script>', SYNTHETIC_ENDPOINT, "/&lt;&nbsp;"),
+    ("src/view.html", "<p>It's a fixture</p><script>const endpoint = '{}';</script>", SYNTHETIC_ENDPOINT, '/a"b'),
+    ("native/options.cmake", "set(ENDPOINT {})", SYNTHETIC_ENDPOINT, r"\#fragment\(raw\)"),
+    ("src/client.js", 'const endpoint = "{}";', SYNTHETIC_ENDPOINT, "\\\n/continued"),
+    ("src/client.js", 'const endpoint = "{}";', SYNTHETIC_ENDPOINT, "\\\n"),
+    ("src/client.js", 'const endpoint = "{}";', SYNTHETIC_ENDPOINT, "\\\u2028/continued"),
+    ("src/view.html", '<script>const endpoint = "{}";</script>', SYNTHETIC_ENDPOINT, "\\\u2029/continued"),
+    ("src/view.html", '<script>const endpoint = "{}";</script>', SYNTHETIC_ENDPOINT, "\\\r\n/continued"),
+    ("native/options.cmake", 'set(ENDPOINT "{}")', SYNTHETIC_ENDPOINT, "\\\n/continued"),
+    ("native/CMakeLists.txt", "set(ENDPOINT [=[\n{}]=])", SYNTHETIC_RELATIVE, "/bracket"),
+    ("src/client.js", 'const endpoint = "{}";', f"zmq:tcp:{SYNTHETIC_RELATIVE}", "/media"),
+    ("src/client.js", 'const endpoint = "{}";', f"concat:{SYNTHETIC_ENDPOINT}", "|file:///tmp/other"),
+    ("src/client.js", 'const endpoint = "{}";', f"tee:[f=mpegts]{SYNTHETIC_ENDPOINT}", "|file:///tmp/other"),
+    ("src/client.js", 'const endpoint = "{}";', f"tee:{SYNTHETIC_ENDPOINT}", r"|file:///tmp/local\\|copy"),
+    ("src/client.py", 'endpoint = "{}"', SYNTHETIC_ENDPOINT, "\\\n/continued"),
+    ("src/view.svg", '<svg><image href="{}"/></svg>', SYNTHETIC_HTML_URL, "/svg"),
+    ("src/view.tsx", 'const view = <svg><image href="{}"/></svg>;', SYNTHETIC_HTML_URL, "/jsx"),
+    ("src/view.xml", f'<svg xmlns="{SVG_XML_NAMESPACE}"><script>const endpoint = &quot;{{}}&quot;;</script></svg>',
+     SYNTHETIC_HTML_URL, "/script"),
+])
+def test_source_literal_screen_requires_exact_raw_allowlist_value(root, monkeypatch, path, template, prefix, suffix):
+    literal = prefix + suffix
+    row = {"path": path, "literal": prefix, "reason": "Synthetic fixture"}
+    schema = (root / source_literals.SCHEMA_PATH).read_bytes()
+    monkeypatch.setattr(source_literals, "event_base", lambda *_: "base")
+    monkeypatch.setattr(
+        source_literals, "git",
+        lambda _, ref: schema if ref.startswith("base:") else json.dumps({"schemaVersion": 1, "allowlist": [row]}).encode(),
+    )
+    monkeypatch.setattr(source_literals, "source_blobs", lambda *_: [(path, template.format(literal))])
+    with pytest.raises(source_literals.ScreenError, match="Move source network literals"):
+        source_literals.screen("pull_request", {}, "candidate")
+    row["literal"] = literal
+    source_literals.screen("pull_request", {}, "candidate")
+
+
+def test_source_literal_screen_requires_attribute_context_for_encoded_allowlist(root, monkeypatch):
+    path = "src/view.html"
+    policy = {"schemaVersion": 1, "allowlist": [
+        {"path": path, "literal": SYNTHETIC_HTML_URL, "reason": "Synthetic fixture"},
+    ]}
+    schema = (root / source_literals.SCHEMA_PATH).read_bytes()
+    monkeypatch.setattr(source_literals, "event_base", lambda *_: "base")
+    monkeypatch.setattr(
+        source_literals, "git",
+        lambda _, ref: schema if ref.startswith("base:") else json.dumps(policy).encode(),
+    )
+    monkeypatch.setattr(source_literals, "source_blobs", lambda *_: [
+        (path, f'<script>const endpoint = "{SYNTHETIC_HTML_URL}";</script>'),
+    ])
+    with pytest.raises(source_literals.ScreenError, match="no matching screened source span"):
+        source_literals.screen("pull_request", {}, "candidate")
+
+
+@pytest.mark.parametrize("separator", ("\u2028", "\u2029"))
+def test_source_literal_continued_allowlist_requires_a_committed_match(root, monkeypatch, separator):
+    path = "src/client.js"
+    literal = f"{SYNTHETIC_ENDPOINT}\\{separator}/continued"
+    policy = {"schemaVersion": 1, "allowlist": [
+        {"path": path, "literal": literal, "reason": "Synthetic fixture"},
+    ]}
+    schema = (root / source_literals.SCHEMA_PATH).read_bytes()
+    monkeypatch.setattr(source_literals, "event_base", lambda *_: "base")
+    monkeypatch.setattr(
+        source_literals, "git",
+        lambda _, ref: schema if ref.startswith("base:") else json.dumps(policy).encode(),
+    )
+    monkeypatch.setattr(source_literals, "source_blobs", lambda *_: [(path, "const endpoint = null;")])
+    with pytest.raises(source_literals.ScreenError, match="no matching screened source span"):
+        source_literals.screen("pull_request", {}, "candidate")
 
 
 @pytest.mark.parametrize("attributes", [
@@ -332,7 +899,7 @@ def test_codeowners_covers_hosted_ci_and_release_controls(root, codeowners_rules
         for script in re.findall(r"\bscripts/[\w.]+\.py\b", workflow.read_text(encoding="utf-8"))
     }
     required = {
-        "/.github/", "/ci/", "/scripts/__init__.py", "/scripts/*/", "/scripts/ci_known_failures.py",
+        "/.gitattributes", "/.github/", "/ci/", "/scripts/__init__.py", "/scripts/*/", "/scripts/ci_known_failures.py",
         "/scripts/run_required_pytest.py", "/scripts/run_local_capped.ps1",
         "/tests/conftest.py", "/tests/test_ci_hosted_contract.py",
         "/scripts/remotion_image_parity.py", "/tests/test_remotion_image_parity.py", "/tests/test_remotion_image_parity/",
@@ -1046,10 +1613,25 @@ def test_preflight_requires_an_approved_pull_request_opener(root, commit_identit
 def test_preflight_checks_committed_package_resources(root):
     workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
     jobs = workflow["jobs"]
-    commands = "\n".join(step.get("run", "") for step in jobs["preflight"]["steps"])
+    steps = jobs["preflight"]["steps"]
+    commands = "\n".join(step.get("run", "") for step in steps)
     assert "tests/test_package_resources.py::test_generated_package_resources_match_authoritative_files" in commands
     assert "sync_package_resources.py" not in commands
     assert "preflight" in jobs["ci-gate"]["needs"]
+    [(setup, node)] = [(i, step) for i, step in enumerate(steps) if step.get("uses", "").startswith("actions/setup-node@")]
+    [pytest_step] = [i for i, step in enumerate(steps) if "tests/test_ci_hosted_contract.py" in step.get("run", "")]
+    assert setup < pytest_step
+    assert node["uses"] == "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1"
+    assert node["with"] == {
+        "node-version-file": "ci/source-literal-node-version",
+        "package-manager-cache": False,
+    }
+    for name in ("python-fast-run", "python-backend-run", "python-heavy", "python-affected"):
+        [shard_node] = [
+            step for step in jobs[name]["steps"] if step.get("uses", "").startswith("actions/setup-node@")
+        ]
+        assert shard_node == node, f"{name} must use the same Node pin as preflight"
+    assert not re.search(r"\b(?:npm|npx|pnpm|yarn)\s", commands)
 
 
 REVIEW_TEST_MODULE = "tests/test_coverage_case.py"
