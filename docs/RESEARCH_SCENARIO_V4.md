@@ -54,6 +54,12 @@ missing mechanism first within each deal until it covers three mechanisms.
 Legal moves guide the search order. Only the proved move of a fully qualified
 clip counts toward coverage. Each deal still contributes at most one clip.
 
+The shard index records fixed encoded meter rejection codes.
+`encoded_meter_decode_short` identifies an AAC decode shorter than its packet
+duration. `encoded_meter_integrated_block_count_invalid` identifies a decode
+that covers the packet duration but has an invalid integrated EBU R128 block
+count. Raw FFmpeg output stays out of the shard index. [Encoded meter](../src/baloot_platform/video/media_validation.py)
+
 The seal considers qualified shard candidates by descending full-precision
 ENGINE-INTEREST score, with ties resolved by ascending candidate ID. It excludes
 any candidate that shares an `exactStateId`, `dealHash`, `scenarioFamily` or

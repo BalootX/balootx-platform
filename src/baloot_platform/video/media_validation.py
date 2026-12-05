@@ -276,13 +276,21 @@ def _encoded_meter_values(log: str, *, duration_samples: int) -> tuple[float, fl
         or nonfinite != (0, 0)
         or not math.isfinite(peak)
         or remainder
-        or samples < duration_samples
-        or len(readings) < 4
-        or len(readings) != samples // (_AAC_SAMPLE_RATE // 10)
         or not all(math.isfinite(reading) for reading in readings)
     ):
         raise EncodedLoudnessError(
-            "encoded_meter_decode_incomplete", "encoded loudness requires a complete, finite audio decode",
+            "encoded_meter_decode_incomplete",
+            "encoded loudness requires a complete, finite audio decode",
+        )
+    if samples < duration_samples:
+        raise EncodedLoudnessError(
+            "encoded_meter_decode_short",
+            "decoded audio is shorter than the first AAC stream's packet duration",
+        )
+    if len(readings) < 4 or len(readings) != samples // (_AAC_SAMPLE_RATE // 10):
+        raise EncodedLoudnessError(
+            "encoded_meter_integrated_block_count_invalid",
+            "encoded loudness requires the expected number of integrated EBU R128 blocks",
         )
     return readings[-1], peak, samples
 
