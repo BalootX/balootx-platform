@@ -13,6 +13,7 @@ import pytest
 
 
 _MISSING_TEMP_DEADLINE_SECONDS = 45
+_FIXTURE_CLEANUP_SECONDS = 5
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
@@ -216,7 +217,7 @@ exit 0
     return outcome
 
 
-def _trace_launcher(args, env, trace_dir):
+def _trace_launcher(args, env, trace_dir, *, fixture=None):
     class TraceProcess(subprocess.Popen):
         def __init__(self):
             self.pipe_eof = {"stdout": None, "stderr": None}
@@ -225,7 +226,8 @@ def _trace_launcher(args, env, trace_dir):
             self.observation_lock = Lock()
             self.deadline = None
             self.window_started = None
-            super().__init__(args, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            super().__init__(args, env=env, text=True, stdin=subprocess.PIPE if fixture else None,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              creationflags=subprocess.CREATE_NO_WINDOW)
 
         def _observe_exit(self):
@@ -257,7 +259,11 @@ def _trace_launcher(args, env, trace_dir):
     process = TraceProcess()
     failure = None
     try:
-        stdout, stderr = process.communicate(timeout=_MISSING_TEMP_DEADLINE_SECONDS)
+        if fixture:
+            fixture.assign(process)
+        stdout, stderr = process.communicate(
+            input="1" if fixture else None, timeout=_MISSING_TEMP_DEADLINE_SECONDS,
+        )
     except Exception as error:
         failure = error
         raise
@@ -303,15 +309,26 @@ def _trace_launcher(args, env, trace_dir):
             observed["launcherCreated"] = _launcher_created_at(process)
         except OSError as error:
             observed["launcherIdentityError"] = type(error).__name__
-        if failure is not None:
-            cleanup = _clean_traced_launcher(process, trace_dir, observed["launcherCreated"])
+        if failure is not None or fixture:
+            if fixture:
+                observed["fixture"] = trace_dir.name
+                cleanup_started = monotonic()
+                cleanup_deadline = cleanup_started + _FIXTURE_CLEANUP_SECONDS
+                cleanup = fixture.stop(process, cleanup_deadline)
+                for reader in (getattr(process, "stdout_thread", None), getattr(process, "stderr_thread", None)):
+                    if reader is not None:
+                        reader.join(max(0, cleanup_deadline - monotonic()))
+                cleanup["startedAt"] = cleanup_started
+                cleanup["finishedAt"] = monotonic()
+            else:
+                cleanup = _clean_traced_launcher(process, trace_dir, observed["launcherCreated"])
             with process.observation_lock:
                 observed["afterCleanupPipeEof"] = process.pipe_eof.copy()
                 observed["afterCleanupPipeErrors"] = process.pipe_errors.copy()
             if any(ended is None for ended in observed["afterCleanupPipeEof"].values()):
                 cleanup["errors"].append("both_pipe_eofs_not_observed_after_cleanup")
             observed["cleanup"] = cleanup
-            if cleanup["errors"]:
+            if failure is not None and cleanup["errors"]:
                 failure.add_note("Diagnostic cleanup: " + ", ".join(cleanup["errors"]))
         try:
             (trace_dir / "parent.json").write_text(json.dumps(observed) + "\n", encoding="utf-8")
@@ -322,6 +339,50 @@ def _trace_launcher(args, env, trace_dir):
             else:
                 print(detail, file=sys.stderr)
     return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+
+@pytest.mark.skipif(
+    os.name != "nt" or not os.environ.get("BALOOT_LAUNCHER_TRACE_DIR"), reason="Hosted Windows launcher diagnostic",
+)
+@pytest.mark.parametrize("case", ["launcher-running", "descendant-holds-stdout"])
+def test_trace_launcher_distinguishes_timeout_states(case):
+    from scripts.windows_launcher_timeout_fixture import LauncherFixtureJob
+
+    root = Path(__file__).resolve().parents[1]
+    trace_dir = Path(os.environ["BALOOT_LAUNCHER_TRACE_DIR"]) / "controlled" / case
+    trace_dir.mkdir(parents=True)
+    command = [sys.executable, "-I", "-B", str(root / "scripts/windows_launcher_timeout_fixture.py"), case]
+    with LauncherFixtureJob() as job, pytest.raises(subprocess.TimeoutExpired):
+        _trace_launcher(command, os.environ, trace_dir, fixture=job)
+
+    evidence = json.loads((trace_dir / "parent.json").read_bytes())
+    start, deadline = evidence["windowStarted"], evidence["deadline"]
+    assert deadline - start == pytest.approx(_MISSING_TEMP_DEADLINE_SECONDS, abs=0.000001, rel=0)
+    assert evidence["fixture"] == case and evidence["timedOut"]
+    assert evidence["launcherCreated"] > 0 and "launcherIdentityError" not in evidence
+    assert evidence["pipeEof"]["stdout"] is None
+    assert evidence["pipeErrors"] == evidence["afterCleanupPipeErrors"] == {"stdout": None, "stderr": None}
+    cleanup = evidence["cleanup"]
+    assert not cleanup["errors"], cleanup
+    assert cleanup["method"] == "fixture_job"
+    assert deadline <= cleanup["startedAt"] <= cleanup["finishedAt"]
+    assert cleanup["finishedAt"] - cleanup["startedAt"] <= _FIXTURE_CLEANUP_SECONDS
+    assert all(start <= eof <= cleanup["finishedAt"] for eof in evidence["afterCleanupPipeEof"].values())
+    assert cleanup["startedAt"] <= evidence["afterCleanupPipeEof"]["stdout"]
+
+    if case == "launcher-running":
+        assert evidence["exitTiming"] == "running_at_deadline" and evidence["sampleExitCode"] is None
+        assert evidence["exitObservation"] is None and evidence["pipeEof"]["stderr"] is None
+        assert cleanup["before"] == {"total": 1, "active": 1}
+        assert cleanup["after"] == {"total": 1, "active": 0}
+        assert cleanup["rootExitCode"] == 1
+    else:
+        assert evidence["exitTiming"] == "observer_by_deadline" and evidence["sampleExitCode"] == 0
+        assert start <= evidence["exitObservation"]["at"] <= deadline and evidence["exitObservation"]["code"] == 0
+        assert start <= evidence["pipeEof"]["stderr"] <= deadline
+        assert cleanup["before"] == {"total": 2, "active": 1}
+        assert cleanup["after"] == {"total": 2, "active": 0}
+        assert cleanup["rootExitCode"] == 0
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
