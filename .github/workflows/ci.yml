@@ -3,6 +3,7 @@ name: ci
 on:
   schedule:
     - cron: '0 20 * * *'
+    - cron: '7 2,8,14 * * *'
   workflow_dispatch:
     inputs:
       viewer-seat-proof:
@@ -110,7 +111,7 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install 'pytest>=8.3' 'PyYAML>=6.0' 'ruff>=0.11' 'jsonschema>=4.23'
       - run: |
-          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py
+          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py
           python -m compileall -q src scripts sdk/python
           python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py \
             tests/test_package_resources.py::test_generated_package_resources_match_authoritative_files
@@ -436,7 +437,9 @@ jobs:
           BALOOT_FOUNDRY_AUDIT_BASE_CSS: ${{ github.event_name == 'pull_request' && format('{0}/foundry-audit-base.css', runner.temp) || '' }}
       - name: Retain the tested Foundry build for dev
         id: dev-foundry-upload
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: >-
+          success() && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || (github.event_name == 'schedule' && github.ref_protected))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dev-foundry-${{ github.run_attempt }}
@@ -1559,13 +1562,15 @@ jobs:
     needs: [ci-gate]
     # Override implicit success() so expected upstream skips do not suppress a green gate.
     if: >-
-      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      needs.ci-gate.result == 'success'
+      !cancelled() && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' &&
+      (github.event_name == 'push' || (github.event_name == 'schedule' && github.ref_protected))
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-4
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
+      security-events: read
       id-token: write
       attestations: write
     steps:
@@ -1583,6 +1588,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.ci-gate.outputs.dev-foundry-artifact-id }}
           path: ${{ runner.temp }}/dev-foundry
+          digest-mismatch: error
       - name: Replace packaged Foundry with the tested build
         shell: python
         run: |
@@ -1640,6 +1646,17 @@ jobs:
           test -n "$asset"
           curl --fail --silent --show-error --max-time 5 --output /dev/null "$base$asset"
           docker save "$image" | gzip -1n > "$RUNNER_TEMP/dev-runtime.tar.gz"
+      - if: github.event_name == 'schedule'
+        uses: *download-artifact
+        with:
+          name: nightly-full-result-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tier3-full
+          digest-mismatch: error
+      - name: Require exact managed CodeQL and full-suite evidence before attestation
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I ci/tier3.py security
       - name: Attest the exact runtime archive
         id: dev-attestation
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -1649,13 +1666,27 @@ jobs:
         env:
           BUNDLE_PATH: ${{ steps.dev-attestation.outputs.bundle-path }}
         run: cp -- "$BUNDLE_PATH" "$RUNNER_TEMP/dev-runtime.intoto.jsonl"
+      - name: Verify the scheduled runtime's provenance and record LKGR
+        if: github.event_name == 'schedule'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FOUNDRY_ARTIFACT_ID: ${{ needs.ci-gate.outputs.dev-foundry-artifact-id }}
+        run: |
+          gh attestation verify "$RUNNER_TEMP/dev-runtime.tar.gz" --repo "$GITHUB_REPOSITORY" \
+            --bundle "$RUNNER_TEMP/dev-runtime.intoto.jsonl" --source-ref "$GITHUB_REF" \
+            --source-digest "$GITHUB_SHA" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+            --signer-digest "$GITHUB_SHA" --deny-self-hosted-runners --format json \
+            > "$RUNNER_TEMP/tier3-runtime-provenance.json"
+          python -I ci/tier3.py lkgr
       - name: Publish the attested dev runtime
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dev-runtime-${{ github.sha }}-${{ github.run_attempt }}
+          name: ${{ format('{0}-{1}-{2}', github.event_name == 'schedule' && 'tier3-lkgr-runtime' || 'dev-runtime', github.sha, github.run_attempt) }}
           path: |
             ${{ runner.temp }}/dev-runtime.tar.gz
             ${{ runner.temp }}/dev-runtime.intoto.jsonl
+            ${{ github.event_name == 'schedule' && format('{0}/tier3-lkgr.json', runner.temp) || '' }}
           compression-level: 0
           if-no-files-found: error
           retention-days: 1

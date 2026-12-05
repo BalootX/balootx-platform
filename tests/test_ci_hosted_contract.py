@@ -1,5 +1,6 @@
 """Hosted workflow policy and its fail-closed producer contract."""
 import ast
+from hashlib import sha256
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
 from ipaddress import IPv4Address, IPv6Address
 import json
@@ -18,7 +19,7 @@ import yaml
 from jsonschema import Draft202012Validator, ValidationError
 
 from ci import commit_screen, critical_review, source_literals
-from ci import review_verdict_poster
+from ci import review_verdict_poster, tier3
 from scripts import ci_scope
 from scripts import run_required_pytest
 from scripts import verify_qa_journey
@@ -915,7 +916,7 @@ def test_commit_screen_workflow_loads_only_trusted_evaluator(root, tmp_path, scr
 def test_hosted_ci_contract(root):
     workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
     triggers = workflow[True]  # PyYAML's YAML 1.1 spelling of on.
-    assert triggers["schedule"] == [{"cron": "0 20 * * *"}]
+    assert triggers["schedule"] == [{"cron": "0 20 * * *"}, {"cron": "7 2,8,14 * * *"}]
     assert triggers["push"] == {"branches": ["main"]}
     assert triggers["merge_group"] == {"types": ["checks_requested"], "branches": ["main"]}
     assert "pull_request_target" not in triggers
@@ -1962,12 +1963,14 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     runtime = jobs["dev-runtime"]
     assert runtime["needs"] == ["ci-gate"]
-    assert runtime["if"] == (
-        "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' "
-        "&& needs.ci-gate.result == 'success'"
+    assert " ".join(runtime["if"].split()) == (
+        "!cancelled() && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' && "
+        "(github.event_name == 'push' || (github.event_name == 'schedule' && github.ref_protected))"
     )
     assert runtime["permissions"] == {
         "contents": "read",
+        "actions": "read",
+        "security-events": "read",
         "id-token": "write",
         "attestations": "write",
     }
@@ -1976,14 +1979,17 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
         for step in jobs["foundry"]["steps"]
         if step.get("name") == "Retain the tested Foundry build for dev"
     )
-    assert foundry["if"] == "success() && github.event_name == 'push' && github.ref == 'refs/heads/main'"
+    assert foundry["if"] == (
+        "success() && github.ref == 'refs/heads/main' && "
+        "(github.event_name == 'push' || (github.event_name == 'schedule' && github.ref_protected))"
+    )
     assert jobs["foundry"]["outputs"]["dev-artifact-id"] == (
         "${{ steps." + foundry["id"] + ".outputs.artifact-id }}"
     )
     assert jobs["ci-gate"]["outputs"]["dev-foundry-artifact-id"] == (
         "${{ needs.foundry.outputs.dev-artifact-id }}"
     )
-    checkout, require_artifact, download, stage, smoke, attest, bundle, publish = runtime["steps"]
+    checkout, require_artifact, download, stage, smoke, full, codeql, attest, bundle, verify, publish = runtime["steps"]
     assert checkout["uses"].startswith("actions/checkout@")
     assert checkout["with"]["persist-credentials"] is False
     artifact_id = "${{ needs.ci-gate.outputs.dev-foundry-artifact-id }}"
@@ -1993,6 +1999,7 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
     assert download["with"] == {
         "artifact-ids": artifact_id,
         "path": "${{ runner.temp }}/dev-foundry",
+        "digest-mismatch": "error",
     }
     assert stage["shell"] == "python"
     assert "docker build --target runtime" in smoke["run"]
@@ -2000,11 +2007,351 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
     assert all(path in smoke["run"] for path in ("/healthz", "/readyz", "/foundry", "/foundry-assets/assets/"))
     assert attest["with"]["subject-path"] == "${{ runner.temp }}/dev-runtime.tar.gz"
     assert bundle["env"]["BUNDLE_PATH"] == "${{ steps.dev-attestation.outputs.bundle-path }}"
-    assert publish["with"]["name"] == "dev-runtime-${{ github.sha }}-${{ github.run_attempt }}"
+    assert full["if"] == codeql["if"] == verify["if"] == "github.event_name == 'schedule'"
+    assert full["with"]["name"] == "nightly-full-result-${{ github.run_attempt }}"
+    assert full["with"]["digest-mismatch"] == "error"
+    assert codeql["run"] == "python -I ci/tier3.py security"
+    assert '--source-ref "$GITHUB_REF"' in verify["run"] and '--source-digest "$GITHUB_SHA"' in verify["run"]
+    assert '--signer-digest "$GITHUB_SHA" --deny-self-hosted-runners --format json' in verify["run"]
+    assert verify["shell"] == "bash"
+    assert verify["run"].splitlines()[-1] == "python -I ci/tier3.py lkgr"
+    assert publish["with"]["name"] == (
+        "${{ format('{0}-{1}-{2}', github.event_name == 'schedule' && 'tier3-lkgr-runtime' || "
+        "'dev-runtime', github.sha, github.run_attempt) }}"
+    )
     assert publish["with"]["path"].splitlines() == [
         "${{ runner.temp }}/dev-runtime.tar.gz",
         "${{ runner.temp }}/dev-runtime.intoto.jsonl",
+        "${{ github.event_name == 'schedule' && format('{0}/tier3-lkgr.json', runner.temp) || '' }}",
     ]
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("pass", None),
+        ("rerun-pass", None),
+        ("pending", "incomplete or failed"),
+        ("failed-rerun", "incomplete or failed"),
+        ("newer-run-pending", "incomplete or failed"),
+        ("incomplete-page", "incomplete managed"),
+        ("missing-job", "five configured"),
+        ("failed-job", "job is incomplete"),
+        ("carried-job", "job is incomplete"),
+        ("wrong-job-run", "job is incomplete"),
+        ("missing-analysis", "missing managed"),
+        ("wrong-sha", "missing managed"),
+        ("failed-analysis", "failed, incomplete or stale"),
+        ("zero-rules", "failed, incomplete or stale"),
+        ("stale", "failed, incomplete or stale"),
+        ("wrong-mode", "configuration differs"),
+        ("high", "open high"),
+        ("critical", "open critical"),
+        ("invalid-alerts", "invalid alert evidence"),
+        ("alerts-unavailable", "synthetic API failure"),
+        ("analyses-unavailable", "synthetic API failure"),
+        ("wrong-initial-head", "protected main differs"),
+        ("drift", "protected main differs"),
+        ("attempt-changed", "run or attempt changed"),
+    ],
+)
+def test_tier3_managed_codeql_requires_complete_exact_evidence(
+    monkeypatch, case, message
+):
+    head, other = "a" * 40, "b" * 40
+    attempt = 2 if case in {"rerun-pass", "failed-rerun", "carried-job"} else 1
+    modes = {
+        "actions": "none",
+        "c-cpp": "none",
+        "go": "autobuild",
+        "javascript-typescript": "none",
+        "python": "none",
+    }
+    run = {
+        "id": 5,
+        "run_attempt": attempt,
+        "event": "dynamic",
+        "path": "dynamic/github-code-scanning/codeql",
+        "head_branch": "main",
+        "head_sha": head,
+        "created_at": "2026-12-04T10:00:00Z",
+        "status": "completed",
+        "conclusion": "success",
+    }
+    jobs = [
+        {
+            "name": f"Analyze ({lang})",
+            "id": i,
+            "head_sha": head,
+            "run_id": 5,
+            "run_attempt": attempt,
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-04T10:00:01Z",
+            "completed_at": "2026-12-04T10:00:03Z",
+        }
+        for i, lang in enumerate(modes, 1)
+    ]
+    analyses = []
+    for i, (lang, mode) in enumerate(modes.items(), 11):
+        category = f"/language:{lang}"
+        analyses.append(
+            {
+                "id": i,
+                "commit_sha": head,
+                "ref": "refs/heads/main",
+                "category": category,
+                "analysis_key": "dynamic/github-code-scanning/codeql:analyze",
+                "rules_count": 10,
+                "error": "",
+                "warning": "",
+                "tool": {"name": "CodeQL"},
+                "created_at": "2026-12-04T10:00:02Z",
+                "environment": json.dumps(
+                    {"language": lang, "category": category, "build-mode": mode}
+                ),
+            }
+        )
+    if case == "pending":
+        run["status"] = "in_progress"
+    if case == "missing-job":
+        jobs.pop()
+    if case == "failed-job":
+        jobs[-1]["conclusion"] = "failure"
+    if case == "carried-job":
+        jobs[-1]["run_attempt"] = 1
+    if case == "wrong-job-run":
+        jobs[-1]["run_id"] = 2
+    if case == "missing-analysis":
+        analyses.pop()
+    if case == "wrong-sha":
+        analyses[-1]["commit_sha"] = other
+    if case == "failed-analysis":
+        analyses[-1]["error"] = "synthetic failure"
+    if case == "zero-rules":
+        analyses[-1]["rules_count"] = 0
+    if case == "stale":
+        analyses[-1]["created_at"] = "2026-12-04T09:59:59Z"
+    if case == "wrong-mode":
+        analyses[-1]["environment"] = analyses[-1]["environment"].replace(
+            '"none"', '"autobuild"'
+        )
+    if case == "rerun-pass":
+        analyses.extend(
+            [
+                {**row, "id": row["id"] + 10, "created_at": "2026-12-04T09:59:59Z"}
+                for row in analyses
+            ]
+        )
+    calls = []
+
+    def api(path, **params):
+        calls.append(path)
+        if path == "branches/main":
+            drifted = case == "wrong-initial-head" or (
+                case == "drift" and calls.count(path) > 1
+            )
+            return {"protected": True, "commit": {"sha": other if drifted else head}}
+        if path == "actions/runs":
+            assert params["head_sha"] == head and params["event"] == "dynamic"
+            rows = [run]
+            if case == "failed-rerun":
+                rows.insert(
+                    0,
+                    {
+                        **run,
+                        "id": 4,
+                        "run_attempt": 1,
+                        "created_at": "2026-12-04T09:55:00Z",
+                    },
+                )
+                rows[-1] = {**run, "conclusion": "failure"}
+            if case == "newer-run-pending":
+                rows.insert(
+                    0,
+                    {
+                        **run,
+                        "id": 6,
+                        "created_at": "2026-12-04T10:01:00Z",
+                        "status": "in_progress",
+                    },
+                )
+            if case == "attempt-changed" and calls.count(path) > 1:
+                rows[-1] = {**run, "run_attempt": attempt + 1}
+            return {
+                "total_count": len(rows) + (case == "incomplete-page"),
+                "workflow_runs": rows,
+            }
+        if path == f"actions/runs/5/attempts/{attempt}/jobs":
+            return {"total_count": len(jobs), "jobs": jobs}
+        if path == "code-scanning/analyses":
+            assert params["ref"] == "refs/heads/main"
+            if case == "analyses-unavailable":
+                raise ValueError("synthetic API failure")
+            return analyses
+        assert path == "code-scanning/alerts"
+        assert params == {
+            "ref": "refs/heads/main",
+            "state": "open",
+            "severity": params["severity"],
+            "per_page": 1,
+        }
+        if case == "alerts-unavailable":
+            raise ValueError("synthetic API failure")
+        if case == "invalid-alerts":
+            return {}
+        return [{"number": 1}] if case == params["severity"] else []
+
+    monkeypatch.setattr(tier3, "api", api)
+    if message is not None:
+        with pytest.raises(ValueError, match=message):
+            tier3.managed_evidence(head)
+    else:
+        receipt = tier3.managed_evidence(head)
+        assert calls[0] == calls[-1] == "branches/main"
+        assert calls.count("actions/runs") == 2
+        assert receipt["head"] == head and receipt["runId"] == 5
+        assert receipt["runAttempt"] == attempt
+        assert {row["category"] for row in receipt["analyses"]} == {
+            f"/language:{lang}" for lang in modes
+        }
+        assert receipt["openAlerts"] == {"high": 0, "critical": 0}
+
+
+@pytest.fixture
+def tier3_full_suite():
+    source = {
+        "event": "schedule",
+        "ref": "refs/heads/main",
+        "head": "a" * 40,
+        "tree": "b" * 40,
+        "runId": "123",
+        "runAttempt": "2",
+    }
+    producers = {
+        name: details["result"]
+        for name, details in full_gate_results("schedule").items()
+    }
+    return source, {
+        **source,
+        "eventHead": source["head"],
+        "profile": "full",
+        "result": "success",
+        "producers": producers,
+    }
+
+
+def test_tier3_requires_green_full_suite_from_the_scheduled_attempt(tier3_full_suite):
+    source, full = tier3_full_suite
+    tier3.verify_full_suite(source, full)
+    with pytest.raises(ValueError, match="full-suite"):
+        tier3.verify_full_suite(source, {**full, "result": "failure"})
+    with pytest.raises(ValueError, match="different source or attempt"):
+        tier3.verify_full_suite(source, {**full, "runAttempt": "1"})
+    with pytest.raises(ValueError, match="missing its producer results"):
+        tier3.verify_full_suite(source, {**full, "producers": None})
+    with pytest.raises(ValueError, match="CI producers differ"):
+        tier3.verify_full_suite(
+            source,
+            {**full, "producers": {**full["producers"], "python-coverage": "failure"}},
+        )
+    del full["producers"]["python-coverage"]
+    with pytest.raises(ValueError, match="CI producers differ"):
+        tier3.verify_full_suite(source, full)
+
+
+@pytest.mark.parametrize(
+    ("defect", "message"),
+    [
+        (None, None),
+        ("run", "attestation"),
+        ("attempt", "attestation"),
+        ("event", "attestation"),
+        ("unverified", "attestation"),
+        ("main-drift", "protected main differs"),
+        ("codeql-rerun", "run or attempt changed"),
+    ],
+)
+def test_tier3_marks_lkgr_only_with_current_evidence(
+    monkeypatch, tmp_path, tier3_full_suite, defect, message
+):
+    source, full = tier3_full_suite
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/project")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("FOUNDRY_ARTIFACT_ID", "891")
+    monkeypatch.setattr(tier3, "identity", lambda: source)
+    monkeypatch.setattr(tier3.sys, "argv", ["tier3.py", "lkgr"])
+    run_id = "456" if defect == "run" else "123"
+    attempt = "1" if defect == "attempt" else "2"
+    event = "push" if defect == "event" else "schedule"
+    invocation = (
+        f"https://github.com/example/project/actions/runs/{run_id}/attempts/{attempt}"
+    )
+    predicate = {
+        "buildDefinition": {"internalParameters": {"github": {"event_name": event}}},
+        "runDetails": {"metadata": {"invocationId": invocation}},
+    }
+    verified = (
+        []
+        if defect == "unverified"
+        else [{"verificationResult": {"statement": {"predicate": predicate}}}]
+    )
+    codeql = {"head": source["head"], "runId": 5, "runAttempt": 1}
+    (tmp_path / "tier3-full").mkdir()
+    (tmp_path / "tier3-full/nightly-full-result.json").write_text(json.dumps(full))
+    (tmp_path / "tier3-codeql.json").write_text(
+        json.dumps({**source, "managed": codeql})
+    )
+    (tmp_path / "tier3-runtime-provenance.json").write_text(json.dumps(verified))
+    runtime = tmp_path / "dev-runtime.tar.gz"
+    bundle = tmp_path / "dev-runtime.intoto.jsonl"
+    runtime.write_bytes(b"synthetic runtime")
+    bundle.write_bytes(b"synthetic bundle")
+    monkeypatch.setattr(
+        tier3,
+        "latest_managed_attempt",
+        lambda head: (5, 2 if defect == "codeql-rerun" else 1),
+    )
+    monkeypatch.setattr(
+        tier3,
+        "api",
+        lambda path: {
+            "protected": True,
+            "commit": {"sha": "c" * 40 if defect == "main-drift" else source["head"]},
+        },
+    )
+    destination = tmp_path / "tier3-lkgr.json"
+    if message:
+        with pytest.raises(ValueError, match=message):
+            tier3.main()
+        assert not destination.exists()
+    else:
+        tier3.main()
+        assert json.loads(destination.read_bytes()) == {
+            **source,
+            "kind": "lkgr",
+            "fullSuite": full,
+            "codeql": codeql,
+            "foundryArtifactId": "891",
+            "runtimeSha256": sha256(runtime.read_bytes()).hexdigest(),
+            "attestationSha256": sha256(bundle.read_bytes()).hexdigest(),
+        }
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [subprocess.CalledProcessError(1, "gh"), subprocess.TimeoutExpired("gh", 20)],
+)
+def test_tier3_api_failure_never_yields_evidence(monkeypatch, failure):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/project")
+
+    def unavailable(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(tier3.subprocess, "check_output", unavailable)
+    with pytest.raises(ValueError, match="did not provide usable Tier 3 evidence"):
+        tier3.api("code-scanning/alerts", severity="critical")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="hosted producer uses Linux Bash and Docker")
