@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from baloot_platform.video import media_validation
 from scripts import build_nightly_shadow_day as shadow
 from scripts import nightly_candidates as nightly
 from scripts import pick_nightly_candidates as picker
@@ -360,9 +361,43 @@ def test_viewer_score_requires_exact_status_and_matching_rules(sample, rules):
 
 
 @pytest.mark.parametrize(
-    "failure", ["input", "hook_layout", "media_preflight", "time_budget", None]
+    ("failure", "decoded_samples", "meter_reason"),
+    [
+        ("input", None, None),
+        ("hook_layout", None, None),
+        ("media_preflight", None, "encoded_meter_decode_failed"),
+        ("media_preflight", 47_999, "encoded_meter_decode_short"),
+        ("media_preflight", 48_000, "encoded_meter_integrated_block_count_invalid"),
+        ("time_budget", None, None),
+        (None, 48_000, None),
+    ],
 )
-def test_only_passing_media_enters_the_artifact(tmp_path, monkeypatch, sample, failure):
+def test_only_passing_media_enters_the_artifact(
+    tmp_path,
+    monkeypatch,
+    sample,
+    encoded_aac_receipt,
+    encoded_meter_log,
+    failure,
+    decoded_samples,
+    meter_reason,
+):
+    raw_log_marker = "synthetic FFmpeg diagnostic that must stay out of the shard"
+    if decoded_samples is not None:
+        audio = encoded_aac_receipt("")["audioStream"]
+        blocks = 10 if meter_reason is None else 9
+        log = encoded_meter_log(decoded_samples, blocks=blocks) + raw_log_marker
+        monkeypatch.setattr(
+            media_validation,
+            "probe_first_audio_packets",
+            lambda *_args, **_kwargs: (audio, 48, 48_000),
+        )
+        monkeypatch.setattr(
+            media_validation,
+            "run_media_command",
+            lambda *_args, **_kwargs: SimpleNamespace(stderr=log),
+        )
+
     def prove(raw, **options):
         assert (raw, options["fixture_sha"], options["source_sha"]) == (
             sample.raw,
@@ -380,8 +415,14 @@ def test_only_passing_media_enters_the_artifact(tmp_path, monkeypatch, sample, f
     def media(bundle, renderer, scratch, ffmpeg):
         video = scratch / "candidate.mp4"
         video.write_bytes(b"synthetic media")
-        if failure == "media_preflight":
-            raise nightly.EncodedLoudnessError("encoded_meter_decode_failed", "synthetic failed decode")
+        if decoded_samples is not None:
+            media_validation.probe_encoded_loudness(
+                video, ffmpeg=Path("ffmpeg"), ffprobe=Path("ffprobe")
+            )
+        elif failure == "media_preflight":
+            raise nightly.EncodedLoudnessError(
+                "encoded_meter_decode_failed", raw_log_marker
+            )
         if failure == "time_budget":
             raise nightly.SearchBudgetExhausted
         return video, [], {"bundleSha256": bundle.bundle_sha256, "status": "passed"}
@@ -430,7 +471,8 @@ def test_only_passing_media_enters_the_artifact(tmp_path, monkeypatch, sample, f
     assert row["stage"] == (failure or "media_preflight")
     if failure == "media_preflight":
         assert row["id"] == sample.scenario_id
-        assert row["reasons"] == ["encoded_meter_decode_failed"]
+        assert row["reasons"] == [meter_reason]
+        assert raw_log_marker not in json.dumps(row)
     if failure != "input":
         assert row["scorecard"]["score"] >= 60
         assert row["scorecard"]["postAllowed"] is False
