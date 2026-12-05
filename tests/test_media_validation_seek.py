@@ -36,7 +36,7 @@ def test_invalid_approved_layout_pin_is_refused(tmp_path, monkeypatch, contents,
 def test_media_probe_refuses_renamed_measurement_mp4(monkeypatch):
     def fake_probe(command, **kwargs):
         assert "format_tags=comment" in command[command.index("-show_entries") + 1]
-        return SimpleNamespace(stdout=json.dumps({
+        return SimpleNamespace(stderr="", stdout=json.dumps({
             "format": {"tags": {"comment": "balootx-layout-measurement-never-post"}},
             "streams": [],
         }))
@@ -92,6 +92,16 @@ def test_invalid_ffmpeg_thread_cap_fails_before_starting_media_tool(tmp_path, mo
         media_probe.run_media_command(["ffmpeg", "-i", "video.mp4", "output.mp4"])
 
 
+def test_full_media_tool_requirement_refuses_compositor_fallback(tmp_path, monkeypatch):
+    compositor = tmp_path / "src/baloot_platform/video/remotion/node_modules/@remotion/compositor-test/ffmpeg"
+    compositor.parent.mkdir(parents=True)
+    compositor.touch()
+    monkeypatch.setattr(media_validation.shutil, "which", lambda _name: None)
+    assert media_validation.media_tool(tmp_path, "ffmpeg") == compositor.resolve()
+    with pytest.raises(RuntimeError, match="provision the full ffmpeg executable"):
+        media_validation.media_tool(tmp_path, "ffmpeg", system_only=True)
+
+
 def test_playback_checkpoint_seeks_to_exact_frame_time(tmp_path, monkeypatch):
     source = tmp_path / "source.png"
     Image.new("RGB", (4, 4), "red").save(source)
@@ -114,11 +124,18 @@ def test_playback_checkpoint_seeks_to_exact_frame_time(tmp_path, monkeypatch):
     assert result["meanAbsoluteError"] == 0
 
 
-@pytest.mark.parametrize(("fps", "manifest_target", "probe_target"), [
-    (24, -19.4, -19.4), (60, -19.4, -19.4), (24, -19.3, -19.4), (24, -19.4, -19.3),
+@pytest.mark.parametrize(("fps", "manifest_target", "probe_target", "finisher_override", "error"), [
+    (24, -19.4, -19.4, {}, None),
+    (60, -19.4, -19.4, {}, None),
+    (24, -19.3, -19.4, {}, "release loudness targetLufs"),
+    (24, -19.4, -19.3, {}, "release loudness targetLufs"),
+    (24, -19.4, -19.4, {"status": "failed"}, "audio finishing must pass"),
+    (24, -19.4, -19.4, {"videoStreamPreserved": False}, "preserve the video stream"),
+    (24, -19.4, -19.4, {"outputVideoStreamSha256": "b" * 64}, "preserved stream hash mismatch"),
 ])
 def test_verify_media_pins_loudness_and_compares_checkpoints(
-    tmp_path, monkeypatch, fps, manifest_target, probe_target
+    tmp_path, monkeypatch, fps, manifest_target, probe_target, finisher_override, error,
+    encoded_aac_receipt, audio_finishing_receipt,
 ):
     module = generate_media_probe
     monkeypatch.setattr(module, "ROOT", tmp_path)
@@ -135,10 +152,15 @@ def test_verify_media_pins_loudness_and_compares_checkpoints(
         value=value, bundle_sha256="frozen-bundle", verify=lambda: True,
     ))
     manifest = tmp_path / "manifest.json"
+    video_sha = module.sha256(video)
+    finished = audio_finishing_receipt(
+        video_sha, video_size=video.stat().st_size, bundle_sha256="frozen-bundle",
+        receipt_changes=finisher_override, targetLufs=manifest_target,
+    )
     manifest.write_text(json.dumps({
         "bundleSha256": "frozen-bundle",
-        "video": {"sha256": module.sha256(video), "bytes": video.stat().st_size},
-        "audioFinishing": {"loudness": {"targetLufs": manifest_target}},
+        "video": {"sha256": video_sha, "bytes": video.stat().st_size},
+        "audioFinishing": finished,
     }), encoding="utf-8")
     source = tmp_path / "reveal.png"
     Image.new("RGB", (4, 4), "red").save(source)
@@ -146,11 +168,10 @@ def test_verify_media_pins_loudness_and_compares_checkpoints(
         "codec": "h264", "width": 4, "height": 4, "frameRate": f"{fps}/1",
         "pixelFormat": "yuv420p", "colorSpace": "bt709", "colorPrimaries": "bt709",
         "colorTransfer": "bt709", "decodedFrames": 100,
-    }, "audio": {"codec": "aac", "sampleRate": 48000, "channels": 2}}
+    }, "audio": finished["loudness"]["audioStream"]}
     monkeypatch.setattr(module, "probe_media", lambda *_args, **_kwargs: probe)
-    monkeypatch.setattr(module, "probe_loudness", lambda *_args, **_kwargs: {
-        "integratedLufs": -19.4, "targetLufs": probe_target, "truePeakDbtp": -2,
-    })
+    monkeypatch.setattr(module, "measure_encoded_loudness", lambda *_args, **_kwargs:
+                        encoded_aac_receipt(video_sha, targetLufs=probe_target))
     commands = []
 
     def fake_ffmpeg(command, **_kwargs):
@@ -162,8 +183,8 @@ def test_verify_media_pins_loudness_and_compares_checkpoints(
         "video": video, "bundle": bundle_path, "manifest": manifest,
         "checkpoints": ((source.name, "reveal", 3),),
     }
-    if manifest_target != -19.4 or probe_target != -19.4:
-        with pytest.raises(ValueError, match="release loudness targetLufs"):
+    if error:
+        with pytest.raises(ValueError, match=error):
             module.verify_media(item, ffmpeg=Path("ffmpeg"), ffprobe=Path("ffprobe"))
         assert commands == []
         return
@@ -174,3 +195,215 @@ def test_verify_media_pins_loudness_and_compares_checkpoints(
     assert commands[0][commands[0].index("-ss") + 1] == f"{51 / fps:.12f}"
     assert result["sourceComparisons"][0]["frame"] == 51
     assert result["sourceComparisons"][0]["meanAbsoluteError"] == 0
+    assert result["audioFinishing"] == finished
+
+
+@pytest.mark.parametrize(
+    ("amplitude", "alternate_audio", "admitted"),
+    [
+        # The louder final three seconds are overrepresented in loudnorm's drain.
+        pytest.param("if(gte(t,5),0.12,0.06)", False, False, id="lower-bound-louder-tail"),
+        pytest.param("0.105", False, True, id="in-range"),
+        pytest.param("if(between(t,1,1.02),0.96,0.105)", False, False, id="true-peak"),
+        pytest.param("0.105", True, True, id="validated-stream"),
+        pytest.param("0.03", "0.105", False, id="reverse-default-stream"),
+    ],
+)
+def test_encoded_aac_release_admission(
+    root, tmp_path, monkeypatch, capsys, request, amplitude, alternate_audio, admitted, audio_finishing_receipt,
+):
+    ffmpeg = media_validation.media_tool(root, "ffmpeg", system_only=True)
+    ffprobe = media_validation.media_tool(root, "ffprobe", system_only=True)
+    video = tmp_path / "video.mp4"
+    inputs = [
+        "-f", "lavfi", "-i", "color=size=32x64:rate=24:duration=8",
+        "-f", "lavfi", "-i", f"aevalsrc='{amplitude}*sin(2*PI*1000*t)':c=stereo:s=48000:d=8",
+    ]
+    maps = ["-map", "0:v:0", "-map", "1:a:0"]
+    if alternate_audio:
+        # FFmpeg's default track is quieter than the first track the media probe validates.
+        alternate_amplitude = alternate_audio if isinstance(alternate_audio, str) else "0.03"
+        inputs += [
+            "-f", "lavfi", "-i", f"aevalsrc={alternate_amplitude}*sin(2*PI*1000*t):c=stereo:s=48000:d=8",
+        ]
+        maps += ["-map", "2:a:0", "-disposition:a:0", "0", "-disposition:a:1", "default"]
+    media_validation.run_media_command(
+        [
+            str(ffmpeg), "-hide_banner", "-loglevel", "error", *inputs, *maps,
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+            "-c:a", "aac", "-b:a", "192k", str(video),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+
+    monkeypatch.setattr(generate_media_probe, "ROOT", tmp_path)
+    bundle = tmp_path / "bundle.json"
+    bundle.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(generate_media_probe, "RenderBundleV1", lambda _: SimpleNamespace(
+        value={
+            "render": {"width": 32, "height": 64, "fps": 24},
+            "renderer": {},
+            "timeline": {"totalFrames": 192, "segments": []},
+        },
+        bundle_sha256="synthetic-bundle",
+        verify=lambda: True,
+    ))
+    video_sha = generate_media_probe.sha256(video)
+    measurement = _paired_meter_readings(video, ffmpeg, ffprobe, capsys, request.node.name)
+    assert media_validation.loudness_within_limits(measurement) is admitted
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({
+        "bundleSha256": "synthetic-bundle",
+        "video": {"sha256": video_sha, "bytes": video.stat().st_size},
+        "audioFinishing": audio_finishing_receipt(
+            video_sha, video_size=video.stat().st_size, bundle_sha256="synthetic-bundle",
+            **(measurement if admitted else {}),
+        ),
+    }), encoding="utf-8")
+    item = {"video": video, "bundle": bundle, "manifest": manifest, "checkpoints": ()}
+
+    if admitted:
+        result = generate_media_probe.verify_media(item, ffmpeg=ffmpeg, ffprobe=ffprobe)
+        assert result["sha256"] == video_sha
+        assert result["loudness"]["audioStream"]["index"] == 1
+        if alternate_audio is True:
+            spoofed = {"audio": {**result["loudness"]["audioStream"], "index": 2}}
+            with pytest.raises(media_validation.EncodedLoudnessError, match="MP4's first audio stream"):
+                media_validation.verify_first_audio_stream(
+                    video, repository_root=root, media_probe=spoofed, video_sha256=video_sha,
+                )
+    else:
+        with pytest.raises(ValueError, match="governed audio loudness validation failed"):
+            generate_media_probe.verify_media(item, ffmpeg=ffmpeg, ffprobe=ffprobe)
+
+
+def _paired_meter_readings(video, ffmpeg, ffprobe, capsys, case):
+    with media_validation.stable_mp4(video) as snapshot:
+        measured = media_validation.measure_encoded_loudness(snapshot, ffmpeg=ffmpeg, ffprobe=ffprobe)
+        legacy = media_validation.probe_loudness(
+            snapshot.path, ffmpeg=ffmpeg, stream_index=measured["audioStream"]["index"],
+        )
+    version = media_validation.run_media_command(
+        [str(ffmpeg), "-version"], check=True, capture_output=True, text=True, timeout=10,
+    )
+    evidence = {
+        "case": case,
+        "ffmpegVersion": version.stdout.splitlines()[0],
+        "ffmpegSha256": generate_media_probe.sha256(ffmpeg),
+        "loudnorm": legacy,
+        "finiteAac": measured,
+    }
+    # The owning hosted Python shard retains this stdout in its uploaded test log.
+    with capsys.disabled():
+        print("PAIRED_AAC_METER " + json.dumps(evidence, sort_keys=True, allow_nan=False))
+    return measured
+
+
+def test_true_peak_in_final_partial_ebu_block_and_truncated_aac(root, tmp_path, capsys, request):
+    video = tmp_path / "partial-block.mp4"
+    ffmpeg = media_validation.media_tool(root, "ffmpeg", system_only=True)
+    ffprobe = media_validation.media_tool(root, "ffprobe", system_only=True)
+    media_validation.run_media_command(
+        [
+            str(ffmpeg), "-v", "error", "-f", "lavfi", "-i",
+            "aevalsrc='if(between(t,8.01,8.03),0.97,0.105)*sin(2*PI*1000*t)':c=stereo:s=48000:d=8.04",
+            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(video),
+        ],
+        check=True, capture_output=True, timeout=30,
+    )
+    receipt = _paired_meter_readings(video, ffmpeg, ffprobe, capsys, request.node.name)
+    assert receipt["audioStream"]["index"] == 0
+    assert receipt["decodedSamplesPerChannel"] // 4_800 == 80
+    assert -20.9 <= receipt["integratedLufs"] <= -17.9
+    assert receipt["truePeakDbtp"] > -1.5
+    assert receipt["videoSha256"] == generate_media_probe.sha256(video)
+
+    video.write_bytes(video.read_bytes()[:-1024])
+    with pytest.raises((ValueError, media_validation.subprocess.CalledProcessError)):
+        media_validation.probe_encoded_loudness(video, ffmpeg=ffmpeg, ffprobe=ffprobe)
+
+
+@pytest.mark.parametrize(("integrated", "peak", "admitted"), [
+    ("-20.901", "-1.500001", False),
+    ("-20.900", "-1.500000", True),
+    ("-17.899", "-1.500000", False),
+    ("-19.400", "-1.499999", False),
+])
+def test_encoded_meter_uses_full_reported_boundary_precision(
+    encoded_aac_receipt, integrated, peak, admitted,
+):
+    log = (
+        f"[Parsed_ametadata_2 @ 0x0] lavfi.r128.I={integrated}\n" * 10
+        + f"[Parsed_astats_4 @ 0x0] Peak level dB: {peak}\n"
+        "[Parsed_astats_4 @ 0x0] Number of samples: 192000\n"
+        "[Parsed_astats_4 @ 0x0] Number of NaNs: 0.000000\n"
+        "[Parsed_astats_4 @ 0x0] Number of Infs: 0.000000\n"
+    )
+    measured_i, measured_tp, samples = media_validation._encoded_meter_values(
+        log, duration_samples=48_000,
+    )
+    assert samples == 48_000
+    assert media_validation.loudness_within_limits(
+        encoded_aac_receipt("a" * 64, integratedLufs=measured_i, truePeakDbtp=measured_tp)
+    ) is admitted
+    for incomplete in (
+        log.replace(f"lavfi.r128.I={integrated}", "lavfi.r128.I=nan", 1),
+        log.replace("192000", "191996"),
+        log.replace("NaNs: 0.000000", "NaNs: 0.500000"),
+        log.replace("Infs: 0.000000", "Infs: 0.500000"),
+    ):
+        with pytest.raises(ValueError, match="complete, finite audio decode"):
+            media_validation._encoded_meter_values(incomplete, duration_samples=48_000)
+
+
+@pytest.mark.parametrize("operation", ["stream-probe", "encoded-meter"])
+@pytest.mark.parametrize("replace", [False, True], ids=["in-place-write", "same-bytes-replacement"])
+def test_mp4_probe_rejects_a_race_on_the_original_path(
+    tmp_path, monkeypatch, encoded_aac_receipt, operation, replace,
+):
+    video = tmp_path / "video.mp4"
+    original = b"original MP4 stand-in"
+    video.write_bytes(original)
+    digest = generate_media_probe.sha256(video)
+    audio = encoded_aac_receipt(digest)["audioStream"]
+    paths = []
+
+    def race(path, *, ffprobe):
+        paths.append(path)
+        assert path != video and path.read_bytes() == original
+        if replace:
+            other = tmp_path / "replacement.mp4"
+            other.write_bytes(original)
+            other.replace(video)
+        else:
+            video.write_bytes(b"changed! MP4 stand-in")
+        assert path.read_bytes() == original
+        return audio
+
+    def packets(path, *, ffprobe):
+        return race(path, ffprobe=ffprobe), 48, 48_000
+
+    def decode(command, **_kwargs):
+        assert Path(command[command.index("-i") + 1]) == paths[0]
+        assert paths[0].read_bytes() == original
+        return SimpleNamespace(stderr="")
+
+    monkeypatch.setattr(media_validation, "media_tool", lambda *_args, **_kwargs: Path("ffprobe"))
+    monkeypatch.setattr(media_validation, "probe_first_audio_stream", race)
+    monkeypatch.setattr(media_validation, "probe_first_audio_packets", packets)
+    monkeypatch.setattr(media_validation, "run_media_command", decode)
+    monkeypatch.setattr(
+        media_validation, "_encoded_meter_values", lambda *_args, **_kwargs: (-19.4, -2.0, 48_000),
+    )
+    with pytest.raises(media_validation.EncodedLoudnessError, match="MP4 changed during verification") as error:
+        if operation == "stream-probe":
+            media_validation.verify_first_audio_stream(
+                video, repository_root=tmp_path, media_probe={"audio": audio}, video_sha256=digest,
+            )
+        else:
+            media_validation.probe_encoded_loudness(video, ffmpeg=Path("ffmpeg"), ffprobe=Path("ffprobe"))
+    assert error.value.code == "encoded_media_changed"
+    assert not paths[0].exists()

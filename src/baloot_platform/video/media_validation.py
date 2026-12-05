@@ -10,14 +10,20 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping
 
 from PIL import Image, ImageChops, ImageStat
 
+from baloot_platform.audit.models import content_hash
 from baloot_platform.video.media_probe import (
     FFMPEG_RUNTIME_PROFILE,
+    probe_first_audio_packets,
+    probe_first_audio_stream,
     probe_media as probe_media,
     run_media_command as run_media_command,
     validate_media_probe as validate_media_probe,
@@ -31,8 +37,19 @@ _APPROVED_LAYOUT_PIN_PATH = Path(__file__).with_name("remotion") / APPROVED_LAYO
 RELEASE_TARGET_LUFS = -19.4
 MAXIMUM_LOUDNESS_DEVIATION_LUFS = 1.5
 MAXIMUM_TRUE_PEAK_DBTP = -1.5
+ENCODED_LOUDNESS_METHOD = "ebu-r128-192k-astats-v1"
+_AAC_SAMPLE_RATE = 48_000
+_PEAK_SAMPLE_RATE = 192_000
 MINIMUM_SOURCE_COMPARISON_PSNR_DB = 28.0
 MAXIMUM_SOURCE_COMPARISON_MAE = 6.0
+
+
+class EncodedLoudnessError(ValueError):
+    """A safe reason to include in a candidate receipt or operational log."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(message)
 
 
 def approved_layout_table_sha256() -> str:
@@ -57,6 +74,7 @@ def approved_layout_table_sha256() -> str:
 def renderer_source_files(root: Path) -> tuple[Path, ...]:
     package = root / "src/baloot_platform/video/remotion"
     values = [
+        root / "src/baloot_platform/filesystem.py",
         root / "src/baloot_platform/video/media_validation.py",
         root / "src/baloot_platform/video/media_probe.py",
         root / "src/baloot_platform/video/audio_postprocess.py",
@@ -104,10 +122,12 @@ def validate_renderer_identity(renderer: Mapping[str, Any], *, root: Path) -> No
         raise ValueError("render bundle does not pin the current renderer source")
 
 
-def media_tool(root: Path, name: str) -> Path:
+def media_tool(root: Path, name: str, *, system_only: bool = False) -> Path:
     system = shutil.which(name)
     if system:
         return Path(system).resolve()
+    if system_only:
+        raise RuntimeError(f"provision the full {name} executable on PATH for governed media validation")
     candidates = sorted(
         (root / "src/baloot_platform/video/remotion/node_modules/@remotion").glob(
             f"compositor-*/{name}*"
@@ -125,7 +145,10 @@ def probe_loudness(
     ffmpeg: Path,
     target_lufs: float = RELEASE_TARGET_LUFS,
     true_peak_dbtp: float = MAXIMUM_TRUE_PEAK_DBTP,
+    stream_index: int | None = None,
 ) -> dict[str, float]:
+    """Return loudnorm diagnostics for PCM normalization or a selected stream comparison."""
+    audio_map = [] if stream_index is None else ["-map", f"0:{stream_index}"]
     process = run_media_command(
         [
             str(ffmpeg),
@@ -133,6 +156,7 @@ def probe_loudness(
             "-nostats",
             "-i",
             str(path),
+            *audio_map,
             "-vn",
             "-af",
             f"loudnorm=I={target_lufs}:TP={true_peak_dbtp}:LRA=11:print_format=json",
@@ -163,6 +187,159 @@ def probe_loudness(
     }
 
 
+def _media_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+@dataclass(frozen=True)
+class MP4Snapshot:
+    path: Path
+    sha256: str
+    size: int
+
+
+def file_version(info: os.stat_result) -> tuple[int, ...]:
+    """Identify the file and its observed revision without reading its contents."""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@contextmanager
+def stable_mp4(path: Path) -> Iterator[MP4Snapshot]:
+    """Give path-based media tools an owned copy and reject changes to the input."""
+    changed = "encoded loudness input MP4 changed during verification"
+    with tempfile.TemporaryDirectory(prefix="balootx-mp4-") as temporary:
+        snapshot = Path(temporary) / path.name
+        try:
+            with path.open("rb") as source, snapshot.open("xb") as output:
+                version = file_version(os.fstat(source.fileno()))
+                shutil.copyfileobj(source, output)
+                if version != file_version(os.fstat(source.fileno())) or version != file_version(path.stat()):
+                    raise EncodedLoudnessError("encoded_media_changed", changed)
+            digest = _media_sha256(snapshot)
+        except OSError as exc:
+            raise EncodedLoudnessError("encoded_media_read_failed", "could not snapshot the input MP4") from exc
+        yield MP4Snapshot(snapshot, digest, version[2])
+        try:
+            with path.open("rb") as source:
+                if (
+                    version != file_version(os.fstat(source.fileno()))
+                    or digest != hashlib.file_digest(source, "sha256").hexdigest()
+                    or version != file_version(os.fstat(source.fileno()))
+                    or version != file_version(path.stat())
+                ):
+                    raise EncodedLoudnessError("encoded_media_changed", changed)
+        except OSError as exc:
+            raise EncodedLoudnessError("encoded_media_changed", changed) from exc
+
+
+def _validate_aac_stream(audio: object) -> None:
+    if (
+        not isinstance(audio, Mapping)
+        or type(audio.get("index")) is not int
+        or audio["index"] < 0
+        or audio.get("codec") != "aac"
+        or type(audio.get("sampleRate")) is not int
+        or audio.get("sampleRate") != _AAC_SAMPLE_RATE
+        or type(audio.get("channels")) is not int
+        or audio.get("channels") != 2
+        or audio.get("channelLayout") != "stereo"
+    ):
+        raise EncodedLoudnessError(
+            "encoded_audio_layout_invalid", "encoded loudness requires the first 48 kHz stereo AAC stream",
+        )
+
+
+def _encoded_meter_values(log: str, *, duration_samples: int) -> tuple[float, float, int]:
+    integrated = re.findall(
+        r"^\[Parsed_ametadata_\d+ @ [^\]]+\] lavfi\.r128\.I=(\S+)$", log, re.MULTILINE,
+    )
+    stats = re.findall(
+        r"\[Parsed_astats_\d+ @ [^\]]+\] "
+        r"(Peak level dB|Number of samples|Number of NaNs|Number of Infs): (\S+)$",
+        log, re.MULTILINE,
+    )
+    fields = dict(stats)
+    try:
+        samples_192k = int(fields["Number of samples"])
+        peak = float(fields["Peak level dB"])
+        nonfinite = (float(fields["Number of NaNs"]), float(fields["Number of Infs"]))
+        readings = [float(reading) for reading in integrated]
+    except (KeyError, ValueError):
+        raise EncodedLoudnessError(
+            "encoded_meter_evidence_missing", "encoded loudness requires complete EBU R128 and true peak evidence",
+        ) from None
+    divisor = _PEAK_SAMPLE_RATE // _AAC_SAMPLE_RATE
+    samples, remainder = divmod(samples_192k, divisor)
+    if (
+        len(stats) != 4
+        or nonfinite != (0, 0)
+        or not math.isfinite(peak)
+        or remainder
+        or samples < duration_samples
+        or len(readings) < 4
+        or len(readings) != samples // (_AAC_SAMPLE_RATE // 10)
+        or not all(math.isfinite(reading) for reading in readings)
+    ):
+        raise EncodedLoudnessError(
+            "encoded_meter_decode_incomplete", "encoded loudness requires a complete, finite audio decode",
+        )
+    return readings[-1], peak, samples
+
+
+def probe_encoded_loudness(path: Path, *, ffmpeg: Path, ffprobe: Path) -> dict[str, Any]:
+    """Measure the finite decode of the first audio stream in the exact MP4."""
+    with stable_mp4(path) as video:
+        return measure_encoded_loudness(video, ffmpeg=ffmpeg, ffprobe=ffprobe)
+
+
+def measure_encoded_loudness(video: MP4Snapshot, *, ffmpeg: Path, ffprobe: Path) -> dict[str, Any]:
+    try:
+        audio, packets, duration = probe_first_audio_packets(video.path, ffprobe=ffprobe)
+    except ValueError as exc:
+        raise EncodedLoudnessError("encoded_audio_packets_invalid", "first audio packet evidence is invalid") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise EncodedLoudnessError("encoded_audio_probe_failed", "first audio packet probe failed") from exc
+    _validate_aac_stream(audio)
+    # Metadata keeps three decimals for I. The independent peak branch drains even
+    # samples after the last complete 100 ms EBU block.
+    graph = (
+        f"[0:{audio['index']}]asplit=2[r128][peak];"
+        "[r128]ebur128=metadata=1,ametadata=mode=print:key=lavfi.r128.I[ebu];"
+        f"[peak]aresample={_PEAK_SAMPLE_RATE}:osf=dbl,"
+        "astats=measure_perchannel=none:"
+        "measure_overall=Peak_level+Number_of_samples+Number_of_NaNs+Number_of_Infs[tp]"
+    )
+    try:
+        process = run_media_command(
+            [
+                str(ffmpeg), "-hide_banner", "-nostdin", "-nostats", "-loglevel", "info",
+                "-xerror", "-err_detect", "explode", "-i", str(video.path),
+                "-filter_complex", graph, "-map", "[ebu]", "-map", "[tp]", "-f", "null", "-",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise EncodedLoudnessError("encoded_meter_decode_failed", "first AAC stream failed to decode") from exc
+    integrated, peak, samples = _encoded_meter_values(process.stderr, duration_samples=duration)
+    return {
+        "method": ENCODED_LOUDNESS_METHOD,
+        "videoSha256": video.sha256,
+        "audioStream": audio,
+        "decodedSamplesPerChannel": samples,
+        "audioPackets": packets,
+        "integratedLufs": integrated,
+        "truePeakDbtp": peak,
+        "targetLufs": RELEASE_TARGET_LUFS,
+    }
+
+
 def loudness_within_limits(evidence: Mapping[str, Any]) -> bool:
     integrated = float(evidence["integratedLufs"])
     peak = float(evidence["truePeakDbtp"])
@@ -187,6 +364,151 @@ def validate_loudness(evidence: Mapping[str, Any]) -> None:
         raise ValueError("release loudness requires numeric integratedLufs and truePeakDbtp") from None
     if not within_limits:
         raise ValueError(f"governed audio loudness validation failed at {RELEASE_TARGET_LUFS} LUFS")
+
+
+def validate_encoded_loudness(
+    evidence: object, *, video_sha256: str, audio: object,
+) -> None:
+    if not isinstance(evidence, Mapping):
+        raise EncodedLoudnessError("encoded_receipt_missing", "encoded loudness receipt is missing")
+    try:
+        validate_release_loudness_target(evidence)
+    except ValueError as exc:
+        raise EncodedLoudnessError("encoded_target_invalid", str(exc)) from exc
+    _validate_aac_stream(audio)
+    if (
+        evidence.get("method") != ENCODED_LOUDNESS_METHOD
+        or not isinstance(video_sha256, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", video_sha256)
+        or evidence.get("videoSha256") != video_sha256
+        or evidence.get("audioStream") != audio
+        or type(evidence.get("decodedSamplesPerChannel")) is not int
+        or evidence["decodedSamplesPerChannel"] < _AAC_SAMPLE_RATE * 4 // 10
+        or type(evidence.get("audioPackets")) is not int
+        or evidence["audioPackets"] < 1
+    ):
+        raise EncodedLoudnessError(
+            "encoded_receipt_binding_invalid",
+            "encoded loudness receipt has a stale method, MP4 digest, stream or decode binding",
+        )
+    _validate_aac_stream(evidence["audioStream"])
+    for field in ("integratedLufs", "truePeakDbtp"):
+        if type(evidence.get(field)) not in (int, float):
+            raise EncodedLoudnessError(
+                "encoded_measurement_invalid", "release loudness requires numeric integratedLufs and truePeakDbtp",
+            )
+    try:
+        validate_loudness(evidence)
+    except ValueError as exc:
+        raise EncodedLoudnessError("encoded_loudness_limits_failed", str(exc)) from exc
+
+
+def verify_first_audio_stream(
+    video: Path, *, repository_root: Path, media_probe: object, video_sha256: str,
+) -> dict[str, Any]:
+    """Verify a declared stream against an independent probe of the MP4."""
+    with stable_mp4(video) as snapshot:
+        return verify_snapshot_audio_stream(
+            snapshot, repository_root=repository_root, media_probe=media_probe, video_sha256=video_sha256,
+        )
+
+
+def verify_snapshot_audio_stream(
+    video: MP4Snapshot, *, repository_root: Path, media_probe: object, video_sha256: str,
+) -> dict[str, Any]:
+    if video.sha256 != video_sha256:
+        raise EncodedLoudnessError("encoded_media_changed", "encoded loudness MP4 digest does not match")
+    try:
+        audio = probe_first_audio_stream(
+            video.path, ffprobe=media_tool(repository_root, "ffprobe", system_only=True),
+        )
+    except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+        raise EncodedLoudnessError("encoded_audio_probe_failed", "first audio stream probe failed") from exc
+    _validate_declared_audio_stream(media_probe, audio)
+    return audio
+
+
+def _validate_declared_audio_stream(media_probe: object, audio: dict[str, Any]) -> None:
+    _validate_aac_stream(audio)
+    if not isinstance(media_probe, Mapping) or media_probe.get("audio") != audio:
+        raise EncodedLoudnessError(
+            "encoded_stream_binding_invalid", "declared audio stream does not match the MP4's first audio stream",
+        )
+    _validate_aac_stream(media_probe["audio"])
+
+
+def verify_snapshot_loudness(
+    video: MP4Snapshot, *, repository_root: Path, media_probe: object, video_sha256: str,
+) -> dict[str, Any]:
+    """Remeasure the first AAC stream in the exact MP4 presented for intake."""
+    if video.sha256 != video_sha256:
+        raise EncodedLoudnessError("encoded_media_changed", "encoded loudness MP4 digest does not match")
+    try:
+        ffmpeg = media_tool(repository_root, "ffmpeg", system_only=True)
+        ffprobe = media_tool(repository_root, "ffprobe", system_only=True)
+    except (OSError, RuntimeError) as exc:
+        raise EncodedLoudnessError("encoded_meter_unavailable", "full FFmpeg and FFprobe are required") from exc
+    measured = measure_encoded_loudness(video, ffmpeg=ffmpeg, ffprobe=ffprobe)
+    _validate_declared_audio_stream(media_probe, measured["audioStream"])
+    return measured
+
+
+def validate_audio_finishing(
+    evidence: object, *, video_sha256: str, video_size: int, bundle_sha256: object, audio: object,
+    measured: Mapping[str, Any] | None = None,
+) -> None:
+    if (
+        not isinstance(evidence, Mapping)
+        or evidence.get("status") != "passed"
+        or evidence.get("videoStreamPreserved") is not True
+    ):
+        raise EncodedLoudnessError(
+            "audio_finishing_failed", "audio finishing must pass and preserve the video stream",
+        )
+    output = evidence.get("output")
+    source_stream = evidence.get("sourceVideoStreamSha256")
+    if (
+        not isinstance(output, Mapping)
+        or output.get("sha256") != video_sha256
+        or type(output.get("bytes")) is not int
+        or output["bytes"] != video_size
+        or not isinstance(bundle_sha256, str)
+        or not bundle_sha256
+        or evidence.get("bundleSha256") != bundle_sha256
+        or not isinstance(source_stream, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", source_stream)
+        or evidence.get("outputVideoStreamSha256") != source_stream
+    ):
+        raise EncodedLoudnessError(
+            "audio_finishing_binding_invalid", "audio finishing bundle, MP4 identity or preserved stream hash mismatch",
+        )
+    if evidence.get("evidenceSha256") != content_hash(
+        {key: value for key, value in evidence.items() if key != "evidenceSha256"}
+    ):
+        raise EncodedLoudnessError("audio_finishing_seal_invalid", "audio finishing receipt seal mismatch")
+    loudness = evidence.get("loudness")
+    validate_encoded_loudness(loudness, video_sha256=video_sha256, audio=audio)
+    if measured is not None and loudness != measured:
+        raise EncodedLoudnessError(
+            "encoded_measurement_mismatch", "audio finishing receipt disagrees with the measured MP4",
+        )
+
+
+def validate_media_loudness(
+    evidence: Mapping[str, Any], *, video_sha256: str, video_size: int, audio: object,
+    measured: Mapping[str, Any] | None = None,
+) -> None:
+    finishing = evidence.get("audioFinishing")
+    validate_audio_finishing(
+        finishing, video_sha256=video_sha256, video_size=video_size,
+        bundle_sha256=evidence.get("bundleSha256"), audio=audio, measured=measured,
+    )
+    loudness = evidence.get("loudness")
+    validate_encoded_loudness(loudness, video_sha256=video_sha256, audio=audio)
+    if loudness != finishing["loudness"]:
+        raise EncodedLoudnessError(
+            "audio_finishing_measurement_conflict", "encoded loudness disagrees with the audio finishing receipt",
+        )
 
 
 def compare_images(source: Path, encoded: Path) -> dict[str, float | int | str]:

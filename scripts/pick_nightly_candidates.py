@@ -21,9 +21,15 @@ from baloot_platform.research.slot_sequencer import (
     require,
     write_handoff,
 )
+from baloot_platform.video.media_validation import EncodedLoudnessError
 
 from scripts import render_kickoff
-from scripts.nightly_candidates import CANDIDATE_ID, MINIMUM_POOL_SIZE, notice
+from scripts.nightly_candidates import (
+    CANDIDATE_ID,
+    MINIMUM_POOL_SIZE,
+    notice,
+    verified_candidate_media,
+)
 
 
 ARTIFACT = "nightly-synthetic-candidates"
@@ -276,15 +282,17 @@ def verified_pool(directory, run=None):
         and all(
             CANDIDATE_ID.fullmatch(row["id"])
             and row["status"] == "passed"
-            and row["video"]
-            == {
-                "file": "candidate.mp4",
-                "sha256": notice._sha256(directory / row["id"] / "candidate.mp4"),
-            }
             for row in rows
         ),
         "POOL_CANDIDATE_BINDING_MISMATCH",
     )
+    for row in rows:
+        try:
+            verified_candidate_media(directory / row["id"], row)
+        except EncodedLoudnessError as exc:
+            raise PlanError(f"POOL_CANDIDATE_MEDIA_INVALID {row['id']} {exc.code}") from exc
+        except (OSError, ValueError) as exc:
+            raise PlanError(f"POOL_CANDIDATE_MEDIA_INVALID {row['id']}") from exc
     return index, sha256(seal).hexdigest()
 
 

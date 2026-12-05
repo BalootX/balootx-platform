@@ -111,6 +111,65 @@ def fresh_professional_bundles(tmp_path_factory):
     }
 
 
+@pytest.fixture
+def encoded_aac_receipt():
+    from baloot_platform.video.media_validation import ENCODED_LOUDNESS_METHOD, RELEASE_TARGET_LUFS
+
+    def make(video_sha256, **measurements):
+        return {
+            "method": ENCODED_LOUDNESS_METHOD,
+            "videoSha256": video_sha256,
+            "audioStream": {
+                "index": 1, "codec": "aac", "channels": 2,
+                "sampleRate": 48_000, "channelLayout": "stereo",
+            },
+            "decodedSamplesPerChannel": 48_128,
+            "audioPackets": 48,
+            "targetLufs": RELEASE_TARGET_LUFS,
+            "integratedLufs": RELEASE_TARGET_LUFS,
+            "truePeakDbtp": -2.0,
+            **measurements,
+        }
+
+    return make
+
+
+@pytest.fixture
+def audio_finishing_receipt(encoded_aac_receipt):
+    from baloot_platform.audit.models import content_hash
+
+    def make(video_sha256, *, video_size, bundle_sha256="synthetic", receipt_changes=None, **measurements):
+        receipt = {
+            "status": "passed",
+            "bundleSha256": bundle_sha256,
+            "videoStreamPreserved": True,
+            "sourceVideoStreamSha256": "a" * 64,
+            "outputVideoStreamSha256": "a" * 64,
+            "output": {"sha256": video_sha256, "bytes": video_size},
+            "loudness": encoded_aac_receipt(video_sha256, **measurements),
+            **(receipt_changes or {}),
+        }
+        return {**receipt, "evidenceSha256": content_hash(receipt)}
+
+    return make
+
+
+@pytest.fixture
+def first_audio_probe_standin(monkeypatch, encoded_aac_receipt):
+    """Stub independent measurements for tests whose MP4s are byte stand-ins."""
+    from baloot_platform.video import media_validation
+
+    measurements = {}
+    audio = encoded_aac_receipt("")["audioStream"]
+    monkeypatch.setattr(media_validation, "media_tool", lambda _root, name, **_kwargs: Path(name))
+    monkeypatch.setattr(media_validation, "probe_first_audio_stream", lambda *_args, **_kwargs: dict(audio))
+    monkeypatch.setattr(
+        media_validation, "measure_encoded_loudness",
+        lambda snapshot, **_kwargs: encoded_aac_receipt(snapshot.sha256, **measurements),
+    )
+    return measurements
+
+
 def pytest_sessionfinish(session, exitstatus):  # type: ignore[no-untyped-def]
     # The FastAPI module owns a process-local rendering executor.  Shut it down
     # explicitly so per-file and clean-room test lanes terminate deterministically.

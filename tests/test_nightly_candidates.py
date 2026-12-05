@@ -205,7 +205,7 @@ def test_only_passing_media_enters_the_artifact(tmp_path, monkeypatch, sample, f
         video = scratch / "candidate.mp4"
         video.write_bytes(b"synthetic media")
         if failure == "media_preflight":
-            raise ValueError("synthetic failed decode")
+            raise nightly.EncodedLoudnessError("encoded_meter_decode_failed", "synthetic failed decode")
         if failure == "time_budget":
             raise nightly.SearchBudgetExhausted
         return video, [], {"bundleSha256": bundle.bundle_sha256, "status": "passed"}
@@ -252,6 +252,9 @@ def test_only_passing_media_enters_the_artifact(tmp_path, monkeypatch, sample, f
     assert (tmp_path / "candidate.mp4").exists() is passed
     assert row["status"] == ("passed" if passed else "rejected")
     assert row["stage"] == (failure or "media_preflight")
+    if failure == "media_preflight":
+        assert row["id"] == sample.scenario_id
+        assert row["reasons"] == ["encoded_meter_decode_failed"]
     if failure != "input":
         assert row["scorecard"]["score"] >= 60
         assert row["scorecard"]["postAllowed"] is False
@@ -814,7 +817,7 @@ def pool_binding():
     return {"source": "a" * 40, "tree": "b" * 40, "run_id": 123}
 
 
-def write_pool_shard(shard, indices, *, source, tree, run_id):
+def write_pool_shard(shard, indices, audio_finishing_receipt, *, source, tree, run_id):
     rows = []
     for i in indices:
         key = f"candidate-{i:016x}-24"
@@ -822,11 +825,20 @@ def write_pool_shard(shard, indices, *, source, tree, run_id):
         folder.mkdir(parents=True)
         video = folder / "candidate.mp4"
         video.write_bytes(bytes([i]))
+        video_receipt = nightly.file_receipt(video)
+        finishing = audio_finishing_receipt(video_receipt["sha256"], video_size=video.stat().st_size)
+        loudness = finishing["loudness"]
+        media = nightly.write_json(folder / "media.json", {
+            "status": "passed", "fullDecode": "passed", "videoSha256": video_receipt["sha256"],
+            "bundleSha256": finishing["bundleSha256"],
+            "mediaProbe": {"audio": loudness["audioStream"]}, "loudness": loudness, "audioFinishing": finishing,
+        })
         rows.append(
             {
                 "id": key,
                 "status": "passed",
-                "video": nightly.file_receipt(video),
+                "video": video_receipt,
+                "mediaPreflight": media,
                 "scorecard": {
                     "score": 70.0,
                     "parts": {
@@ -864,11 +876,12 @@ def write_pool_shard(shard, indices, *, source, tree, run_id):
 
 
 @pytest.fixture
-def sealed_nightly_pool(tmp_path, pool_binding):
+def sealed_nightly_pool(tmp_path, pool_binding, audio_finishing_receipt, first_audio_probe_standin):
     shards = tmp_path / "shards"
     shard = write_pool_shard(
         shards / "nightly-candidate-shard-0",
         range(nightly.MINIMUM_POOL_SIZE),
+        audio_finishing_receipt,
         **pool_binding,
     )
     output = tmp_path / "pool"
@@ -889,6 +902,83 @@ def test_sealed_pool_binds_media_and_exact_run(sealed_nightly_pool):
         picker.verified_pool(output)
 
 
+def test_pool_refuses_to_seal_bytes_replaced_during_copy(tmp_path, monkeypatch, sealed_nightly_pool, pool_binding):
+    _, _, first_id = sealed_nightly_pool
+    copytree = shutil.copytree
+
+    def tamper(source, destination, *args, **kwargs):
+        copied = copytree(source, destination, *args, **kwargs)
+        if Path(destination).name == first_id:
+            (Path(destination) / "candidate.mp4").write_bytes(b"replacement")
+        return copied
+
+    monkeypatch.setattr(nightly.shutil, "copytree", tamper)
+    output = tmp_path / "replaced-pool"
+    with pytest.raises(nightly.Rejected, match=f"qualified_media_binding_mismatch {first_id}"):
+        nightly.seal_pool(tmp_path / "shards", output, **pool_binding)
+    assert not (output / "SHA256SUMS.txt").exists()
+
+
+@pytest.mark.parametrize(("failure", "reason"), [
+    ("legacy-meter", "encoded_receipt_binding_invalid"),
+    ("second-track", "encoded_stream_binding_invalid"),
+    ("missing-finisher", "audio_finishing_failed"),
+    ("failed-finisher", "audio_finishing_failed"),
+    ("conflicting-measurement", "audio_finishing_measurement_conflict"),
+    ("agreeing-false-receipts", "encoded_measurement_mismatch"),
+])
+def test_pool_seal_and_picker_refuse_invalid_audio_with_recomputed_seals(
+    tmp_path, pool_binding, sealed_nightly_pool, audio_finishing_receipt, failure, reason,
+):
+    output, _, first_id = sealed_nightly_pool
+    shards = tmp_path / "shards"
+    shard = shards / "nightly-candidate-shard-0"
+
+    def stale_index(directory):
+        index_path = directory / "candidate-index.json"
+        index = json.loads(index_path.read_bytes())
+        row = next(row for row in index["candidates"] if row["id"] == first_id)
+        path = directory / first_id / "media.json"
+        media = json.loads(path.read_bytes())
+        if failure == "second-track":
+            media["mediaProbe"]["audio"]["index"] = 2
+            media["loudness"]["audioStream"]["index"] = 2
+        elif failure == "legacy-meter":
+            media["loudness"].pop("method")
+        elif failure == "missing-finisher":
+            media.pop("audioFinishing")
+        elif failure == "failed-finisher":
+            media["audioFinishing"] = audio_finishing_receipt(
+                media["videoSha256"], video_size=(path.parent / "candidate.mp4").stat().st_size,
+                receipt_changes={"videoStreamPreserved": False},
+            )
+        elif failure == "agreeing-false-receipts":
+            media["audioFinishing"] = audio_finishing_receipt(
+                media["videoSha256"], video_size=(path.parent / "candidate.mp4").stat().st_size,
+                audioPackets=1, decodedSamplesPerChannel=19_200, integratedLufs=-19.8,
+            )
+            media["loudness"] = dict(media["audioFinishing"]["loudness"])
+        else:
+            media["loudness"]["truePeakDbtp"] = -2.1
+        row["mediaPreflight"] = nightly.write_json(path, media)
+        nightly.write_json(index_path, index)
+
+    stale_index(shard)
+    refused = tmp_path / "refused-pool"
+    with pytest.raises(nightly.Rejected, match=f"qualified_media_evidence_invalid {first_id} {reason}"):
+        nightly.seal_pool(shards, refused, **pool_binding)
+    assert not refused.exists()
+
+    stale_index(output)
+    seal = output / "SHA256SUMS.txt"
+    paths = [line.split("  ", 1)[1] for line in seal.read_text(encoding="ascii").splitlines()]
+    seal.write_text("".join(
+        f"{nightly.file_receipt(output / path)['sha256']}  {path}\n" for path in paths
+    ), encoding="ascii")
+    with pytest.raises(picker.PlanError, match=f"POOL_CANDIDATE_MEDIA_INVALID {first_id} {reason}"):
+        picker.verified_pool(output)
+
+
 @pytest.mark.parametrize(
     ("field", "tied_score"),
     [
@@ -899,13 +989,14 @@ def test_sealed_pool_binds_media_and_exact_run(sealed_nightly_pool):
         ("scenarioFamily", False),
     ],
 )
+@pytest.mark.usefixtures("first_audio_probe_standin")
 def test_sealed_pool_excludes_cross_shard_repeats(
-    tmp_path, pool_binding, capsys, field, tied_score
+    tmp_path, pool_binding, capsys, field, tied_score, audio_finishing_receipt,
 ):
     shards = tmp_path / "shards"
     first_shard, second_shard = shards / "shard-0", shards / "shard-1"
-    first = write_pool_shard(first_shard, range(14), **pool_binding)["candidates"][0]
-    second = write_pool_shard(second_shard, [14], **pool_binding)
+    first = write_pool_shard(first_shard, range(14), audio_finishing_receipt, **pool_binding)["candidates"][0]
+    second = write_pool_shard(second_shard, [14], audio_finishing_receipt, **pool_binding)
     (duplicate,) = second["candidates"]
     duplicate["scoreInputs"][field] = first["scoreInputs"][field]
     if field == "exactStateId":
@@ -942,12 +1033,13 @@ def test_sealed_pool_excludes_cross_shard_repeats(
 @pytest.mark.parametrize(
     ("count", "mechanisms", "shortfall"), [(14, 3, "size"), (15, 2, "mechanisms")]
 )
+@pytest.mark.usefixtures("first_audio_probe_standin")
 def test_sealed_pool_checks_minimums_after_exclusion(
-    tmp_path, pool_binding, capsys, count, mechanisms, shortfall
+    tmp_path, pool_binding, capsys, count, mechanisms, shortfall, audio_finishing_receipt,
 ):
     shards = tmp_path / "shards"
     shard = shards / "shard-0"
-    index = write_pool_shard(shard, range(count), **pool_binding)
+    index = write_pool_shard(shard, range(count), audio_finishing_receipt, **pool_binding)
     rows = index["candidates"]
     first, duplicate = rows[0], rows[-1]
     for i, row in enumerate(rows[:-1]):
@@ -1365,25 +1457,66 @@ def test_shadow_checks_approved_names_and_notice(monkeypatch):
         shadow.check_presentation(bundle)
 
 
-def test_shadow_rejects_missing_or_out_of_range_sound():
-    from baloot_platform.video.media_validation import RELEASE_TARGET_LUFS
+@pytest.mark.parametrize(("file", "key", "value", "error"), [
+    ("loudness", "truePeakDbtp", -0.5, "governed audio loudness"),
+    ("loudness", "method", None, "stale method"),
+    ("mediaProbe", "audio", None, "MP4's first audio stream"),
+    ("both", "index", 2, "MP4's first audio stream"),
+    ("document", "audioFinishing", None, "audio finishing must pass"),
+    ("audioFinishing", "status", "failed", "audio finishing must pass"),
+    ("loudness", "truePeakDbtp", -2.1, "disagrees with the audio finishing receipt"),
+])
+@pytest.mark.usefixtures("first_audio_probe_standin")
+def test_shadow_rejects_stale_missing_or_out_of_range_sound(
+    tmp_path, file, key, value, error, audio_finishing_receipt, pool_binding,
+):
+    index = write_pool_shard(tmp_path, [1], audio_finishing_receipt, **pool_binding)
+    row = index["candidates"][0]
+    directory = tmp_path / row["id"]
+    row["bundle"] = nightly.write_json(directory / "bundle.json", {})
+    path = directory / "media.json"
+    media = json.loads(path.read_bytes())
+    if file == "both":
+        media["mediaProbe"]["audio"][key] = value
+        media["loudness"]["audioStream"][key] = value
+    elif file == "document":
+        media.pop(key)
+    else:
+        media[file][key] = value
+    row["mediaPreflight"] = nightly.write_json(path, media)
+    with pytest.raises(ValueError, match=error):
+        shadow.verify_clip(directory, row, pool_binding["source"])
 
-    media = {
-        "fullDecode": "passed",
-        "mediaProbe": {"audio": {"channels": 2}},
-        "loudness": {
-            "integratedLufs": RELEASE_TARGET_LUFS,
-            "targetLufs": RELEASE_TARGET_LUFS,
-            "truePeakDbtp": -2.0,
-        },
-    }
-    shadow.check_audio(media)
-    media["loudness"]["truePeakDbtp"] = -0.5
-    with pytest.raises(ValueError, match="governed audio loudness"):
-        shadow.check_audio(media)
-    media["mediaProbe"]["audio"]["channels"] = 0
-    with pytest.raises(picker.PlanError, match="SHADOW_AUDIO_MISSING"):
-        shadow.check_audio(media)
+
+@pytest.mark.usefixtures("first_audio_probe_standin")
+@pytest.mark.parametrize("changes", [{}, {"status": "failed"}, {"videoStreamPreserved": False}])
+def test_nightly_renderer_binds_the_finisher_receipt(
+    tmp_path, monkeypatch, audio_finishing_receipt, changes,
+):
+    video = tmp_path / "candidate.mp4"
+    video.write_bytes(b"synthetic mp4 stand-in")
+    digest = nightly.file_receipt(video)["sha256"]
+    audio = audio_finishing_receipt(digest, video_size=video.stat().st_size, receipt_changes=changes)
+    manifest = tmp_path / "manifest.json"
+    nightly.write_json(manifest, {
+        "audioFinishing": audio, "mediaProbe": {"audio": audio["loudness"]["audioStream"]},
+        "qrValidation": {"passed": True}, "playbackEvidence": [],
+    })
+    bundle = SimpleNamespace(bundle_sha256="synthetic")
+    renderer = SimpleNamespace(execute=lambda *_args, **_kwargs: SimpleNamespace(video=video, manifest=manifest))
+    monkeypatch.setattr(nightly.notice, "_release_layout", lambda *_args: ({"videoSha256": digest}, []))
+    def decode(command, **_kwargs):
+        assert not changes
+        input_path = Path(command[command.index("-i") + 1])
+        assert input_path != video and input_path.read_bytes() == video.read_bytes()
+
+    monkeypatch.setattr(nightly, "run_media_command", decode)
+    if changes:
+        with pytest.raises(nightly.EncodedLoudnessError, match="audio finishing must pass"):
+            nightly.render_candidate(bundle, renderer, tmp_path, Path("ffmpeg"))
+    else:
+        _, _, media = nightly.render_candidate(bundle, renderer, tmp_path, Path("ffmpeg"))
+        assert media["audioFinishing"] == audio
 
 
 def test_shadow_slots_require_one_ordered_utc_day():
