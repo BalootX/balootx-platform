@@ -22,7 +22,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened]
   merge_group:
     types: [checks_requested]
     branches: [main]
@@ -46,9 +46,7 @@ env:
 # Give protected main and merge groups their own four slot positions.
 jobs:
   plan:
-    if: >-
-      ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') &&
-          (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
     concurrency: &hosted-slot-1
       group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}1
@@ -133,7 +131,9 @@ jobs:
 
   python-version-smoke:
     needs: plan
-    if: github.event_name == 'pull_request'
+    if: >-
+      github.event_name == 'pull_request' &&
+      (needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]')
     runs-on: ubuntu-24.04
     concurrency: &hosted-slot-4
       group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}4
@@ -477,6 +477,17 @@ jobs:
         with:
           go-version: '1.23'
           cache: false
+      - name: Verify Go SDK module identity
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          from scripts.verify_qa_journey import GO_PACKAGE
+
+          metadata = json.loads(subprocess.check_output(["go", "mod", "edit", "-json"], cwd="sdk/go", timeout=10))
+          if metadata["Module"]["Path"] != GO_PACKAGE:
+              raise SystemExit("Go SDK module path differs from the QA journey contract")
+          PY
       - run: npx --yes --package typescript@5.8.3 tsc -p sdk/typescript/tsconfig.json --noEmit
       - run: node --experimental-strip-types --test sdk/typescript/src/client.test.mjs
       - run: go test ./...
@@ -1514,7 +1525,7 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - name: Require an independent verdict on critical changes
-        if: (github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.event_name == 'merge_group'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1534,13 +1545,7 @@ jobs:
       - id: validate-results
         env:
           CI_RESULTS: ${{ toJSON(needs) }}
-          IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
-        run: |
-          if [[ "$IS_DRAFT" == true ]]; then
-            echo '::error::Draft PR. Mark ready for review to run CI.'
-            exit 1
-          fi
-          python3 -P scripts/ci_scope.py gate
+        run: python3 -P scripts/ci_scope.py gate
       - name: Retain the nightly rollup
         if: ${{ !cancelled() && github.event_name == 'schedule' && steps.validate-results.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
