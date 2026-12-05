@@ -491,6 +491,27 @@ def test_final_handoff_rejects_missing_and_hash_substituted_artifacts(
         handoff.build_final_audit_handoff(tmp_path / "missing", specification)
 
 
+def test_final_handoff_rejects_a_video_size_that_disagrees_with_the_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _admit_fixture_results(monkeypatch)
+    specification, paths = _fixture(tmp_path)
+    bound_artifact = handoff._bound_artifact
+
+    def artifact_with_mismatched_size(root, reference, label, **kwargs):
+        metadata, path = bound_artifact(root, reference, label, **kwargs)
+        if path == paths["video-0"]:
+            metadata["bytes"] += 1
+        return metadata, path
+
+    monkeypatch.setattr(handoff, "_bound_artifact", artifact_with_mismatched_size)
+    with pytest.raises(ValueError, match="video size differs from its verified snapshot"):
+        handoff._variant_handoff(
+            tmp_path, specification["variants"][0], seen_ids=set(),
+            seen_results=set(), seen_videos=set(),
+        )
+
+
 def test_final_handoff_rejects_unknown_fields_and_stale_owner_acceptance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -199,7 +199,8 @@ class MP4Snapshot:
     size: int
 
 
-def _file_version(info: os.stat_result) -> tuple[int, ...]:
+def file_version(info: os.stat_result) -> tuple[int, ...]:
+    """Identify the file and its observed revision without reading its contents."""
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
@@ -211,9 +212,9 @@ def stable_mp4(path: Path) -> Iterator[MP4Snapshot]:
         snapshot = Path(temporary) / path.name
         try:
             with path.open("rb") as source, snapshot.open("xb") as output:
-                version = _file_version(os.fstat(source.fileno()))
+                version = file_version(os.fstat(source.fileno()))
                 shutil.copyfileobj(source, output)
-                if version != _file_version(os.fstat(source.fileno())) or version != _file_version(path.stat()):
+                if version != file_version(os.fstat(source.fileno())) or version != file_version(path.stat()):
                     raise EncodedLoudnessError("encoded_media_changed", changed)
             digest = _media_sha256(snapshot)
         except OSError as exc:
@@ -222,10 +223,10 @@ def stable_mp4(path: Path) -> Iterator[MP4Snapshot]:
         try:
             with path.open("rb") as source:
                 if (
-                    version != _file_version(os.fstat(source.fileno()))
+                    version != file_version(os.fstat(source.fileno()))
                     or digest != hashlib.file_digest(source, "sha256").hexdigest()
-                    or version != _file_version(os.fstat(source.fileno()))
-                    or version != _file_version(path.stat())
+                    or version != file_version(os.fstat(source.fileno()))
+                    or version != file_version(path.stat())
                 ):
                     raise EncodedLoudnessError("encoded_media_changed", changed)
         except OSError as exc:

@@ -236,9 +236,22 @@ def test_holdout_gate_accepts_integrity_bound_adjudication(tmp_path: Path, candi
     }
 
 
+def _check_fixture_media(module, root, width, height):
+    initial = module._release_media_versions(root)
+    observed = {}
+    evidence = module._evidence_artifact(
+        root, module.RELEASE_MEDIA_PROBE, observed_versions=observed,
+    )
+    gate = module._media_gate(
+        root, width, height, probe_evidence=evidence,
+        initial_versions=initial, observed_versions=observed,
+    )
+    return evidence, gate
+
+
 def test_media_gate_requires_only_vertical_release_artifacts(tmp_path: Path) -> None:
     module = _load()
-    result = module._media_gate(tmp_path, 1080, 1920)
+    _, result = _check_fixture_media(module, tmp_path, 1080, 1920)
 
     assert result["status"] == "pending"
     assert result["requiredAspectRatio"] == "9:16"
@@ -246,64 +259,79 @@ def test_media_gate_requires_only_vertical_release_artifacts(tmp_path: Path) -> 
     assert all("v21" not in path.lower() for path in result["missing"])
 
 
-def test_media_gate_rejects_non_vertical_probe(tmp_path: Path) -> None:
+@pytest.mark.usefixtures("first_audio_probe_standin")
+def test_media_gate_rejects_non_vertical_probe(tmp_path, audio_finishing_receipt):
     module = _load()
-    for relative in module.REQUIRED_RELEASE_MEDIA:
-        path = tmp_path / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"artifact")
-    probe = tmp_path / "release/media-probe.json"
-    probe.parent.mkdir(parents=True, exist_ok=True)
-    probe.write_text(
-        json.dumps(
-            {
-                "schemaVersion": 2,
-                "status": "passed",
-                "media": [
-                    {
-                        "path": "bad.mp4",
-                        "mediaProbe": {"video": {"width": 1920, "height": 1080}},
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    items = _release_media_items(tmp_path, audio_finishing_receipt)
+    items[0]["mediaProbe"]["video"] = {"width": 1920, "height": 1080}
+    _write_complete_release_media(module, tmp_path, items)
 
-    result = module._media_gate(tmp_path, 1080, 1920)
+    evidence, result = _check_fixture_media(module, tmp_path, 1080, 1920)
+    assert evidence["status"] == "passed"
 
     assert result["status"] == "failed"
-    assert result["invalidAspectRatio"] == ["bad.mp4"]
+    assert result["invalidAspectRatio"] == [items[0]["path"]]
 
 
-def test_media_gate_accepts_canonical_vertical_probe(tmp_path: Path) -> None:
+@pytest.mark.usefixtures("first_audio_probe_standin")
+def test_media_gate_accepts_canonical_vertical_probe(tmp_path, audio_finishing_receipt):
     module = _load()
-    for relative in module.REQUIRED_RELEASE_MEDIA:
-        path = tmp_path / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"artifact")
-    probe = tmp_path / "release/media-probe.json"
-    probe.parent.mkdir(parents=True, exist_ok=True)
-    probe.write_text(
-        json.dumps(
-            {
-                "schemaVersion": 2,
-                "status": "passed",
-                "media": [
-                    {
-                        "path": "flagship.mp4",
-                        "mediaProbe": {"video": {"width": 1080, "height": 1920}},
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    items = _release_media_items(tmp_path, audio_finishing_receipt)
+    _write_complete_release_media(module, tmp_path, items)
 
-    result = module._media_gate(tmp_path, 1080, 1920)
+    evidence, result = _check_fixture_media(module, tmp_path, 1080, 1920)
+    assert evidence["status"] == "passed"
 
     assert result["status"] == "passed"
     assert result["invalidAspectRatio"] == []
+
+
+@pytest.mark.usefixtures("first_audio_probe_standin")
+def test_media_gate_keeps_an_incomplete_inventory_pending(tmp_path, audio_finishing_receipt):
+    module = _load()
+    items = _release_media_items(tmp_path, audio_finishing_receipt)
+    _write_complete_release_media(module, tmp_path, items)
+    missing = items[0]["path"]
+    (tmp_path / missing).unlink()
+
+    evidence, result = _check_fixture_media(module, tmp_path, 1080, 1920)
+
+    assert evidence["status"] == result["status"] == "pending"
+    assert result["missing"] == [missing]
+
+
+@pytest.mark.usefixtures("first_audio_probe_standin")
+@pytest.mark.parametrize(
+    "metadata",
+    ["invalid", {"video": "invalid"}, {"video": None}, {}],
+    ids=["probe-is-not-an-object", "video-is-not-an-object", "video-is-null", "video-is-missing"],
+)
+def test_media_gate_rejects_malformed_metadata_for_an_absent_clip(
+    tmp_path, audio_finishing_receipt, metadata,
+):
+    module = _load()
+    items = _release_media_items(tmp_path, audio_finishing_receipt)
+    items[0]["mediaProbe"] = metadata
+    _write_complete_release_media(module, tmp_path, items)
+    (tmp_path / items[0]["path"]).unlink()
+
+    evidence, result = _check_fixture_media(module, tmp_path, 1080, 1920)
+
+    assert evidence["status"] == result["status"] == "failed"
+    assert "mediaProbe and video objects" in evidence["reason"]
+
+
+@pytest.mark.usefixtures("first_audio_probe_standin")
+def test_media_gate_reports_a_non_finite_dimension(tmp_path, audio_finishing_receipt):
+    module = _load()
+    items = _release_media_items(tmp_path, audio_finishing_receipt)
+    items[0]["mediaProbe"]["video"]["width"] = float("inf")
+    _write_complete_release_media(module, tmp_path, items)
+
+    _, result = _check_fixture_media(module, tmp_path, 1080, 1920)
+
+    assert result["status"] == "failed"
+    assert any("invalid media probe" in value for value in result["invalidAspectRatio"])
 
 
 @pytest.mark.parametrize(("target_field", "status"), [
@@ -386,9 +414,105 @@ def _release_media_items(root, audio_finishing_receipt):
         loudness = dict(finishing["loudness"])
         items.append({
             **item, "bundleSha256": "synthetic", "loudness": loudness, "audioFinishing": finishing,
-            "mediaProbe": {"audio": dict(loudness["audioStream"])},
+            "mediaProbe": {
+                "audio": dict(loudness["audioStream"]),
+                "video": {"width": 1080, "height": 1920},
+            },
         })
     return items
+
+
+def _write_complete_release_media(module, root, items):
+    for relative in module.REQUIRED_RELEASE_MEDIA:
+        if not relative.endswith(".mp4"):
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"artifact")
+    probe = root / "release/media-probe.json"
+    probe.parent.mkdir(exist_ok=True)
+    probe.write_text(json.dumps({
+        "schemaVersion": 2, "status": "passed", "media": items,
+    }), encoding="utf-8")
+
+
+@pytest.mark.usefixtures("first_audio_probe_standin")
+@pytest.mark.parametrize("replacement", ["clip", "probe", "inventory", "transient-caption"])
+def test_release_readiness_rejects_replacement_before_inventory_is_complete(
+    tmp_path, monkeypatch, audio_finishing_receipt, replacement,
+):
+    module = _load()
+    items = _release_media_items(tmp_path, audio_finishing_receipt)
+    _write_complete_release_media(module, tmp_path, items)
+    probe_path = tmp_path / "release/media-probe.json"
+    first_clip = tmp_path / items[0]["path"]
+    caption = next(path for path in module.REQUIRED_RELEASE_MEDIA if path.endswith(".vtt"))
+    caption_path = tmp_path / caption
+    if replacement == "transient-caption":
+        caption_path.unlink()
+    measure = module.verify_snapshot_loudness
+    inspect_artifact = module._artifact
+
+    def verify_snapshot(snapshot, **kwargs):
+        if snapshot.sha256 == items[1]["sha256"]:
+            if replacement == "clip":
+                first_clip.write_bytes(b"x" * items[0]["bytes"])
+            elif replacement == "probe":
+                probe_path.write_bytes(probe_path.read_bytes() + b"\n")
+        return measure(snapshot, **kwargs)
+
+    def observe_inventory(root, relative, **kwargs):
+        if (
+            relative == items[1]["path"]
+            and replacement == "inventory"
+            and kwargs.get("observed_versions") is not None
+        ):
+            replacement_clip = first_clip.with_suffix(".tmp")
+            replacement_clip.write_bytes(b"x" * items[0]["bytes"])
+            replacement_clip.replace(first_clip)
+        if relative == caption and replacement == "transient-caption":
+            caption_path.write_bytes(b"caption appears only during inventory")
+            try:
+                return inspect_artifact(root, relative, **kwargs)
+            finally:
+                caption_path.unlink()
+        return inspect_artifact(root, relative, **kwargs)
+
+    monkeypatch.setattr(module, "verify_snapshot_loudness", verify_snapshot)
+    monkeypatch.setattr(module, "_artifact", observe_inventory)
+    components = {
+        "benchmark": {"permanent_holdout": {
+            "minimum_positions": 1,
+            "minimum_independent_authorities": 1,
+            "minimum_adjudication_agreement": 1,
+        }},
+        "video": {"render": {"width": 1080, "height": 1920}},
+    }
+    monkeypatch.setattr(module, "build_bundle", lambda root: SimpleNamespace(
+        component=components.__getitem__,
+        bundle_profile={"profile": {"id": "synthetic", "version": 1}},
+        sha256="a" * 64,
+    ))
+
+    result = module.collect_readiness(
+        tmp_path,
+        candidates_path=tmp_path / "missing-candidates",
+        exact_path=tmp_path / "missing-labels",
+        holdout_path=tmp_path / "missing-holdout",
+    )
+
+    evidence = result["gates"]["releaseEvidence"]["artifacts"]
+    assert next(item for item in evidence if item["path"] == "release/media-probe.json")["status"] == "passed"
+    gate = result["gates"]["releaseMedia"]
+    assert gate["status"] == "failed"
+    if replacement == "clip":
+        outcome = next(item for item in gate["artifacts"] if item["path"] == items[0]["path"])
+        assert outcome["reason"] == "release MP4 differs from measured evidence"
+    elif replacement == "probe":
+        assert "invalid media probe: release media probe changed after inventory" in gate["invalidAspectRatio"]
+    else:
+        changed = caption if replacement == "transient-caption" else items[0]["path"]
+        outcome = next(item for item in gate["artifacts"] if item["path"] == changed)
+        assert outcome["reason"] == "release artifact changed during readiness verification"
 
 
 @pytest.mark.parametrize(("field", "value"), [
@@ -471,18 +595,17 @@ def test_release_evidence_records_a_media_read_failure(tmp_path, monkeypatch, au
     items = _release_media_items(tmp_path, audio_finishing_receipt)
     path.write_text(json.dumps({"schemaVersion": 2, "status": "passed", "media": items}), encoding="utf-8")
     failing_video = tmp_path / items[0]["path"]
-    real_sha256 = module._sha256
+    real_open = Path.open
 
-    def sha256(source):
+    def open_artifact(source, *args, **kwargs):
         if source == failing_video:
             raise FileNotFoundError(str(source))
-        return real_sha256(source)
+        return real_open(source, *args, **kwargs)
 
-    monkeypatch.setattr(module, "_sha256", sha256)
-    result = module._evidence_artifact(tmp_path, relative)
+    monkeypatch.setattr(Path, "open", open_artifact)
+    result, gate = _check_fixture_media(module, tmp_path, 32, 64)
     assert result["status"] == "failed"
     assert result["reason"] == "could not read release media probe MP4"
-    gate = module._media_gate(tmp_path, 32, 64)
     assert gate["status"] == "failed"
     assert next(item for item in gate["artifacts"] if item["path"] == items[0]["path"]) == {
         "path": items[0]["path"], "status": "failed", "reason": "could not read release artifact",
@@ -702,11 +825,11 @@ def test_readiness_output_is_canonical_and_fail_closed(tmp_path: Path, monkeypat
             "reason": None,
         },
     )
-    monkeypatch.setattr(module, "REQUIRED_RELEASE_EVIDENCE", ())
+    monkeypatch.setattr(module, "REQUIRED_RELEASE_EVIDENCE", (module.RELEASE_MEDIA_PROBE,))
     monkeypatch.setattr(
         module,
         "_media_gate",
-        lambda root, width, height: {
+        lambda root, width, height, **kwargs: {
             "status": "passed",
             "requiredAspectRatio": "9:16",
             "requiredResolution": {"width": width, "height": height},
