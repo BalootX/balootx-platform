@@ -5,12 +5,14 @@ import json
 import os
 import re
 from collections import defaultdict
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
 from fractions import Fraction
 from hashlib import file_digest, sha256
 from importlib.resources import files
 from pathlib import Path
+from stat import S_ISREG
 from tempfile import NamedTemporaryFile
 from types import ModuleType
 
@@ -84,6 +86,12 @@ def load_portable_gate(args, pins, *, input_files=None):
         locations = gate.load_locations(args, inputs)
         ledger_path = gate.ledger_location(args, locations)
         if input_files is not None:
+            manifest = gate.parse(inputs.read(args.locations, args.locations_sha))
+            root_locator = args.locations.parent / gate.relative_path(
+                manifest["archiveRoot"]
+            )
+            input_files.bind(root_locator, Path(locations["archiveRoot"]))
+            input_files.resolve(root_locator)
             input_files.bind_ledger(args, inputs, ledger_path)
         policy = inputs.path(locations["policy"])
         captions = inputs.path(locations["captionPool"])
@@ -163,6 +171,7 @@ class PlanningFiles:
 
         return Inputs()
 
+    @contextmanager
     def verify(self, args, gate, bound_inputs, handoff):
         inputs, _, binding = bound_inputs
         ledger = inputs.ledger_path
@@ -189,32 +198,67 @@ class PlanningFiles:
             args.locations: "GATE_LOCATIONS_CHANGED_DURING_PLANNING",
             ledger: "CANONICAL_LEDGER_CHANGED_DURING_PLANNING",
         }
-        # Verify the ledger after the other inputs and check that earlier files
-        # stayed stable while the later files were hashed.
-        paths = [path for path in self.digests if path != ledger]
-        paths.append(ledger)
-        stamps = {}
-        for path in paths:
-            reason = reasons.get(path, "PLANNING_INPUT_CHANGED")
-            require(self.resolve(path) == path, "PLANNING_INPUT_PATH_CHANGED")
-            with path.open("rb") as source:
-                before = file_stamp(os.fstat(source.fileno()))
+        with ExitStack() as stack:
+            checked = {}
+            for path, digest in self.digests.items():
+                reason = reasons.get(path, "PLANNING_INPUT_CHANGED")
+                require(self.resolve(path) == path, "PLANNING_INPUT_PATH_CHANGED")
+                source = stack.enter_context(open_canonical(path))
+                metadata = os.fstat(source.fileno())
+                require(S_ISREG(metadata.st_mode), "INVALID_PLANNING_INPUT_FILE")
+                before = file_stamp(metadata)
                 require(
-                    file_digest(source, "sha256").hexdigest() == self.digests[path],
+                    file_digest(source, "sha256").hexdigest() == digest,
                     reason,
                 )
                 require(file_stamp(os.fstat(source.fileno())) == before, reason)
-            stamps[path] = before, reason
-        for locator in self.paths:
-            self.resolve(locator)
-        ledger_stamp, ledger_reason = stamps.pop(ledger)
-        for path, (stamp, reason) in stamps.items():
-            require(file_stamp(path.stat()) == stamp, reason)
-        require(
-            gate.ledger_location(args, locations) == ledger,
-            "PLANNING_INPUT_PATH_CHANGED",
-        )
-        require(file_stamp(ledger.stat()) == ledger_stamp, ledger_reason)
+                checked[path] = source, before, reason
+
+            def verify_snapshot():
+                require(
+                    gate.ledger_location(args, locations) == ledger,
+                    "PLANNING_INPUT_PATH_CHANGED",
+                )
+                for locator in self.paths:
+                    self.resolve(locator)
+                for path, (source, stamp, reason) in checked.items():
+                    require(
+                        file_stamp(os.fstat(source.fileno()))
+                        == file_stamp(path.stat(follow_symlinks=False))
+                        == stamp,
+                        reason,
+                    )
+
+            verify_snapshot()
+            yield
+            verify_snapshot()
+
+
+def open_canonical(path):
+    """Open a resolved file without following canonical-path symlinks where supported."""
+    if (
+        os.open not in os.supports_dir_fd
+        or not hasattr(os, "O_NOFOLLOW")
+        or not hasattr(os, "O_DIRECTORY")
+    ):
+        return path.open("rb")
+
+    def open_relative(filename, flags):
+        parts = Path(filename).parts
+        directories = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        directory = os.open(parts[0], directories)
+        try:
+            for component in parts[1:-1]:
+                child = os.open(component, directories, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            return os.open(
+                parts[-1], flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+            )
+        finally:
+            os.close(directory)
+
+    return open(path, "rb", opener=open_relative)
 
 
 def file_stamp(metadata):
@@ -718,16 +762,41 @@ def build_plan(args, gate, *, bound_inputs=None):
     return report, handoff
 
 
-def write_handoff(path, handoff, *, before_link=None):
+def write_handoff(path, handoff, *, validation=None):
     payload = json.dumps(handoff, sort_keys=True, allow_nan=False).encode() + b"\n"
     with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
         scratch = Path(temporary.name)
+        linked = False
         try:
             temporary.write(payload)
+            staged = os.fstat(temporary.fileno())
             temporary.close()
-            if before_link is not None:
-                before_link()
-            os.link(scratch, path)
+            with validation() if validation is not None else nullcontext():
+                os.link(scratch, path)
+                linked = True
+                if validation is not None:
+                    with open_canonical(path) as published:
+                        output_stamp = file_stamp(os.fstat(published.fileno()))
+                        require(
+                            os.path.samestat(os.fstat(published.fileno()), staged)
+                            and published.read() == payload,
+                            "HANDOFF_READBACK_MISMATCH",
+                        )
+            if validation is not None:
+                require(
+                    file_stamp(path.lstat()) == output_stamp,
+                    "HANDOFF_READBACK_MISMATCH",
+                )
+        except BaseException:
+            if linked:
+                # A failed link never owns the destination. After a successful
+                # link, remove only the handoff created by this invocation.
+                try:
+                    if os.path.samestat(path.lstat(), staged):
+                        path.unlink()
+                except FileNotFoundError:
+                    pass
+            raise
         finally:
             temporary.close()
             scratch.unlink()
@@ -779,6 +848,7 @@ def main(argv=None):
                 "evidence",
             ):
                 setattr(args, name, input_files.resolve(getattr(args, name)))
+            args.output = input_files.resolve(args.output.parent) / args.output.name
             gate, bound_inputs = load_portable_gate(
                 args, portable_gate_pins(), input_files=input_files
             )
@@ -790,7 +860,7 @@ def main(argv=None):
                 write_handoff(
                     args.output,
                     handoff,
-                    before_link=lambda: input_files.verify(
+                    validation=lambda: input_files.verify(
                         args, gate, bound_inputs, handoff
                     ),
                 )

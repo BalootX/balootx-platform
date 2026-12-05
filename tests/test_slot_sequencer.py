@@ -1487,12 +1487,12 @@ def test_verified_r2_portable_plan_fails_closed(native_portable_plan, monkeypatc
     write = sequencer.write_handoff
 
     def change_before_link(change, reason):
-        def write_after_change(path, handoff, *, before_link):
-            def check():
+        def write_after_change(path, handoff, *, validation):
+            def changed_validation():
                 change()
-                before_link()
+                return validation()
 
-            write(path, handoff, before_link=check)
+            write(path, handoff, validation=changed_validation)
 
         with monkeypatch.context() as patch:
             patch.setattr(sequencer, "write_handoff", write_after_change)
@@ -1539,6 +1539,9 @@ def test_verified_r2_portable_plan_fails_closed(native_portable_plan, monkeypatc
         assert_r2_keeps_the_native_ledger_binding,
         assert_r2_rejects_conflicting_pins,
         assert_r2_rejects_packet_locator_retargeting,
+        assert_r2_rejects_archive_root_drift_during_hashing,
+        assert_r2_rejects_alias_drift_during_readback,
+        assert_r2_rejects_ledger_drift_between_validation_and_link,
     ):
         with monkeypatch.context() as patch:
             check(fixture, patch)
@@ -1586,9 +1589,8 @@ def assert_r2_rejects_ledger_drift_during_verification(fixture, monkeypatch, pha
                 fixture.ledger_target.write_bytes(b"changed during locator check")
                 return locations
 
-            with monkeypatch.context() as patch:
-                patch.setattr(gate, "load_locations", load_then_change_ledger)
-                return verify(self, args, gate, *rest)
+            monkeypatch.setattr(gate, "load_locations", load_then_change_ledger)
+            return verify(self, args, gate, *rest)
 
         monkeypatch.setattr(
             sequencer.PlanningFiles, "verify", verify_with_ledger_update
@@ -1683,12 +1685,12 @@ def assert_r2_rejects_packet_locator_retargeting(fixture, monkeypatch):
 
     write = sequencer.write_handoff
 
-    def write_with_retargeted_packet(path, handoff, *, before_link):
-        def check():
+    def write_with_retargeted_packet(path, handoff, *, validation):
+        def changed_validation():
             retarget()
-            before_link()
+            return validation()
 
-        write(path, handoff, before_link=check)
+        write(path, handoff, validation=changed_validation)
 
     monkeypatch.setattr(sequencer, "write_handoff", write_with_retargeted_packet)
     assert_native_rejection(
@@ -1716,3 +1718,98 @@ def assert_r2_requires_exact_mp4_size(fixture):
             binding_path.relative_to(fixture.archive).as_posix(), binding
         )
         assert_native_rejection(fixture, reason, catalog_override=catalog)
+
+
+def assert_r2_rejects_archive_root_drift_during_hashing(fixture, monkeypatch):
+    original = fixture.locations.read_bytes()
+    manifest = json.loads(original)
+    alias = fixture.locations.parent / "archive-alias"
+    alias.symlink_to(fixture.archive, target_is_directory=True)
+    alternate = fixture.locations.parent / "alternate-archive"
+    alternate.mkdir()
+    manifest["archiveRoot"] = alias.name
+    fixture.locations.write_text(json.dumps(manifest))
+    manifest_sha = sha256(fixture.locations.read_bytes()).hexdigest()
+    hash_file = sequencer.file_digest
+
+    def hash_then_retarget_archive(source, algorithm):
+        digest = hash_file(source, algorithm)
+        if Path(source.name) == fixture.archive / "policy.md":
+            alias.unlink()
+            alias.symlink_to(alternate, target_is_directory=True)
+        return digest
+
+    monkeypatch.setattr(sequencer, "file_digest", hash_then_retarget_archive)
+    try:
+        assert_native_rejection(
+            fixture, "PLANNING_INPUT_PATH_CHANGED", manifest_sha=manifest_sha
+        )
+    finally:
+        fixture.locations.write_bytes(original)
+
+
+def assert_r2_rejects_alias_drift_during_readback(fixture, monkeypatch):
+    packet = Path(fixture.routes[0]["packet"])
+    alias = fixture.archive / "boundary-packet-alias"
+    alias.symlink_to(packet, target_is_directory=True)
+    alternate = fixture.archive / "boundary-alternate" / packet.name
+    alternate.mkdir(parents=True)
+    routes = [{**fixture.routes[0], "packet": str(alias)}, *fixture.routes[1:]]
+    resolve = sequencer.PlanningFiles.resolve
+
+    def resolve_then_retarget(self, locator):
+        path = resolve(self, locator)
+        if locator == alias:
+            alias.unlink()
+            alias.symlink_to(alternate, target_is_directory=True)
+        return path
+
+    monkeypatch.setattr(sequencer.PlanningFiles, "resolve", resolve_then_retarget)
+    assert_native_rejection(
+        fixture, "PLANNING_INPUT_PATH_CHANGED", buffer_routes=routes
+    )
+
+
+def assert_r2_rejects_ledger_drift_between_validation_and_link(fixture, monkeypatch):
+    link = sequencer.os.link
+    original = fixture.ledger_target.read_bytes()
+    alternate = fixture.ledger_target.with_name("boundary-ledger-alternate.json")
+    alternate.write_bytes(original)
+
+    def change_ledger_bytes():
+        fixture.ledger_target.write_bytes(b"changed at publication")
+
+    def change_ledger_alias():
+        fixture.ledger.unlink()
+        fixture.ledger.symlink_to(alternate)
+
+    for change, reason in (
+        (change_ledger_bytes, "CANONICAL_LEDGER_CHANGED_DURING_PLANNING"),
+        (change_ledger_alias, "PLANNING_INPUT_PATH_CHANGED"),
+    ):
+
+        def link_after_ledger_change(src, dst, **kwargs):
+            if Path(dst).name == fixture.output.name:
+                change()
+            return link(src, dst, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sequencer.os, "link", link_after_ledger_change)
+            try:
+                assert_native_rejection(fixture, reason)
+            finally:
+                fixture.ledger_target.write_bytes(original)
+                fixture.ledger.unlink()
+                fixture.ledger.symlink_to(fixture.ledger_target)
+            existing = b"an existing handoff"
+            fixture.output.write_bytes(existing)
+            try:
+                status, report = fixture.run()
+                assert status == 1 and report["status"] == "PLAN_REJECTED"
+                assert fixture.output.read_bytes() == existing
+            finally:
+                fixture.ledger_target.write_bytes(original)
+                fixture.ledger.unlink()
+                fixture.ledger.symlink_to(fixture.ledger_target)
+                fixture.output.unlink()
+    assert not list(fixture.output.parent.glob("tmp*"))
