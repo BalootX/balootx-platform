@@ -20,6 +20,16 @@
       "type": "integer",
       "minimum": 1
     },
+    "offlineGate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "gateSha256", "policySha256"],
+      "properties": {
+        "schemaVersion": {"type": "integer", "const": 1},
+        "gateSha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "policySha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
     "gitTimeoutSeconds": {
       "type": "object",
       "additionalProperties": false,
