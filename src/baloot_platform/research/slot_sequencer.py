@@ -1,13 +1,15 @@
-"""Plan four TikTok slots from trusted released inventory and prepare the r7 handoff."""
+"""Plan four TikTok slots from trusted released inventory."""
 
 import argparse
 import json
 import os
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime
 from fractions import Fraction
 from hashlib import sha256
+from importlib.resources import files
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from types import ModuleType
@@ -17,6 +19,7 @@ from .calibration.score import engine_interest_rank_key_v1
 GATE_SHA = "5af4fa770edea3f1fb18e8bc1f9f319cfbf7d1725a226ad34989449c6e300e22"
 POLICY_SHA = "d060b4615d9d45cb44670ba94e03bf30292ca0549cea2d76c332c9a44cb108bb"
 SLOT_COUNT = 4
+TIKTOK_ORIGIN = "https://www.tiktok.com"
 
 
 class PlanError(Exception):
@@ -52,6 +55,21 @@ def load_gate(script, policy):
     gate = _load_gate_module(script, policy, GATE_SHA, POLICY_SHA)
     require(gate.POLICY.resolve() == policy.resolve(), "GATE_POLICY_PATH_MISMATCH")
     return gate
+
+
+def portable_gate_pins():
+    from jsonschema import Draft202012Validator
+
+    resources = files("baloot_platform").joinpath("resources", "scripts")
+    policy = json.loads(resources.joinpath("render-kickoff.json").read_bytes())
+    schema = json.loads(resources.joinpath("render-kickoff.schema.json").read_bytes())
+    pins = policy.get("offlineGate")
+    require(pins is not None, "OFFLINE_GATE_UNCONFIGURED")
+    require(
+        Draft202012Validator(schema["properties"]["offlineGate"]).is_valid(pins),
+        "INVALID_OFFLINE_GATE_PINS",
+    )
+    return pins
 
 
 def load_portable_gate(args, pins):
@@ -107,6 +125,7 @@ def released_routes(gate, inputs, buffer, evidence, pool, private, account):
     clips = inputs.pinned(evidence["files"]["releaseRequests"])["clips"]
     ranks = inputs.pinned(evidence["files"]["candidateIndex"])["ranking"]
     summaries = inputs.pinned(evidence["files"]["a2Index"])["receipts"]
+    locations = getattr(inputs, "locations", None)
     routes, seen, days = [], set(), {}
     for item in buffer["routes"]:
         if item["status"] != "RELEASED":
@@ -117,6 +136,15 @@ def released_routes(gate, inputs, buffer, evidence, pool, private, account):
             evidence["packets"][packet.name], path=packet / "binding.json"
         )
         slot = gate.utc(b["slotUtc"])
+        if locations is None:
+            ledger_matches = b["canonicalLedgerReadOnly"] == gate.LEDGER.as_posix()
+        else:
+            ledger_matches = (
+                inputs.retained_relative(b["canonicalLedgerReadOnly"])
+                == locations["canonicalLedger"]
+                and b["rendererKind"] == "native-manifest-v1"
+                and re.fullmatch(r"\d{9}-\d{2}", b["dealNumber"])
+            )
         require(
             b["packetId"]
             == packet.name
@@ -124,7 +152,7 @@ def released_routes(gate, inputs, buffer, evidence, pool, private, account):
             and day <= slot.date().isoformat()
             and packet not in seen
             and b["account"] == account
-            and b["canonicalLedgerReadOnly"] == gate.LEDGER.as_posix()
+            and ledger_matches
             and b["platforms"] == b["authorizedPlatforms"] == ["TikTok"]
             and b["opener"]["mechanism"] in gate.MECHANISMS,
             "INVALID_RELEASED_ROUTE",
@@ -166,7 +194,12 @@ def released_routes(gate, inputs, buffer, evidence, pool, private, account):
         )
         caption_reasons = gate.check_caption(caption, private, pool)
         rank = gate.unique(ranks, "shortId", b["dealNumber"])
-        proof = inputs.pinned(clip["R"]["receipt"])
+        receipt = clip["R"]["receipt"]
+        proof = (
+            inputs.pinned(receipt)
+            if locations is None
+            else inputs.pinned(receipt, retained=True)
+        )
         summary = gate.unique(summaries, "id", b["dealNumber"])
         require(
             summary["receiptSha256"] == clip["R"]["receipt"]["sha256"],
@@ -202,14 +235,14 @@ def released_routes(gate, inputs, buffer, evidence, pool, private, account):
     return routes
 
 
-def simulated_post(gate, route, post_id):
+def simulated_post(gate, route, post_id, *, origin=TIKTOK_ORIGIN):
     b = route.binding
     opener = b["opener"]
     return {
         "platform": "TikTok",
         "status": gate.CONFIRMED,
         "id": post_id,
-        "url": f"https://www.tiktok.com/@{b['account']}/video/{post_id}",
+        "url": f"{origin}/@{b['account']}/video/{post_id}",
         "postedAtUtc": b["slotUtc"],
         "deal": b["deal"],
         "dealHash": b["dealHash"],
@@ -249,7 +282,10 @@ def eligible_rank(gate, inputs, ledger, route, slot):
         != previous["visibleOpenerSha256"]
     ):
         return None
-    inputs.pinned(cases[0]["fixture"], decode=False)
+    if getattr(inputs, "locations", None) is None:
+        inputs.pinned(cases[0]["fixture"], decode=False)
+    else:
+        inputs.pinned(cases[0]["fixture"], decode=False, retained=True)
     reasons, variety = gate.check_history(
         known, captions, recent, forbidden, b, chronology
     )
@@ -341,10 +377,10 @@ def coverage_by_day(routes, plan):
     return coverage
 
 
-def gate_args(args, route):
-    return {
+def gate_args(args, route, *, ledger_path=None, inputs=None):
+    result = {
         "packet": str(route.packet),
-        "ledger": str(args.ledger),
+        "ledger": str(args.ledger if ledger_path is None else ledger_path),
         "evidence": str(args.evidence),
         "evidence-sha": args.evidence_sha,
         "qa": route.clip["opusMediaQa"]["receipt"]["path"],
@@ -352,26 +388,50 @@ def gate_args(args, route):
         "slot": route.binding["slotUtc"],
         "studio-account": args.account,
     }
+    if inputs is not None:
+        result.update(
+            {
+                "evidence": str(args.evidence.resolve(strict=True)),
+                "qa": str(inputs.retained_path(result["qa"])),
+                "proof": str(inputs.retained_path(result["proof"])),
+                "locations": str(args.locations),
+                "locations-sha": args.locations_sha,
+            }
+        )
+    return result
 
 
-def build_plan(args, gate):
-    require(
-        args.ledger.resolve() == gate.LEDGER.resolve(), "CANONICAL_LEDGER_PATH_REQUIRED"
-    )
+def build_plan(args, gate, *, bound_inputs=None):
+    if bound_inputs is None:
+        require(
+            args.ledger.resolve() == gate.LEDGER.resolve(),
+            "CANONICAL_LEDGER_PATH_REQUIRED",
+        )
+        inputs, private_path = gate.Inputs(), gate.PRIVATE
+        ledger_path = args.ledger
+        gate_sha, policy_sha = GATE_SHA, POLICY_SHA
+    else:
+        inputs, private_path, binding = bound_inputs
+        ledger_path = gate.ledger_location(args, inputs.locations)
+        gate_sha, policy_sha = binding["gateSha256"], binding["policySha256"]
     output = args.output.resolve()
     require(
         not output.is_relative_to(args.policy.resolve().parent)
         and not any((parent / ".git").exists() for parent in output.parents),
         "INVALID_OUTPUT_PATH",
     )
-    inputs = gate.Inputs()
-    ledger_bytes = args.ledger.read_bytes()
+    ledger_bytes = ledger_path.read_bytes()
     ledger_sha = sha256(ledger_bytes).hexdigest()
     ledger = gate.parse(ledger_bytes)
     pool = gate.parse(inputs.read(args.caption_pool, gate.CAPTION_POOL_SHA))
-    private = gate.parse(inputs.read(gate.PRIVATE, gate.PRIVATE_SHA))
+    private = gate.parse(inputs.read(private_path, gate.PRIVATE_SHA))
     evidence = gate.parse(inputs.read(args.evidence, args.evidence_sha))
     require(evidence["scope"] == "STANDING_TIKTOK", "INVALID_GATE_EVIDENCE_SCOPE")
+    if bound_inputs is not None:
+        require(
+            type(evidence["schemaVersion"]) is int and evidence["schemaVersion"] == 2,
+            "INVALID_GATE_EVIDENCE_SCOPE",
+        )
     buffer = gate.parse(inputs.read(args.buffer, args.buffer_sha))
     routes = released_routes(
         gate, inputs, buffer, evidence, pool, private, args.account
@@ -389,6 +449,7 @@ def build_plan(args, gate):
         for index in range(1, len(ids) + SLOT_COUNT + 1)
         if f"{index:019d}" not in ids
     ][:SLOT_COUNT]
+    origin = TIKTOK_ORIGIN if bound_inputs is None else inputs.locations["tiktokOrigin"]
 
     def rank(route, prior):
         projected = {
@@ -396,7 +457,7 @@ def build_plan(args, gate):
             "records": [
                 *ledger["records"],
                 *(
-                    simulated_post(gate, posted, post_id)
+                    simulated_post(gate, posted, post_id, origin=origin)
                     for posted, post_id in zip(prior, simulated_ids)
                 ),
             ],
@@ -408,29 +469,41 @@ def build_plan(args, gate):
     except PlanError as exc:
         exc.details["coverageByReleasedDay"] = coverage_by_day(routes, [])
         raise
-    pinned_bytes(args.policy, POLICY_SHA, "GATE_POLICY_DIGEST_MISMATCH")
-    pinned_bytes(args.ledger, ledger_sha, "CANONICAL_LEDGER_CHANGED_DURING_PLANNING")
+    pinned_bytes(args.policy, policy_sha, "GATE_POLICY_DIGEST_MISMATCH")
+    pinned_bytes(ledger_path, ledger_sha, "CANONICAL_LEDGER_CHANGED_DURING_PLANNING")
     report = {
         "status": "PLAN_READY",
         "platform": "TikTok",
         "dayUtc": slots[0].date().isoformat(),
-        "gateScriptSha256": GATE_SHA,
-        "gatePolicySha256": POLICY_SHA,
+        "gateScriptSha256": gate_sha,
+        "gatePolicySha256": policy_sha,
         "evidenceScope": "STANDING_TIKTOK",
         "plannedSlots": SLOT_COUNT,
         "coverageByReleasedDay": coverage_by_day(routes, plan),
     }
+    portable_inputs = inputs if bound_inputs is not None else None
+    if bound_inputs is not None:
+        pinned_bytes(args.gate, gate_sha, "GATE_SCRIPT_DIGEST_MISMATCH")
+        locations_sha = binding["locationsSha256"]
+        pinned_bytes(
+            args.locations, locations_sha, "GATE_LOCATIONS_CHANGED_DURING_PLANNING"
+        )
+        report.update(locationsSha256=locations_sha, postingAuthorized=False)
     handoff = {
         **report,
-        "schemaVersion": 1,
+        "schemaVersion": 1 if bound_inputs is None else 2,
         "canonicalLedgerSha256": ledger_sha,
         "bufferSha256": args.buffer_sha,
         "gateScript": str(args.gate.resolve()),
         "slots": [
             {
                 "slotUtc": primary.binding["slotUtc"],
-                "primary": gate_args(args, primary),
-                "fallback": gate_args(args, fallback),
+                "primary": gate_args(
+                    args, primary, ledger_path=ledger_path, inputs=portable_inputs
+                ),
+                "fallback": gate_args(
+                    args, fallback, ledger_path=ledger_path, inputs=portable_inputs
+                ),
             }
             for primary, fallback in plan
         ],
@@ -470,12 +543,24 @@ def main(argv=None):
         parser.add_argument("--" + name, type=Path, required=True)
     for name in ("account", "evidence-sha", "buffer-sha"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--locations", type=Path)
+    parser.add_argument("--locations-sha")
     parser.add_argument("--slots", nargs=SLOT_COUNT, required=True)
     try:
         args = parser.parse_args(argv)
-        gate = load_gate(args.gate, args.policy)
+        require(
+            (args.locations is None) == (args.locations_sha is None),
+            "INVALID_ARGUMENTS",
+        )
+        if args.locations is None:
+            gate, bound_inputs = load_gate(args.gate, args.policy), None
+        else:
+            require(args.locations.is_absolute(), "INVALID_OFFLINE_GATE_LOCATIONS")
+            args.locations = args.locations.resolve(strict=True)
+            args.gate = args.gate.resolve(strict=True)
+            gate, bound_inputs = load_portable_gate(args, portable_gate_pins())
         try:
-            report, handoff = build_plan(args, gate)
+            report, handoff = build_plan(args, gate, bound_inputs=bound_inputs)
         except gate.Reject as exc:
             raise PlanError(str(exc)) from exc
         write_handoff(args.output, handoff)

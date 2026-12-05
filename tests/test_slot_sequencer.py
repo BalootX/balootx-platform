@@ -176,8 +176,10 @@ def test_repeated_clip_at_separate_slots_counts_once_in_buffer_coverage():
     ]
 
 
-def test_released_buffer_rejects_the_same_bound_packet_twice(tmp_path):
-    packet = tmp_path / "0900-test"
+@pytest.mark.parametrize("portable", [False, True], ids=["r7", "portable"])
+def test_released_buffer_checks_packet_binding_and_status(tmp_path, portable):
+    deal_number = "000000001-01" if portable else "test"
+    packet = tmp_path / f"0900-{deal_number}"
     packet.mkdir()
     opener = {
         "mechanism": MECHANISMS[0],
@@ -187,7 +189,7 @@ def test_released_buffer_rejects_the_same_bound_packet_twice(tmp_path):
     receipt = {"path": "synthetic-proof", "sha256": "proof"}
     binding = {
         "packetId": packet.name,
-        "dealNumber": "test",
+        "dealNumber": deal_number,
         "slotUtc": SLOTS[0],
         "account": "synthetic-user",
         "canonicalLedgerReadOnly": "ledger.json",
@@ -202,7 +204,7 @@ def test_released_buffer_rejects_the_same_bound_packet_twice(tmp_path):
         "familyEvidence": {"selectedAction": "card"},
     }
     clip = {
-        "clipId": "test",
+        "clipId": deal_number,
         "slots": [{"packetId": packet.name, "slotUtc": SLOTS[0]}],
         **{
             key: binding[key]
@@ -226,13 +228,13 @@ def test_released_buffer_rejects_the_same_bound_packet_twice(tmp_path):
         "candidateIndex": {
             "ranking": [
                 {
-                    "shortId": "test",
+                    "shortId": deal_number,
                     "fixtureSha256": "fixture",
                     "B": {"difficultyPrior": 50},
                 }
             ]
         },
-        "a2Index": {"receipts": [{"id": "test", "receiptSha256": "proof"}]},
+        "a2Index": {"receipts": [{"id": deal_number, "receiptSha256": "proof"}]},
         "binding": binding,
     }
     gate = SimpleNamespace(
@@ -247,13 +249,34 @@ def test_released_buffer_rejects_the_same_bound_packet_twice(tmp_path):
         check_viewer=lambda *args: {},
         score_components=lambda *args: (Fraction(25), 25, Fraction(75)),
     )
-    inputs = SimpleNamespace(
-        pinned=lambda pin, **kwargs: {} if pin == receipt else pinned[pin]
-    )
+
+    def read_pin(pin, *, retained=False, **kwargs):
+        if pin == receipt:
+            assert retained == portable
+            return {}
+        return pinned[pin]
+
+    inputs = SimpleNamespace(pinned=read_pin)
+    if portable:
+        del gate.LEDGER
+        legacy_ledger = "X:/synthetic/ledger.json"
+        binding.update(
+            canonicalLedgerReadOnly=legacy_ledger, rendererKind="native-manifest-v1"
+        )
+        inputs.locations = {"canonicalLedger": "ledger.json"}
+        inputs.retained_relative = {legacy_ledger: "ledger.json", "other": "other"}.get
     item = {"status": "RELEASED", "releasedDay": "2030-01-02", "packet": str(packet)}
-    buffer = {"schemaVersion": 1, "routes": [item]}
+    buffer = {
+        "schemaVersion": 1,
+        "routes": [item, {"status": "NEVER_POST"}],
+    }
     args = (gate, inputs, buffer, evidence, {}, {}, binding["account"])
     assert len(sequencer.released_routes(*args)) == 1
+    if portable:
+        binding["canonicalLedgerReadOnly"] = "other"
+        with pytest.raises(sequencer.PlanError, match="^INVALID_RELEASED_ROUTE$"):
+            sequencer.released_routes(*args)
+        binding["canonicalLedgerReadOnly"] = legacy_ledger
     buffer["routes"].append(dict(item))
     with pytest.raises(sequencer.PlanError, match="^INVALID_RELEASED_ROUTE$"):
         sequencer.released_routes(*args)
@@ -433,6 +456,103 @@ def test_valid_plan_publishes_coverage_and_standing_gate_arguments(
         primaries.append(primary.binding["exactStateId"])
     assert sequencer.main(argv) == 1
     assert json.loads(output.read_bytes()) == plan
+
+
+@pytest.mark.parametrize("change_locations", [False, True])
+def test_portable_cli_binds_planning_receipt(
+    cli, capsys, monkeypatch, change_locations
+):
+    _, output, argv = cli
+    root = output.parent
+    manifest = root / "locations.json"
+    manifest.write_bytes(b'{"schemaVersion": 2}')
+    manifest_sha = sha256(manifest.read_bytes()).hexdigest()
+    ledger = root / "ledger.json"
+    evidence = root / "evidence"
+    evidence.touch()
+    argv[argv.index("--evidence") + 1] = str(evidence)
+    gate = sequencer.load_gate()
+    del gate.LEDGER, gate.PRIVATE
+    inputs = gate.Inputs()
+    inputs.locations = {
+        "canonicalLedger": ledger.name,
+        "tiktokOrigin": "https://example.test",
+    }
+    inputs.path = inputs.retained_path = lambda relative: root / relative
+    gate.ledger_location = lambda args, locations: inputs.path(
+        locations["canonicalLedger"]
+    )
+    read = inputs.read
+    inputs.read = lambda path, expected: (
+        b'{"schemaVersion": 2, "scope": "STANDING_TIKTOK"}'
+        if path == evidence
+        else read(path, expected)
+    )
+    pins = {"gateSha256": sequencer.GATE_SHA, "policySha256": sequencer.POLICY_SHA}
+    monkeypatch.setattr(sequencer, "GATE_SHA", "0" * 64)
+    monkeypatch.setattr(sequencer, "POLICY_SHA", "0" * 64)
+    monkeypatch.setattr(sequencer, "portable_gate_pins", lambda: pins)
+
+    def load(args, expected):
+        assert expected == pins
+        assert args.locations == manifest and args.locations_sha == manifest_sha
+        return gate, (
+            inputs,
+            Path("private"),
+            {**pins, "locationsSha256": manifest_sha},
+        )
+
+    monkeypatch.setattr(sequencer, "load_portable_gate", load)
+    rank = sequencer.eligible_rank
+
+    def check_rank(gate, inputs, projected, candidate, slot):
+        for row in projected["records"]:
+            assert (
+                row["url"] == f"https://example.test/@synthetic-user/video/{row['id']}"
+            )
+        if change_locations:
+            manifest.write_bytes(b"changed")
+        return rank(gate, inputs, projected, candidate, slot)
+
+    monkeypatch.setattr(sequencer, "eligible_rank", check_rank)
+    argv += ["--locations", str(manifest), "--locations-sha", manifest_sha]
+    if change_locations:
+        assert sequencer.main(argv) == 1
+        assert (
+            json.loads(capsys.readouterr().out)["reason"]
+            == "GATE_LOCATIONS_CHANGED_DURING_PLANNING"
+        )
+        assert not output.exists()
+        return
+
+    assert sequencer.main(argv) == 0
+    plan = json.loads(output.read_bytes())
+    report = json.loads(capsys.readouterr().out)
+    assert plan["schemaVersion"] == 2
+    for receipt in (plan, report):
+        assert receipt["postingAuthorized"] is False
+        assert receipt["gateScriptSha256"] == pins["gateSha256"]
+        assert receipt["gatePolicySha256"] == pins["policySha256"]
+        assert receipt["locationsSha256"] == manifest_sha
+    for slot in plan["slots"]:
+        for label in ("primary", "fallback"):
+            arguments = slot[label]
+            assert arguments["locations"] == str(manifest)
+            assert arguments["locations-sha"] == manifest_sha
+            assert arguments["qa"] == str(root / "qa.json")
+            assert arguments["proof"] == str(root / "proof.json")
+            assert arguments["ledger"] == str(ledger)
+            assert "media-qa-approval" not in arguments
+    assert sequencer.main(argv) == 1
+    assert json.loads(output.read_bytes()) == plan
+
+
+@pytest.mark.parametrize("flag", ["--locations", "--locations-sha"])
+def test_portable_cli_requires_both_location_arguments(cli, capsys, flag):
+    _, output, argv = cli
+    assert sequencer.main([*argv, flag, "synthetic"]) == 1
+    assert json.loads(capsys.readouterr().out)["reason"] == "INVALID_ARGUMENTS"
+    assert not output.exists()
 
 
 def test_search_chooses_highest_ranked_primary_that_can_complete_the_day():
@@ -621,7 +741,9 @@ def caption_window_candidate(gate, rows, fixture, index, latest_tiktok):
 
 
 @caption_window_cases
-def test_synthetic_caption_window_gate_contract(tmp_path, index, latest_tiktok, eligible):
+def test_synthetic_caption_window_gate_contract(
+    tmp_path, index, latest_tiktok, eligible
+):
     def sha_text(value):
         return sha256(value.encode()).hexdigest()
 
@@ -643,7 +765,9 @@ def test_synthetic_caption_window_gate_contract(tmp_path, index, latest_tiktok, 
     recent = [rows[latest_tiktok]]
     forbidden = set()
     chronology = [(row["id"], row["postedAtUtc"], row) for row in rows]
-    gate.history = Mock(return_value=(known, captions, recent, forbidden, chronology, []))
+    gate.history = Mock(
+        return_value=(known, captions, recent, forbidden, chronology, [])
+    )
     # The pinned gate owns the window decision. These rows exercise its public caller.
     gate.check_history = Mock(
         return_value=([] if eligible else ["CAPTION_HOLD"], Fraction(0))
