@@ -267,6 +267,7 @@ def test_released_buffer_checks_packet_binding_and_status(
             canonicalLedgerReadOnly=legacy_ledger, rendererKind="native-manifest-v1"
         )
         inputs.locations = {"canonicalLedger": "ledger.json"}
+        inputs.local_path = lambda path: Path(path).resolve(strict=True)
         inputs.retained_relative = {legacy_ledger: "ledger.json", "other": "other"}.get
     item = {"status": "RELEASED", "releasedDay": "2030-01-02", "packet": str(packet)}
     buffer = {
@@ -487,6 +488,7 @@ def test_portable_cli_binds_planning_receipt(
     }
     inputs.hashes = {}
     inputs.path = inputs.retained_path = lambda relative: root / relative
+    inputs.local_path = lambda path: Path(path).resolve(strict=True)
     gate.load_locations = lambda *args: inputs.locations
     gate.ledger_location = lambda args, locations: inputs.path(
         locations["canonicalLedger"]
@@ -510,6 +512,11 @@ def test_portable_cli_binds_planning_receipt(
     def load(args, expected, *, input_files):
         assert expected == pins
         assert args.locations == manifest and args.locations_sha == manifest_sha
+        input_files.pin(args.gate, pins["gateSha256"])
+        input_files.pin(args.policy, pins["policySha256"])
+        input_files.pin(manifest, manifest_sha)
+        input_files.pin(ledger, sha256(ledger.read_bytes()).hexdigest())
+        input_files.bind_ledger(args, inputs, ledger)
         return gate, (
             inputs,
             Path("private"),
@@ -1527,3 +1534,185 @@ def test_verified_r2_portable_plan_fails_closed(native_portable_plan, monkeypatc
     rejected("LEDGER_HISTORY_UNRESOLVED")
     fixture.ledger_target.write_bytes(raw_ledger)
     assert not list(fixture.output.parent.glob("tmp*"))
+
+    for check in (
+        assert_r2_keeps_the_native_ledger_binding,
+        assert_r2_rejects_conflicting_pins,
+        assert_r2_rejects_packet_locator_retargeting,
+    ):
+        with monkeypatch.context() as patch:
+            check(fixture, patch)
+    for phase in ("locator-check", "ledger-hash"):
+        with monkeypatch.context() as patch:
+            assert_r2_rejects_ledger_drift_during_verification(fixture, patch, phase)
+    assert_r2_requires_exact_mp4_size(fixture)
+
+
+def assert_native_rejection(fixture, reason, **options):
+    status, report = fixture.run(**options)
+    assert status == 1 and report["status"] == "PLAN_REJECTED", report
+    assert report["reason"] == reason, report
+    assert not fixture.output.exists()
+
+
+def assert_r2_keeps_the_native_ledger_binding(fixture, monkeypatch):
+    alternate = fixture.ledger_target.with_name("ledger-alternate.json")
+    alternate.write_bytes(fixture.ledger_target.read_bytes())
+    build = sequencer.build_plan
+
+    def build_with_temporary_ledger_alias(*args, **kwargs):
+        fixture.ledger.unlink()
+        fixture.ledger.symlink_to(alternate)
+        try:
+            return build(*args, **kwargs)
+        finally:
+            fixture.ledger.unlink()
+            fixture.ledger.symlink_to(fixture.ledger_target)
+
+    monkeypatch.setattr(sequencer, "build_plan", build_with_temporary_ledger_alias)
+    assert_native_rejection(fixture, "PLANNING_INPUT_PATH_CHANGED")
+
+
+def assert_r2_rejects_ledger_drift_during_verification(fixture, monkeypatch, phase):
+    original = fixture.ledger_target.read_bytes()
+    if phase == "locator-check":
+        verify = sequencer.PlanningFiles.verify
+
+        def verify_with_ledger_update(self, args, gate, *rest):
+            load = gate.load_locations
+
+            def load_then_change_ledger(*args):
+                locations = load(*args)
+                fixture.ledger_target.write_bytes(b"changed during locator check")
+                return locations
+
+            with monkeypatch.context() as patch:
+                patch.setattr(gate, "load_locations", load_then_change_ledger)
+                return verify(self, args, gate, *rest)
+
+        monkeypatch.setattr(
+            sequencer.PlanningFiles, "verify", verify_with_ledger_update
+        )
+    else:
+        hash_file = sequencer.file_digest
+
+        def hash_then_change_ledger(source, algorithm):
+            digest = hash_file(source, algorithm)
+            if Path(source.name) == fixture.ledger_target:
+                fixture.ledger_target.write_bytes(b"changed during digest check")
+            return digest
+
+        monkeypatch.setattr(sequencer, "file_digest", hash_then_change_ledger)
+    try:
+        assert_native_rejection(fixture, "CANONICAL_LEDGER_CHANGED_DURING_PLANNING")
+    finally:
+        fixture.ledger_target.write_bytes(original)
+
+
+def assert_r2_rejects_conflicting_pins(fixture, monkeypatch):
+    target = fixture.archive / "shared-index.json"
+    first, second = b"first receipt", b"second receipt"
+    target.write_bytes(first)
+    first_alias = fixture.archive / "first-index.json"
+    second_alias = fixture.archive / "second-index.json"
+    first_alias.symlink_to(target)
+    second_alias.symlink_to(target)
+    first_pin = {"path": first_alias.name, "sha256": sha256(first).hexdigest()}
+    second_pin = {"path": second_alias.name, "sha256": sha256(second).hexdigest()}
+    catalog = {
+        **fixture.catalog,
+        "files": {
+            **fixture.catalog["files"],
+            "a2InputIndex": first_pin,
+            "renderInputIndex": second_pin,
+        },
+    }
+    load = sequencer.load_portable_gate
+
+    def load_with_changing_index(*args, **kwargs):
+        gate, bound = load(*args, **kwargs)
+        read = gate.Inputs.read
+
+        def read_with_changing_index(self, path, expected=None, size=None):
+            if Path(path) == target and expected == second_pin["sha256"]:
+                target.write_bytes(second)
+            return read(self, path, expected, size)
+
+        monkeypatch.setattr(gate.Inputs, "read", read_with_changing_index)
+        return gate, bound
+
+    monkeypatch.setattr(sequencer, "load_portable_gate", load_with_changing_index)
+    assert_native_rejection(fixture, "CONFLICTING_INPUT_PINS", catalog_override=catalog)
+    assert target.read_bytes() == first
+
+
+def assert_r2_rejects_packet_locator_retargeting(fixture, monkeypatch):
+    packet = Path(fixture.routes[0]["packet"])
+    alias = fixture.archive / "packet-alias"
+    alias.symlink_to(packet, target_is_directory=True)
+    alternate = fixture.archive / "other" / packet.name
+    alternate.mkdir(parents=True)
+    routes = [{**fixture.routes[0], "packet": str(alias)}, *fixture.routes[1:]]
+    assert fixture.run(buffer_routes=routes)[0] == 0
+    fixture.output.unlink()
+    release = sequencer.released_routes
+    check_media = sequencer.check_released_media
+
+    def retarget():
+        alias.unlink()
+        alias.symlink_to(alternate, target_is_directory=True)
+
+    def retarget_during_route(gate, inputs, selected, *args):
+        check_media(gate, inputs, selected, *args)
+        if selected == packet:
+            retarget()
+
+    def restore_after_routes(*args):
+        try:
+            return release(*args)
+        finally:
+            alias.unlink()
+            alias.symlink_to(packet, target_is_directory=True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sequencer, "check_released_media", retarget_during_route)
+        patch.setattr(sequencer, "released_routes", restore_after_routes)
+        assert_native_rejection(
+            fixture, "PLANNING_INPUT_PATH_CHANGED", buffer_routes=routes
+        )
+
+    write = sequencer.write_handoff
+
+    def write_with_retargeted_packet(path, handoff, *, before_link):
+        def check():
+            retarget()
+            before_link()
+
+        write(path, handoff, before_link=check)
+
+    monkeypatch.setattr(sequencer, "write_handoff", write_with_retargeted_packet)
+    assert_native_rejection(
+        fixture, "PLANNING_INPUT_PATH_CHANGED", buffer_routes=routes
+    )
+
+
+def assert_r2_requires_exact_mp4_size(fixture):
+    packet = Path(fixture.routes[0]["packet"])
+    binding_path = packet / "binding.json"
+    manifest_path = packet / "manifest.json"
+    binding = json.loads(binding_path.read_bytes())
+    manifest = json.loads(manifest_path.read_bytes())
+    catalog = json.loads(json.dumps(fixture.catalog))
+    for size, reason in (
+        (None, "RELEASED_MEDIA_BINDING_MISMATCH"),
+        (binding["mediaBytes"] + 1, "INPUT_SIZE_MISMATCH"),
+    ):
+        binding["mediaBytes"] = manifest["files"]["video"]["bytes"] = size
+        manifest_pin = fixture.put(
+            manifest_path.relative_to(fixture.archive).as_posix(), manifest
+        )
+        binding["inputPins"][binding["manifestPath"]] = manifest_pin["sha256"]
+        catalog["packets"][packet.name] = fixture.put(
+            binding_path.relative_to(fixture.archive).as_posix(), binding
+        )
+        assert_native_rejection(fixture, reason, catalog_override=catalog)

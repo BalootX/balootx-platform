@@ -77,9 +77,14 @@ def load_portable_gate(args, pins, *, input_files=None):
         args.gate, args.policy, pins["gateSha256"], pins["policySha256"]
     )
     inputs = gate.Inputs() if input_files is None else input_files.gate_inputs(gate)
+    if input_files is not None:
+        input_files.pin(args.gate, pins["gateSha256"])
+        input_files.pin(args.policy, pins["policySha256"])
     try:
         locations = gate.load_locations(args, inputs)
-        gate.ledger_location(args, locations)
+        ledger_path = gate.ledger_location(args, locations)
+        if input_files is not None:
+            input_files.bind_ledger(args, inputs, ledger_path)
         policy = inputs.path(locations["policy"])
         captions = inputs.path(locations["captionPool"])
         private = inputs.path(locations["privateCaptionRules"])
@@ -100,10 +105,11 @@ def load_portable_gate(args, pins, *, input_files=None):
 
 
 class PlanningFiles:
-    """Track both locator resolutions and the native reader's observed bytes."""
+    """Preserve the first checked locator and digest binding for each input."""
 
     def __init__(self):
         self.paths = {}
+        self.digests = {}
 
     def bind(self, locator, resolved):
         require(
@@ -114,6 +120,20 @@ class PlanningFiles:
 
     def resolve(self, locator):
         return self.bind(locator, locator.resolve(strict=True))
+
+    def pin(self, path, digest):
+        require(
+            self.digests.setdefault(path, digest) == digest, "CONFLICTING_INPUT_PINS"
+        )
+
+    def bind_ledger(self, args, inputs, path):
+        self.bind(args.ledger, path)
+        self.resolve(args.ledger)
+        require(
+            inputs.path(inputs.locations["canonicalLedger"]) == path,
+            "PLANNING_INPUT_PATH_CHANGED",
+        )
+        inputs.ledger_path = path
 
     def gate_inputs(self, gate):
         files = self
@@ -129,43 +149,82 @@ class PlanningFiles:
                 return files.bind(Path(path), super().local_path(path))
 
             def read(self, path, expected=None, size=None):
-                return super().read(files.resolve(Path(path)), expected, size)
+                target = files.resolve(Path(path))
+                if expected is not None:
+                    files.pin(target, gate.sha(expected))
+                # Keep each native read's observation separate from all earlier pins.
+                reader = gate.Inputs()
+                raw = reader.read(target, expected, size)
+                key = target.as_posix()
+                require(reader.hashes.keys() == {key}, "PLANNING_INPUT_PATH_CHANGED")
+                files.pin(target, reader.hashes[key])
+                files.resolve(target)
+                return raw
 
         return Inputs()
 
     def verify(self, args, gate, bound_inputs, handoff):
         inputs, _, binding = bound_inputs
-        ledger = self.paths[args.ledger]
-        digests = {
-            Path(path): (sha, "PLANNING_INPUT_CHANGED")
-            for path, sha in inputs.hashes.items()
-        }
-        digests.update(
-            {
-                args.gate: (binding["gateSha256"], "GATE_SCRIPT_DIGEST_MISMATCH"),
-                args.policy: (binding["policySha256"], "GATE_POLICY_DIGEST_MISMATCH"),
-                args.locations: (
-                    binding["locationsSha256"],
-                    "GATE_LOCATIONS_CHANGED_DURING_PLANNING",
-                ),
-                ledger: (
-                    handoff["canonicalLedgerSha256"],
-                    "CANONICAL_LEDGER_CHANGED_DURING_PLANNING",
-                ),
-            }
-        )
-        for path, (expected, reason) in digests.items():
-            require(path.resolve(strict=True) == path, "PLANNING_INPUT_PATH_CHANGED")
-            with path.open("rb") as source:
-                require(file_digest(source, "sha256").hexdigest() == expected, reason)
-        locations = gate.load_locations(args, gate.Inputs())
+        ledger = inputs.ledger_path
+        try:
+            locations = gate.load_locations(args, gate.Inputs())
+        except gate.Reject as error:
+            raise PlanError("GATE_LOCATIONS_CHANGED_DURING_PLANNING") from error
         require(locations == inputs.locations, "PLANNING_INPUT_PATH_CHANGED")
         require(
             gate.ledger_location(args, locations) == ledger,
             "PLANNING_INPUT_PATH_CHANGED",
         )
+        require(
+            self.digests.get(args.locations) == binding["locationsSha256"],
+            "GATE_LOCATIONS_CHANGED_DURING_PLANNING",
+        )
+        require(
+            self.digests.get(ledger) == handoff["canonicalLedgerSha256"],
+            "CANONICAL_LEDGER_CHANGED_DURING_PLANNING",
+        )
+        reasons = {
+            args.gate: "GATE_SCRIPT_DIGEST_MISMATCH",
+            args.policy: "GATE_POLICY_DIGEST_MISMATCH",
+            args.locations: "GATE_LOCATIONS_CHANGED_DURING_PLANNING",
+            ledger: "CANONICAL_LEDGER_CHANGED_DURING_PLANNING",
+        }
+        # Verify the ledger after the other inputs and check that earlier files
+        # stayed stable while the later files were hashed.
+        paths = [path for path in self.digests if path != ledger]
+        paths.append(ledger)
+        stamps = {}
+        for path in paths:
+            reason = reasons.get(path, "PLANNING_INPUT_CHANGED")
+            require(self.resolve(path) == path, "PLANNING_INPUT_PATH_CHANGED")
+            with path.open("rb") as source:
+                before = file_stamp(os.fstat(source.fileno()))
+                require(
+                    file_digest(source, "sha256").hexdigest() == self.digests[path],
+                    reason,
+                )
+                require(file_stamp(os.fstat(source.fileno())) == before, reason)
+            stamps[path] = before, reason
         for locator in self.paths:
             self.resolve(locator)
+        ledger_stamp, ledger_reason = stamps.pop(ledger)
+        for path, (stamp, reason) in stamps.items():
+            require(file_stamp(path.stat()) == stamp, reason)
+        require(
+            gate.ledger_location(args, locations) == ledger,
+            "PLANNING_INPUT_PATH_CHANGED",
+        )
+        require(file_stamp(ledger.stat()) == ledger_stamp, ledger_reason)
+
+
+def file_stamp(metadata):
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
 
 
 def check_standing_catalog(gate, inputs, evidence):
@@ -208,6 +267,7 @@ def check_released_media(gate, inputs, packet, binding, clip, slot):
     media_ref = inputs.retained_relative(binding["mediaPath"])
     media_path = inputs.path(media_ref)
     manifest = gate.bound_asset(inputs, packet, binding, "manifestPath")
+    video = manifest["files"]["video"]
     media_pin = {
         "path": media_ref,
         "bytes": binding["mediaBytes"],
@@ -216,8 +276,10 @@ def check_released_media(gate, inputs, packet, binding, clip, slot):
     require(
         media_path.is_relative_to(packet)
         and Path(media_ref).suffix == ".mp4"
+        and type(media_pin["bytes"]) is int
+        and type(video.get("bytes")) is int
         and binding["inputPins"][binding["mediaPath"]] == media_pin["sha256"]
-        and manifest["files"]["video"]
+        and video
         == {
             "name": Path(media_ref).name,
             "bytes": media_pin["bytes"],
@@ -260,7 +322,12 @@ def released_routes(gate, inputs, buffer, evidence, pool, private, account):
         if item["status"] != "RELEASED":
             continue
         day = date.fromisoformat(item["releasedDay"]).isoformat()
-        packet = Path(item["packet"]).resolve(strict=True)
+        packet_locator = Path(item["packet"])
+        packet = (
+            packet_locator.resolve(strict=True)
+            if locations is None
+            else inputs.local_path(packet_locator)
+        )
         b = inputs.pinned(
             evidence["packets"][packet.name], path=packet / "binding.json"
         )
@@ -349,6 +416,11 @@ def released_routes(gate, inputs, buffer, evidence, pool, private, account):
             base == Fraction(clip["unroundedScore"]["baseExact"]),
             "SCORE_EVIDENCE_CONFLICT",
         )
+        if locations is not None:
+            require(
+                inputs.local_path(packet_locator) == packet,
+                "PLANNING_INPUT_PATH_CHANGED",
+            )
         routes.append(
             Route(
                 packet,
@@ -542,7 +614,12 @@ def build_plan(args, gate, *, bound_inputs=None):
         gate_sha, policy_sha = GATE_SHA, POLICY_SHA
     else:
         inputs, private_path, binding = bound_inputs
-        ledger_path = gate.ledger_location(args, inputs.locations)
+        ledger_path = inputs.ledger_path
+        require(
+            inputs.local_path(args.ledger) == ledger_path
+            and inputs.path(inputs.locations["canonicalLedger"]) == ledger_path,
+            "PLANNING_INPUT_PATH_CHANGED",
+        )
         gate_sha, policy_sha = binding["gateSha256"], binding["policySha256"]
     output = args.output.resolve()
     require(
@@ -702,7 +779,6 @@ def main(argv=None):
                 "evidence",
             ):
                 setattr(args, name, input_files.resolve(getattr(args, name)))
-            input_files.resolve(args.ledger)
             gate, bound_inputs = load_portable_gate(
                 args, portable_gate_pins(), input_files=input_files
             )
