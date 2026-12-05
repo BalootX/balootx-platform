@@ -56,6 +56,38 @@ jobs:
         shell: powershell
         run: |
           . ./scripts/windows_launcher_trace.ps1
+          $sampleJson = @'
+          {
+            "launcherPid": 100,
+            "launcherCreated": 134000000000000000,
+            "windowStarted": 100.125,
+            "deadline": 145.125,
+            "capturedAt": 103.086,
+            "timedOut": false,
+            "exitTiming": "poll_by_deadline",
+            "exitObservation": null,
+            "sampleStarted": 103.081,
+            "sampleFinished": 103.083,
+            "sampleExitCode": 0,
+            "pipeEof": {"stdout": 103.075, "stderr": 103.079},
+            "pipeErrors": {"stdout": null, "stderr": null}
+          }
+          '@
+          $sample = $sampleJson | ConvertFrom-Json
+          Write-Host ("PowerShell {0} JSON timestamp types: windowStarted={1}, sampleFinished={2}, stdout={3}" -f
+              $PSVersionTable.PSVersion, $sample.windowStarted.GetType().Name, $sample.sampleFinished.GetType().Name,
+              $sample.pipeEof.stdout.GetType().Name)
+          Assert-PassingLauncherParentTrace $sample
+          $quotedTimestamp = $sampleJson.Replace('"windowStarted": 100.125', '"windowStarted": "100.125"') | ConvertFrom-Json
+          try {
+            Assert-PassingLauncherParentTrace $quotedTimestamp
+            throw 'Expected a quoted timestamp to fail validation.'
+          } catch {
+            if ($_.Exception.Message -cne 'Trace timestamp windowStarted must be a JSON number. Received String.') {
+              throw
+            }
+          }
+
           $root = 'shell-entry attach=False target=0 pid=100 created=200'
           if (-not (Test-TracePhases @($root) @((Get-LauncherRootPhase 100 200))) -or
               (Test-TracePhases @($root) @((Get-LauncherRootPhase 100 201)))) {
@@ -156,64 +188,7 @@ jobs:
           $trace = $env:BALOOT_LAUNCHER_TRACE_DIR
           $parent = Get-Content -Raw -LiteralPath "$trace/parent.json" | ConvertFrom-Json
           if (Test-Path -LiteralPath $env:BALOOT_LAUNCHER_TRACE_ERRORS) { throw 'Trace writer reported an error.' }
-          function Test-TraceTimestamp($Value) {
-            ($Value -is [double] -or $Value -is [long] -or $Value -is [int]) -and
-              $Value -ge 0 -and -not [double]::IsInfinity($Value) -and -not [double]::IsNaN($Value)
-          }
-          function Test-ZeroExitCode($Value) {
-            ($Value -is [long] -or $Value -is [int]) -and $Value -eq 0
-          }
-          foreach ($key in @('launcherPid', 'launcherCreated', 'windowStarted', 'deadline', 'capturedAt', 'timedOut', 'exitTiming', 'exitObservation',
-              'sampleStarted', 'sampleFinished', 'sampleExitCode', 'pipeEof', 'pipeErrors')) {
-            if ($null -eq $parent.PSObject.Properties[$key]) { throw "Missing parent receipt field $key." }
-          }
-          $deadline = $parent.deadline
-          $windowStart = $parent.windowStarted
-          $capturedAt = $parent.capturedAt
-          if ($parent.exitTiming -isnot [string] -or $parent.timedOut -isnot [bool] -or $parent.timedOut -or
-              ($parent.launcherPid -isnot [int] -and $parent.launcherPid -isnot [long]) -or $parent.launcherPid -le 0 -or
-              $parent.launcherPid -gt [int]::MaxValue -or
-              ($parent.launcherCreated -isnot [long] -and $parent.launcherCreated -isnot [int]) -or
-              $parent.launcherCreated -le 0 -or $null -ne $parent.launcherIdentityError -or
-              -not (Test-TraceTimestamp $windowStart) -or -not (Test-TraceTimestamp $deadline) -or
-              -not (Test-TraceTimestamp $capturedAt) -or [Math]::Abs(($deadline - $windowStart) - 45) -gt 0.000001 -or
-              -not (Test-TraceTimestamp $parent.sampleStarted) -or -not (Test-TraceTimestamp $parent.sampleFinished) -or
-              $parent.sampleStarted -lt $windowStart -or $parent.sampleStarted -gt $parent.sampleFinished -or
-              $parent.sampleFinished -gt $capturedAt -or
-              $null -ne $parent.sampleError -or -not (Test-ZeroExitCode $parent.sampleExitCode)) {
-            throw 'Invalid parent exit sample in a passing test.'
-          }
-          if ($null -eq $parent.pipeErrors -or $null -eq $parent.pipeEof) { throw 'Missing parent pipe evidence.' }
-          foreach ($stream in @('stdout', 'stderr')) {
-            $errorField = $parent.pipeErrors.PSObject.Properties[$stream]
-            $eofField = $parent.pipeEof.PSObject.Properties[$stream]
-            if ($null -eq $errorField -or $null -ne $errorField.Value -or $null -eq $eofField -or
-                -not (Test-TraceTimestamp $eofField.Value) -or $eofField.Value -gt $deadline -or
-                $eofField.Value -lt $windowStart -or $eofField.Value -gt $parent.sampleStarted) {
-              throw "Invalid by-deadline pipe evidence for $stream."
-            }
-          }
-          $exit = $parent.exitObservation
-          if ($null -ne $exit) {
-            $hasCode = $null -ne $exit.PSObject.Properties['code']
-            $hasError = $null -ne $exit.PSObject.Properties['error']
-            if ($exit -isnot [pscustomobject] -or $hasCode -eq $hasError -or
-                -not (Test-TraceTimestamp $exit.at) -or $exit.at -lt $windowStart -or $exit.at -gt $capturedAt -or
-                ($hasCode -and -not (Test-ZeroExitCode $exit.code)) -or
-                ($hasError -and ($exit.error -isnot [string] -or [string]::IsNullOrWhiteSpace($exit.error)))) {
-              throw 'Invalid launcher exit observer evidence.'
-            }
-          }
-          $exitTiming = if ($null -ne $exit.code -and $exit.at -le $deadline) {
-            'observer_by_deadline'
-          } elseif ($parent.sampleFinished -le $deadline) {
-            'poll_by_deadline'
-          } else {
-            'unproved'
-          }
-          if ($exitTiming -ceq 'unproved' -or $parent.exitTiming -cne $exitTiming) {
-            throw 'Passing test did not retain consistent by-deadline exit evidence.'
-          }
+          Assert-PassingLauncherParentTrace $parent
 
           $launcherFile = "launcher-$($parent.launcherPid).txt"
           $launcherPath = Join-Path $trace $launcherFile
