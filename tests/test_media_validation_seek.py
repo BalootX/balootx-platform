@@ -333,15 +333,9 @@ def test_true_peak_in_final_partial_ebu_block_and_truncated_aac(root, tmp_path, 
     ("-19.400", "-1.499999", False),
 ])
 def test_encoded_meter_uses_full_reported_boundary_precision(
-    encoded_aac_receipt, integrated, peak, admitted,
+    encoded_aac_receipt, encoded_meter_log, integrated, peak, admitted,
 ):
-    log = (
-        f"[Parsed_ametadata_2 @ 0x0] lavfi.r128.I={integrated}\n" * 10
-        + f"[Parsed_astats_4 @ 0x0] Peak level dB: {peak}\n"
-        "[Parsed_astats_4 @ 0x0] Number of samples: 192000\n"
-        "[Parsed_astats_4 @ 0x0] Number of NaNs: 0.000000\n"
-        "[Parsed_astats_4 @ 0x0] Number of Infs: 0.000000\n"
-    )
+    log = encoded_meter_log(48_000, blocks=10, integrated=integrated, peak=peak)
     measured_i, measured_tp, samples = media_validation._encoded_meter_values(
         log, duration_samples=48_000,
     )
@@ -351,12 +345,38 @@ def test_encoded_meter_uses_full_reported_boundary_precision(
     ) is admitted
     for incomplete in (
         log.replace(f"lavfi.r128.I={integrated}", "lavfi.r128.I=nan", 1),
-        log.replace("192000", "191996"),
+        log.replace("192000", "192001"),
         log.replace("NaNs: 0.000000", "NaNs: 0.500000"),
         log.replace("Infs: 0.000000", "Infs: 0.500000"),
     ):
         with pytest.raises(ValueError, match="complete, finite audio decode"):
             media_validation._encoded_meter_values(incomplete, duration_samples=48_000)
+
+
+@pytest.mark.parametrize(
+    ("samples", "duration", "blocks", "reason"),
+    [
+        (47_999, 48_000, 9, "encoded_meter_decode_short"),
+        (47_999, 48_000, 8, "encoded_meter_decode_short"),
+        (48_000, 48_000, 9, "encoded_meter_integrated_block_count_invalid"),
+        (48_000, 48_000, 11, "encoded_meter_integrated_block_count_invalid"),
+        (19_199, 19_199, 3, "encoded_meter_integrated_block_count_invalid"),
+        (47_999, 47_999, 9, None),
+        (48_000, 48_000, 10, None),
+        (48_001, 48_000, 10, None),
+    ],
+)
+def test_encoded_meter_distinguishes_short_decode_from_wrong_block_count(
+    encoded_meter_log, samples, duration, blocks, reason
+):
+    log = encoded_meter_log(samples, blocks=blocks)
+    if reason is None:
+        measured = media_validation._encoded_meter_values(log, duration_samples=duration)
+        assert measured == (-19.4, -2.0, samples)
+    else:
+        with pytest.raises(media_validation.EncodedLoudnessError) as error:
+            media_validation._encoded_meter_values(log, duration_samples=duration)
+        assert error.value.code == reason
 
 
 @pytest.mark.parametrize("operation", ["stream-probe", "encoded-meter"])

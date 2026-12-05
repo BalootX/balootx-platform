@@ -135,6 +135,20 @@ def encoded_aac_receipt():
 
 
 @pytest.fixture
+def encoded_meter_log():
+    def make(samples, *, blocks, integrated="-19.4", peak="-2.0"):
+        readings = f"[Parsed_ametadata_2 @ 0x0] lavfi.r128.I={integrated}\n" * blocks
+        return readings + (
+            f"[Parsed_astats_4 @ 0x0] Peak level dB: {peak}\n"
+            f"[Parsed_astats_4 @ 0x0] Number of samples: {samples * 4}\n"
+            "[Parsed_astats_4 @ 0x0] Number of NaNs: 0.000000\n"
+            "[Parsed_astats_4 @ 0x0] Number of Infs: 0.000000\n"
+        )
+
+    return make
+
+
+@pytest.fixture
 def audio_finishing_receipt(encoded_aac_receipt):
     from baloot_platform.audit.models import content_hash
 
