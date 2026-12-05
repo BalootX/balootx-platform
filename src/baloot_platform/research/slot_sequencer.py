@@ -5,7 +5,7 @@ import json
 import os
 import re
 from collections import defaultdict
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
 from fractions import Fraction
@@ -13,7 +13,7 @@ from hashlib import file_digest, sha256
 from importlib.resources import files
 from pathlib import Path
 from stat import S_ISREG
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from types import ModuleType
 
 from .calibration.score import engine_interest_rank_key_v1
@@ -764,42 +764,19 @@ def build_plan(args, gate, *, bound_inputs=None):
 
 def write_handoff(path, handoff, *, validation=None):
     payload = json.dumps(handoff, sort_keys=True, allow_nan=False).encode() + b"\n"
-    with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
-        scratch = Path(temporary.name)
-        linked = False
-        try:
+    with TemporaryDirectory(dir=path.parent) as staging:
+        with NamedTemporaryFile(dir=staging, suffix=".json", delete=False) as temporary:
+            scratch = Path(temporary.name)
             temporary.write(payload)
-            staged = os.fstat(temporary.fileno())
-            temporary.close()
-            with validation() if validation is not None else nullcontext():
-                os.link(scratch, path)
-                linked = True
-                if validation is not None:
-                    with open_canonical(path) as published:
-                        output_stamp = file_stamp(os.fstat(published.fileno()))
-                        require(
-                            os.path.samestat(os.fstat(published.fileno()), staged)
-                            and published.read() == payload,
-                            "HANDOFF_READBACK_MISMATCH",
-                        )
-            if validation is not None:
+        if validation is not None:
+            with validation():
                 require(
-                    file_stamp(path.lstat()) == output_stamp,
+                    scratch.read_bytes() == payload,
                     "HANDOFF_READBACK_MISMATCH",
                 )
-        except BaseException:
-            if linked:
-                # A failed link never owns the destination. After a successful
-                # link, remove only the handoff created by this invocation.
-                try:
-                    if os.path.samestat(path.lstat(), staged):
-                        path.unlink()
-                except FileNotFoundError:
-                    pass
-            raise
-        finally:
-            temporary.close()
-            scratch.unlink()
+        # This is the only operation on the destination. A competing writer's
+        # handoff makes the link fail without changing either file.
+        os.link(scratch, path)
 
 
 class Parser(argparse.ArgumentParser):

@@ -1,5 +1,6 @@
 import json
 import os
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 from fractions import Fraction
@@ -574,6 +575,43 @@ def test_portable_cli_requires_both_location_arguments(cli, capsys, flag):
     assert sequencer.main([*argv, flag, "synthetic"]) == 1
     assert json.loads(capsys.readouterr().out)["reason"] == "INVALID_ARGUMENTS"
     assert not output.exists()
+
+
+def test_handoff_validation_finishes_before_publication(tmp_path):
+    output = tmp_path / "plan.json"
+    competing = b"another writer's handoff"
+
+    @contextmanager
+    def custody_changes():
+        yield
+        assert not output.exists()
+        output.write_bytes(competing)
+        raise sequencer.PlanError("CANONICAL_LEDGER_CHANGED_DURING_PLANNING")
+
+    with pytest.raises(sequencer.PlanError, match="CANONICAL_LEDGER_CHANGED"):
+        sequencer.write_handoff(
+            output, {"postingAuthorized": False}, validation=custody_changes
+        )
+
+    assert output.read_bytes() == competing
+    assert list(tmp_path.iterdir()) == [output]
+
+
+def test_handoff_link_preserves_concurrent_writer(tmp_path, monkeypatch):
+    output = tmp_path / "plan.json"
+    competing = b"another writer's handoff"
+    link = os.link
+
+    def link_after_competing_write(source, destination):
+        output.write_bytes(competing)
+        return link(source, destination)
+
+    monkeypatch.setattr(sequencer.os, "link", link_after_competing_write)
+    with pytest.raises(FileExistsError):
+        sequencer.write_handoff(output, {"postingAuthorized": False})
+
+    assert output.read_bytes() == competing
+    assert list(tmp_path.iterdir()) == [output]
 
 
 def test_search_chooses_highest_ranked_primary_that_can_complete_the_day():
@@ -1541,7 +1579,7 @@ def test_verified_r2_portable_plan_fails_closed(native_portable_plan, monkeypatc
         assert_r2_rejects_packet_locator_retargeting,
         assert_r2_rejects_archive_root_drift_during_hashing,
         assert_r2_rejects_alias_drift_during_readback,
-        assert_r2_rejects_ledger_drift_between_validation_and_link,
+        assert_r2_rejects_ledger_drift_during_staged_readback,
     ):
         with monkeypatch.context() as patch:
             check(fixture, patch)
@@ -1770,46 +1808,48 @@ def assert_r2_rejects_alias_drift_during_readback(fixture, monkeypatch):
     )
 
 
-def assert_r2_rejects_ledger_drift_between_validation_and_link(fixture, monkeypatch):
-    link = sequencer.os.link
+def assert_r2_rejects_ledger_drift_during_staged_readback(fixture, monkeypatch):
+    read = Path.read_bytes
     original = fixture.ledger_target.read_bytes()
     alternate = fixture.ledger_target.with_name("boundary-ledger-alternate.json")
     alternate.write_bytes(original)
 
     def change_ledger_bytes():
-        fixture.ledger_target.write_bytes(b"changed at publication")
+        fixture.ledger_target.write_bytes(b"changed during staged readback")
 
     def change_ledger_alias():
         fixture.ledger.unlink()
         fixture.ledger.symlink_to(alternate)
 
+    def replace_ledger_with_identical_bytes():
+        replacement = fixture.ledger_target.with_name("replacement-ledger.json")
+        replacement.write_bytes(original)
+        replacement.replace(fixture.ledger_target)
+
     for change, reason in (
         (change_ledger_bytes, "CANONICAL_LEDGER_CHANGED_DURING_PLANNING"),
         (change_ledger_alias, "PLANNING_INPUT_PATH_CHANGED"),
+        (
+            replace_ledger_with_identical_bytes,
+            "CANONICAL_LEDGER_CHANGED_DURING_PLANNING",
+        ),
     ):
 
-        def link_after_ledger_change(src, dst, **kwargs):
-            if Path(dst).name == fixture.output.name:
+        def read_with_ledger_change(path):
+            raw = read(path)
+            if path.parent.parent == fixture.output.parent and path.name.startswith(
+                "tmp"
+            ):
+                assert not fixture.output.exists()
                 change()
-            return link(src, dst, **kwargs)
+            return raw
 
         with monkeypatch.context() as patch:
-            patch.setattr(sequencer.os, "link", link_after_ledger_change)
+            patch.setattr(Path, "read_bytes", read_with_ledger_change)
             try:
                 assert_native_rejection(fixture, reason)
             finally:
                 fixture.ledger_target.write_bytes(original)
                 fixture.ledger.unlink()
                 fixture.ledger.symlink_to(fixture.ledger_target)
-            existing = b"an existing handoff"
-            fixture.output.write_bytes(existing)
-            try:
-                status, report = fixture.run()
-                assert status == 1 and report["status"] == "PLAN_REJECTED"
-                assert fixture.output.read_bytes() == existing
-            finally:
-                fixture.ledger_target.write_bytes(original)
-                fixture.ledger.unlink()
-                fixture.ledger.symlink_to(fixture.ledger_target)
-                fixture.output.unlink()
     assert not list(fixture.output.parent.glob("tmp*"))
