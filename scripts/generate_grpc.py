@@ -1,22 +1,13 @@
-"""Generate protobuf and gRPC Python bindings without requiring grpcio-tools.
+"""Generate the v2 Python bindings with the compiler pinned by the grpc-dev extra."""
 
-The repository's typed contract is the single source of truth.  We ask any
-available ``protoc`` binary for a descriptor set, then emit modern
-``descriptor_pool.AddSerializedFile`` bindings that work with current protobuf
-runtimes.  The small gRPC adapter is generated directly from the service
-methods and intentionally contains no Baloot logic.
-"""
 from __future__ import annotations
 
-import os
-import shutil
 import subprocess
 import sys
 import tempfile
-from importlib.util import find_spec
+import tomllib
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-
-from google.protobuf import descriptor_pb2
 
 ROOT = Path(__file__).resolve().parents[1]
 PROTO = ROOT / "proto/baloot/v2/platform.proto"
@@ -24,25 +15,23 @@ OUT = ROOT / "src/baloot_platform/generated"
 
 
 def protoc_command() -> list[str]:
-    candidates = [os.environ.get("PROTOC"), shutil.which("protoc")]
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    extra = project["optional-dependencies"]["grpc-dev"]
+    pin, = (requirement for requirement in extra if requirement.startswith("grpcio-tools=="))
+    expected = pin.removeprefix("grpcio-tools==")
     try:
-        import torch  # type: ignore
-
-        candidates.append(str(Path(torch.__file__).resolve().parent / "bin/protoc"))
-    except Exception:
-        pass
-    for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            return [str(Path(candidate))]
-    if find_spec("grpc_tools.protoc") is not None:
-        return [sys.executable, "-m", "grpc_tools.protoc"]
-    raise RuntimeError("protoc not found; install protobuf-compiler or set PROTOC")
+        installed = version("grpcio-tools")
+    except PackageNotFoundError:
+        installed = None
+    if installed != expected:
+        raise RuntimeError(f"Install {pin} with the project's grpc-dev extra.")
+    return [sys.executable, "-m", "grpc_tools.protoc"]
 
 
 def main() -> None:
-    OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "__init__.py").touch()
     protoc = protoc_command()
+    from google.protobuf import descriptor_pb2
+
     with tempfile.TemporaryDirectory(prefix="baloot-proto-") as temp:
         descriptor_path = Path(temp) / "platform.desc"
         subprocess.run(
@@ -61,6 +50,8 @@ def main() -> None:
         raise RuntimeError("platform.proto missing from descriptor set")
 
     pb2 = f'''# Generated from proto/baloot/v2/platform.proto by scripts/generate_grpc.py.\n# Do not edit by hand.\nfrom google.protobuf import descriptor_pool as _descriptor_pool\nfrom google.protobuf.internal import builder as _builder\n\nDESCRIPTOR = _descriptor_pool.Default().AddSerializedFile({file_proto.SerializeToString()!r})\n_builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, globals())\n_builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, __name__, globals())\n'''
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / "__init__.py").touch()
     (OUT / "platform_pb2.py").write_text(pb2, encoding="utf-8")
 
     service = next((item for item in file_proto.service if item.name == "BalootPlatform"), None)

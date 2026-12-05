@@ -31,7 +31,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.3", "pytest-cov>=6.0", "ruff>=0.11", "mypy>=1.15", "hypothesis==6.170.17"]
 grpc = ["grpcio>=1.74", "protobuf>=5.29"]
-grpc-dev = ["grpcio>=1.74", "grpcio-tools>=1.74", "protobuf>=5.29"]
+grpc-dev = ["grpcio>=1.74", "grpcio-tools==1.81.2", "protobuf>=5.29"]
 postgres = ["psycopg[binary,pool]>=3.2"]
 s3 = ["boto3>=1.37"]
 redis = ["redis>=5.2"]
