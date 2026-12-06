@@ -50,9 +50,11 @@ one-decimal score is for display.
 ### Nightly synthetic pool
 
 After a shard qualifies its first clip, it tries positions that could add a
-missing mechanism first within each deal until it covers three mechanisms.
-Legal moves guide the search order. Only the proved move of a fully qualified
-clip counts toward coverage. Each deal still contributes at most one clip.
+less supplied mechanism first within each new deal. Among mechanisms with
+equal supply, it favors those with fewer qualified clips whose base score can
+pass at zero variety. Legal moves guide the search order. Only the proved move
+of a fully qualified clip counts toward supply. Each deal contributes at most
+one clip.
 
 The shard index records fixed encoded meter rejection codes.
 `encoded_meter_decode_short` identifies an AAC decode shorter than its packet
@@ -67,8 +69,14 @@ any candidate that shares an `exactStateId`, `dealHash`, `scenarioFamily` or
 matching key in that order.
 
 The `NEVER_POST` pool requires at least 14 admitted candidates across at least
-three mechanisms. The seal logs the counts and repeat exclusions even if a
-minimum fails. On success, `candidate-index.json` lists only admitted candidates
+three mechanisms, with at least six candidates outside the most common
+mechanism after deduplication. The seal logs the counts and repeat exclusions
+even if a minimum fails. On success, `candidate-index.json` lists only admitted candidates
 under `candidates` and `qualified`. Its `exclusions` entries record the excluded
 `id`, a `repeat_<key>` reason and the admitted `repeatsId`. Only admitted media is
 copied into the sealed pool.
+
+When the private picker cannot alternate mechanisms or keep distinct reserves,
+`NIGHTLY_PICK_HOLD_COUNTS` reports aggregate input, history, score and eligible
+counts. Its one-based stop slot is null when all picks completed and the
+reserve check failed. Only recognized public mechanism labels appear by name.
