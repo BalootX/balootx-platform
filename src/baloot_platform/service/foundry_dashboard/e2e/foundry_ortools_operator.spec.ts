@@ -392,7 +392,9 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
     const liveRunDocument = object(JSON.parse(await liveRunEvidence.locator('pre').innerText()));
     expect(object(liveRunDocument.run).status).toBe('completed');
     expect(object(liveRunDocument.run).progress).toBe(1);
+    const drawerLayer = page.locator('dialog.drawer-layer');
     await runDialog.locator('aside > header > button').click();
+    await expect(drawerLayer).not.toBeAttached();
     const runListItem = page.locator('button.list-item').filter({hasText: /^RUN-/}).first();
     await expect(runListItem).toBeVisible();
     await runListItem.click();
@@ -415,8 +417,9 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
     const shellHeader = drawer.locator(':scope > header');
     const close = shellHeader.getByRole('button');
     const performanceHeader = drawer.locator('.research-performance-summary > header');
+    const performanceButton = performanceHeader.getByRole('button');
     await close.click();
-    await expect(terminalRunDialog).toBeHidden();
+    await expect(drawerLayer).not.toBeAttached();
 
     const viewport = page.viewportSize()!;
     for (const [width, height] of [[1280, 900], [390, 844], [320, 844]]) {
@@ -429,7 +432,7 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
 
         await expect(close).toBeFocused();
         await page.keyboard.press('Tab');
-        await expect(close).not.toBeFocused();
+        await expect(performanceButton).toBeFocused();
         await page.keyboard.press('Shift+Tab');
         await expect(close).toBeFocused();
         const layout = await performanceHeader.evaluate((performance) => {
@@ -481,7 +484,7 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
         expect(layout.closeHeight).toBeGreaterThanOrEqual(44);
         await page.screenshot({path: test.info().outputPath(`terminal-run-header-${width}.png`)});
         await page.keyboard.press('Enter');
-        await expect(terminalRunDialog).toBeHidden();
+        await expect(drawerLayer).not.toBeAttached();
         await expect(runListItem).toBeFocused();
       });
     }
