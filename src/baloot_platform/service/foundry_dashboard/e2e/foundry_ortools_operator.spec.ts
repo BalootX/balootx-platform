@@ -415,18 +415,23 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
     const shellHeader = drawer.locator(':scope > header');
     const close = shellHeader.getByRole('button');
     const performanceHeader = drawer.locator('.research-performance-summary > header');
-    await expect(shellHeader.getByRole('heading', {level: 2})).toHaveText(`تفاصيل عملية البحث · ${run.runCode}`);
-    await expect(performanceHeader).toBeVisible();
+    await close.click();
+    await expect(terminalRunDialog).toBeHidden();
 
-    await close.focus();
-    await page.keyboard.press('Tab');
-    await expect(close).not.toBeFocused();
-    await page.keyboard.press('Shift+Tab');
-    await expect(close).toBeFocused();
     const viewport = page.viewportSize()!;
     for (const [width, height] of [[1280, 900], [390, 844], [320, 844]]) {
       await test.step(`keeps the terminal run header clear at ${width}px`, async () => {
         await page.setViewportSize({width, height});
+        await runListItem.press('Enter');
+        await expect(terminalRunDialog).toBeVisible();
+        await expect(shellHeader.getByRole('heading', {level: 2})).toHaveText(`تفاصيل عملية البحث · ${run.runCode}`);
+        await expect(performanceHeader).toBeVisible();
+
+        await expect(close).toBeFocused();
+        await page.keyboard.press('Tab');
+        await expect(close).not.toBeFocused();
+        await page.keyboard.press('Shift+Tab');
+        await expect(close).toBeFocused();
         const layout = await performanceHeader.evaluate((performance) => {
           const drawer = performance.closest<HTMLElement>('.drawer')!;
           const shell = drawer.querySelector(':scope > header')!;
@@ -475,11 +480,11 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
         expect(layout.closeWidth).toBeGreaterThanOrEqual(44);
         expect(layout.closeHeight).toBeGreaterThanOrEqual(44);
         await page.screenshot({path: test.info().outputPath(`terminal-run-header-${width}.png`)});
+        await page.keyboard.press('Enter');
+        await expect(terminalRunDialog).toBeHidden();
+        await expect(runListItem).toBeFocused();
       });
     }
-    await close.click();
-    await expect(terminalRunDialog).toBeHidden();
-    await expect(runListItem).toBeFocused();
     await page.setViewportSize(viewport);
 
     const results = page.locator('button.list-item').filter({hasText: /^LAF-/});
