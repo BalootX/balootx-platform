@@ -656,3 +656,102 @@ def test_real_finisher_encoded_audio_diagnostics(root, tmp_path, monkeypatch, ca
     assert receipt["nativePcmSamples48k"] == pcm_samples
     assert receipt["nativePcmDeltaFromTimeline48k"] == pcm_samples - frames * 2_000
     assert str(tmp_path) not in json.dumps(receipt)
+
+
+def test_dynamic_loudnorm_correction_preserves_aac_timeline(root, tmp_path):
+    from baloot_platform.video import audio_postprocess
+
+    ffmpeg = media_validation.media_tool(root, "ffmpeg", system_only=True)
+    ffprobe = media_validation.media_tool(root, "ffprobe", system_only=True)
+    video = tmp_path / "synthetic-replay.mp4"
+    fps, seconds, sample_rate = 30, 44, 48_000
+    media_validation.run_media_command(
+        [
+            str(ffmpeg), "-v", "error", "-f", "lavfi", "-i",
+            f"color=size=32x64:rate={fps}:duration={seconds}",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+            str(video),
+        ],
+        check=True, capture_output=True, timeout=30,
+    )
+
+    # Sparse replay Foley makes the initial AAC true peak too high for a bounded gain.
+    seats = ("north", "west", "south", "east")
+    leader = "east"
+    tricks = []
+    for winner in ("east", "east", "west", "west", "south", "west", "east", "west"):
+        start = seats.index(leader)
+        plays = [{"seat": seat} for seat in seats[start:] + seats[:start]]
+        tricks.append({"winner": winner, "plays": plays})
+        leader = winner
+    bundle = SimpleNamespace(verify=lambda: True, bundle_sha256="a" * 64, value={
+        "render": {"fps": fps, "width": 32, "height": 64, "audio_rate": sample_rate},
+        "identity": {"gameSerial": "aac-test"},
+        "presentation": {"audio": {
+            "enabled": True, "reveal_chime": True, "foley": True, "countdown": True,
+            "table_foley": True, "target_lufs": -18, "normalization_true_peak_dbtp": -2.5,
+        }},
+        "timeline": {"totalFrames": fps * seconds, "segments": [
+            {"stage": stage, "startFrame": start, "durationFrames": length}
+            for stage, start, length in (
+                ("replay", 243, 648), ("question", 891, 70), ("reveal", 971, 48),
+                ("continuation", 1019, 216), ("outcome", 1240, 80),
+            )
+        ]},
+        "scenes": [{"stage": "continuation", "layers": [{
+            "id": "public-lifecycle", "content": {
+                "pauseBeforePlayIndex": 24, "completedTricks": tricks,
+            },
+        }]}],
+    })
+    result = audio_postprocess.finish_remotion_audio(video, bundle, repository_root=root)
+    corrections = result["postEncodeCorrections"]
+    assert [(step["attempt"], step["kind"]) for step in corrections] == [(1, "dynamic_loudnorm")]
+    assert result["sourceVideoStreamSha256"] == result["outputVideoStreamSha256"]
+    loudness = result["loudness"]
+    assert media_validation.loudness_within_limits(loudness)
+
+    probe = media_validation.run_media_command(
+        [
+            str(ffprobe), "-v", "error", "-select_streams", "a:0",
+            "-show_entries",
+            "stream=start_pts,duration_ts,time_base:packet=pts,dts,duration:"
+            "packet_side_data=skip_samples,discard_padding",
+            "-of", "json", str(video),
+        ],
+        check=True, capture_output=True, timeout=30,
+    )
+    parsed = json.loads(probe.stdout)
+    (stream,) = parsed["streams"]
+    packets = parsed["packets"]
+    assert stream["start_pts"] == 0 and stream["time_base"] == f"1/{sample_rate}"
+    assert len(packets) == loudness["audioPackets"]
+    aac_frame_samples = 1024
+    for index, packet in enumerate(packets):
+        expected_pts = (index - 1) * aac_frame_samples
+        assert packet["pts"] == packet["dts"] == expected_pts, f"AAC packet {index} is discontinuous"
+        assert 0 < packet["duration"] <= aac_frame_samples
+        if index < len(packets) - 1:
+            assert packet["duration"] == aac_frame_samples
+    assert packets[0]["side_data_list"] == [{"skip_samples": aac_frame_samples, "discard_padding": 0}]
+    assert not any(packet.get("side_data_list") for packet in packets[1:])
+    duration = stream["duration_ts"]
+    assert duration == packets[-1]["pts"] + packets[-1]["duration"]
+    decoded = loudness["decodedSamplesPerChannel"]
+    assert decoded == (len(packets) - 1) * aac_frame_samples
+    assert seconds * sample_rate <= duration <= decoded < seconds * sample_rate + aac_frame_samples
+
+    # Keep the declared timeline while dropping an interior AAC packet.
+    shortened = tmp_path / "missing-aac-samples.mp4"
+    media_validation.run_media_command(
+        [
+            str(ffmpeg), "-v", "error", "-i", str(video), "-map", "0", "-c", "copy",
+            "-bsf:a", "noise=drop='eq(n,100)'", str(shortened),
+        ],
+        check=True, capture_output=True, timeout=30,
+    )
+    with pytest.raises(media_validation.EncodedLoudnessError) as error:
+        media_validation.probe_encoded_loudness(shortened, ffmpeg=ffmpeg, ffprobe=ffprobe)
+    assert error.value.code == "encoded_meter_decode_short"
+    assert error.value.meter_packets == (len(packets) - 1, duration)
