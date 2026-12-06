@@ -45,6 +45,7 @@ from baloot_platform.research.scenario_contracts import (
     ScenarioProofRequestV1,
     canonical_sha256,
 )
+from baloot_platform.video.encoded_audio_diagnostics import retain_meter_refusal
 from baloot_platform.video.media_validation import (
     EncodedLoudnessError,
     approved_layout_table_sha256,
@@ -602,17 +603,21 @@ def qualify(
         (directory / "candidate.mp4").unlink(missing_ok=True)
         # An alarm may interrupt diagnostic collection after the meter has already refused.
         cause = error.__context__
-        while cause is not None and not (isinstance(cause, EncodedLoudnessError) and cause.diagnostic is not None):
+        while cause is not None and not isinstance(cause, EncodedLoudnessError):
             cause = cause.__context__
         if cause is None:
             row.update(status="rejected", stage=stage, reasons=["time_budget"])
         else:
-            row.update(status="rejected", stage=stage, reasons=[cause.code], encodedAudioRejection=cause.diagnostic)
+            row.update(status="rejected", stage=stage, reasons=[cause.code])
+            if stage == "media_preflight":
+                row["encodedAudioRejection"] = retain_meter_refusal(
+                    cause, bundle_sha256=bundle.bundle_sha256,
+                )
         raise
     except EncodedLoudnessError as error:
         row.update(status="rejected", stage=stage, reasons=[error.code])
-        if error.diagnostic is not None:
-            row["encodedAudioRejection"] = error.diagnostic
+        if stage == "media_preflight":
+            row["encodedAudioRejection"] = retain_meter_refusal(error, bundle_sha256=bundle.bundle_sha256)
         return False
     except (
         ValueError,

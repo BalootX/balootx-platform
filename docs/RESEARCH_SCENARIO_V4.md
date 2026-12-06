@@ -66,9 +66,10 @@ When the nightly finisher rejects an encoded AAC snapshot, the rejected
 `candidate-index.json` row may include `encodedAudioRejection`. Its versioned
 receipt names the rejection and finisher stage (`initial_encode`, `correction`,
 or `final_validation`), with the one-based correction attempt and kind where
-applicable. It binds the rejected MP4's SHA-256 and byte count to the render
-bundle SHA-256. `evidenceSha256` hashes the canonical receipt with that field
-omitted. The enclosing shard index supplies the run, source commit and tree.
+applicable. It binds the rejected snapshot's SHA-256 and byte count to the
+render bundle SHA-256 when a verified snapshot is available. `evidenceSha256`
+hashes the canonical receipt with that field omitted. The enclosing shard
+index supplies the run, source commit and tree.
 
 The receipt records FFmpeg and FFprobe version tokens, first-stream identity,
 packet counts and up to three packets from each edge. Packet PTS and durations
@@ -79,7 +80,11 @@ meter's 192 kHz count, its 48 kHz quotient and remainder, and the sample delta
 from packet duration. An independent native 48 kHz PCM decode counts samples
 per channel and compares them with the intended frame timeline. Deltas are
 observed minus reference. `null` means the value was unavailable or did not
-apply. A bounded scan can leave tail evidence unavailable. Collection runs
+apply. A complete packet scan requires agreement among declared, counted and
+observed packet totals. An incomplete scan keeps the observed head and declared
+duration, with the tail and any unverified sample duration left unavailable. If
+the search deadline interrupts collection, the shard retains the original
+refusal and any meter counts already observed. Collection runs
 before scratch cleanup and uses a shared three-second subprocess budget.
 The shard retains the receipt on a rejection, without the MP4, PCM, logs or
 paths. The seal still admits only qualified clips.

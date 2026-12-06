@@ -145,26 +145,24 @@ def _native_pcm_count(path: Path, ffmpeg: Path, deadline: float) -> int | None:
     )
 
 
-def record_encoded_audio_rejection(
-    video: MP4Snapshot,
+def _rejection_fields(
     error: EncodedLoudnessError,
     *,
-    ffmpeg: Path,
-    ffprobe: Path,
+    video: MP4Snapshot | None = None,
     bundle_sha256: str,
-    total_frames: int,
-    fps: int,
-    stage: str,
+    timeline_samples: int | None = None,
+    stage: str | None = None,
     attempt: int | None = None,
     kind: str | None = None,
     measured: dict | None = None,
-) -> None:
-    """Attach only selected scalars from disposable media before its snapshot is removed."""
-    deadline = time.monotonic() + _DIAGNOSTIC_SECONDS
-    timeline_samples = round(total_frames * _AAC_SAMPLE_RATE / fps)
+) -> dict[str, Any]:
     counted, duration = error.meter_packets or (None, None)
     raw_samples = error.meter_samples_192k
-    if measured is not None and measured.get("videoSha256") == video.sha256:
+    digest, size = (
+        (video.sha256, video.size) if video is not None
+        else (error.snapshot_identity or (None, None))
+    )
+    if video is not None and measured is not None and measured.get("videoSha256") == video.sha256:
         counted = _integer(measured.get("audioPackets"))
         decoded = _integer(measured.get("decodedSamplesPerChannel"))
         if decoded is not None:
@@ -175,15 +173,15 @@ def record_encoded_audio_rejection(
         if raw_samples is not None
         else (None, None)
     )
-    receipt: dict[str, Any] = {
+    return {
         "schemaVersion": 1,
         "reason": error.code,
         "stage": stage,
         "correctionAttempt": attempt,
         "correctionKind": kind,
         "bundleSha256": bundle_sha256,
-        "videoSha256": video.sha256,
-        "videoBytes": video.size,
+        "videoSha256": digest,
+        "videoBytes": size,
         "ffmpegVersion": None,
         "ffprobeVersion": None,
         "audioStream": None,
@@ -206,12 +204,47 @@ def record_encoded_audio_rejection(
         "meterSamples48k": samples,
         "meterRemainder192k": remainder,
         "packetDurationSamples48k": duration,
-        "meterDeltaFromPacketDuration48k": None,
+        "meterDeltaFromPacketDuration48k": (
+            samples - duration if samples is not None and duration is not None else None
+        ),
         "timelineSamples48k": timeline_samples,
         "nativePcmSamples48k": None,
         "nativePcmDeltaFromTimeline48k": None,
     }
+
+
+def retain_meter_refusal(error: EncodedLoudnessError, *, bundle_sha256: str) -> dict[str, Any]:
+    """Keep the observed meter values even if the search alarm preempts collection."""
+    if error.diagnostic is None:
+        receipt = _rejection_fields(error, bundle_sha256=bundle_sha256)
+        error.diagnostic = {**receipt, "evidenceSha256": content_hash(receipt)}
+    return error.diagnostic
+
+
+def record_encoded_audio_rejection(
+    video: MP4Snapshot | None,
+    error: EncodedLoudnessError,
+    *,
+    ffmpeg: Path,
+    ffprobe: Path,
+    bundle_sha256: str,
+    total_frames: int,
+    fps: int,
+    stage: str,
+    attempt: int | None = None,
+    kind: str | None = None,
+    measured: dict | None = None,
+) -> None:
+    """Attach only selected scalars from disposable media before its snapshot is removed."""
+    timeline_samples = round(total_frames * _AAC_SAMPLE_RATE / fps)
+    receipt = _rejection_fields(
+        error, video=video, bundle_sha256=bundle_sha256, timeline_samples=timeline_samples,
+        stage=stage, attempt=attempt, kind=kind, measured=measured,
+    )
     try:
+        if video is None:
+            return
+        deadline = time.monotonic() + _DIAGNOSTIC_SECONDS
         receipt["ffmpegVersion"] = _version(ffmpeg, "ffmpeg", deadline)
         receipt["ffprobeVersion"] = _version(ffprobe, "ffprobe", deadline)
         probe = _packet_probe(video.path, ffprobe, deadline)
@@ -228,13 +261,16 @@ def record_encoded_audio_rejection(
                 ),
             }
             packets = [_packet(packet) for packet in probe.get("packets", ())]
-            complete = len(packets) <= _PACKET_LIMIT
+            declared = _integer(stream.get("nb_frames"))
+            observed = _integer(stream.get("nb_read_packets"))
+            complete = (
+                declared is not None and 0 < declared <= _PACKET_LIMIT
+                and declared == observed == len(packets)
+            )
             receipt.update(
                 audioStream=audio,
-                packetsDeclared=_integer(stream.get("nb_frames")),
-                packetsCounted=counted
-                if counted is not None
-                else (_integer(stream.get("nb_read_packets")) if complete else None),
+                packetsDeclared=declared,
+                packetsCounted=receipt["packetsCounted"] if receipt["packetsCounted"] is not None else observed,
                 packetsScanned=len(packets),
                 packetScanComplete=complete,
                 firstPackets=packets[:_PACKET_EDGE],
@@ -261,8 +297,14 @@ def record_encoded_audio_rejection(
                         packet[field] for packet in packets if packet[field] is not None
                     ]
                     receipt[total] = sum(amounts) if amounts else None
-            if duration is None and receipt["timeBase"] == f"1/{_AAC_SAMPLE_RATE}":
-                duration = receipt["durationTs"]
+            if (
+                receipt["packetDurationSamples48k"] is None
+                and complete
+                and audio["sampleRate"] == _AAC_SAMPLE_RATE
+                and receipt["timeBase"] == f"1/{_AAC_SAMPLE_RATE}"
+                and (receipt["durationTs"] or 0) > 0
+            ):
+                receipt["packetDurationSamples48k"] = receipt["durationTs"]
             if (audio["codec"], audio["sampleRate"], audio["channels"]) == (
                 "aac",
                 _AAC_SAMPLE_RATE,
@@ -297,7 +339,8 @@ def record_encoded_audio_rejection(
         # A failed diagnostic must leave the original meter refusal in force.
         pass
     finally:
-        receipt["packetDurationSamples48k"] = duration
+        samples = receipt["meterSamples48k"]
+        duration = receipt["packetDurationSamples48k"]
         if samples is not None and duration is not None:
             receipt["meterDeltaFromPacketDuration48k"] = samples - duration
         error.diagnostic = {**receipt, "evidenceSha256": content_hash(receipt)}

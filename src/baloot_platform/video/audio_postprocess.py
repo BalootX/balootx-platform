@@ -23,7 +23,7 @@ from .media_validation import (
     MAXIMUM_TRUE_PEAK_DBTP,
     RELEASE_TARGET_LUFS,
     EncodedLoudnessError,
-    MP4Snapshot,
+    encoded_audio_snapshot,
     loudness_within_limits,
     media_tool,
     probe_encoded_loudness,
@@ -530,16 +530,25 @@ def _finish_remotion_audio(
         mixed = work / "mixed.wav"
         finished = work / "finished.mp4"
 
+        def diagnostic_for(
+            stage: str,
+            attempt: int | None = None,
+            kind: str | None = None,
+            measured: dict | None = None,
+        ):
+            if not diagnose_encoded_audio:
+                return None
+            return partial(
+                record_encoded_audio_rejection, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                bundle_sha256=bundle.bundle_sha256, total_frames=expected_frames, fps=int(render["fps"]),
+                stage=stage, attempt=attempt, kind=kind, measured=measured,
+            )
+
         def measure_finished(stage: str, attempt: int | None = None, kind: str | None = None) -> dict:
             if not diagnose_encoded_audio:
                 return probe_encoded_loudness(finished, ffmpeg=ffmpeg, ffprobe=ffprobe)
             return probe_encoded_loudness(
-                finished, ffmpeg=ffmpeg, ffprobe=ffprobe,
-                on_rejection=partial(
-                    record_encoded_audio_rejection, ffmpeg=ffmpeg, ffprobe=ffprobe,
-                    bundle_sha256=bundle.bundle_sha256, total_frames=expected_frames, fps=int(render["fps"]),
-                    stage=stage, attempt=attempt, kind=kind,
-                ),
+                finished, ffmpeg=ffmpeg, ffprobe=ffprobe, on_rejection=diagnostic_for(stage, attempt, kind),
             )
 
         foley_evidence = generate_original_foley(plan, foley)
@@ -726,35 +735,28 @@ def _finish_remotion_audio(
                 }
             )
             encoded_loudness = measure_finished("correction", attempt, correction_kind)
-        with stable_mp4(finished) as snapshot:
+        last_correction = post_encode_corrections[-1] if post_encode_corrections else {}
+        on_final_rejection = diagnostic_for(
+            "final_validation", last_correction.get("attempt"), last_correction.get("kind"), encoded_loudness,
+        )
+        with encoded_audio_snapshot(finished, on_final_rejection) as snapshot:
             output_video_sha = _video_stream_sha256(snapshot.path, ffmpeg=ffmpeg, directory=work)
             if output_video_sha != source_video_sha:
                 raise RuntimeError("audio finishing changed the encoded video stream")
             final_probe = probe_media(snapshot.path, ffprobe=ffprobe)
             output = {"bytes": snapshot.size, "sha256": snapshot.sha256}
-        validate_media_probe(
-            final_probe,
-            width=int(render["width"]),
-            height=int(render["height"]),
-            fps=int(render["fps"]),
-            minimum_frames=expected_frames,
-            expected_frames=expected_frames,
-            audio_rate=int(render.get("audio_rate", 48_000)),
-        )
-        try:
+            validate_media_probe(
+                final_probe,
+                width=int(render["width"]),
+                height=int(render["height"]),
+                fps=int(render["fps"]),
+                minimum_frames=expected_frames,
+                expected_frames=expected_frames,
+                audio_rate=int(render.get("audio_rate", 48_000)),
+            )
             validate_encoded_loudness(
                 encoded_loudness, video_sha256=output["sha256"], audio=final_probe["audio"],
             )
-        except EncodedLoudnessError as error:
-            if diagnose_encoded_audio:
-                last_correction = post_encode_corrections[-1] if post_encode_corrections else {}
-                record_encoded_audio_rejection(
-                    MP4Snapshot(finished, output["sha256"], output["bytes"]), error,
-                    ffmpeg=ffmpeg, ffprobe=ffprobe, bundle_sha256=bundle.bundle_sha256,
-                    total_frames=expected_frames, fps=int(render["fps"]), stage="final_validation",
-                    attempt=last_correction.get("attempt"), kind=last_correction.get("kind"), measured=encoded_loudness,
-                )
-            raise
         evidence = {
             "schemaVersion": 1,
             "status": "passed",

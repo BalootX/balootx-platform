@@ -303,6 +303,10 @@ def _paired_meter_readings(video, ffmpeg, ffprobe, capsys, case):
 
 
 def test_true_peak_in_final_partial_ebu_block_and_truncated_aac(root, tmp_path, capsys, request):
+    from functools import partial
+
+    from baloot_platform.video.encoded_audio_diagnostics import record_encoded_audio_rejection
+
     video = tmp_path / "partial-block.mp4"
     ffmpeg = media_validation.media_tool(root, "ffmpeg", system_only=True)
     ffprobe = media_validation.media_tool(root, "ffprobe", system_only=True)
@@ -322,8 +326,46 @@ def test_true_peak_in_final_partial_ebu_block_and_truncated_aac(root, tmp_path, 
     assert receipt["videoSha256"] == generate_media_probe.sha256(video)
 
     video.write_bytes(video.read_bytes()[:-1024])
-    with pytest.raises((ValueError, media_validation.subprocess.CalledProcessError)):
-        media_validation.probe_encoded_loudness(video, ffmpeg=ffmpeg, ffprobe=ffprobe)
+    with pytest.raises(media_validation.EncodedLoudnessError) as caught:
+        media_validation.probe_encoded_loudness(
+            video, ffmpeg=ffmpeg, ffprobe=ffprobe, on_rejection=partial(
+                record_encoded_audio_rejection, ffmpeg=ffmpeg, ffprobe=ffprobe,
+                bundle_sha256="a" * 64, total_frames=193, fps=24, stage="initial_encode",
+            ),
+        )
+    assert caught.value.code == "encoded_audio_packets_invalid"
+    diagnostic = caught.value.diagnostic
+    assert diagnostic["videoSha256"] == generate_media_probe.sha256(video)
+    assert 0 < diagnostic["packetsScanned"] == diagnostic["packetsCounted"] < diagnostic["packetsDeclared"]
+    assert diagnostic["durationTs"] > 0
+    assert diagnostic["packetScanComplete"] is False
+    assert diagnostic["firstPackets"]
+    assert diagnostic["lastPackets"] is None
+    assert diagnostic["packetDurationSamples48k"] is None
+
+
+@pytest.mark.parametrize("change_during_measurement", [False, True])
+def test_snapshot_refusal_reports_unavailable_media(tmp_path, monkeypatch, change_during_measurement):
+    source = tmp_path / "input.mp4"
+    callbacks = []
+
+    def replace_source(snapshot, **_options):
+        assert snapshot.path.read_bytes() == b"initial"
+        source.write_bytes(b"changed")
+        return {}
+
+    monkeypatch.setattr(media_validation, "measure_encoded_loudness", replace_source)
+    if change_during_measurement:
+        source.write_bytes(b"initial")
+    with pytest.raises(media_validation.EncodedLoudnessError) as caught:
+        media_validation.probe_encoded_loudness(
+            source, ffmpeg=Path("ffmpeg"), ffprobe=Path("ffprobe"),
+            on_rejection=lambda video, error: callbacks.append((video, error)),
+        )
+    assert caught.value.code == (
+        "encoded_media_changed" if change_during_measurement else "encoded_media_read_failed"
+    )
+    assert callbacks == [(None, caught.value)]
 
 
 @pytest.mark.parametrize(("integrated", "peak", "admitted"), [
@@ -473,6 +515,7 @@ def test_real_finisher_encoded_audio_diagnostics(root, tmp_path, monkeypatch, ca
         "scenes": [{"stage": "continuation", "layers": []}],
     })
     run = media_validation.run_media_command
+    probe = audio_postprocess.probe_media
     measure = media_validation.measure_encoded_loudness
     parse_meter = media_validation._encoded_meter_values
     commands = []
@@ -484,6 +527,13 @@ def test_real_finisher_encoded_audio_diagnostics(root, tmp_path, monkeypatch, ca
         if "-af" in command:
             commands.append(command)
         return run(command, **options)
+
+    def replace_after_final_probe(snapshot_path, **options):
+        result = probe(snapshot_path, **options)
+        if control == "final" and snapshot_path.name == "finished.mp4":
+            # The live finisher path no longer holds the snapshot measured above.
+            Path(commands[0][-1]).write_bytes(source.read_bytes())
+        return result
 
     def parse(log, *, duration_samples):
         nonlocal injected, natural_short
@@ -521,6 +571,7 @@ def test_real_finisher_encoded_audio_diagnostics(root, tmp_path, monkeypatch, ca
         return measured
 
     monkeypatch.setattr(audio_postprocess, "run_media_command", trace)
+    monkeypatch.setattr(audio_postprocess, "probe_media", replace_after_final_probe)
     monkeypatch.setattr(media_validation, "measure_encoded_loudness", inspect)
     monkeypatch.setattr(media_validation, "_encoded_meter_values", parse)
     reason = None

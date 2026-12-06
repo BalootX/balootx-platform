@@ -51,6 +51,7 @@ class EncodedLoudnessError(ValueError):
         self.code = code
         self.meter_samples_192k = meter_samples_192k
         self.meter_packets: tuple[int, int] | None = None
+        self.snapshot_identity: tuple[str, int] | None = None
         self.diagnostic: dict[str, Any] | None = None
         super().__init__(message)
 
@@ -304,18 +305,40 @@ def _encoded_meter_values(log: str, *, duration_samples: int) -> tuple[float, fl
     return readings[-1], peak, samples
 
 
+@contextmanager
+def encoded_audio_snapshot(
+    path: Path,
+    on_rejection: Callable[[MP4Snapshot | None, EncodedLoudnessError], None] | None,
+) -> Iterator[MP4Snapshot]:
+    """Report a refusal while the verified media is still available to the callback."""
+    if on_rejection is None:
+        with stable_mp4(path) as video:
+            yield video
+        return
+    failure_reported = False
+    try:
+        with stable_mp4(path) as video:
+            try:
+                yield video
+            except EncodedLoudnessError as error:
+                failure_reported = True
+                error.snapshot_identity = video.sha256, video.size
+                on_rejection(video, error)
+                raise
+    except EncodedLoudnessError as error:
+        if not failure_reported:
+            # Snapshot creation or its source readback failed. Do not probe the input path.
+            on_rejection(None, error)
+        raise
+
+
 def probe_encoded_loudness(
     path: Path, *, ffmpeg: Path, ffprobe: Path,
-    on_rejection: Callable[[MP4Snapshot, EncodedLoudnessError], None] | None = None,
+    on_rejection: Callable[[MP4Snapshot | None, EncodedLoudnessError], None] | None = None,
 ) -> dict[str, Any]:
     """Measure the finite decode of the first audio stream in the exact MP4."""
-    with stable_mp4(path) as video:
-        try:
-            return measure_encoded_loudness(video, ffmpeg=ffmpeg, ffprobe=ffprobe)
-        except EncodedLoudnessError as error:
-            if on_rejection is not None:
-                on_rejection(video, error)
-            raise
+    with encoded_audio_snapshot(path, on_rejection) as video:
+        return measure_encoded_loudness(video, ffmpeg=ffmpeg, ffprobe=ffprobe)
 
 
 def measure_encoded_loudness(video: MP4Snapshot, *, ffmpeg: Path, ffprobe: Path) -> dict[str, Any]:
