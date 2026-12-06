@@ -991,10 +991,12 @@ class RemotionProfessionalRenderer:
             layout_evidence = _qualified_layout_evidence(
                 work, bundle_path=bundle_path, bundle_sha256=bundle.bundle_sha256,
             ) if qualify_layout else None
+            audio_options = {"diagnose_encoded_audio": True} if kwargs.get("diagnose_encoded_audio") else {}
             audio_finishing = finish_remotion_audio(
                 work / "render.mp4",
                 bundle,
                 repository_root=self.repository_root,
+                **audio_options,
             )
 
             video = output_dir / f"{basename}.mp4"

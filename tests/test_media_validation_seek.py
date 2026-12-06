@@ -427,3 +427,181 @@ def test_mp4_probe_rejects_a_race_on_the_original_path(
             media_validation.probe_encoded_loudness(video, ffmpeg=Path("ffmpeg"), ffprobe=Path("ffprobe"))
     assert error.value.code == "encoded_media_changed"
     assert not paths[0].exists()
+
+
+@pytest.mark.parametrize(
+    ("kind", "control"),
+    [
+        (None, "short"),
+        ("bounded_linear_gain", "short"),
+        ("dynamic_loudnorm", "short"),
+        (None, "final"),
+        (None, None),
+        ("bounded_linear_gain", None),
+        ("dynamic_loudnorm", None),
+    ],
+    ids=["initial-short", "linear-short", "dynamic-short", "final-validation",
+         "initial-natural", "linear-natural", "dynamic-natural"],
+)
+def test_real_finisher_encoded_audio_diagnostics(root, tmp_path, monkeypatch, capsys, kind, control):
+    import hashlib
+    import re
+
+    from baloot_platform.audit.models import content_hash
+    from baloot_platform.video import audio_postprocess
+
+    ffmpeg = media_validation.media_tool(root, "ffmpeg", system_only=True)
+    ffprobe = media_validation.media_tool(root, "ffprobe", system_only=True)
+    frames = 49 if control is None else 48
+    source = tmp_path / "synthetic-source.mp4"
+    media_validation.run_media_command([
+        str(ffmpeg), "-v", "error", "-f", "lavfi", "-i", "color=size=32x64:rate=24",
+        "-frames:v", str(frames), "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", str(source),
+    ], check=True, capture_output=True, timeout=30)
+    source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+    bundle = SimpleNamespace(verify=lambda: True, bundle_sha256="a" * 64, value={
+        "render": {"fps": 24, "width": 32, "height": 64, "audio_rate": 48_000},
+        "identity": {"gameSerial": "test-synthetic"},
+        "presentation": {"audio": {"enabled": True, "reveal_chime": True, "foley": True,
+                                   "target_lufs": -19.4, "normalization_true_peak_dbtp": -2.5}},
+        "timeline": {"totalFrames": frames, "segments": [
+            {"stage": "reveal", "startFrame": 0, "durationFrames": 12},
+            {"stage": "outcome", "startFrame": frames // 2, "durationFrames": frames - frames // 2},
+        ]},
+        "source": {"kind": "research_scenario_result", "exactStateId": "synthetic"},
+        "scenes": [{"stage": "continuation", "layers": []}],
+    })
+    run = media_validation.run_media_command
+    measure = media_validation.measure_encoded_loudness
+    parse_meter = media_validation._encoded_meter_values
+    commands = []
+    snapshots = []
+    injected = False
+    natural_short = False
+
+    def trace(command, **options):
+        if "-af" in command:
+            commands.append(command)
+        return run(command, **options)
+
+    def parse(log, *, duration_samples):
+        nonlocal injected, natural_short
+        count = re.search(r"Number of samples: (\d+)\n", log)
+        assert count is not None
+        natural_short = int(count[1]) < duration_samples * 4
+        actual = parse_meter(log, duration_samples=duration_samples)
+        assert not natural_short
+        if control == "short" and len(snapshots) == (2 if kind else 1):
+            log, replacements = re.subn(
+                r"(Number of samples: )\d+", rf"\g<1>{(duration_samples - 1) * 4}", log,
+            )
+            assert replacements == 1
+            injected = True
+            return parse_meter(log, duration_samples=duration_samples)
+        return actual
+
+    def inspect(snapshot, **options):
+        assert snapshot.sha256 == hashlib.sha256(snapshot.path.read_bytes()).hexdigest()
+        pcm = run([
+            str(ffmpeg), "-v", "error", "-xerror", "-err_detect", "explode",
+            "-i", str(snapshot.path), "-map", "0:a:0", "-f", "s16le", "pipe:1",
+        ], check=True, capture_output=True, timeout=30).stdout
+        assert len(pcm) % 4 == 0
+        snapshots.append((snapshot, len(pcm) // 4))
+        measured = measure(snapshot, **options)
+        if len(snapshots) == 1:
+            # Drive each correction through the real finisher using only controlled readings.
+            if kind == "bounded_linear_gain":
+                return {**measured, "integratedLufs": -21.0, "truePeakDbtp": -2.0}
+            if kind == "dynamic_loudnorm":
+                return {**measured, "integratedLufs": -22.0, "truePeakDbtp": 0.5}
+        if control == "final":
+            return {**measured, "targetLufs": -18.0}
+        return measured
+
+    monkeypatch.setattr(audio_postprocess, "run_media_command", trace)
+    monkeypatch.setattr(media_validation, "measure_encoded_loudness", inspect)
+    monkeypatch.setattr(media_validation, "_encoded_meter_values", parse)
+    reason = None
+    receipt = None
+    try:
+        result = audio_postprocess.finish_remotion_audio(
+            source, bundle, repository_root=root, diagnose_encoded_audio=True,
+        )
+    except media_validation.EncodedLoudnessError as error:
+        reason, receipt = error.code, error.diagnostic
+    if natural_short:
+        with capsys.disabled():
+            print("NATURAL_ENCODED_AUDIO_REJECTION " + json.dumps(receipt, sort_keys=True))
+
+    initial = commands[0]
+    assert initial[initial.index("-af") + 1].startswith("loudnorm=")
+    assert "-shortest" in initial
+    if kind and not (natural_short and len(snapshots) == 1):
+        corrected = commands[1]
+        correction = corrected[corrected.index("-af") + 1]
+        assert "-shortest" not in corrected
+        if kind == "bounded_linear_gain":
+            assert correction.startswith("volume=")
+        else:
+            assert correction.startswith("loudnorm=") and ":linear=false:" in correction
+
+    assert not list(tmp_path.glob("baloot-audio-finish-*"))
+    assert all(not snapshot.path.exists() for snapshot, _ in snapshots)
+    if control is None and reason is None:
+        assert result["status"] == "passed"
+        assert not natural_short
+        return
+
+    expected = "encoded_target_invalid" if control == "final" else "encoded_meter_decode_short"
+    assert reason == expected
+    assert injected is (control == "short")
+    assert natural_short is (control is None)
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == source_sha
+    assert receipt is not None
+    snapshot, pcm_samples = snapshots[-1]
+    correction_encountered = kind if len(snapshots) > 1 else None
+    expected_stage = "final_validation" if control == "final" else (
+        "correction" if correction_encountered else "initial_encode"
+    )
+    assert receipt["schemaVersion"] == 1 and receipt["reason"] == expected
+    assert receipt["stage"] == expected_stage
+    assert receipt["correctionAttempt"] == (1 if correction_encountered else None)
+    assert receipt["correctionKind"] == correction_encountered
+    assert receipt["bundleSha256"] == bundle.bundle_sha256
+    assert (receipt["videoSha256"], receipt["videoBytes"]) == (snapshot.sha256, snapshot.size)
+    assert receipt["evidenceSha256"] == content_hash({
+        key: value for key, value in receipt.items() if key != "evidenceSha256"
+    })
+    for tool, field in ((ffmpeg, "ffmpegVersion"), (ffprobe, "ffprobeVersion")):
+        version = run([str(tool), "-version"], check=True, capture_output=True, timeout=5).stdout.split()[2]
+        assert receipt[field] == version.decode("ascii")
+    assert receipt["audioStream"] == {
+        "index": 1, "id": "0x2", "codec": "aac", "sampleRate": 48_000, "channels": 2,
+        "channelLayout": "stereo",
+    }
+    assert receipt["timeBase"] == "1/48000"
+    assert receipt["packetScanComplete"]
+    assert receipt["packetsCounted"] == receipt["packetsScanned"] == receipt["packetsDeclared"]
+    assert receipt["packetsCounted"] > 3
+    assert len(receipt["firstPackets"]) == len(receipt["lastPackets"]) == 3
+    assert receipt["firstPackets"][0]["pts"] < receipt["lastPackets"][-1]["pts"]
+    assert receipt["firstPackets"][0]["duration"] > 0
+    assert receipt["firstPackets"][0]["skipSamples"] > 0
+    assert receipt["packetsWithSkipOrDiscard"] >= 1
+    assert receipt["skipSamplesTotal"] >= receipt["firstPackets"][0]["skipSamples"]
+    assert receipt["withoutEditList"]["firstPacket"]["pts"] == 0
+    assert receipt["durationTs"] == receipt["packetDurationSamples48k"]
+    assert receipt["meterSamples192k"] == receipt["meterSamples48k"] * 4
+    assert receipt["meterRemainder192k"] == 0
+    delta = receipt["meterSamples48k"] - receipt["durationTs"]
+    assert receipt["meterDeltaFromPacketDuration48k"] == delta
+    if injected:
+        assert delta == -1
+    if natural_short:
+        assert delta < 0
+    assert receipt["timelineSamples48k"] == frames * 2_000
+    assert receipt["nativePcmSamples48k"] == pcm_samples
+    assert receipt["nativePcmDeltaFromTimeline48k"] == pcm_samples - frames * 2_000
+    assert str(tmp_path) not in json.dumps(receipt)
