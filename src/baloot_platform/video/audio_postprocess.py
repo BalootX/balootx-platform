@@ -354,9 +354,11 @@ def _measured_loudnorm_filter(
 
 
 def _dynamic_loudnorm_filter(plan: Mapping[str, Any]) -> str:
+    # FFmpeg 6.1.1 advances the final flush PTS by a full 100 ms even after a
+    # partial block. Keep the continuous correction audio on its sample clock.
     return (
         f"loudnorm=I={plan['targetLufs']}:TP={plan['normalizationTruePeakDbtp']}:"
-        "LRA=11:linear=false:print_format=summary"
+        "LRA=11:linear=false:print_format=summary,asetpts=STARTPTS+round(N/SR/TB)"
     )
 
 
