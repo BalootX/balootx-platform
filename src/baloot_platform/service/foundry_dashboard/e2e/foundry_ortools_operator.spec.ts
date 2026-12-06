@@ -411,7 +411,75 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
       path: test.info().outputPath('alternate-first-result-terminal-run.png'),
       fullPage: true,
     });
-    await terminalRunDialog.locator('aside > header > button').click();
+    const drawer = terminalRunDialog.locator('.drawer');
+    const shellHeader = drawer.locator(':scope > header');
+    const close = shellHeader.getByRole('button');
+    const performanceHeader = drawer.locator('.research-performance-summary > header');
+    await expect(shellHeader.getByRole('heading', {level: 2})).toHaveText(`تفاصيل عملية البحث · ${run.runCode}`);
+    await expect(performanceHeader).toBeVisible();
+
+    await page.keyboard.press('Tab');
+    await expect(close).not.toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(close).toBeFocused();
+    const viewport = page.viewportSize()!;
+    for (const [width, height] of [[1280, 900], [390, 844], [320, 844]]) {
+      await test.step(`keeps the terminal run header clear at ${width}px`, async () => {
+        await page.setViewportSize({width, height});
+        const layout = await performanceHeader.evaluate((performance) => {
+          const drawer = performance.closest<HTMLElement>('.drawer')!;
+          const shell = drawer.querySelector(':scope > header')!;
+          const close = shell.querySelector('button')!;
+          drawer.scrollTop = 0;
+          const drawerTop = drawer.getBoundingClientRect().top;
+          // Scroll past where the performance heading sits in normal flow.
+          drawer.scrollTop = Math.ceil(performance.getBoundingClientRect().bottom - drawerTop) + 1;
+
+          const headerBounds = shell.getBoundingClientRect();
+          const labelIsClear = (label: Element) => {
+            const text = document.createRange();
+            text.selectNodeContents(label);
+            const lines = Array.from(text.getClientRects()).filter((line) => line.width > 0);
+            return lines.length > 0 && lines.every((line) =>
+              line.top >= 0 && line.bottom <= window.innerHeight &&
+              line.left >= headerBounds.left && line.right <= headerBounds.right &&
+              [0.1, 0.5, 0.9].every((fraction) => label.contains(document.elementFromPoint(
+                line.left + line.width * fraction, line.top + line.height / 2,
+              ))),
+            );
+          };
+          const button = close.getBoundingClientRect();
+          const samples = [0.25, 0.5, 0.75];
+          const focus = getComputedStyle(close);
+          return {
+            scrollTop: drawer.scrollTop,
+            shellAtTop: Math.abs(headerBounds.top - drawerTop) < 1,
+            performanceClearsShell: performance.getBoundingClientRect().bottom <= headerBounds.top,
+            titleClear: labelIsClear(shell.querySelector('h2')!),
+            statusClear: labelIsClear(shell.querySelector('span')!),
+            closeWidth: button.width,
+            closeHeight: button.height,
+            closeClear: samples.every((x) => samples.every((y) => close.contains(document.elementFromPoint(
+              button.left + button.width * x, button.top + button.height * y,
+            )))),
+            closeFocusVisible: close.matches(':focus-visible') && focus.outlineStyle === 'solid' &&
+              parseFloat(focus.outlineWidth) >= 2,
+          };
+        });
+        expect(layout.scrollTop).toBeGreaterThan(0);
+        expect(layout).toMatchObject({
+          shellAtTop: true, performanceClearsShell: true, titleClear: true, statusClear: true,
+          closeClear: true, closeFocusVisible: true,
+        });
+        expect(layout.closeWidth).toBeGreaterThanOrEqual(44);
+        expect(layout.closeHeight).toBeGreaterThanOrEqual(44);
+        await page.screenshot({path: test.info().outputPath(`terminal-run-header-${width}.png`)});
+      });
+    }
+    await close.click();
+    await expect(terminalRunDialog).toBeHidden();
+    await expect(runListItem).toBeFocused();
+    await page.setViewportSize(viewport);
 
     const results = page.locator('button.list-item').filter({hasText: /^LAF-/});
     await expect(results).toHaveCount(1);
