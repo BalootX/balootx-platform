@@ -31,6 +31,7 @@ from baloot_platform.core.enums import Contract, Seat
 from baloot_platform.core.rules import RuleBook
 from baloot_platform.filesystem import atomic_write_text
 from baloot_platform.research.calibration.score import (
+    engine_interest_base_meets_floor_v1,
     engine_interest_rank_key_v1,
     engine_interest_v1,
 )
@@ -38,7 +39,7 @@ from baloot_platform.research.exact_state import (
     ExactStateNormalizerV1,
     NormalizedExactStateV1,
 )
-from baloot_platform.research.lesson_tags import classify_public_mechanism_v1
+from baloot_platform.research.lesson_tags import PublicPlayMechanism, classify_public_mechanism_v1
 from baloot_platform.research.proof_service import UnifiedScenarioProofServiceV1
 from baloot_platform.research.scenario_contracts import (
     ScenarioProofRequestV1,
@@ -65,8 +66,9 @@ REMOTION = notice.ROOT / "src/baloot_platform/video/remotion"
 PLAY_INDICES = range(20, 28)
 MINIMUM_POOL_SIZE = 14
 MINIMUM_MECHANISMS = 3
+MINIMUM_NON_DOMINANT_SUPPLY = 6
 COMPLEMENTARY_SHARD = 1
-COMPLEMENTARY_MECHANISM = "VOID_OFF_SUIT_DISCARD"
+COMPLEMENTARY_MECHANISM = PublicPlayMechanism.VOID_OFF_SUIT_DISCARD.value
 COMPLEMENTARY_BUDGET_DIVISOR = 4
 CANDIDATE_ID = re.compile(r"candidate-[0-9a-f]{16}-[0-9]+")
 SYNTHETIC_IDENTITY = notice.ROOT / "examples/synthetic-clip-identity.json"
@@ -709,9 +711,11 @@ def search(
 ):
     rng = random.Random(f"{index['runId']}:{index['shard']}")
     counts = index["mechanismCounts"] = {
-        name: Counter() for name in ("hinted", "proved", "rejected")
+        name: Counter()
+        for name in ("hinted", "proved", "rejected", "qualified", "qualifiedWithoutVariety")
     }
-    mechanisms = set()
+    qualified_counts = counts["qualified"]
+    base_counts = counts["qualifiedWithoutVariety"]
 
     def deals():
         for trial in range(index["roundBudget"]):
@@ -765,7 +769,10 @@ def search(
                 # A mismatch remains eligible for fill and counts only on its final outcome.
                 counts["rejected"][mechanism or "UNPROVED"] += 1
         if result is True:
-            mechanisms.add(row["scoreInputs"]["mechanism"])
+            mechanism = row["scoreInputs"]["mechanism"]
+            qualified_counts[mechanism] += 1
+            if engine_interest_base_meets_floor_v1(row["scorecard"]):
+                base_counts[mechanism] += 1
             index["qualified"].append(row["id"])
         write_json(index_path, index)
         return result
@@ -797,12 +804,21 @@ def search(
                 continue
             break
 
+    def supply_key(prefix_and_hints):
+        _, hints = prefix_and_hints
+        total = len(index["qualified"])
+        return min(
+            ((qualified_counts[hint], base_counts[hint]) for hint in hints),
+            default=(total, total),
+        )
+
     def fill_order():
         yield from deferred
         for seed, contract, prefixes in remaining:
-            if 0 < len(mechanisms) < MINIMUM_MECHANISMS:
-                # Only new deals use the usual within-deal preference.
-                prefixes = sorted(prefixes, key=lambda item: item[1] <= mechanisms)
+            if qualified_counts:
+                # Keep looking for alternatives throughout fill. At equal supply,
+                # prioritize mechanisms with fewer results that can pass at V=0.
+                prefixes = sorted(prefixes, key=supply_key)
             yield seed, contract, ((prefix, hints, None) for prefix, hints in prefixes)
 
     if len(index["qualified"]) == index["target"]:
@@ -874,16 +890,20 @@ def seal_pool(shards, output, *, source, tree, run_id):
             for field, owners in seen.items():
                 owners[measurements[field]] = key
 
-    mechanisms = {row["scoreInputs"]["mechanism"] for _, row in admitted.values()}
+    mechanisms = Counter(row["scoreInputs"]["mechanism"] for _, row in admitted.values())
+    non_dominant_supply = len(admitted) - max(mechanisms.values(), default=0)
     print(
         f"pool_admission_counts qualified={len(rows)} admitted={len(admitted)} "
-        f"excluded={len(exclusions)} mechanisms={len(mechanisms)}"
+        f"excluded={len(exclusions)} mechanisms={len(mechanisms)} "
+        f"non_dominant_supply={non_dominant_supply}"
     )
     failures = []
     if len(admitted) < MINIMUM_POOL_SIZE:
         failures.append("pool_size_below_minimum")
     if len(mechanisms) < MINIMUM_MECHANISMS:
         failures.append("pool_mechanisms_below_minimum")
+    if non_dominant_supply < MINIMUM_NON_DOMINANT_SUPPLY:
+        failures.append("pool_non_dominant_supply_below_minimum")
     if failures:
         raise Rejected(", ".join(failures))
 

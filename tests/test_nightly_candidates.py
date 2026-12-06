@@ -586,6 +586,7 @@ def test_budget_stops_before_the_next_candidate(batch, monkeypatch, qualified):
         row["status"] = "passed" if qualified else "rejected"
         if qualified:
             row["scoreInputs"] = {"mechanism": "LEAD"}
+            row["scorecard"] = {"parts": {"D": 25, "S": 25, "R": 10, "V": 15}}
         return qualified
 
     monkeypatch.setattr(nightly, "qualify", qualify)
@@ -630,6 +631,7 @@ def test_search_prefers_missing_mechanisms_and_counts_only_qualified_plays(
         mechanism, passed = next(outcomes)
         attempts.append((len(prefix["playActions"]), mechanism, passed))
         row["scoreInputs"] = {"mechanism": mechanism}
+        row["scorecard"] = {"parts": {"D": 25, "S": 25, "R": 10, "V": 15}}
         return passed
 
     monkeypatch.setattr(nightly, "qualify", qualify)
@@ -659,6 +661,37 @@ def test_search_prefers_missing_mechanisms_and_counts_only_qualified_plays(
     assert len(
         {row["seed"] for row in index["candidates"] if row["id"] in index["qualified"]}
     ) == 4
+
+
+def test_search_keeps_preferring_undersupplied_mechanisms_after_three(tmp_path, monkeypatch):
+    lead, capture, discard, ruff = (
+        "LEAD", "FOLLOW_SUIT_CAPTURE", "VOID_OFF_SUIT_DISCARD", "TRUMP_RUFF"
+    )
+    deals = iter([(lead,), (lead, capture), (lead, discard), (lead, ruff), (lead, capture)])
+    qualified = []
+
+    def prefixes(*_):
+        for play_index, mechanism in enumerate(next(deals)):
+            yield {"playActions": [{}] * play_index, "mechanism": mechanism}, {mechanism}
+
+    def qualify(row, prefix, *_args, **_kwargs):
+        mechanism = prefix["mechanism"]
+        row["scoreInputs"] = {"mechanism": mechanism}
+        row["scorecard"] = {"parts": {"D": 25, "S": 15, "R": 10, "C": 10,
+                                      "K": 0 if mechanism == capture else 5, "B": -5, "V": 15}}
+        qualified.append(mechanism)
+        return True
+
+    monkeypatch.setattr(nightly, "synthetic_prefixes", prefixes)
+    monkeypatch.setattr(nightly, "qualify", qualify)
+    monkeypatch.setattr(nightly, "time", SimpleNamespace(monotonic=lambda: 0))
+    index = {"runId": 1, "shard": 0, "roundBudget": 5, "sourceCommit": "a" * 40,
+             "qualified": [], "candidates": [], "target": 5}
+    nightly.search(
+        tmp_path, index, 1, tmp_path / "index.json", None, None, None, None, None, None, None
+    )
+
+    assert qualified == [lead, capture, discard, ruff, capture]
 
 
 @pytest.mark.parametrize(
@@ -761,7 +794,10 @@ def test_complementary_search_reserves_room_and_fills_without_reproof(
         assert exact is states[name] and round_win is round_values[name]
         if outcome == "priority_deadline" and name == "score":
             clock = 1
-        return {"gateReasons": ["score_below_minimum"] if name == "score" else []}, {}
+        return {
+            "gateReasons": ["score_below_minimum"] if name == "score" else [],
+            "parts": {"D": 25, "S": 25, "R": 10, "V": 15},
+        }, {}
 
     def media(_bundle, _renderer, scratch, _ffmpeg):
         video = scratch / "candidate.mp4"
@@ -1030,6 +1066,64 @@ def test_picker_applies_live_variety_before_filling_two_days():
     assert len({item["id"] for item in picks + fallbacks}) == len(picks + fallbacks)
 
 
+@pytest.mark.parametrize("score_losses", [False, True])
+def test_picker_hold_reports_only_aggregate_selection_counts(monkeypatch, capsys, score_losses):
+    lead, capture, discard, ruff = (
+        "LEAD", "FOLLOW_SUIT_CAPTURE", "VOID_OFF_SUIT_DISCARD", "TRUMP_RUFF"
+    )
+    untrusted = "sensitive-input-value"
+    mechanisms = [lead] * 10 + [capture] * 2 + [discard, ruff, untrusted]
+    rows = [
+        {
+            "id": f"private-candidate-{i}",
+            "video": {"sha256": f"media-{i}"},
+            "scoreInputs": {
+                "mechanism": mechanism, "scenarioFamily": f"family-{i}",
+                "visibleOpenerSha256": f"opener-{i}",
+            },
+            "scorecard": {
+                "parts": {"D": 25, "S": 20, "C": 10 if score_losses and i in (0, 1, 10) else 15},
+                "difficultyPrior": 50, "mechanismFrequency": 0, "exactStateId": str(i),
+            },
+        }
+        for i, mechanism in enumerate(mechanisms)
+    ]
+    live = (None, None, None, None, [{"mechanism": capture}], None)
+
+    def check_history(_known, _recent, _latest, _forbidden, binding, _chronology):
+        if binding["mechanism"] == untrusted:
+            return ["private-repeat-one", "private-repeat-two"], 0
+        return ["CONSECUTIVE_MECHANISM"] if binding["mechanism"] == capture else [], 0
+
+    gate = SimpleNamespace(
+        variety_windows=lambda chronology: (chronology, None),
+        check_history=check_history,
+        check_score=lambda base, *_: ["private-score-reason"] if base < 60 else [],
+    )
+    monkeypatch.setattr(picker, "load_nightly_gate", lambda args: (gate, None))
+    monkeypatch.setattr(picker, "prepare", lambda *_args, **_kwargs: picker.select(
+        gate, rows, [f"approved-caption-{i}" for i in range(picker.PICKS)], live,
+    ))
+    monkeypatch.setattr(sys, "argv", ["picker", "--ledger", "a", "--caption-pool", "b",
+                     "--gate", "c", "--policy", "d", "--output", "e"])
+
+    assert picker.main() == 1
+    receipt, status = capsys.readouterr().out.splitlines()
+    prefix, payload = receipt.split(" ", 1)
+    assert prefix == "NIGHTLY_PICK_HOLD_COUNTS"
+    assert json.loads(payload) == {
+        "rawMechanisms": {lead: 10, capture: 2, discard: 1, ruff: 1, "OTHER": 1},
+        "historyRejected": 1,
+        "scoreRejectedMechanisms": {lead: 2, capture: 1} if score_losses else {},
+        "eligibleMechanisms": {lead: 8, capture: 1, discard: 1, ruff: 1}
+        if score_losses else {lead: 10, capture: 2, discard: 1, ruff: 1},
+        "stopSlotIndex": 8 if score_losses else None,
+    }
+    assert status == "NIGHTLY_PICK_HELD " + (
+        "INSUFFICIENT_DIVERSE_CANDIDATES" if score_losses else "INSUFFICIENT_DISTINCT_FALLBACKS"
+    )
+
+
 @pytest.fixture
 def pool_binding():
     return {"source": "a" * 40, "tree": "b" * 40, "run_id": 123}
@@ -1277,6 +1371,35 @@ def test_sealed_pool_checks_minimums_after_exclusion(
     )
     assert f"repeat_visibleOpenerSha256 {duplicate['id']} repeats {first['id']}" in log
     assert not output.exists()
+
+
+@pytest.mark.parametrize(("lead_count", "duplicate"), [(10, False), (9, False), (9, True), (8, False)])
+@pytest.mark.usefixtures("first_audio_probe_standin")
+def test_seal_requires_six_clips_outside_the_largest_mechanism(
+    tmp_path, pool_binding, audio_finishing_receipt, lead_count, duplicate
+):
+    shards = tmp_path / "shards"
+    shard = shards / "one"
+    index = write_pool_shard(shard, range(14 + duplicate), audio_finishing_receipt, **pool_binding)
+    alternatives = ("FOLLOW_SUIT_CAPTURE", "VOID_OFF_SUIT_DISCARD", "TRUMP_RUFF")
+    for position, row in enumerate(index["candidates"]):
+        row["scoreInputs"]["mechanism"] = (
+            "LEAD" if position < lead_count else alternatives[(position - lead_count) % 3]
+        )
+    if duplicate:
+        index["candidates"][-1]["scoreInputs"]["dealHash"] = (
+            index["candidates"][lead_count]["scoreInputs"]["dealHash"]
+        )
+    nightly.write_json(shard / "candidate-index.json", index)
+    output = tmp_path / "pool"
+    if lead_count > 8:
+        with pytest.raises(nightly.Rejected, match="^pool_non_dominant_supply_below_minimum$"):
+            nightly.seal_pool(shards, output, **pool_binding)
+        assert not output.exists()
+    else:
+        nightly.seal_pool(shards, output, **pool_binding)
+        sealed, _ = picker.verified_pool(output)
+        assert len(sealed["qualified"]) == 14 and sealed["postingAuthorized"] is False
 
 
 @pytest.fixture

@@ -1,6 +1,7 @@
 """Fetch the public nightly pool or select two days of NEVER_POST candidates."""
 
 import argparse
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from errno import EEXIST, ENOTEMPTY
 from hashlib import sha256
@@ -13,6 +14,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit, urlunsplit
 
 from baloot_platform.research.calibration.score import engine_interest_rank_key_v1
+from baloot_platform.research.lesson_tags import PublicPlayMechanism
 from baloot_platform.research.slot_sequencer import (
     PlanError,
     SLOT_COUNT,
@@ -390,9 +392,20 @@ def select(gate, rows, captions, live):
     known, recent_captions, _, forbidden, chronology, _ = live
     latest, _ = gate.variety_windows(chronology)
     eligible = []
+    raw_mechanisms = Counter()
+    score_rejected = Counter()
+    eligible_mechanisms = Counter()
+    history_rejected = 0
     for row in rows:
         binding = candidate_binding(row, captions[0])
         opener = binding["opener"]
+        mechanism = opener["mechanism"]
+        # Artifact mechanism labels are inputs. Report only vocabulary owned by
+        # the classifier, even when an artifact contains some other value.
+        label = (
+            mechanism if type(mechanism) is str and mechanism in PublicPlayMechanism else "OTHER"
+        )
+        raw_mechanisms[label] += 1
         reasons, variety = gate.check_history(
             known,
             recent_captions,
@@ -404,22 +417,34 @@ def select(gate, rows, captions, live):
         # Other positions may follow a different mechanism. The first pick
         # must differ from the latest observed post.
         if set(reasons) - {"CONSECUTIVE_MECHANISM"}:
+            history_rejected += 1
             continue
         card = row["scorecard"]
         parts = {**card["parts"], "V": float(variety)}
         base = sum(value for key, value in parts.items() if key != "V")
         if gate.check_score(base, variety, parts["D"], parts["S"]):
+            score_rejected[label] += 1
             continue
         rank = engine_interest_rank_key_v1({**card, "parts": parts})
         eligible.append((rank, row, opener))
+        eligible_mechanisms[label] += 1
     eligible.sort(key=lambda item: item[0])
+
+    def hold(reason, stop_slot_index=None):
+        return PlanError(reason, selection_counts={
+            "rawMechanisms": raw_mechanisms,
+            "historyRejected": history_rejected,
+            "scoreRejectedMechanisms": score_rejected,
+            "eligibleMechanisms": eligible_mechanisms,
+            "stopSlotIndex": stop_slot_index,
+        })
 
     previous = latest[-1]["mechanism"]
     picks = []
-    for caption in captions[:PICKS]:
+    for slot_index, caption in enumerate(captions[:PICKS], start=1):
         candidates = [item for item in eligible if item[2]["mechanism"] != previous]
         if not candidates:
-            raise PlanError("INSUFFICIENT_DIVERSE_CANDIDATES")
+            raise hold("INSUFFICIENT_DIVERSE_CANDIDATES", slot_index)
         # Prefer the most supplied eligible mechanism to leave alternatives
         # for the remaining picks. Score breaks ties within equal supply.
         _, row, opener = choice = min(
@@ -445,10 +470,8 @@ def select(gate, rows, captions, live):
         {"id": row["id"], "mechanism": opener["mechanism"]}
         for _, row, opener in eligible
     ]
-    require(
-        len(fallbacks) >= 2 and len({item["mechanism"] for item in fallbacks}) >= 2,
-        "INSUFFICIENT_DISTINCT_FALLBACKS",
-    )
+    if len(fallbacks) < 2 or len({item["mechanism"] for item in fallbacks}) < 2:
+        raise hold("INSUFFICIENT_DISTINCT_FALLBACKS")
     return [picks[:SLOT_COUNT], picks[SLOT_COUNT:]], fallbacks
 
 
@@ -595,6 +618,9 @@ def main():
             gate, bound_inputs = load_nightly_gate(args)
             prepare(args, gate, bound_inputs=bound_inputs)
     except PlanError as error:
+        if counts := error.details.get("selection_counts"):
+            receipt = json.dumps(counts, sort_keys=True, separators=(",", ":"))
+            print(f"NIGHTLY_PICK_HOLD_COUNTS {receipt}")
         print(f"{marker}_HELD {error.reason}")
         return 1
     except (
