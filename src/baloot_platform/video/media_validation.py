@@ -10,7 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -47,8 +47,12 @@ MAXIMUM_SOURCE_COMPARISON_MAE = 6.0
 class EncodedLoudnessError(ValueError):
     """A safe reason to include in a candidate receipt or operational log."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, meter_samples_192k: int | None = None) -> None:
         self.code = code
+        self.meter_samples_192k = meter_samples_192k
+        self.meter_packets: tuple[int, int] | None = None
+        self.snapshot_identity: tuple[str, int] | None = None
+        self.diagnostic: dict[str, Any] | None = None
         super().__init__(message)
 
 
@@ -77,6 +81,7 @@ def renderer_source_files(root: Path) -> tuple[Path, ...]:
         root / "src/baloot_platform/filesystem.py",
         root / "src/baloot_platform/video/media_validation.py",
         root / "src/baloot_platform/video/media_probe.py",
+        root / "src/baloot_platform/video/encoded_audio_diagnostics.py",
         root / "src/baloot_platform/video/audio_postprocess.py",
         root / "src/baloot_platform/video/remotion_renderer.py",
         root / "src/baloot_platform/video/render_bundle.py",
@@ -260,6 +265,7 @@ def _encoded_meter_values(log: str, *, duration_samples: int) -> tuple[float, fl
         log, re.MULTILINE,
     )
     fields = dict(stats)
+    samples_192k = None
     try:
         samples_192k = int(fields["Number of samples"])
         peak = float(fields["Peak level dB"])
@@ -268,6 +274,7 @@ def _encoded_meter_values(log: str, *, duration_samples: int) -> tuple[float, fl
     except (KeyError, ValueError):
         raise EncodedLoudnessError(
             "encoded_meter_evidence_missing", "encoded loudness requires complete EBU R128 and true peak evidence",
+            meter_samples_192k=samples_192k,
         ) from None
     divisor = _PEAK_SAMPLE_RATE // _AAC_SAMPLE_RATE
     samples, remainder = divmod(samples_192k, divisor)
@@ -281,23 +288,56 @@ def _encoded_meter_values(log: str, *, duration_samples: int) -> tuple[float, fl
         raise EncodedLoudnessError(
             "encoded_meter_decode_incomplete",
             "encoded loudness requires a complete, finite audio decode",
+            meter_samples_192k=samples_192k,
         )
     if samples < duration_samples:
         raise EncodedLoudnessError(
             "encoded_meter_decode_short",
             "decoded audio is shorter than the first AAC stream's packet duration",
+            meter_samples_192k=samples_192k,
         )
     if len(readings) < 4 or len(readings) != samples // (_AAC_SAMPLE_RATE // 10):
         raise EncodedLoudnessError(
             "encoded_meter_integrated_block_count_invalid",
             "encoded loudness requires the expected number of integrated EBU R128 blocks",
+            meter_samples_192k=samples_192k,
         )
     return readings[-1], peak, samples
 
 
-def probe_encoded_loudness(path: Path, *, ffmpeg: Path, ffprobe: Path) -> dict[str, Any]:
+@contextmanager
+def encoded_audio_snapshot(
+    path: Path,
+    on_rejection: Callable[[MP4Snapshot | None, EncodedLoudnessError], None] | None,
+) -> Iterator[MP4Snapshot]:
+    """Report a refusal while the verified media is still available to the callback."""
+    if on_rejection is None:
+        with stable_mp4(path) as video:
+            yield video
+        return
+    failure_reported = False
+    try:
+        with stable_mp4(path) as video:
+            try:
+                yield video
+            except EncodedLoudnessError as error:
+                failure_reported = True
+                error.snapshot_identity = video.sha256, video.size
+                on_rejection(video, error)
+                raise
+    except EncodedLoudnessError as error:
+        if not failure_reported:
+            # Snapshot creation or its source readback failed. Do not probe the input path.
+            on_rejection(None, error)
+        raise
+
+
+def probe_encoded_loudness(
+    path: Path, *, ffmpeg: Path, ffprobe: Path,
+    on_rejection: Callable[[MP4Snapshot | None, EncodedLoudnessError], None] | None = None,
+) -> dict[str, Any]:
     """Measure the finite decode of the first audio stream in the exact MP4."""
-    with stable_mp4(path) as video:
+    with encoded_audio_snapshot(path, on_rejection) as video:
         return measure_encoded_loudness(video, ffmpeg=ffmpeg, ffprobe=ffprobe)
 
 
@@ -334,8 +374,14 @@ def measure_encoded_loudness(video: MP4Snapshot, *, ffmpeg: Path, ffprobe: Path)
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        raise EncodedLoudnessError("encoded_meter_decode_failed", "first AAC stream failed to decode") from exc
-    integrated, peak, samples = _encoded_meter_values(process.stderr, duration_samples=duration)
+        error = EncodedLoudnessError("encoded_meter_decode_failed", "first AAC stream failed to decode")
+        error.meter_packets = packets, duration
+        raise error from exc
+    try:
+        integrated, peak, samples = _encoded_meter_values(process.stderr, duration_samples=duration)
+    except EncodedLoudnessError as error:
+        error.meter_packets = packets, duration
+        raise
     return {
         "method": ENCODED_LOUDNESS_METHOD,
         "videoSha256": video.sha256,

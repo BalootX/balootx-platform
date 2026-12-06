@@ -45,6 +45,7 @@ from baloot_platform.research.scenario_contracts import (
     ScenarioProofRequestV1,
     canonical_sha256,
 )
+from baloot_platform.video.encoded_audio_diagnostics import retain_meter_refusal
 from baloot_platform.video.media_validation import (
     EncodedLoudnessError,
     approved_layout_table_sha256,
@@ -434,6 +435,7 @@ def render_candidate(bundle, renderer, scratch, ffmpeg):
         output_dir=scratch,
         basename="candidate",
         playback_evidence=True,
+        diagnose_encoded_audio=True,
     )
     manifest = json.loads(artifacts.manifest.read_bytes())
     layout, evidence_files = notice._release_layout(
@@ -597,12 +599,25 @@ def qualify(
             status="passed", stage=stage, reasons=["candidate_preflights_passed"]
         )
         return True
-    except SearchBudgetExhausted:
+    except SearchBudgetExhausted as error:
         (directory / "candidate.mp4").unlink(missing_ok=True)
-        row.update(status="rejected", stage=stage, reasons=["time_budget"])
+        # An alarm may interrupt diagnostic collection after the meter has already refused.
+        cause = error.__context__
+        while cause is not None and not isinstance(cause, EncodedLoudnessError):
+            cause = cause.__context__
+        if cause is None:
+            row.update(status="rejected", stage=stage, reasons=["time_budget"])
+        else:
+            row.update(status="rejected", stage=stage, reasons=[cause.code])
+            if stage == "media_preflight":
+                row["encodedAudioRejection"] = retain_meter_refusal(
+                    cause, bundle_sha256=bundle.bundle_sha256,
+                )
         raise
     except EncodedLoudnessError as error:
         row.update(status="rejected", stage=stage, reasons=[error.code])
+        if stage == "media_preflight":
+            row["encodedAudioRejection"] = retain_meter_refusal(error, bundle_sha256=bundle.bundle_sha256)
         return False
     except (
         ValueError,

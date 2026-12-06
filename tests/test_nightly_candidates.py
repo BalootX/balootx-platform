@@ -1966,3 +1966,106 @@ def test_shadow_day_holds_with_unresolved_canonical_history():
     assert shadow.day_qa_blockers({"unresolvedCanonicalRows": 1}, policy) == [
         "LEDGER_HISTORY_UNRESOLVED"
     ]
+
+
+@pytest.mark.parametrize("interruption", [None, "subprocess", "entry"])
+def test_failed_shard_retains_only_a_sealed_finisher_rejection(tmp_path, monkeypatch, sample, interruption):
+    from baloot_platform.audit.models import content_hash
+    from baloot_platform.video import encoded_audio_diagnostics, remotion_renderer
+
+    tree = "b" * 40
+    marker = "synthetic diagnostic detail"
+    media_bytes = b"synthetic MP4 stand-in"
+    renders = []
+    diagnostic_timeouts = []
+
+    def render_stub(_renderer, *, script, environment, cancel_event):
+        work = Path(environment["BALOOTX_RENDER_OUTPUT"])
+        work.mkdir()
+        video = work / "render.mp4"
+        video.write_bytes(media_bytes)
+        renders.append(video)
+
+    def unavailable_command(arguments, **options):
+        diagnostic_timeouts.append(options["timeout"])
+        if interruption == "subprocess":
+            raise nightly.SearchBudgetExhausted
+        raise subprocess.TimeoutExpired(arguments, options["timeout"], stderr=marker)
+
+    def reject_finishing(video, bundle, *, repository_root, diagnose_encoded_audio):
+        assert diagnose_encoded_audio is True and video == renders[-1] and video.is_file()
+
+        def collect(snapshot, error):
+            if interruption == "entry":
+                raise nightly.SearchBudgetExhausted
+            encoded_audio_diagnostics.record_encoded_audio_rejection(
+                snapshot, error, ffmpeg=Path("ffmpeg"), ffprobe=Path("ffprobe"),
+                bundle_sha256=bundle.bundle_sha256, total_frames=bundle.value["timeline"]["totalFrames"],
+                fps=bundle.value["render"]["fps"], stage="initial_encode",
+            )
+
+        return media_validation.probe_encoded_loudness(
+            video, ffmpeg=Path("ffmpeg"), ffprobe=Path("ffprobe"), on_rejection=collect,
+        )
+
+    def reject_measurement(_snapshot, **_options):
+        error = media_validation.EncodedLoudnessError(
+            "encoded_meter_decode_short", marker, meter_samples_192k=191_996,
+        )
+        error.meter_packets = 48, 48_000
+        raise error
+
+    monkeypatch.setattr(remotion_renderer.RemotionProfessionalRenderer, "_run_renderer", render_stub)
+    monkeypatch.setattr(media_validation, "measure_encoded_loudness", reject_measurement)
+    monkeypatch.setattr(remotion_renderer, "_qualified_layout_evidence", lambda *_a, **_k: None)
+    monkeypatch.setattr(remotion_renderer, "finish_remotion_audio", reject_finishing)
+    monkeypatch.setattr(encoded_audio_diagnostics, "run_media_command", unavailable_command)
+    monkeypatch.setattr(nightly, "check_renderer_runtime", lambda _path: None)
+    monkeypatch.setattr(nightly, "check_hook", lambda *_args: None)
+    monkeypatch.setattr(nightly, "media_tool", lambda _root, name: Path(name))
+    monkeypatch.setattr(nightly, "synthetic_prefixes", lambda *_args: [(sample.prefix, ())])
+    monkeypatch.setattr(nightly.viewer, "prove_fixture", lambda *_args, **_kwargs: sample.receipt)
+    monkeypatch.setattr(
+        nightly.viewer, "DoubleDummySolver", lambda *_args: SimpleNamespace(
+            solve=lambda *_args, **_kwargs: {
+                "status": "exact",
+                "rootActions": [{"action": key, "value": value} for key, value in sample.margins.items()],
+            },
+            close=lambda: None,
+        ),
+    )
+
+    output = tmp_path / "shard"
+    assert nightly.generate(
+        output, run_id=1, source=sample.source, tree=tree, library=None, rounds=1, target=1,
+    ) == 1
+    raw = (output / "candidate-index.json").read_text(encoding="utf-8")
+    index = json.loads(raw)
+    assert index["reason"] == "no_qualified_candidates"
+    assert index.get("stopReason") == ("time_budget" if interruption else None)
+    assert index["sourceCommit"] == sample.source and index["sourceTree"] == tree
+    assert index["qualified"] == [] and index["postingAuthorized"] is False
+    assert len(renders) == 1 and not renders[0].exists()
+    assert not list(output.rglob("*.mp4"))
+    row, = index["candidates"]
+    assert row["status"] == "rejected" and row["stage"] == "media_preflight"
+    assert row["reasons"] == ["encoded_meter_decode_short"]
+    assert "video" not in row and "mediaPreflight" not in row
+    receipt = row["encodedAudioRejection"]
+    bundle = json.loads((output / row["id"] / "bundle.json").read_bytes())
+    assert receipt["bundleSha256"] == bundle["bundleSha256"]
+    assert receipt["videoSha256"] == sha256(media_bytes).hexdigest()
+    assert receipt["videoBytes"] == len(media_bytes)
+    assert receipt["meterSamples192k"] == 191_996
+    assert receipt["meterSamples48k"] == 47_999
+    assert receipt["meterDeltaFromPacketDuration48k"] == -1
+    assert receipt["evidenceSha256"] == content_hash({
+        key: value for key, value in receipt.items() if key != "evidenceSha256"
+    })
+    for field in ("ffmpegVersion", "ffprobeVersion", "audioStream", "firstPackets",
+                  "nativePcmSamples48k", "withoutEditList"):
+        assert receipt[field] is None
+    assert marker not in raw and str(renders[0]) not in raw
+    assert bool(diagnostic_timeouts) is (interruption != "entry")
+    assert all(0 < timeout <= 3 for timeout in diagnostic_timeouts)
+    assert diagnostic_timeouts == sorted(diagnostic_timeouts, reverse=True)

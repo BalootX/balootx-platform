@@ -62,6 +62,34 @@ duration. `encoded_meter_integrated_block_count_invalid` identifies a decode
 that covers the packet duration but has an invalid integrated EBU R128 block
 count. Raw FFmpeg output stays out of the shard index. [Encoded meter](../src/baloot_platform/video/media_validation.py)
 
+When the nightly finisher rejects an encoded AAC snapshot, the rejected
+`candidate-index.json` row may include `encodedAudioRejection`. Its versioned
+receipt names the rejection and finisher stage (`initial_encode`, `correction`,
+or `final_validation`), with the one-based correction attempt and kind where
+applicable. It binds the rejected snapshot's SHA-256 and byte count to the
+render bundle SHA-256 when a verified snapshot is available. `evidenceSha256`
+hashes the canonical receipt with that field omitted. The enclosing shard
+index supplies the run, source commit and tree.
+
+The receipt records FFmpeg and FFprobe version tokens, first-stream identity,
+packet counts and up to three packets from each edge. Packet PTS and durations
+use the reported stream time base. The scan records skip-sample and discard
+padding side data and compares the start, duration and first packet with the
+MP4 edit list disabled when FFprobe supports that comparison. It records the
+meter's 192 kHz count, its 48 kHz quotient and remainder, and the sample delta
+from packet duration. An independent native 48 kHz PCM decode counts samples
+per channel and compares them with the intended frame timeline. Deltas are
+observed minus reference. `null` means the value was unavailable or did not
+apply. A complete packet scan requires agreement among declared, counted and
+observed packet totals. An incomplete scan keeps the observed head and declared
+duration, with the tail and any unverified sample duration left unavailable. If
+the search deadline interrupts collection, the shard retains the original
+refusal and any meter counts already observed. Collection runs
+before scratch cleanup and uses a shared three-second subprocess budget.
+The shard retains the receipt on a rejection, without the MP4, PCM, logs or
+paths. The seal still admits only qualified clips.
+[Receipt collector](../src/baloot_platform/video/encoded_audio_diagnostics.py)
+
 The seal considers qualified shard candidates by descending full-precision
 ENGINE-INTEREST score, with ties resolved by ascending candidate ID. It excludes
 any candidate that shares an `exactStateId`, `dealHash`, `scenarioFamily` or
