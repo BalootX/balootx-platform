@@ -418,6 +418,7 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
     await expect(shellHeader.getByRole('heading', {level: 2})).toHaveText(`تفاصيل عملية البحث · ${run.runCode}`);
     await expect(performanceHeader).toBeVisible();
 
+    await close.focus();
     await page.keyboard.press('Tab');
     await expect(close).not.toBeFocused();
     await page.keyboard.press('Shift+Tab');
