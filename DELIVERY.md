@@ -1,4 +1,4 @@
-Follows engineering standard v1.29.49.
+Follows engineering standard r51.
 
 # BalootX delivery
 
@@ -26,7 +26,7 @@ For a Tier 2 or Tier 3 failure, identify the breaking commit, revert it through 
 | --- | --- |
 | Pull request | Preflight, dependency review and [affected checks](scripts/ci_scope.py). Python version smoke runs when the plan selects Python tests or the full profile. Scoped inputs include standalone documentation, isolated test files, Foundry UI source and SDK source and build configuration. An unrecognized path, shared toolchain or workflow change, or unresolved diff selects the full profile. |
 | Main push and merge group | Full profile with the Python wheelhouse, native build and sanitizers, Windows-only pytest nodes, fast, backend and heavy Python shards with exact coverage verification, SDK and Foundry checks, Remotion and video-worker parity, media rendering and release smoke. The merge group verifies its event head before running the profile. |
-| [Nightly full suite](#nightly-full-suite) | The same hosted full profile on protected main under `Nightly full suite result`. |
+| [Scheduled Tier 3](#nightly-full-suite) | Full profile on protected main under `Nightly full suite result`, followed by the managed CodeQL and runtime provenance checks for LKGR. |
 | Manual dispatch | Full diagnostics under `CI diagnostic result`, the [viewer-seat proof cohort](.github/workflows/viewer-seat-proof.yml), or one [hosted QA journey](ci/TIMINGS.md#hosted-qa-journeys) with its listed coverage and retained evidence. |
 | [Nightly at 00:17 UTC or manual trigger](.github/workflows/nightly-candidates.yml) | Generates and proves synthetic deals on GitHub-hosted runners. The [pool seal](docs/RESEARCH_SCENARIO_V4.md#nightly-synthetic-pool) excludes repeated candidates, requires at least 14 admitted clips across at least three mechanisms, and retains a successful pool for three days. The [viewer-seat proof cohort](.github/workflows/viewer-seat-proof.yml) also runs and retains one receipt per pinned fixture for 30 days. The [daily private variety and caption checks](#media-release) await scheduled-run qualification. |
 | Media verification | The full profile builds the governed inputs, renders shards, checks repeatability and playback parity, decodes the sample media, and generates media and supply-chain evidence. The trick-collection sample spans the frame before the first collection through the first frame of the next play in the replay. |
@@ -88,9 +88,15 @@ Fix failed checks at the source and link the reproduction, log, trace or measure
 
 ### Nightly full suite
 
-The [CI workflow](.github/workflows/ci.yml) schedules the full profile daily at 20:00 UTC on GitHub-hosted runners. The plan requires protected `main` and binds the checkout to the scheduled event SHA. It uses both Python versions, the existing platform-specific owners and the same expected skip manifest as main push CI. The `Nightly full suite result` check is outside the merge gate.
+The [CI workflow](.github/workflows/ci.yml) schedules the full profile every six hours on GitHub-hosted runners. The cron starts after the top of each scheduled hour to reduce exposure to peak scheduling load. The plan requires protected `main` and binds the checkout to the scheduled event SHA. It uses both Python versions, the existing platform-specific owners and the same expected skip manifest as main push CI. The `Nightly full suite result` check is outside the merge gate.
 
 BalootX QA records the start time from Actions and verifies the attempt, commit and tree using the digest-verified `nightly-full-result-<attempt>` artifact. The artifact retains the rollup result and producer conclusions for seven days, including when required work failed or was incomplete. Use the same run's Python shard receipts and coverage result to reconcile node and phase totals, and the producer logs and artifacts to identify failures. Record absent runs and absent rollup artifacts as missing evidence. Mark incomplete producer evidence as partial and keep unverified totals `UNKNOWN`.
+
+Tier 3 requires a complete green rollup, provider job records for every required producer and matrix leg in the current scheduled attempt, and the Foundry artifact from that attempt's successful Foundry job.
+
+G4.1 qualifies the GitHub default CodeQL setup using two independent provider records for the same protected main SHA. The latest-created managed Actions run must succeed, with five successful Analyze jobs from that run's current attempt. Every current attempt for the same SHA with a provider timestamp at or after the selected attempt must have completed successfully. Each configured category needs its latest exact-SHA CodeQL analysis with the expected build mode, an empty error, positive rules coverage and a distinct completed SARIF upload. UTC timestamps order records within their respective streams. The receipt carries managed run, attempt and job IDs alongside separate analysis and SARIF IDs. [Actions jobs API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt) · [Code Scanning API](https://docs.github.com/en/rest/code-scanning/code-scanning#list-code-scanning-analyses-for-a-repository)
+
+Before and after signing, CI verifies that protected main still points to the scheduled SHA and that the latest records in both CodeQL streams agree across the read of open high and critical alerts. The runtime must verify its attestation against the scheduled source, workflow and run attempt. The verified signing certificate must identify a GitHub-hosted runner. Drift, incomplete or ambiguous provider evidence, or an open high or critical alert holds promotion. The `tier3-lkgr-runtime` artifact records the final alert observation alongside the rollup, provider job and artifact evidence, and archive and attestation digests. Qualify receipt by DEV when the environment resumes.
 
 BalootX QA files a Kind Bug issue titled `Nightly full suite red: <date>` the same day for red, missing or partial results, with the run link when available. Treat flaky failures as High-priority bugs and fix or revert them. The retired producer and pickup receipts are historical. Record the first actual scheduled result and cadence evidence on [#109](https://github.com/BalootX/balootx-platform/issues/109). [Retired pickup record](https://github.com/BalootX/balootx-platform/issues/140#issuecomment-7282722080)
 
@@ -127,7 +133,7 @@ Use the [CI-only PC rule](#ci-only-pc-rule) and [hosted profiles](#ci) for check
 | --- | --- |
 | Python setup (3.12 or 3.13) | `python -m pip install -e ".[dev,grpc,security]"` |
 | Foundry and Remotion setup | `npm ci --ignore-scripts --no-audit --no-fund` |
-| Python lint | `python -m ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py` |
+| Python lint | `python -m ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py` |
 | Format edited Python files | `python -m ruff format <edited-python-files>` |
 | Typecheck | Foundry `npm run check`. Remotion `npm run typecheck`. |
 | Fast test | `python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py` |
@@ -279,15 +285,15 @@ The hosted `remotion-image-parity` job exercises this preflight with the built i
 
 | Rule | BalootX reason | Review date |
 | --- | --- | --- |
-| Protected squash without a merge queue | The current queue remains the protected path during the v1.29.49 migration. Remove it after all three tiers and PR privacy coverage have passed hosted verification. | 2026-12-06 |
+| Protected squash without a merge queue | The current queue remains the protected path during the three-tier migration. Remove it after all three tiers and PR privacy coverage have passed hosted verification. | 2026-12-06 |
 | `ci-gate` runs without a skip condition | The manual viewer-seat proof and QA journey lanes run their own proof checks. | 2026-12-22 |
-| Measured per-job limits in `.github/ci-timings.json` | BalootX Delivery needs [current per-job p95 samples](https://github.com/BalootX/balootx-platform/issues/156) before setting measured limits. | 2026-12-04 |
+| Measured per-job limits in `.github/ci-timings.json` | BalootX Delivery needs [current per-job p95 samples](https://github.com/BalootX/balootx-platform/issues/156) before setting measured limits. | 2026-12-11 |
 | Release tags and GitHub Releases | The first release awaits the milestone's approved commit. BalootX Delivery tracks the [tag and GitHub Release](https://github.com/BalootX/balootx-platform/issues/102). Clips follow the [media release path](#media-release). | 2026-12-22 |
 | One attested artifact across environments | No single attested artifact is promoted across environments. Clip releases use individually verified media artifacts. | 2026-12-22 |
 | Committed Python lockfile and locked CI installs | There is no Python lockfile. CI resolves dependencies from the ranges in [pyproject.toml](pyproject.toml) for installs and wheel builds. | 2026-12-22 |
 | Tracked pre-commit and pre-push hooks | Hosted preflight runs lint and focused tests. Contributors run the [privacy guard](AGENTS.md#privacy-and-public-pushes) as a separate pre-push command. | 2026-12-22 |
 | Private data and identifier screening in CI on branch pushes and merge groups | The [push guard](AGENTS.md#privacy-and-public-pushes) screens the pushes it handles. Review branch-push and merge-group coverage in [hosted enforcement](https://github.com/BalootX/balootx-platform/issues/158). | 2026-12-08 |
-| PR size targets | BalootX Delivery needs the [generated-file markers](https://github.com/BalootX/balootx-platform/issues/252) before measuring PR size p50 and p95. | 2026-12-04 |
-| Protection of network identifiers in source code | The push guard screens private values. General URL and IP literals in source await the [hosted source-literal check](https://github.com/BalootX/balootx-platform/issues/252) owned by BalootX Delivery. | 2026-12-04 |
+| PR size targets | BalootX Delivery needs the [generated-file markers](https://github.com/BalootX/balootx-platform/issues/252) before measuring PR size p50 and p95. | 2026-12-06 |
+| Protection of network identifiers in source code | The push guard screens private values. General URL and IP literals in source await the [hosted source-literal check](https://github.com/BalootX/balootx-platform/issues/252) owned by BalootX Delivery. | 2026-12-06 |
 | No-reply-only commit identities, which protect against committing a human-reachable address | Dependabot adds a GitHub role mailbox in its `Signed-off-by` trailer. GitHub provides no option to remove it, and the sign-off appears on both the [branch commit](https://github.com/BalootX/balootx-platform/commit/e27cc970f3cb8553fe19184e72101e7cec38447b) and the [squash on main](https://github.com/BalootX/balootx-platform/commit/79e25fa4cfef3c4dc934c26435428538db02c18e). The exact pair is approved for `Signed-off-by` only. Decided by BalootX Master, 26 Nov, after one independent review. Review the [commit-screen workflow](.github/workflows/commit-screen.yml) results on merged heads. [#159](https://github.com/BalootX/balootx-platform/issues/159#issuecomment-7192485136) | 2026-12-31 |
 | PR feedback (`ci-gate`) p50 under 1 min and p95 under 2 min | `ci-gate` reports after every affected job finishes. The Python shards, Foundry Playwright suite and media renders contribute to that time. Measure p50 and p95 over first-attempt PR runs on the [Tier 1 gate](https://github.com/BalootX/balootx-platform/pull/335). Use the [CI timing samples](ci/TIMINGS.md) and [per-job measurements](https://github.com/BalootX/balootx-platform/issues/156) to identify the slow jobs. | 2026-12-07 |
