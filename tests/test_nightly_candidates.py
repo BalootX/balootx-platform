@@ -2122,7 +2122,9 @@ def run_scored_search(
         now = clock
         if cross_cutoff_after_read:
             cross_cutoff_after_read = False
-            advance(deadline - deadline / nightly.PROVISIONAL_FILL_BUDGET_DIVISOR - now)
+            advance(
+                deadline - deadline * nightly.PROVISIONAL_FILL_RESERVE_SHARE - now
+            )
         return now
 
     def prefixes(*_):
@@ -2131,6 +2133,8 @@ def run_scored_search(
         for play, (mechanism, base, *options) in enumerate(positions):
             name = f"{deal}.{play}"
             if name == cutoff_crossing_candidate:
+                # fill_order() reads prioritizing_score_supply() before iterating
+                # prefixes, so the next monotonic() call is the dispatch-site read.
                 cross_cutoff_after_read = True
             hints, seconds, refuses = options or ({mechanism}, 1, False)
             yield (
@@ -2358,7 +2362,13 @@ def test_dispatch_crossing_fill_cutoff_keeps_the_priority_cutoff(
     tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
 ):
     lead, capture = "LEAD", "FOLLOW_SUIT_CAPTURE"
-    deals = [[(lead, 59, {lead}, 19, False)], [(capture, 60)]] + [[]] * 3
+    # At deadline=30 and target=5, fill_start() is 30 * (1 - 0.72) = 8.4.
+    # Deal 0 finishes at t=7 (< 8.4), and Deal 1 scores in 0s so it can only
+    # defer if the dispatch-time crossing enforces priority_cutoff.
+    deals = [
+        [(lead, 59, {lead}, 7, False)],
+        [(capture, 60, {capture}, 0, False)],
+    ] + [[]] * 3
     index, events = run_scored_search(
         monkeypatch,
         tmp_path / "shard",
@@ -2373,6 +2383,7 @@ def test_dispatch_crossing_fill_cutoff_keeps_the_priority_cutoff(
     first, preferred = index["candidates"]
     assert index["qualified"] == [first["id"]]
     assert preferred["reasons"] == ["time_budget"]
+    assert events.index(("score", "1.0")) < events.index(("render", "0.0"))
     assert events.index(("render", "0.0")) < events.index(("bundle", "1.0"))
 
 

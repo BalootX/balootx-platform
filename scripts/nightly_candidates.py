@@ -78,7 +78,6 @@ COMPLEMENTARY_MECHANISMS = {
     3: PublicPlayMechanism.FOLLOW_SUIT_UNDERPLAY.value,
 }
 COMPLEMENTARY_BUDGET_DIVISOR = 4
-PROVISIONAL_FILL_BUDGET_DIVISOR = 3
 PROVISIONAL_FILL_RESERVE_SHARE = 0.72
 CANDIDATE_ID = re.compile(r"candidate-[0-9a-f]{16}-[0-9]+")
 SYNTHETIC_IDENTITY = notice.ROOT / "examples/synthetic-clip-identity.json"
@@ -998,10 +997,9 @@ def search(
             for candidate in deal
         )
 
-    def supply_key(prefix_and_hints):
+    def supply_key(prefix_and_hints, *, prefer_nonlead):
         _, hints = prefix_and_hints
         total = len(qualified)
-        prefer_nonlead = prioritizing_score_supply()
         return min(
             (
                 (
@@ -1022,7 +1020,11 @@ def search(
                 # Keep looking for alternatives throughout fill. Prioritize non-LEAD
                 # while score-qualified non-LEAD supply is short, then favor less
                 # supplied mechanisms and fewer V=0-capable clips.
-                prefixes = sorted(prefixes, key=supply_key)
+                prefer_nonlead = prioritizing_score_supply()
+                prefixes = sorted(
+                    prefixes,
+                    key=lambda item: supply_key(item, prefer_nonlead=prefer_nonlead),
+                )
             yield seed, contract, ((prefix, hints, None) for prefix, hints in prefixes)
 
     def eligible_for_fill(candidate):
