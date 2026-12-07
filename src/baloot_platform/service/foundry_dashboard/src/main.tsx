@@ -963,6 +963,23 @@ const loadResearchPerspectives = (code: string, seat: SeatName) =>
   api<{items:JsonObject[]}>(`/api/v2/research-results/${encodeURIComponent(code)}/perspectives?observerSeat=${encodeURIComponent(seat)}`);
 
 const configurationAdminScopeError = 'missing required scope: baloot.config.admin';
+const trustedContextError = 'trusted hidden-information access is not enabled';
+
+function isConfigurationStartupRefusal(error: unknown): boolean {
+  return error instanceof ApiResponseError && error.status === 403
+    && (error.message === configurationAdminScopeError || error.message === trustedContextError);
+}
+
+type SettingsReadState = 'loading' | 'ready' | 'failed' | 'forbidden';
+
+function settingsReadFailure(error: unknown): 'failed' | 'forbidden' {
+  return error instanceof ApiResponseError && (error.status === 401 || error.status === 403)
+    ? 'forbidden'
+    : 'failed';
+}
+
+const fetchConfigurationRevision = (item: ConfigProfile) =>
+  api<ConfigProfile>(`/api/v1/configuration-registry/profiles/${encodeURIComponent(item.revisionId)}`);
 
 function configurationErrorCopy(error: unknown): string {
   const message=(error as Error)?.message||'';
@@ -1261,13 +1278,13 @@ function App() {
     }
   }, []);
 
-  const refresh = useCallback(async (reportStartupError?: (error: Error) => void) => {
+  const refresh = useCallback(async (reportStartupError?: (error: Error, requests: readonly Promise<unknown>[]) => Promise<void>) => {
     await ensureConfigurationIdentity();
     const runtimeRequest=api<FoundryProfile>('/api/v2/foundry-profile').then((value)=>{setProfile(value);return value;});
     const bundleRequest=api<{items: ConfigBundle[]}>('/api/v2/configuration/bundles?status=published&limit=200').then((value)=>{setResearchBundles(value.items);return value;});
     const runsRequest = api<{items: ResearchRun[]}>('/api/v2/research-runs?limit=100')
       .then((value) => setResearchRuns(value.items));
-    const overview = await Promise.all([
+    const requests = [
       runtimeRequest,
       bundleRequest,
       runsRequest,
@@ -1281,9 +1298,10 @@ function App() {
       api<{items: RenderJob[]}>('/api/v2/render-batches?limit=20').catch(() => ({items: []})),
       api<{items: VideoProductionBatch[]}>('/api/v2/video-production-batches?limit=20').catch(() => ({items: []})),
       api<{items: BatchPreparedItem[]; nextCursor:string|null}>('/api/v2/qualified-laffat?limit=100&sort=laffa_score&direction=desc').catch(() => ({items: [], nextCursor:null})),
-    ]).catch(async (error: Error) => {
+    ] as const;
+    const overview = await Promise.all(requests).catch(async (error: Error) => {
       if (!reportStartupError) throw error;
-      reportStartupError(error);
+      await reportStartupError(error, requests);
       // These requests can still update the layout after the aggregate rejects.
       await Promise.allSettled([runtimeRequest, bundleRequest, runsRequest]);
       return null;
@@ -1364,14 +1382,20 @@ function App() {
     }
   };
 
-  const reportStartupError = useEffectEvent((error: Error) => {
-    const settingsAccessDenied = view === 'settings' && error instanceof ApiResponseError
-      && error.status === 403 && error.message === configurationAdminScopeError;
-    setMessage(settingsAccessDenied ? t("settings.profile_load_dashboard_forbidden") : error.message);
+  const reportStartupError = useEffectEvent(async (error: Error, requests: readonly Promise<unknown>[] = []) => {
+    if (view !== 'settings' || !isConfigurationStartupRefusal(error)) {
+      setMessage(error.message);
+      return;
+    }
+    const results = await Promise.allSettled(requests);
+    const otherFailure = results.find(result => result.status === 'rejected' && !isConfigurationStartupRefusal(result.reason));
+    setMessage(otherFailure?.status === 'rejected'
+      ? (otherFailure.reason as Error).message
+      : t("settings.profile_load_dashboard_forbidden"));
   });
   useEffect(() => {
-    const report = (error: Error) => reportStartupError(error);
-    void refresh(report).catch(report).finally(() => setReadinessLoaded(true));
+    void refresh((error, requests) => reportStartupError(error, requests))
+      .catch((error: Error) => reportStartupError(error)).finally(() => setReadinessLoaded(true));
   }, [refresh]);
   useEffect(() => {
     if ((view !== 'overview' && view !== 'research') || !researchRuns.length) return;
@@ -2562,11 +2586,13 @@ function ArchivedLaffaDetails({item,renders,busy,onPrepare}:{item:ArchivedLaffa;
 }
 
 function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawer, setMessage}: {runtimeProfile:FoundryProfile|null; openHelp:string|null; setOpenHelp:(value:string|null)=>void; setDrawer:(value:DrawerState)=>void; setMessage:(value:SetStateAction<string>)=>void}) {
-  const [profileLoadState, setProfileLoadState] = useState<'loading' | 'ready' | 'failed' | 'forbidden' | 'retrying'>('loading');
-  const profilesReady = profileLoadState === 'ready';
-  const profilesLoading = profileLoadState === 'loading' || profileLoadState === 'retrying';
-  const profilesUnavailable = !profilesReady && !profilesLoading;
-  const retryButton = useRef<HTMLButtonElement>(null);
+  const [registryState, setRegistryState] = useState<SettingsReadState>('loading');
+  const [schemaState, setSchemaState] = useState<SettingsReadState>('loading');
+  const [revisionRead, setRevisionRead] = useState<{state: SettingsReadState; item?: ConfigProfile}>({state: 'loading'});
+  const [schemaAttempt, setSchemaAttempt] = useState(0);
+  const [retrying, setRetrying] = useState(false);
+  const registryReady = registryState === 'ready';
+  const workspace = useRef<HTMLElement>(null);
   const settingsSidebar = useRef<HTMLElement>(null);
   const loadAlert = useRef<HTMLDivElement>(null);
   const [profiles, setProfiles] = useState<ConfigProfile[]>([]);
@@ -2609,48 +2635,60 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   const [showAllRevisions, setShowAllRevisions] = useState(false);
   const [transitionReason, setTransitionReason] = useState('');
   const [rollbackRevision, setRollbackRevision] = useState('');
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal?: AbortSignal) => {
     await ensureConfigurationIdentity();
-    const [profilePage, bundlePage, capabilities] = await Promise.all([
-      api<{items: ConfigProfile[]}>('/api/v1/configuration-registry/profiles?limit=1000'),
-      api<{items: ConfigBundle[]}>('/api/v1/configuration-registry/bundles?limit=100'),
-      api<DomainCapabilitiesResponse>('/api/v2/domain-capabilities'),
+    const reads = await Promise.allSettled([
+      api<{items: ConfigProfile[]}>('/api/v1/configuration-registry/profiles?limit=1000', {signal}),
+      api<{items: ConfigBundle[]}>('/api/v1/configuration-registry/bundles?limit=100', {signal}),
+      api<DomainCapabilitiesResponse>('/api/v2/domain-capabilities', {signal}),
     ]);
-    setProfiles(profilePage.items); setBundles(bundlePage.items);
-    setCompilerCoverage(capabilities.compilerV3?.compiledDomain?.coverage || null);
+    const refusal = reads.find(result => result.status === 'rejected' && settingsReadFailure(result.reason) === 'forbidden');
+    if (refusal?.status === 'rejected') throw refusal.reason;
+    const [profilePage, bundlePage, capabilities] = reads;
+    if (profilePage.status === 'rejected') throw profilePage.reason;
+    if (bundlePage.status === 'rejected') throw bundlePage.reason;
+    if (capabilities.status === 'rejected') throw capabilities.reason;
+    if (signal?.aborted) return;
+    setProfiles(profilePage.value.items); setBundles(bundlePage.value.items);
+    setCompilerCoverage(capabilities.value.compilerV3?.compiledDomain?.coverage || null);
   }, []);
   useEffect(() => {
-    if (!profilesLoading) return;
-    let disposed = false;
-    const finish = (state: 'ready' | 'failed' | 'forbidden') => {
-      if (disposed) return;
-      if (retryButton.current === document.activeElement) {
-        if (state === 'ready') settingsSidebar.current?.focus();
-        if (state === 'forbidden') loadAlert.current?.focus();
-      }
-      setProfileLoadState(state);
-    };
-    void load().then(() => finish('ready'), (error: unknown) => {
-      const forbidden = error instanceof ApiResponseError && (error.status === 401 || error.status === 403);
-      finish(forbidden ? 'forbidden' : 'failed');
-    });
-    return () => { disposed = true; };
-  }, [load, profilesLoading]);
-  useEffect(() => {
-    if (!profilesReady) return;
+    if (registryState !== 'loading') return;
     const request = new AbortController();
-    setProfileSchema(null);
-    void api<JsonSchema>(`/api/v2/configuration/profile-schemas/${encodeURIComponent(family)}`, {signal: request.signal})
-      .then((schema) => { if (!request.signal.aborted) setProfileSchema(schema); })
-      .catch((error: Error) => { if (!request.signal.aborted) setMessage(error.message); });
+    const finish = (state: SettingsReadState) => {
+      if (!request.signal.aborted) setRegistryState(state);
+    };
+    void load(request.signal).then(() => finish('ready'), (error: unknown) => finish(settingsReadFailure(error)));
     return () => request.abort();
-  }, [family, profilesReady, setMessage]);
+  }, [load, registryState]);
+  useEffect(() => {
+    if (!registryReady) return;
+    const request = new AbortController();
+    void api<JsonSchema>(`/api/v2/configuration/profile-schemas/${encodeURIComponent(family)}`, {signal: request.signal})
+      .then((schema) => {
+        if (request.signal.aborted) return;
+        if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
+          setSchemaState('failed');
+          return;
+        }
+        setProfileSchema(schema);
+        setSchemaState('ready');
+      }, (error: unknown) => {
+        if (!request.signal.aborted) setSchemaState(settingsReadFailure(error));
+      });
+    return () => request.abort();
+  }, [family, registryReady, schemaAttempt]);
   const families = useMemo(() => [...new Set(profiles.map((item) => item.family))].sort((a,b) => (familyMeta[a]?.label || a).localeCompare(familyMeta[b]?.label || b, 'ar')), [profiles]);
   const latest = useMemo(() => profiles.filter((item) => item.family === family && item.status === 'published').sort((a,b) => b.sequence - a.sequence)[0] || profiles.find((item) => item.family === family), [profiles, family]);
   useEffect(() => () => { ++profileIntent.current; }, []);
   const selectFamily = (nextFamily: string) => {
     if (nextFamily === family && !selected) return;
     ++profileIntent.current;
+    if (nextFamily !== family) {
+      setProfileSchema(null);
+      setSchemaState('loading');
+    }
+    setRevisionRead({state: 'loading'});
     setFamily(nextFamily); setSelected(null); setDraft(null);
   };
   const applyProfile = useCallback((full: ConfigProfile, nextDraft: JsonObject) => {
@@ -2659,12 +2697,63 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   }, []);
   const openProfile = useCallback((item: ConfigProfile, intent?: number) => openConfigurationRevision(
     profileIntent,
-    () => api<ConfigProfile>(`/api/v1/configuration-registry/profiles/${item.revisionId}`),
+    () => fetchConfigurationRevision(item),
     applyProfile,
     setMessage,
     intent,
   ), [applyProfile, setMessage]);
-  useEffect(() => { if (latest && !selected) openProfile(latest); }, [latest, selected, openProfile]);
+  const readRevision = useCallback(async (item: ConfigProfile) => {
+    const intent = ++profileIntent.current;
+    setRevisionRead({state: 'loading', item});
+    try {
+      const full = await fetchConfigurationRevision(item);
+      if (intent !== profileIntent.current) return;
+      if (full.revisionId !== item.revisionId || full.family !== item.family
+          || !full.payload || typeof full.payload !== 'object' || Array.isArray(full.payload)) {
+        setRevisionRead({state: 'failed', item});
+        return;
+      }
+      applyProfile(full, copyJson(full.payload));
+      setRevisionRead({state: 'ready', item});
+    } catch (error) {
+      if (intent === profileIntent.current) setRevisionRead({state: settingsReadFailure(error), item});
+    }
+  }, [applyProfile]);
+  useEffect(() => {
+    if (registryReady && latest && !selected && !revisionRead.item) void readRevision(latest);
+  }, [registryReady, latest, selected, revisionRead.item, readRevision]);
+
+  const revisionState = latest ? revisionRead.state : 'failed';
+  const currentReads = registryReady ? [schemaState, revisionState] : [registryState];
+  const editorState = currentReads.includes('forbidden') ? 'forbidden'
+    : currentReads.includes('loading') ? 'loading'
+    : currentReads.includes('failed') ? 'failed' : 'ready';
+  const editorReady = editorState === 'ready';
+  const editorLoading = editorState === 'loading';
+  const editorUnavailable = !editorReady && !editorLoading;
+  useEffect(() => {
+    if (editorState === 'loading') return;
+    const active = document.activeElement;
+    if (active === document.body || workspace.current?.contains(active)) {
+      if (editorState !== 'ready') loadAlert.current?.focus();
+      else if (retrying) settingsSidebar.current?.focus();
+    }
+    if (retrying) setRetrying(false);
+  }, [editorState, retrying]);
+  const retrySettings = () => {
+    if (editorState !== 'failed') return;
+    setRetrying(true);
+    if (!registryReady || !latest) {
+      if (!latest && registryReady) setSchemaState('loading');
+      setRegistryState('loading');
+      return;
+    }
+    if (schemaState === 'failed') {
+      setSchemaState('loading');
+      setSchemaAttempt(attempt => attempt + 1);
+    }
+    if (revisionRead.state === 'failed' && revisionRead.item) void readRevision(revisionRead.item);
+  };
   const siblingRevisions = useMemo(() => profiles.filter((item) => selected && item.family === selected.family && item.profileId === selected.profileId && item.revisionId !== selected.revisionId).sort((a,b) => b.sequence - a.sequence), [profiles, selected]);
   const visibleSiblingRevisions = showAllRevisions ? siblingRevisions : siblingRevisions.slice(0, 12);
   useEffect(() => { setCompareRevision(siblingRevisions[0]?.revisionId || ''); }, [selected?.revisionId, siblingRevisions[0]?.revisionId]);
@@ -2875,26 +2964,25 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
     } catch(error) { setMessage((error as Error).message); } finally { setSaving(false); }
   };
   const selectedFamilyLabel = familyMeta[family]?.label || t("settings.m_5fd9563e6846");
-  return <main className="settings-layout">
-    <div className="panel settings-load-feedback" hidden={profilesReady || profileLoadState === 'loading'}>
-      <div ref={loadAlert} role="alert" tabIndex={-1}>
-        {profilesUnavailable && (profileLoadState === 'forbidden' ? t("settings.profile_load_forbidden") : t("settings.profile_load_error"))}
+  return <main className="settings-layout" ref={workspace}>
+    <div className={`settings-load-feedback${editorUnavailable || (retrying && editorLoading) ? ' panel' : ''}`}>
+      <div ref={loadAlert} role="alert" aria-atomic="true" tabIndex={-1}>
+        {editorUnavailable && (editorState === 'forbidden' ? t("settings.profile_load_forbidden") : t("settings.profile_load_error"))}
       </div>
-      <div role="status">{profileLoadState === 'retrying' && t("settings.profile_load_pending")}</div>
-      {profileLoadState !== 'forbidden' && <button className="secondary" type="button" ref={retryButton}
-        aria-disabled={profileLoadState === 'retrying'}
-        onClick={() => { if (profileLoadState === 'failed') setProfileLoadState('retrying'); }}>
+      <div role="status">{retrying && editorLoading && t("settings.profile_load_pending")}</div>
+      {(editorState === 'failed' || (retrying && editorLoading)) && <button className="secondary" type="button"
+        aria-disabled={editorLoading} onClick={retrySettings}>
         {t("settings.profile_load_retry")}
       </button>}
     </div>
     <aside ref={settingsSidebar} className="settings-sidebar panel" tabIndex={-1} aria-label={t("settings.m_3988d2354c99")}>
       <PanelTitle kicker={t("settings.m_d817347b32c4")} title={t("settings.m_3988d2354c99")} help={t("settings.m_8f3cb700222e")} example={t("settings.m_925d63afaf43")} openHelp={openHelp} setOpenHelp={setOpenHelp} />
-      <label className="search-box"><span>{t("settings.m_f7a9f4607a42")}</span><input disabled={!profilesReady} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("settings.m_6c744321c488")} /></label>
-      <label className="family-select"><span>{t("settings.label_family_picker")}</span><select disabled={!profilesReady} value={family} onChange={(event) => selectFamily(event.target.value)}>{filteredFamilies.map((item) => <option key={item} value={item}>{familyMeta[item]?.label || t("settings.m_f224d86b5a90")}</option>)}</select></label>
+      <label className="search-box"><span>{t("settings.m_f7a9f4607a42")}</span><input disabled={!registryReady} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("settings.m_6c744321c488")} /></label>
+      <label className="family-select"><span>{t("settings.label_family_picker")}</span><select disabled={!registryReady} value={family} onChange={(event) => selectFamily(event.target.value)}>{filteredFamilies.map((item) => <option key={item} value={item}>{familyMeta[item]?.label || t("settings.m_f224d86b5a90")}</option>)}</select></label>
       <div className="family-nav">{filteredFamilies.map((item) => <button key={item} className={family === item ? 'active' : ''} onClick={() => selectFamily(item)}><span>{familyMeta[item]?.label || t("settings.m_f224d86b5a90")}</span><small>{familyMeta[item]?.description || t("settings.m_097648632423")}</small></button>)}</div>
     </aside>
     <section className="settings-main">
-      {!profilesUnavailable && <>
+      {(registryReady || registryState === 'loading') && <>
       <article className="panel bundle-summary">
         <div><span className="eyebrow">{t("settings.m_ff783005f7a9")}</span><h2>{runtimeBundle ? t("settings.m_fe3770a2635e") + String(runtimeProfile?.runtimeBundleVersion || runtimeBundle.version) : t("settings.m_effe18d1a1f1")}</h2><p>{t("settings.m_83e7aa9ea7c1")}{number.format(Object.keys(runtimeBundle?.componentRevisions || {}).length)}{t("settings.m_c690c0227a79")}{restartPending ? t("settings.m_5f13c68a72d2") : pendingFamilies.length ? (t("settings.m_2dfacf650d48") + number.format(pendingFamilies.length) + t("settings.m_169c4a1d6e1b")) : t("settings.m_68b181f3c00f")}</p></div>
         <button className="secondary" onClick={() => runtimeBundle && setDrawer({kind:'bundle', title:t("settings.m_ff783005f7a9"), subtitle:(t("settings.m_507e5fe82beb") + runtimeBundle.version + ""), content:<ConfigBundleDetails bundle={runtimeBundle} profiles={profiles} />, audit:runtimeBundle as unknown as JsonObject})} disabled={!runtimeBundle}>{t("settings.m_2ea791312e84")}</button>
@@ -2922,11 +3010,12 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
         {rollbackBundles.length>0&&<div className="bundle-rollback"><label><span>{t("settings.rules_rollback_title")}</span><select value={rollbackRevision} onChange={(event)=>setRollbackRevision(event.target.value)}>{rollbackBundles.map((item)=><option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version}</option>)}</select></label><button className="quiet" type="button" disabled={saving||!rollbackRevision} onClick={()=>{const source=rollbackBundles.find((item)=>item.revisionId===rollbackRevision);if(source) rollbackBundle(source);}}>{t("settings.rules_rollback_action")}</button><InfoBadge id="bundle-rollback" text={t("settings.rules_rollback_help")} example={t("settings.rules_rollback_example")} openHelp={openHelp} setOpenHelp={setOpenHelp}/></div>}
       </article>
       </>}
-      <article className="panel config-editor" aria-busy={profilesLoading}>
-        <div className="config-header"><div><span className="eyebrow">{familyMeta[family]?.label || t("settings.m_f224d86b5a90")}</span><h2>{selected ? (t("settings.m_e2b40627f00d") + selectedFamilyLabel + "") : profilesUnavailable ? t("settings.profile_load_editor_unavailable") : t("settings.m_8acf4eccc2e7")}</h2><p>{familyMeta[family]?.description}</p></div>{selected && <div className="config-status"><span className={`status ${selected.status}`}>{statusLabel[selected.status] || selected.status}</span><small>{t("settings.m_f14158b9c061")}{selected.version}</small></div>}</div>
-        <FieldLabel label={t("settings.m_654f70bad2c9")} help={t("settings.m_16f5c65b587c")} example={t("settings.m_8e3e081eae03")} id="admin-key" openHelp={openHelp} setOpenHelp={setOpenHelp}><input type="password" disabled={!selected} value={adminKey} onChange={(event)=>setAdminKey(event.target.value)} placeholder={t("settings.m_b6dabbc23e59")} autoComplete="off" /></FieldLabel>
+      <article className="panel config-editor" aria-busy={editorLoading}>
+        <div className="config-header"><div><span className="eyebrow">{familyMeta[family]?.label || t("settings.m_f224d86b5a90")}</span><h2>{editorReady ? (t("settings.m_e2b40627f00d") + selectedFamilyLabel + "") : editorUnavailable ? t("settings.profile_load_editor_unavailable") : t("settings.m_8acf4eccc2e7")}</h2><p>{familyMeta[family]?.description}</p></div>{editorReady && selected && <div className="config-status"><span className={`status ${selected.status}`}>{statusLabel[selected.status] || selected.status}</span><small>{t("settings.m_f14158b9c061")}{selected.version}</small></div>}</div>
+        <FieldLabel label={t("settings.m_654f70bad2c9")} help={t("settings.m_16f5c65b587c")} example={t("settings.m_8e3e081eae03")} id="admin-key" openHelp={openHelp} setOpenHelp={setOpenHelp}><input type="password" disabled={!editorReady} value={adminKey} onChange={(event)=>setAdminKey(event.target.value)} placeholder={t("settings.m_b6dabbc23e59")} autoComplete="off" /></FieldLabel>
         {selected && <div className="config-governance">
-          <label className="revision-picker"><span>{t("settings.rules_revision_picker")}</span><select value={selected.revisionId} onChange={(event)=>{const item=profiles.find((profile)=>profile.revisionId===event.target.value);if(item) openProfile(item);}}>{profiles.filter((item)=>item.family===family&&item.profileId===selected.profileId).sort((left,right)=>right.sequence-left.sequence).map((item)=><option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {statusLabel[item.status]||item.status}</option>)}</select></label>
+          <label className="revision-picker"><span>{t("settings.rules_revision_picker")}</span><select value={revisionRead.state === 'ready' ? selected.revisionId : revisionRead.item?.revisionId ?? selected.revisionId} onChange={(event)=>{const item=profiles.find((profile)=>profile.revisionId===event.target.value);if(item) void readRevision(item);}}>{profiles.filter((item)=>item.family===family&&item.profileId===selected.profileId).sort((left,right)=>right.sequence-left.sequence).map((item)=><option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {statusLabel[item.status]||item.status}</option>)}</select></label>
+          {editorReady && <>
           <div className="config-compare"><label><span>{t("settings.m_6dd224c3be6a")}</span><select value={compareRevision} onChange={(event)=>setCompareRevision(event.target.value)}><option value="">{t("settings.m_b8dbfafadb8e")}</option>{visibleSiblingRevisions.map((item) => <option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {date.format(new Date(item.updatedAt))} · {statusLabel[item.status] || item.status}</option>)}</select></label><button className="quiet" disabled={!compareRevision} onClick={compareProfile}>{t("settings.m_f40dce86288e")}</button>{siblingRevisions.length > 12 && <button className="quiet" type="button" onClick={() => setShowAllRevisions((current) => !current)}>{showAllRevisions ? t("workflow.revision_history_recent") : t("workflow.revision_history_all")}</button>}</div>
           {selected.localSchedule && <dl className="profile-schedule-fields profile-schedule-saved" aria-label={t("settings.profile_schedule_saved")}>
             {selected.localSchedule.effectiveFrom && <div><dt>{t("settings.profile_schedule_start")}</dt><dd><bdi dir="ltr">{selected.localSchedule.effectiveFrom}</bdi></dd></div>}
@@ -2954,10 +3043,11 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
           {selected.status==='published'&&previewBundle&&<button className="primary" type="button" disabled={saving||!profileCompilation?.publishable} onClick={()=>publishBundle(previewBundle)}>{t("settings.m_f266e8ad7bb8")} · {previewBundle.version}</button>}
           {selected.status==='published'&&profileCompilation&&<button className="quiet" type="button" onClick={()=>setDrawer({kind:'draft-compilation',title:t("settings.rules_compile_preview"),subtitle:profileCompilation.publishable?t("settings.rules_compile_ready"):t("settings.rules_compile_blocked"),content:<CompilerCoverageDetails coverage={profileCompilation.coverage}/>,audit:profileCompilation as unknown as JsonObject})}>{t("settings.compiler_coverage_open")}</button>}
           {selected.status === 'published' && <><FieldLabel label={t("settings.m_ec37ff02a796")} help={t("settings.m_bdc72ddc8eed")} example={t("settings.m_a91f20a81250")} id="retire-reason" openHelp={openHelp} setOpenHelp={setOpenHelp}><input value={transitionReason} onChange={(event)=>setTransitionReason(event.target.value)} placeholder={t("settings.m_068a30795bb2")} /></FieldLabel><button className="quiet danger" disabled={saving || transitionReason.trim().length < 2} onClick={() => transitionProfile('retire')}>{t("settings.m_9f09d363a73e")}</button></>}
+          </>}
         </div>}
-        <div className="config-actions"><div><b>{changed.length ? ("" + number.format(changed.length) + t("settings.m_608ed1b9e8ba")) : t("settings.m_9998d2d0675a")}</b><small>{selected?.status==='draft'?(changed.length ? t("settings.m_a6d50f3a8854") : t("settings.m_fa7feb486745")):t("settings.rules_clone_help")}</small></div><button className="primary" onClick={saveDraft} disabled={saving || selected?.status!=='draft' || !changed.length}>{t("settings.m_6d148c6fb480")}</button></div>
-        {draft ? <><JsonEditor value={draft} schema={profileSchema} rootSchema={profileSchema} disabled={selected?.status!=='draft'} path={[]} onChange={updateAt} openHelp={openHelp} setOpenHelp={setOpenHelp} /><RawJsonFallback value={draft} disabled={selected?.status!=='draft'} onApply={(value)=>{setDraft(value);setProfileValidation(null);setProfileCompilation(null);setProfileCompilationError('');}} /></> : !profilesUnavailable && <Empty title={t("settings.m_8d76bccee86a")} body={t("settings.m_4abffef67dae")} />}
-        {selected && <details className="audit-details"><summary>{t("settings.m_572e856db09d")}</summary><div className="audit-grid"><span>{t("settings.m_7e5f90820719")}</span><code>{selected.revisionId}</code><span>{t("settings.m_85cc164fdd41")}</span><code>{selected.payloadSha256}</code><span>{t("settings.m_0004b39f98b4")}</span><code>{selected.sequence}</code></div></details>}
+        <div className="config-actions"><div><b>{editorReady && changed.length ? ("" + number.format(changed.length) + t("settings.m_608ed1b9e8ba")) : t("settings.m_9998d2d0675a")}</b><small>{editorReady && selected?.status==='draft'?(changed.length ? t("settings.m_a6d50f3a8854") : t("settings.m_fa7feb486745")):t("settings.rules_clone_help")}</small></div><button className="primary" onClick={saveDraft} disabled={!editorReady || saving || selected?.status!=='draft' || !changed.length}>{t("settings.m_6d148c6fb480")}</button></div>
+        {editorReady && draft ? <><JsonEditor value={draft} schema={profileSchema} rootSchema={profileSchema} disabled={selected?.status!=='draft'} path={[]} onChange={updateAt} openHelp={openHelp} setOpenHelp={setOpenHelp} /><RawJsonFallback value={draft} disabled={selected?.status!=='draft'} onApply={(value)=>{setDraft(value);setProfileValidation(null);setProfileCompilation(null);setProfileCompilationError('');}} /></> : editorLoading && <Empty title={t("settings.m_8d76bccee86a")} body={t("settings.m_4abffef67dae")} />}
+        {editorReady && selected && <details className="audit-details"><summary>{t("settings.m_572e856db09d")}</summary><div className="audit-grid"><span>{t("settings.m_7e5f90820719")}</span><code>{selected.revisionId}</code><span>{t("settings.m_85cc164fdd41")}</span><code>{selected.payloadSha256}</code><span>{t("settings.m_0004b39f98b4")}</span><code>{selected.sequence}</code></div></details>}
       </article>
     </section>
   </main>;

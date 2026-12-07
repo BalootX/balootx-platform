@@ -118,7 +118,14 @@ body:has(dialog.drawer-layer[open]){overflow:hidden}dialog.drawer-layer{width:10
 .profile-schedule-saved dt { color:var(--muted); }
 .profile-schedule-saved dd { margin:0; overflow-wrap:anywhere; }
 
-.settings-load-feedback:not([hidden]) {
+.settings-load-feedback:not(.panel) {
+  position:absolute;
+  inline-size:1px;
+  block-size:1px;
+  overflow:hidden;
+  clip-path:inset(50%);
+}
+.settings-load-feedback.panel {
   grid-column:1 / -1;
   display:flex;
   flex-wrap:wrap;

@@ -19,7 +19,7 @@
 - On the overview, keep readiness details disabled while their data loads and the layout is still settling. Once enabled, each detail opens by touch, mouse or keyboard.
 - Keep the Foundry run drawer’s status, full title and Close control readable and operable while the body scrolls. Headings within the body scroll with their sections. Closing the drawer returns keyboard focus to the run that opened it.
 - In Settings, keep the optional profile schedule collapsed and blank when cloning. Use the Settings catalogue for labels and errors, keep the zone hint visible while editing, and focus a refused field or the form message. When the server returns a matching revision outside the draft state, keep the source selected and retain the entered schedule. Show a saved draft schedule as read-only local bounds and zone.
-- When Settings cannot load its profiles, show an Arabic message above the Settings panels and keep editing controls unavailable. Offer a retry for a failed read and access guidance when access is refused.
+- Keep Settings editing controls unavailable until the selected revision and its family schema are ready. Display read failures in an Arabic alert above the Settings panels. Retry the failed read on request and explain how to obtain access when a read is refused. Return focus to Settings after recovery.
 - The served Settings page adds its [load and profile-schedule copy](configs/product/foundry_settings_copy_v1.yaml) to the active Settings catalogue. The localization usage manifest records those message receipts under `servedSettingsReceipts` and binds the catalogue file independently of the runtime product profile.
 - The page budgets are p75 Largest Contentful Paint under 2.5 seconds and p75 Interaction to Next Paint under 200 ms.
 
