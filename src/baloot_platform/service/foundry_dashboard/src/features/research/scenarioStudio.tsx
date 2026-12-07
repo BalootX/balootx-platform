@@ -3809,10 +3809,6 @@ export function ScenarioStudio({
   );
   const exactStateFilter = resultFilters.exactStateId ?? '';
   const exactStateFilterInvalid = exactStateFilter !== '' && !exactStateIdFormat.test(exactStateFilter);
-  let exactStateFilterHelp = facetLabels.exactStateId;
-  if (exactStateFilterInvalid && hasFoundryCopy('workflow.research_scenario_exact_state_filter_format')) {
-    exactStateFilterHelp = t('workflow.research_scenario_exact_state_filter_format');
-  }
   const resultPanels = <>
     {activeRun ? <section className="panel scenario-live-candidates" aria-labelledby="scenario-live-candidates-title">
        <header><div><h3 id="scenario-live-candidates-title">{t('workflow.research_event_progress')}</h3><code dir="ltr">{activeRun.runCode}</code></div><span className={`status ${researchRunDisplayStatus(activeRun)}`}>{researchRunStatusLabel(activeRun)}</span></header>
@@ -3853,7 +3849,7 @@ export function ScenarioStudio({
               aria-describedby={exactStateFilterInvalid ? 'scenario-exact-state-filter-help' : undefined}
               onChange={(event)=>setResultFilters((current)=>({...current,exactStateId:event.target.value.toUpperCase()||undefined}))}/>
             {exactStateFilterInvalid ? <small id="scenario-exact-state-filter-help">
-              {exactStateFilterHelp}{' '}
+              {t('helpers.research_scenario_exact_state_filter_format')}{' '}
               <bdi dir="ltr">STATE-0123456789ABCDEF0123</bdi>
             </small> : null}
           </div>

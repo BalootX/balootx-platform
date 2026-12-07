@@ -148,10 +148,16 @@ def test_localization_usage_manifest_is_deterministic_complete_and_packaged():
             "localization.profile.status",
         }
     )
-    settings = generator.load_foundry_settings_copy(ROOT)
+    served_copy = generator.load_foundry_served_copy(ROOT)
+    settings = served_copy["settings"]
+    helpers = served_copy["helpers"]
     settings_receipts = checked_in["servedSettingsReceipts"]
+    helper_receipts = checked_in["servedHelperReceipts"]
     assert {item["primitiveId"] for item in settings_receipts} == {
         f"localization.foundry_copy.groups.settings.{key}" for key in settings
+    }
+    assert {item["primitiveId"] for item in helper_receipts} == {
+        f"localization.foundry_copy.groups.helpers.{key}" for key in helpers
     }
     copy_path = generator.FOUNDRY_SETTINGS_COPY_PATH
     assert checked_in["sources"][copy_path.as_posix()] == generator._file_hash(ROOT / copy_path)
@@ -174,7 +180,8 @@ def test_localization_usage_manifest_is_deterministic_complete_and_packaged():
     }
     assert catalog_consumers
     receipts_by_id = {
-        item["primitiveId"]: item for item in (*checked_in["receipts"], *settings_receipts)
+        item["primitiveId"]: item
+        for item in (*checked_in["receipts"], *settings_receipts, *helper_receipts)
     }
     for key in ('research_lesson_tag_template_predicate_id', 'research_lesson_tag_template_arguments'):
         assert receipts_by_id[f'localization.foundry_copy.groups.workflow.{key}'][
@@ -333,6 +340,10 @@ def test_scenario_studio_copy_keys_are_governed_and_unknown_fails_closed(
         f"{group}.{key}"
         for group, values in product["foundry_copy"]["groups"].items()
         for key in values
+    } | {
+        f"{group}.{key}"
+        for group, values in generator.load_foundry_served_copy(ROOT).items()
+        for key in values
     }
     assert scenario_keys
     assert scenario_keys <= configured
@@ -423,7 +434,10 @@ def test_localization_receipts_are_compiler_qualification_evidence():
         row.primitive_id: row for row in compiled.compiled.domain_ir.primitive_instances
     }
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    assert {receipt["primitiveId"] for receipt in manifest["servedSettingsReceipts"]}.isdisjoint(rows)
+    assert {
+        receipt["primitiveId"]
+        for receipt in (*manifest["servedSettingsReceipts"], *manifest["servedHelperReceipts"])
+    }.isdisjoint(rows)
     for receipt in manifest["receipts"]:
         row = rows[receipt["primitiveId"]]
         assert row.behavioral_or_invariant_status == receipt["status"]
@@ -506,3 +520,29 @@ def test_exact_historical_localization_receipt_is_selectable_and_tamper_checked(
     path.write_text(json.dumps(manifest), encoding="utf-8")
     domain_compiler._PRESENTATION_PROOF_CACHE.clear()
     assert BalootDomainCompilerV1._presentation_proofs(localization=product) == {}
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        ({"schema_version": 2, "settings": {"profile_schedule_a": "x"}, "helpers": {"research_scenario_exact_state_filter_a": "y"}}, "schema_version"),
+        ({"schema_version": 1, "settings": {"profile_schedule_a": "x"}}, "expected versioned served Foundry copy"),
+        ({"schema_version": 1, "settings": {"profile_schedule_a": "x"}, "helpers": {"wrong_prefix": "y"}}, "invalid served Foundry helpers copy"),
+        ({"schema_version": 1, "settings": {"profile_schedule_a": "x"}, "helpers": {"research_scenario_exact_state_filter_a": "   "}}, "invalid served Foundry helpers copy"),
+    ],
+)
+def test_load_foundry_served_copy_fails_closed_on_invalid_payload(tmp_path, payload, match):
+    from baloot_platform.service.foundry_copy import (
+        FOUNDRY_SETTINGS_COPY_PATH,
+        load_foundry_served_copy,
+    )
+
+    target = tmp_path / FOUNDRY_SETTINGS_COPY_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(yaml.safe_dump(payload, allow_unicode=True), encoding="utf-8")
+    load_foundry_served_copy.cache_clear()
+    try:
+        with pytest.raises(ValueError, match=match):
+            load_foundry_served_copy(tmp_path)
+    finally:
+        load_foundry_served_copy.cache_clear()
