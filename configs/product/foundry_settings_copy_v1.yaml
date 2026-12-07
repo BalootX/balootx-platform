@@ -15,6 +15,7 @@ settings:
   profile_schedule_zone_help: "إذا حددت وقت بداية أو نهاية، أدخل اسم منطقة زمنية مثل \u2066Asia/Riyadh\u2069."
   unsaved_changes_description: "إذا غادرت الآن، بتفقد التغييرات من آخر حفظ."
   unsaved_changes_discard: "تجاهل التغييرات"
+  unsaved_changes_proof_check_failed: "تعذّر التحقق من النسخة بعد التجميع. افتحها مرة ثانية قبل النشر."
   unsaved_changes_proof_mismatch: "تغيّرت النسخة أثناء الفحص. افتحها مرة ثانية قبل النشر."
   unsaved_changes_raw_pending: "طبّق تغييرات JSON إذا تبي تحفظها."
   unsaved_changes_refresh_failed: "انحفظت المسودة، لكن تعذّر تحديث قائمة الإعدادات."
