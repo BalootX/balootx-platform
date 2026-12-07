@@ -22,7 +22,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, edited]
   merge_group:
     types: [checks_requested]
     branches: [main]
@@ -112,7 +112,7 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install 'pytest>=8.3' 'PyYAML>=6.0' 'ruff>=0.11' 'jsonschema>=4.23'
       - run: |
-          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py
+          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/pr_format_check.py ci/tier3.py
           python -m compileall -q src scripts sdk/python
           python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py \
             tests/test_package_resources.py::test_generated_package_resources_match_authoritative_files
@@ -1565,6 +1565,9 @@ jobs:
           path: ${{ runner.temp }}/nightly-full-result.json
           if-no-files-found: error
           retention-days: 7
+      - name: Check PR title and body format
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: python3 -I -B ci/pr_format_check.py --event "$GITHUB_EVENT_PATH"
 
   dev-runtime:
     needs: [ci-gate]
