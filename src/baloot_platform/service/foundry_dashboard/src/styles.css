@@ -84,6 +84,21 @@ input:focus,select:focus,textarea:focus,button:focus-visible,a:focus-visible{bor
 @media(max-width:980px){.scenario-expression-toolbar{grid-template-columns:1fr 1fr}.scenario-expression-buttons{grid-column:1/-1;justify-content:flex-start}.scenario-policy-identities{grid-template-columns:repeat(2,minmax(0,1fr))}.scenario-estimate>dl,.scenario-proof-forecast>dl{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:680px){.scenario-recipe-library>header,.scenario-result-facets>header,.scenario-conversion-preview>header,.research-performance-receipt>header{flex-direction:column}.scenario-expression-toolbar,.scenario-policy-identities,.scenario-estimate>dl,.scenario-proof-forecast>dl,.scenario-conversion-preview>dl,.research-performance-receipt-grid{grid-template-columns:1fr}.scenario-expression-children>.scenario-expression-node{margin-inline-start:6px}.scenario-diagnostic-list li>button{grid-template-columns:1fr}.scenario-catalog-multi label{width:100%}.research-performance-receipt>header code{max-width:100%}}
 
+.scenario-run-filter {
+  display:flex;
+  align-items:flex-end;
+  gap:8px;
+}
+.scenario-run-filter > .field-label {
+  flex:1 0 auto;
+}
+.scenario-run-filter > button {
+  padding-inline:10px;
+  font-size:13px;
+  min-inline-size:44px;
+  min-block-size:44px;
+}
+
 body:has(dialog.drawer-layer[open]){overflow:hidden}dialog.drawer-layer{width:100%;max-width:none;height:100%;max-height:none;margin:0;padding:0;border:0;overflow:hidden;background:transparent;color:inherit;backdrop-filter:none}dialog.drawer-layer:not([open]){display:none}dialog.drawer-layer::backdrop{background:#0009;backdrop-filter:blur(3px)}.drawer > header button{width:44px;height:44px;flex:none}
 .drawer{overflow-wrap:anywhere}
 .research-sequential-counters>div,.research-run-events li{flex-wrap:wrap}
