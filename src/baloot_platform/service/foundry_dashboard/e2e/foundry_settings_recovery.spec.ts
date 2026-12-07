@@ -2,6 +2,7 @@ import {expect, test, type Page} from '@playwright/test';
 import {selectChallenge} from './settingsFamily';
 
 const profiles = '**/api/v1/configuration-registry/profiles?*';
+const defaultSchemaPath = '/api/v2/configuration/profile-schemas/rules';
 const retryLabel = 'أعد تحميل ملفات الإعدادات';
 const accessGuidance = 'لا تملك صلاحية عرض ملفات الإعدادات. اطلب صلاحية الوصول من مسؤول النظام.';
 const rawAccessError = 'missing required scope: baloot.config.admin';
@@ -43,6 +44,8 @@ for (const mode of ['desktop', '@mobile']) {
     const otherNotice = 'تعذّر تحميل حملات التوليد.';
     await page.route('**/api/v2/campaigns?*', route =>
       route.fulfill({status: 503, json: {detail: otherNotice}}));
+    // Leave the starting family's schema pending until the editor changes family.
+    await page.route(`**${defaultSchemaPath}`, () => {});
 
     const pending = page.waitForRequest(profiles);
     await openSettings(page, width);
@@ -79,6 +82,7 @@ for (const mode of ['desktop', '@mobile']) {
     await expectUnavailableEditor(page);
     const retryResponse = page.waitForResponse(response => response.request().method() === 'GET'
       && new URL(response.url()).pathname === '/api/v1/configuration-registry/profiles');
+    const defaultSchema = page.waitForRequest(`**${defaultSchemaPath}`);
     retryRequest.resolve();
 
     expect((await retryResponse).status()).toBe(200);
@@ -86,10 +90,13 @@ for (const mode of ['desktop', '@mobile']) {
     await expect(retry).toHaveCount(0);
     if (!mobile) await expect(settings.getByRole('complementary', {name: 'كل الإعدادات'})).toBeFocused();
     await expect(notice.getByText(otherNotice, {exact: true})).toBeVisible();
+    const pendingSchema = await defaultSchema;
+    const canceledSchema = page.waitForEvent('requestfailed', (request) => request === pendingSchema);
     await selectChallenge(page);
     await expect(editor.locator('.config-header h2')).toContainText('التحديات');
     await expect(editor.getByRole('combobox', {name: 'نسخة الملف', exact: true})).toBeEnabled();
     await expect(page.getByPlaceholder('أدخل مفتاح الإدارة وقت الحفظ')).toBeEnabled();
+    expect((await canceledSchema).failure()?.errorText).toBe('net::ERR_ABORTED');
     expect(requests).toBe(2);
   });
 
