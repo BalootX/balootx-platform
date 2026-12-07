@@ -2630,6 +2630,8 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
   const familyRevisionRead = revisionRead?.item.family === family ? revisionRead : null;
   const [draft, setDraft] = useState<JsonObject | null>(null);
   const [rawInput, setRawInput] = useState<{revisionId: string; text: string} | null>(null);
+  // An in-flight revision read can contain a snapshot from before this save.
+  const lastSaved = useRef<(ConfigProfile & {payload:JsonObject}) | null>(null);
   // A mutation's follow-up read keeps the intent that started the mutation.
   const profileIntent = useRef(0);
   const [pendingRevisionRead, setPendingRevisionRead] = useState<Promise<void> | null>(null);
@@ -2708,6 +2710,80 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
   const families = useMemo(() => [...new Set(profiles.map((item) => item.family))].sort((a,b) => (familyMeta[a]?.label || a).localeCompare(familyMeta[b]?.label || b, 'ar')), [profiles]);
   const latest = useMemo(() => profiles.filter((item) => item.family === family && item.status === 'published').sort((a,b) => b.sequence - a.sequence)[0] || profiles.find((item) => item.family === family), [profiles, family]);
   useEffect(() => () => { ++profileIntent.current; }, []);
+  const applyProfile = useCallback((full: ConfigProfile, nextDraft: JsonObject) => {
+    if (full.family !== familyIntent.current) return;
+    const saved = lastSaved.current;
+    const newer = saved?.revisionId === full.revisionId && saved.etag > full.etag ? saved : null;
+    const profile = newer ?? full;
+    setLoadedProfile(profile); setDraft(newer ? copyJson(newer.payload) : nextDraft);
+    setProfileValidation(null); setProfileCompilation(null); setProfileCompilationError(''); setPreviewBundle(null);
+    setRawInput((current) => current?.revisionId === full.revisionId ? current : null);
+    setSchedule(blankProfileSchedule); setScheduleError(null);
+  }, []);
+  const openProfile = useCallback((item: ConfigProfile, intent?: number) => openConfigurationRevision(
+    profileIntent,
+    () => fetchConfigurationRevision(item),
+    applyProfile,
+    setMessage,
+    intent,
+  ), [applyProfile, setMessage]);
+  const readRevision = useCallback(async (item: ConfigProfile) => {
+    if (item.family !== familyIntent.current) return;
+    const intent = ++profileIntent.current;
+    setRevisionRead({state: 'loading', item});
+    try {
+      const full = await fetchConfigurationRevision(item);
+      if (intent !== profileIntent.current) return;
+      if (full.revisionId !== item.revisionId || full.family !== item.family
+          || !full.payload || typeof full.payload !== 'object' || Array.isArray(full.payload)) {
+        setRevisionRead({state: 'failed', item});
+        return;
+      }
+      applyProfile(full, copyJson(full.payload));
+      setRevisionRead({state: 'ready', item});
+    } catch (error) {
+      if (intent === profileIntent.current) setRevisionRead({state: settingsReadFailure(error), item});
+    }
+  }, [applyProfile]);
+  useEffect(() => {
+    if (registryReady && latest && !selected && !familyRevisionRead) void readRevision(latest);
+  }, [registryReady, latest, selected, familyRevisionRead, readRevision]);
+
+  const revisionState = latest ? familyRevisionRead?.state ?? 'loading' : 'failed';
+  const currentReads = registryReady ? [schemaState, revisionState] : [registryState];
+  const editorState = currentReads.includes('forbidden') ? 'forbidden'
+    : currentReads.includes('loading') ? 'loading'
+    : currentReads.includes('failed') ? 'failed' : 'ready';
+  const editorReady = editorState === 'ready';
+  const editorLoading = editorState === 'loading';
+  const editorUnavailable = !editorReady && !editorLoading;
+  useEffect(() => {
+    if (editorState === 'loading') return;
+    const active = document.activeElement;
+    if (active === document.body || workspace.current?.contains(active)) {
+      if (editorState !== 'ready') loadAlert.current?.focus();
+      else if (retrying) settingsSidebar.current?.focus();
+    }
+    if (retrying) setRetrying(false);
+  }, [editorState, retrying]);
+  const retrySettings = () => {
+    if (editorState !== 'failed') return;
+    setRetrying(true);
+    if (!registryReady || !latest) {
+      if (!latest && registryReady) setSchemaState('loading');
+      setRegistryState('loading');
+      return;
+    }
+    if (schemaState === 'failed') {
+      setSchemaState('loading');
+      setSchemaAttempt(attempt => attempt + 1);
+    }
+    if (familyRevisionRead?.state === 'failed') void readRevision(familyRevisionRead.item);
+  };
+  const siblingRevisions = useMemo(() => profiles.filter((item) => selected && item.family === selected.family && item.profileId === selected.profileId && item.revisionId !== selected.revisionId).sort((a,b) => b.sequence - a.sequence), [profiles, selected]);
+  const visibleSiblingRevisions = showAllRevisions ? siblingRevisions : siblingRevisions.slice(0, 12);
+  useEffect(() => { setCompareRevision(siblingRevisions[0]?.revisionId || ''); }, [selected?.revisionId, siblingRevisions[0]?.revisionId]);
+  useEffect(() => { setShowAllRevisions(false); }, [selected?.revisionId]);
   const changed = useMemo(() => diffPaths((selected?.payload || {}) as JsonValue, (draft || {}) as JsonValue), [selected, draft]);
   const draftText = useMemo(() => draft ? JSON.stringify(draft, null, 2) : '', [draft]);
   const rawText = rawInput && rawInput.revisionId === selected?.revisionId ? rawInput.text : draftText;
@@ -2765,17 +2841,28 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
   };
   const saveDraft = async () => {
     if (!selected || !draftEditable || saving || !draft || !changed.length) return;
+    const {revisionId, etag} = selected;
     setSaving(true);
-    setSavingRevisionId(selected.revisionId);
-    const intent = ++profileIntent.current;
+    setSavingRevisionId(revisionId);
+    ++profileIntent.current;
+    const report = (saveNotice:string) => {
+      if (selected?.revisionId === revisionId) setMessage(saveNotice);
+    };
     try {
-      const result = await api<ConfigProfile>(`/api/v2/configuration/profiles/${selected.revisionId}`, {method:'PATCH', headers:adminHeaders(), body:JSON.stringify({payload:draft, expectedEtag:selected.etag})});
-      if (intent !== profileIntent.current) return;
-      setMessage(t("settings.m_257862e1d0ee"));
-      await load();
-      await openProfile(result, intent);
+      const saved = await api<ConfigProfile & {payload:JsonObject}>(`/api/v2/configuration/profiles/${revisionId}`, {
+        method:'PATCH', headers:adminHeaders(), body:JSON.stringify({payload:draft, expectedEtag:etag}),
+      });
+      lastSaved.current = saved;
+      const saveNotice = t("settings.m_257862e1d0ee");
+      if (selected?.revisionId === revisionId && selected.etag <= saved.etag) {
+        setLoadedProfile(saved);
+        setDraft(copyJson(saved.payload));
+        setMessage(saveNotice);
+      }
+      setProfiles((current) => current.map((profile) => profile.revisionId === revisionId && profile.etag <= saved.etag ? saved : profile));
+      await load().catch(() => report(t("settings.unsaved_changes_refresh_failed")));
     } catch (error) {
-      if (intent === profileIntent.current) setMessage((error as Error).message);
+      report((error as Error).message);
     } finally {
       setSavingRevisionId(null);
       setSaving(false);
@@ -2874,16 +2961,21 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
       setProfileValidation(result); setMessage(t("settings.rules_validation_ready"));
     } catch(error) { setProfileValidation(null); setMessage((error as Error).message); } finally { setSaving(false); }
   };
-  const compareProfile = async () => {
-    if (!selected || !compareRevision) return;
-    const stillOpen = setDrawer(null);
+  const beginDrawerRequest = () => {
+    const ownsDrawer = setDrawer(null);
     const intent = profileIntent.current;
+    return () => ownsDrawer() && intent === profileIntent.current;
+  };
+  const canCompare = Boolean(selected && compareRevision && compareRevision !== selected.revisionId && !familyRevisionRead);
+  const compareProfile = async () => {
+    if (!selected || !canCompare) return;
+    const ownsDrawer = beginDrawerRequest();
     try {
       const result = await api<JsonObject>(`/api/v1/configuration-registry/profiles:compare?left=${encodeURIComponent(compareRevision)}&right=${encodeURIComponent(selected.revisionId)}`);
-      if (!stillOpen() || intent !== profileIntent.current) return;
+      if (!ownsDrawer()) return;
       setDrawer({kind:'config-compare', title:t("settings.m_98653333fd6a"), subtitle:`${familyMeta[selected.family]?.label || selected.family}`, content:<ConfigComparison value={result} />, audit:result});
     } catch (error) {
-      if (stillOpen() && intent === profileIntent.current) setMessage((error as Error).message);
+      if (ownsDrawer()) setMessage((error as Error).message);
     }
   };
   const transitionProfile = async (action: 'publish' | 'reject' | 'retire') => {
@@ -2942,18 +3034,33 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
       setPreviewBundle(created); setProfileCompilation(compilation); setProfileCompilationError(''); setMessage(compilation.publishable?t("settings.rules_compile_ready"):t("settings.rules_compile_blocked")); await load();
     } catch(error) { const message=configurationErrorCopy(error); setProfileCompilation(null); setProfileCompilationError(message); setPreviewBundle(null); setMessage(''); } finally { setSaving(false); }
   };
-  const composeBundle = async () => {
-    if (!publishedBundle || !pendingFamilies.length) return;
+  const runBundleDrawerMutation = async (mutate: () => Promise<ConfigBundle>, message:string, drawer: (result:ConfigBundle) => NonNullable<DrawerState>) => {
+    const ownsDrawer = beginDrawerRequest();
     setSaving(true);
     try {
-      const componentRevisions = Object.fromEntries(Object.keys(publishedBundle.componentRevisions).map((item) => [item, latestPublishedProfiles.get(item)?.revisionId || publishedBundle.componentRevisions[item]]));
-      const result = await api<ConfigBundle>('/api/v1/configuration-registry/bundles', {method:'POST', headers:adminHeaders(), body:JSON.stringify({
+      const result = await mutate();
+      await load();
+      if (ownsDrawer()) {
+        setMessage(message);
+        setDrawer(drawer(result));
+      }
+    } catch (error) {
+      if (ownsDrawer()) setMessage((error as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  const composeBundle = () => {
+    if (!publishedBundle || !pendingFamilies.length) return;
+    const componentRevisions = Object.fromEntries(Object.keys(publishedBundle.componentRevisions).map((item) => [item, latestPublishedProfiles.get(item)?.revisionId || publishedBundle.componentRevisions[item]]));
+    return runBundleDrawerMutation(
+      () => api<ConfigBundle>('/api/v1/configuration-registry/bundles', {method:'POST', headers:adminHeaders(), body:JSON.stringify({
         bundleId:publishedBundle.bundleId, version:nextPatchVersion(publishedBundle.version), mode:publishedBundle.mode || 'full', componentRevisions,
         scope:'global', rolloutPercentage:100, rolloutSeed:'default', supersedesRevisionId:publishedBundle.revisionId, publish:false,
-      })});
-      setMessage(t("settings.m_9cc38353308a")); await load();
-      setDrawer({kind:'bundle-draft', title:t("settings.m_42ce07b1fcee"), subtitle:(t("settings.m_507e5fe82beb") + result.version + ""), content:<ConfigBundleDetails bundle={result} profiles={profiles} />, audit:result as unknown as JsonObject});
-    } catch (error) { setMessage((error as Error).message); } finally { setSaving(false); }
+      })}),
+      t("settings.m_9cc38353308a"),
+      (result) => ({kind:'bundle-draft', title:t("settings.m_42ce07b1fcee"), subtitle:t("settings.m_507e5fe82beb") + result.version, content:<ConfigBundleDetails bundle={result} profiles={profiles} />, audit:result as unknown as JsonObject}),
+    );
   };
   const publishBundle = async (target: ConfigBundle | null = bundleDraft || null) => {
     if (!target || target.status !== 'draft') return;
@@ -2964,14 +3071,11 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
       setMessage(t("settings.m_4e5fba8d5afd")); await load();
     } catch (error) { setMessage((error as Error).message); } finally { setSaving(false); }
   };
-  const rollbackBundle = async (source:ConfigBundle) => {
-    setSaving(true);
-    try {
-      const result=await api<ConfigBundle>(`/api/v1/configuration-registry/bundles/${source.revisionId}:rollback`, {method:'POST',headers:adminHeaders(),body:JSON.stringify({newVersion:nextPatchVersion(publishedBundle?.version||source.version)})});
-      setMessage(t("settings.rules_rollback_ready")); await load();
-      setDrawer({kind:'bundle-rollback',title:t("settings.rules_rollback_title"),subtitle:t("settings.rules_rollback_help"),content:<ConfigBundleDetails bundle={result} profiles={profiles}/>,audit:result as unknown as JsonObject});
-    } catch(error) { setMessage((error as Error).message); } finally { setSaving(false); }
-  };
+  const rollbackBundle = (source:ConfigBundle) => runBundleDrawerMutation(
+    () => api<ConfigBundle>(`/api/v1/configuration-registry/bundles/${source.revisionId}:rollback`, {method:'POST',headers:adminHeaders(),body:JSON.stringify({newVersion:nextPatchVersion(publishedBundle?.version||source.version)})}),
+    t("settings.rules_rollback_ready"),
+    (result) => ({kind:'bundle-rollback',title:t("settings.rules_rollback_title"),subtitle:t("settings.rules_rollback_help"),content:<ConfigBundleDetails bundle={result} profiles={profiles}/>,audit:result as unknown as JsonObject}),
+  );
   const selectedFamilyLabel = familyMeta[family]?.label || t("settings.m_5fd9563e6846");
   return <main className="settings-layout" ref={workspace}>
     <div className={`settings-load-feedback${editorUnavailable || (retrying && editorLoading) ? ' panel' : ''}`}>
@@ -3025,7 +3129,7 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
         {selected && <div className="config-governance">
           <label className="revision-picker"><span>{t("settings.rules_revision_picker")}</span><select disabled={!editorReady} value={familyRevisionRead && familyRevisionRead.state !== 'ready' ? familyRevisionRead.item.revisionId : selected.revisionId} onChange={(event) => selectRevision(event.currentTarget.value, event.currentTarget)}>{profiles.filter((item)=>item.family===family&&item.profileId===selected.profileId).sort((left,right)=>right.sequence-left.sequence).map((item)=><option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {statusLabel[item.status]||item.status}</option>)}</select></label>
           {editorReady && <>
-          <div className="config-compare"><label><span>{t("settings.m_6dd224c3be6a")}</span><select value={compareRevision} onChange={(event)=>setCompareRevision(event.target.value)}><option value="">{t("settings.m_b8dbfafadb8e")}</option>{visibleSiblingRevisions.map((item) => <option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {date.format(new Date(item.updatedAt))} · {statusLabel[item.status] || item.status}</option>)}</select></label><button className="quiet" disabled={!compareRevision} onClick={compareProfile}>{t("settings.m_f40dce86288e")}</button>{siblingRevisions.length > 12 && <button className="quiet" type="button" onClick={() => setShowAllRevisions((current) => !current)}>{showAllRevisions ? t("workflow.revision_history_recent") : t("workflow.revision_history_all")}</button>}</div>
+          <div className="config-compare"><label><span>{t("settings.m_6dd224c3be6a")}</span><select value={compareRevision} disabled={Boolean(familyRevisionRead)} onChange={(event)=>{setDrawer(null);setCompareRevision(event.target.value);}}><option value="">{t("settings.m_b8dbfafadb8e")}</option>{visibleSiblingRevisions.map((item) => <option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {date.format(new Date(item.updatedAt))} · {statusLabel[item.status] || item.status}</option>)}</select></label><button className="quiet" disabled={!canCompare} onClick={compareProfile}>{t("settings.m_f40dce86288e")}</button>{siblingRevisions.length > 12 && <button className="quiet" type="button" onClick={() => setShowAllRevisions((current) => !current)}>{showAllRevisions ? t("workflow.revision_history_recent") : t("workflow.revision_history_all")}</button>}</div>
           {selected.localSchedule && <dl className="profile-schedule-fields profile-schedule-saved" aria-label={t("settings.profile_schedule_saved")}>
             {selected.localSchedule.effectiveFrom && <div><dt>{t("settings.profile_schedule_start")}</dt><dd><bdi dir="ltr">{selected.localSchedule.effectiveFrom}</bdi></dd></div>}
             {selected.localSchedule.effectiveUntil && <div><dt>{t("settings.profile_schedule_end")}</dt><dd><bdi dir="ltr">{selected.localSchedule.effectiveUntil}</bdi></dd></div>}
@@ -3059,9 +3163,11 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
             <b>{editorReady && changed.length
               ? ("" + number.format(changed.length) + t("settings.m_608ed1b9e8ba"))
               : rawChanged ? t("settings.unsaved_changes_title") : t("settings.m_9998d2d0675a")}</b>
-            <small>{editorReady && selected?.status==='draft'
-              ? (changed.length ? t("settings.m_a6d50f3a8854") : rawChanged ? t("settings.unsaved_changes_raw_pending") : t("settings.m_fa7feb486745"))
-              : t("settings.rules_clone_help")}</small>
+            <small role="status">{savingDraft ? t("settings.unsaved_changes_save_pending")
+              : rawChanged ? t("settings.unsaved_changes_raw_pending")
+              : editorReady && selected?.status==='draft'
+                ? (changed.length ? t("settings.m_a6d50f3a8854") : t("settings.m_fa7feb486745"))
+                : t("settings.rules_clone_help")}</small>
           </div>
           <button className="primary" onClick={saveDraft} disabled={!editorReady || saving || !draftEditable || !changed.length}>{t("settings.m_6d148c6fb480")}</button>
         </div>
