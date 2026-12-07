@@ -57,6 +57,7 @@ from baloot_platform.video.media_validation import (
     verify_snapshot_audio_stream,
     verify_snapshot_loudness,
 )
+from baloot_platform.video.remotion_renderer import _terminate_process_tree
 
 from scripts import render_research_notice as notice
 from scripts import viewer_seat_proof as viewer
@@ -83,6 +84,10 @@ class Rejected(ValueError):
 
 class SearchBudgetExhausted(Exception):
     """The nightly search reached its wall-clock limit."""
+
+
+class PriorityBudgetExhausted(SearchBudgetExhausted):
+    """The reserved provisional fill window has begun."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +124,44 @@ def stop_search(_signal=None, _frame=None):
     raise SearchBudgetExhausted
 
 
+class SearchAlarm:
+    """One alarm for the absolute shard deadline and its earlier priority cutoff."""
+
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.priority_cutoff = None
+
+    def arm(self):
+        cutoff = (
+            self.priority_cutoff if self.priority_cutoff is not None else self.deadline
+        )
+        # A zero delay would disarm the timer when a cutoff has just elapsed.
+        signal.setitimer(signal.ITIMER_REAL, max(cutoff - time.monotonic(), 1e-6))
+
+    def __call__(self, _signal=None, _frame=None):
+        now = time.monotonic()
+        if now >= self.deadline:
+            stop_search()
+        if self.priority_cutoff is not None and now >= self.priority_cutoff:
+            self.priority_cutoff = None
+            # Cleanup and backfill still run under the original absolute deadline.
+            self.arm()
+            raise PriorityBudgetExhausted
+        # A pending signal can be delivered after the priority attempt has ended.
+        self.arm()
+
+    @contextmanager
+    def priority_until(self, cutoff):
+        self.priority_cutoff = cutoff
+        try:
+            self.arm()
+            yield
+        finally:
+            if self.priority_cutoff is not None:
+                self.priority_cutoff = None
+                self.arm()
+
+
 @contextmanager
 def search_deadline(seconds):
     if seconds <= 0:
@@ -127,13 +170,36 @@ def search_deadline(seconds):
     if not hasattr(signal, "setitimer"):
         yield deadline
         return
-    previous = signal.signal(signal.SIGALRM, stop_search)
+    alarm = SearchAlarm(deadline)
+    previous = signal.signal(signal.SIGALRM, alarm)
     try:
-        signal.setitimer(signal.ITIMER_REAL, seconds)
+        alarm.arm()
         yield deadline
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
+
+
+@contextmanager
+def priority_alarm(cutoff):
+    alarm = (
+        signal.getsignal(signal.SIGALRM)
+        if cutoff is not None and hasattr(signal, "setitimer")
+        else None
+    )
+    if isinstance(alarm, SearchAlarm):
+        with alarm.priority_until(cutoff):
+            yield
+    else:
+        yield
+
+
+def check_attempt_time(deadline, priority_cutoff):
+    now = time.monotonic()
+    if deadline is not None and now >= deadline:
+        stop_search()
+    if priority_cutoff is not None and now >= priority_cutoff:
+        raise PriorityBudgetExhausted
 
 
 def write_json(path, value):
@@ -411,13 +477,23 @@ def candidate_score(
 
 def check_hook(bundle_file, bundle_sha, output):
     renderer = REMOTION / "scripts/render-decision-clip.mjs"
-    subprocess.run(
-        ["node", str(renderer), "--check-hook", str(bundle_file), str(output)],
+    command = ["node", str(renderer), "--check-hook", str(bundle_file), str(output)]
+    with subprocess.Popen(
+        command,
         cwd=REMOTION,
-        check=True,
-        timeout=120,
-        capture_output=True,
-    )
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=os.name != "nt",
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=120)
+        finally:
+            if process.poll() is None:
+                _terminate_process_tree(process)
+        if process.returncode:
+            raise subprocess.CalledProcessError(
+                process.returncode, command, stdout, stderr
+            )
     evidence = output / "hook-layout-evidence.json"
     data = json.loads(evidence.read_bytes())
     (hook,) = data["items"]
@@ -507,152 +583,180 @@ def qualify(
     ffmpeg,
     preferred_mechanism=None,
     prefer_score_qualified_nonlead=False,
+    deadline=None,
+    priority_cutoff=None,
     cached: DeferredCandidate | ScoredCandidate | None = None,
 ) -> bool | DeferredCandidate | ScoredCandidate:
     stage = "input"
+    scored = None
     try:
-        fixture_path = directory / "fixture.json"
-        if isinstance(cached, ScoredCandidate):
-            scored = cached
-        else:
-            if cached is None:
-                exact = ExactStateNormalizerV1(engine.rules).normalize(prefix)
-                row["exactStateId"] = exact.exact_state_id
-                if not 2 <= len(engine.legal_actions(exact.round_state)) <= 4:
-                    raise Rejected("G1_clarity")
-                fixture, round_win = winning_fixture(
-                    exact, prefix, proof_service, canonical_sha256(profile), row["id"]
-                )
-                variety = variety_inputs(
-                    exact, fixture["expected"]["selectedAction"], engine.rules
-                )
-                row["provedMechanism"] = variety["mechanism"]
-                if (
-                    preferred_mechanism is not None
-                    and row["provedMechanism"] != preferred_mechanism
-                ):
-                    row.update(
-                        status="deferred",
-                        stage="mechanism",
-                        reasons=["preferred_mechanism_differs"],
-                    )
-                    return DeferredCandidate(row, exact, fixture, round_win, variety)
+        with priority_alarm(priority_cutoff):
+            check_attempt_time(deadline, priority_cutoff)
+            fixture_path = directory / "fixture.json"
+            if isinstance(cached, ScoredCandidate):
+                scored = cached
             else:
-                exact, fixture = cached.exact, cached.fixture
-                round_win, variety = cached.round_win, cached.variety
-            row["fixture"] = write_json(fixture_path, fixture)
+                if cached is None:
+                    exact = ExactStateNormalizerV1(engine.rules).normalize(prefix)
+                    row["exactStateId"] = exact.exact_state_id
+                    if not 2 <= len(engine.legal_actions(exact.round_state)) <= 4:
+                        raise Rejected("G1_clarity")
+                    fixture, round_win = winning_fixture(
+                        exact,
+                        prefix,
+                        proof_service,
+                        canonical_sha256(profile),
+                        row["id"],
+                    )
+                    variety = variety_inputs(
+                        exact, fixture["expected"]["selectedAction"], engine.rules
+                    )
+                    row["provedMechanism"] = variety["mechanism"]
+                    if (
+                        preferred_mechanism is not None
+                        and row["provedMechanism"] != preferred_mechanism
+                    ):
+                        row.update(
+                            status="deferred",
+                            stage="mechanism",
+                            reasons=["preferred_mechanism_differs"],
+                        )
+                        return DeferredCandidate(
+                            row, exact, fixture, round_win, variety
+                        )
+                else:
+                    exact, fixture = cached.exact, cached.fixture
+                    round_win, variety = cached.round_win, cached.variety
+                row["fixture"] = write_json(fixture_path, fixture)
 
-            stage = "viewer_proof"
-            proof = viewer.prove_fixture(
-                fixture_path.read_bytes(),
-                fixture_sha=row["fixture"]["sha256"],
-                source_sha=source,
-                maximum_allocations=4096,
-                maximum_nodes=2_000_000,
-                cp_work=1,
-                backend="native",
-                native_library=library,
-            )
-            row["viewerProof"] = write_json(directory / "viewer-proof.json", proof)
-            inputs = exact_viewer_inputs(proof, rules_sha=engine.rules.sha256)
+                stage = "viewer_proof"
+                check_attempt_time(deadline, priority_cutoff)
+                proof = viewer.prove_fixture(
+                    fixture_path.read_bytes(),
+                    fixture_sha=row["fixture"]["sha256"],
+                    source_sha=source,
+                    maximum_allocations=4096,
+                    maximum_nodes=2_000_000,
+                    cp_work=1,
+                    backend="native",
+                    native_library=library,
+                )
+                row["viewerProof"] = write_json(directory / "viewer-proof.json", proof)
+                inputs = exact_viewer_inputs(proof, rules_sha=engine.rules.sha256)
 
-            stage = "input"
-            final = notice.engine_round_result(engine.rules, fixture_path)
-            points = final["roundScore"]["awardedPoints"]
-            stage = "score"
-            card, measurements = candidate_score(
-                exact,
-                proof,
-                inputs,
-                row["viewerProof"]["sha256"],
-                round_win,
-                abs(points[0] - points[1]),
-                engine,
-                solver,
-                profile,
-            )
-            row["scorecard"] = card
-            row["scoreInputs"] = {
-                **measurements,
-                **variety,
-            }
-            failures = [
-                reason
-                for reason in card["gateReasons"]
-                if reason not in PUBLICATION_PENDING
-            ]
-            if failures:
-                row.update(status="rejected", stage=stage, reasons=failures)
-                return False
-            scored = ScoredCandidate(row, final)
-
-        stage = "score"
-        if prefer_score_qualified_nonlead and not supplies_score_qualified_nonlead(
-            row["provedMechanism"], row["scorecard"]
-        ):
-            row.update(
-                status="deferred",
-                stage=stage,
-                reasons=["score_qualified_nonlead_preferred"],
-            )
-            return scored
-
-        stage = "input"
-        bundle = notice.build_notice_bundle(
-            engine.rules, profile, fixture=fixture_path, golden=row["id"]
-        )
-        notice.validate_notice_bundle(bundle, scored.final, fixture=fixture_path)
-        check_names(bundle.value["identity"])
-        bundle_file = directory / "bundle.json"
-        row["bundle"] = write_json(bundle_file, bundle.to_dict())
-
-        stage = "hook_layout"
-        hook = directory / "hook"
-        try:
-            check_hook(bundle_file, bundle.bundle_sha256, hook)
-        finally:
-            evidence = hook / "hook-layout-evidence.json"
-            if evidence.is_file():
-                row["hookLayout"] = {
-                    "directory": hook.name,
-                    "files": [
-                        file_receipt(path)
-                        for path in sorted(hook.iterdir())
-                        if path.is_file()
-                    ],
+                stage = "input"
+                check_attempt_time(deadline, priority_cutoff)
+                final = notice.engine_round_result(engine.rules, fixture_path)
+                points = final["roundScore"]["awardedPoints"]
+                stage = "score"
+                check_attempt_time(deadline, priority_cutoff)
+                card, measurements = candidate_score(
+                    exact,
+                    proof,
+                    inputs,
+                    row["viewerProof"]["sha256"],
+                    round_win,
+                    abs(points[0] - points[1]),
+                    engine,
+                    solver,
+                    profile,
+                )
+                row["scorecard"] = card
+                row["scoreInputs"] = {
+                    **measurements,
+                    **variety,
                 }
+                failures = [
+                    reason
+                    for reason in card["gateReasons"]
+                    if reason not in PUBLICATION_PENDING
+                ]
+                if failures:
+                    row.update(status="rejected", stage=stage, reasons=failures)
+                    return False
+                scored = ScoredCandidate(row, final)
 
-        stage = "media_preflight"
-        with TemporaryDirectory() as scratch:
-            video, evidence_files, media = render_candidate(
-                bundle, renderer, Path(scratch), ffmpeg
+            stage = "score"
+            check_attempt_time(deadline, priority_cutoff)
+            if prefer_score_qualified_nonlead and not supplies_score_qualified_nonlead(
+                row["provedMechanism"], row["scorecard"]
+            ):
+                row.update(
+                    status="deferred",
+                    stage=stage,
+                    reasons=["score_qualified_nonlead_preferred"],
+                )
+                return scored
+
+            check_attempt_time(deadline, priority_cutoff)
+            stage = "input"
+            bundle = notice.build_notice_bundle(
+                engine.rules, profile, fixture=fixture_path, golden=row["id"]
             )
-            for path in evidence_files:
-                shutil.copyfile(path, directory / path.name)
-            row["fullLayout"] = [
-                file_receipt(directory / path.name) for path in evidence_files
-            ]
-            row["mediaPreflight"] = write_json(directory / "media.json", media)
-            row["video"] = file_receipt(shutil.move(video, directory / video.name))
-        row.update(
-            status="passed", stage=stage, reasons=["candidate_preflights_passed"]
-        )
-        return True
+            notice.validate_notice_bundle(bundle, scored.final, fixture=fixture_path)
+            check_names(bundle.value["identity"])
+            bundle_file = directory / "bundle.json"
+            row["bundle"] = write_json(bundle_file, bundle.to_dict())
+
+            stage = "hook_layout"
+            hook = directory / "hook"
+            try:
+                check_attempt_time(deadline, priority_cutoff)
+                check_hook(bundle_file, bundle.bundle_sha256, hook)
+            finally:
+                evidence = hook / "hook-layout-evidence.json"
+                if evidence.is_file():
+                    row["hookLayout"] = {
+                        "directory": hook.name,
+                        "files": [
+                            file_receipt(path)
+                            for path in sorted(hook.iterdir())
+                            if path.is_file()
+                        ],
+                    }
+
+            stage = "media_preflight"
+            with TemporaryDirectory() as scratch:
+                check_attempt_time(deadline, priority_cutoff)
+                video, evidence_files, media = render_candidate(
+                    bundle, renderer, Path(scratch), ffmpeg
+                )
+                check_attempt_time(deadline, priority_cutoff)
+                for path in evidence_files:
+                    shutil.copyfile(path, directory / path.name)
+                row["fullLayout"] = [
+                    file_receipt(directory / path.name) for path in evidence_files
+                ]
+                row["mediaPreflight"] = write_json(directory / "media.json", media)
+                row["video"] = file_receipt(shutil.move(video, directory / video.name))
+            check_attempt_time(deadline, priority_cutoff)
+            row.update(
+                status="passed", stage=stage, reasons=["candidate_preflights_passed"]
+            )
+            return True
     except SearchBudgetExhausted as error:
         (directory / "candidate.mp4").unlink(missing_ok=True)
+        row.pop("video", None)
+        priority_exhausted = isinstance(error, PriorityBudgetExhausted)
         # An alarm may interrupt diagnostic collection after the meter has already refused.
         cause = error.__context__
         while cause is not None and not isinstance(cause, EncodedLoudnessError):
             cause = cause.__context__
-        if cause is None:
-            row.update(status="rejected", stage=stage, reasons=["time_budget"])
-        else:
+        if cause is not None:
             row.update(status="rejected", stage=stage, reasons=[cause.code])
             if stage == "media_preflight":
                 row["encodedAudioRejection"] = retain_meter_refusal(
                     cause,
                     bundle_sha256=bundle.bundle_sha256,
                 )
+        elif priority_exhausted and stage == "score" and scored is not None:
+            row.update(status="deferred", stage=stage, reasons=["priority_time_budget"])
+            return scored
+        else:
+            reason = "priority_time_budget" if priority_exhausted else "time_budget"
+            row.update(status="rejected", stage=stage, reasons=[reason])
+        if priority_exhausted:
+            return False
         raise
     except EncodedLoudnessError as error:
         row.update(status="rejected", stage=stage, reasons=[error.code])
@@ -858,6 +962,12 @@ def search(
                 ffmpeg=ffmpeg,
                 preferred_mechanism=preferred_mechanism,
                 prefer_score_qualified_nonlead=prefer_score_qualified_nonlead,
+                deadline=deadline,
+                priority_cutoff=(
+                    fill_start
+                    if prefer_score_qualified_nonlead and len(qualified) < target
+                    else None
+                ),
                 cached=cached,
             )
         finally:

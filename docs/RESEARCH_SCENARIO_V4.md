@@ -63,6 +63,11 @@ gates first. Provisional clips remain eligible for fill. The producer reuses
 their fixture, proof, replay result and scorecard when it resumes them. The
 fill queue is bounded by that supply goal in deals, and the final third of
 the remaining search window is reserved for normal fill below the raw target.
+Priority work yields at that cutoff. A scored clip can join the fill queue
+with its cached evidence if bundle building has yet to begin.
+An attempt interrupted by the fill cutoff records `priority_time_budget`.
+If the AAC meter already refused the clip, the index keeps the refusal and
+its receipt. The shard deadline still bounds backfill.
 After reaching the raw target, a shard that is still short can use the
 remaining round and time budgets to retain up to one additional qualifying
 non-LEAD clip that meets the base floor. The hosted target of five therefore
