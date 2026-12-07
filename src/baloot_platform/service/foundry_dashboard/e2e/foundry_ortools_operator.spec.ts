@@ -435,10 +435,15 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
         await expect(performanceButton).toBeFocused();
         await page.keyboard.press('Shift+Tab');
         await expect(close).toBeFocused();
-        const layout = await performanceHeader.evaluate((performance) => {
+        const layout = await performanceHeader.evaluate(async (performance) => {
           const drawer = performance.closest<HTMLElement>('.drawer')!;
           const shell = drawer.querySelector(':scope > header')!;
           const close = shell.querySelector('button')!;
+          // The translating drawer can skew fractional DOM bounds until it settles.
+          const entrance = drawer.getAnimations().find((animation) =>
+            animation instanceof CSSAnimation && animation.animationName === 'drawer-in',
+          );
+          await entrance?.finished;
           drawer.scrollTop = 0;
           const drawerTop = drawer.getBoundingClientRect().top;
           // Scroll past where the performance heading sits in normal flow.
@@ -466,8 +471,7 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
             performanceClearsShell: performance.getBoundingClientRect().bottom <= headerBounds.top,
             titleClear: labelIsClear(shell.querySelector('h2')!),
             statusClear: labelIsClear(shell.querySelector('span')!),
-            closeWidth: button.width,
-            closeHeight: button.height,
+            closeSize: {width: button.width, height: button.height},
             closeClear: samples.every((x) => samples.every((y) => close.contains(document.elementFromPoint(
               button.left + button.width * x, button.top + button.height * y,
             )))),
@@ -480,8 +484,38 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
           shellAtTop: true, performanceClearsShell: true, titleClear: true, statusClear: true,
           closeClear: true, closeFocusVisible: true,
         });
-        expect(layout.closeWidth).toBeGreaterThanOrEqual(44);
-        expect(layout.closeHeight).toBeGreaterThanOrEqual(44);
+        const expectCloseSize = (
+          size: {width: number; height: number},
+          expected = {width: true, height: true},
+        ) => {
+          expect({width: size.width >= 44, height: size.height >= 44},
+            `Close target measures ${size.width} × ${size.height} CSS px`,
+          ).toEqual(expected);
+        };
+        expectCloseSize(layout.closeSize);
+        if (width === 320) {
+          for (const axis of ['width', 'height'] as const) {
+            const {undersized, restored} = await close.evaluate((button, axis) => {
+              const measure = () => {
+                const {width, height} = button.getBoundingClientRect();
+                return {width, height};
+              };
+              const previousStyle = button.getAttribute('style');
+              let undersized;
+              try {
+                button.style.setProperty(axis, '43.75px');
+                undersized = measure();
+              } finally {
+                if (previousStyle === null) button.removeAttribute('style');
+                else button.setAttribute('style', previousStyle);
+              }
+              return {undersized, restored: measure()};
+            }, axis);
+            expect(undersized[axis]).toBe(43.75);
+            expectCloseSize(undersized, {width: axis !== 'width', height: axis !== 'height'});
+            expectCloseSize(restored);
+          }
+        }
         await page.screenshot({path: test.info().outputPath(`terminal-run-header-${width}.png`)});
         await page.keyboard.press('Enter');
         await expect(drawerLayer).not.toBeAttached();
