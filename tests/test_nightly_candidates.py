@@ -2086,6 +2086,7 @@ def run_scored_search(
     render_seconds=None,
     alarm=False,
     audio_refusal=None,
+    cutoff_crossing_candidate=None,
 ):
     output.mkdir(parents=True)
     clock = 0
@@ -2096,6 +2097,7 @@ def run_scored_search(
     timer_calls = []
     handler = None
     scratch_files = []
+    cross_cutoff_after_read = False
 
     def set_handler(_signal, new):
         nonlocal handler
@@ -2115,14 +2117,26 @@ def run_scored_search(
             handler(None, None)
         clock = end
 
+    def monotonic():
+        nonlocal cross_cutoff_after_read
+        now = clock
+        if cross_cutoff_after_read:
+            cross_cutoff_after_read = False
+            advance(deadline - deadline / nightly.PROVISIONAL_FILL_BUDGET_DIVISOR - now)
+        return now
+
     def prefixes(*_):
+        nonlocal cross_cutoff_after_read
         deal, positions = next(planned)
         for play, (mechanism, base, *options) in enumerate(positions):
+            name = f"{deal}.{play}"
+            if name == cutoff_crossing_candidate:
+                cross_cutoff_after_read = True
             hints, seconds, refuses = options or ({mechanism}, 1, False)
             yield (
                 {
                     "playActions": [{}] * play,
-                    "name": f"{deal}.{play}",
+                    "name": name,
                     "mechanism": mechanism,
                     "base": base,
                     "seconds": seconds,
@@ -2237,7 +2251,7 @@ def run_scored_search(
         legal_actions=lambda _: ("HA", "HK"),
     )
     monkeypatch.setattr(nightly, "synthetic_prefixes", prefixes)
-    monkeypatch.setattr(nightly, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(nightly, "time", SimpleNamespace(monotonic=monotonic))
     monkeypatch.setattr(
         nightly,
         "signal",
@@ -2338,6 +2352,50 @@ def test_score_crossing_fill_cutoff_harvests_cached_fallback_first(
     assert events.index(("render", "0.0")) < events.index(("bundle", "1.0"))
     for stage in ("round_proof", "viewer_proof", "replay", "score"):
         assert events.count((stage, "0.0")) == events.count((stage, "1.0")) == 1
+
+
+def test_dispatch_crossing_fill_cutoff_keeps_the_priority_cutoff(
+    tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
+):
+    lead, capture = "LEAD", "FOLLOW_SUIT_CAPTURE"
+    deals = [[(lead, 59, {lead}, 19, False)], [(capture, 60)]] + [[]] * 3
+    index, events = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard",
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=5,
+        deadline=30,
+        cutoff_crossing_candidate="1.0",
+        render_seconds={"1.0": 30},
+    )
+    first, preferred = index["candidates"]
+    assert index["qualified"] == [first["id"]]
+    assert preferred["reasons"] == ["time_budget"]
+    assert events.index(("render", "0.0")) < events.index(("bundle", "1.0"))
+
+
+def test_backfill_reaching_target_skips_provisional_extra_clip(
+    tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
+):
+    lead, capture = "LEAD", "FOLLOW_SUIT_CAPTURE"
+    deals = [[(lead, 59)]] * 4 + [[(capture, 59)], [(capture, 60)]]
+    index, events = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard",
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=4,
+        deadline=30,
+        render_seconds={"2.0": 16},
+    )
+    expected = ["0.0", "1.0", "2.0", "3.0", "5.0"]
+    assert [name for stage, name in events if stage == "render"] == expected
+    assert [
+        row["exactStateId"] for row in index["candidates"] if row["id"] in index["qualified"]
+    ] == expected
 
 
 @pytest.mark.parametrize(

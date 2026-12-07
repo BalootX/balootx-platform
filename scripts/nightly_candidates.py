@@ -952,7 +952,7 @@ def search(
                     prefix,
                     hints,
                     preferred_mechanism=COMPLEMENTARY_MECHANISM,
-                    prefer_score_qualified_nonlead=prioritizing_score_supply(),
+                    prefer_score_qualified_nonlead=score_supply_short(),
                 )
                 if result is True:
                     break
@@ -1001,13 +1001,16 @@ def search(
     for seed, contract, prefixes in fill_order():
         provisional = []
         for prefix, hints, cached in prefixes:
-            if not prioritizing_score_supply():
+            prefer_nonlead = prioritizing_score_supply()
+            if not prefer_nonlead:
                 fill_provisionals()
                 if done():
                     return
                 if fill_deal(provisional):
                     break
                 provisional.clear()
+                # Backfill may have filled the raw target while supply is short.
+                prefer_nonlead = len(qualified) >= target
             if len(qualified) >= target and hints == {PublicPlayMechanism.LEAD}:
                 continue
             result = attempt(
@@ -1016,7 +1019,7 @@ def search(
                 prefix,
                 hints,
                 cached=cached,
-                prefer_score_qualified_nonlead=prioritizing_score_supply(),
+                prefer_score_qualified_nonlead=prefer_nonlead,
             )
             if result is True:
                 break
