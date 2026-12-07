@@ -2620,6 +2620,8 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
   const [profileValidation, setProfileValidation] = useState<ProfileValidation | null>(null);
   const [profileCompilation, setProfileCompilation] = useState<BundleCompilation | null>(null);
   const [profileCompilationError, setProfileCompilationError] = useState('');
+  const [proofIdentity, setProofIdentity] = useState('');
+  const [proofCompilationIdentity, setProofCompilationIdentity] = useState('');
   const [previewBundle, setPreviewBundle] = useState<ConfigBundle | null>(null);
   const [previewBaseRevision, setPreviewBaseRevision] = useState('');
   const [family, setFamily] = useState('rules');
@@ -2717,6 +2719,7 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
     const profile = newer ?? full;
     setLoadedProfile(profile); setDraft(newer ? copyJson(newer.payload) : nextDraft);
     setProfileValidation(null); setProfileCompilation(null); setProfileCompilationError(''); setPreviewBundle(null);
+    setProofIdentity(''); setProofCompilationIdentity('');
     setRawInput((current) => current?.revisionId === full.revisionId ? current : null);
     setSchedule(blankProfileSchedule); setScheduleError(null);
   }, []);
@@ -2784,6 +2787,7 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
   const visibleSiblingRevisions = showAllRevisions ? siblingRevisions : siblingRevisions.slice(0, 12);
   useEffect(() => { setCompareRevision(siblingRevisions[0]?.revisionId || ''); }, [selected?.revisionId, siblingRevisions[0]?.revisionId]);
   useEffect(() => { setShowAllRevisions(false); }, [selected?.revisionId]);
+  const profileProofIdentity = selected ? `${selected.revisionId}:${selected.etag}:${selected.payloadSha256}` : '';
   const changed = useMemo(() => diffPaths((selected?.payload || {}) as JsonValue, (draft || {}) as JsonValue), [selected, draft]);
   const draftText = useMemo(() => draft ? JSON.stringify(draft, null, 2) : '', [draft]);
   const rawText = rawInput && rawInput.revisionId === selected?.revisionId ? rawInput.text : draftText;
@@ -2832,6 +2836,7 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
   const updateAt = (path: (string | number)[], value: JsonValue) => {
     if (!draftEditable) return;
     setProfileValidation(null); setProfileCompilation(null); setProfileCompilationError(''); setPreviewBundle(null);
+    setProofIdentity(''); setProofCompilationIdentity('');
     setDraft((current) => {
       if (path.length === 0 && value && typeof value === 'object' && !Array.isArray(value)) return copyJson(value);
       const next = copyJson(current || {}); let cursor: any = next;
@@ -2955,31 +2960,47 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
     </div>;
   };
   const validateDraft = async () => {
-    if (!selected || selected.status !== 'draft' || changed.length) return; setSaving(true);
+    if (!selected || selected.status !== 'draft' || changed.length || saving) return;
+    setSaving(true);
     try {
       const result=await api<ProfileValidation>(`/api/v2/configuration/profiles/${selected.revisionId}:validate`, {method:'POST',headers:adminHeaders()});
-      setProfileValidation(result); setMessage(t("settings.rules_validation_ready"));
-    } catch(error) { setProfileValidation(null); setMessage((error as Error).message); } finally { setSaving(false); }
+      if (result.revisionId !== selected.revisionId || result.etag !== selected.etag || result.payloadSha256 !== selected.payloadSha256) {
+        throw new Error(t("settings.unsaved_changes_proof_mismatch"));
+      }
+      setProfileValidation(result); setProofIdentity(profileProofIdentity); setMessage(t("settings.rules_validation_ready"));
+    } catch(error) { setProfileValidation(null); setProofIdentity(''); setMessage(configurationErrorCopy(error)); } finally { setSaving(false); }
   };
   const beginDrawerRequest = () => {
     const ownsDrawer = setDrawer(null);
     const intent = profileIntent.current;
     return () => ownsDrawer() && intent === profileIntent.current;
   };
-  const canCompare = Boolean(selected && compareRevision && compareRevision !== selected.revisionId && !familyRevisionRead);
+  const compared = visibleSiblingRevisions.find((item) => item.revisionId === compareRevision);
+  const comparisonPair = selected && compared ? JSON.stringify([selected.revisionId, selected.etag, compared.revisionId, compared.etag]) : null;
+  const [comparisonError, setComparisonError] = useState<{pair:string; message:string} | null>(null);
+  const visibleComparisonPair = useRef<string | null>(null);
+  useEffect(() => {
+    visibleComparisonPair.current = comparisonPair;
+    setComparisonError(null);
+    return () => { visibleComparisonPair.current = null; };
+  }, [comparisonPair]);
+  const canCompare = Boolean(comparisonPair && !familyRevisionRead);
   const compareProfile = async () => {
-    if (!selected || !canCompare) return;
+    if (!selected || !compared || !comparisonPair || !canCompare) return;
     const ownsDrawer = beginDrawerRequest();
+    const ownsResult = () => ownsDrawer() && visibleComparisonPair.current === comparisonPair;
+    setComparisonError(null);
     try {
-      const result = await api<JsonObject>(`/api/v1/configuration-registry/profiles:compare?left=${encodeURIComponent(compareRevision)}&right=${encodeURIComponent(selected.revisionId)}`);
-      if (!ownsDrawer()) return;
+      const result = await api<JsonObject>(`/api/v1/configuration-registry/profiles:compare?left=${encodeURIComponent(compared.revisionId)}&right=${encodeURIComponent(selected.revisionId)}`);
+      if (!ownsResult()) return;
       setDrawer({kind:'config-compare', title:t("settings.m_98653333fd6a"), subtitle:`${familyMeta[selected.family]?.label || selected.family}`, content:<ConfigComparison value={result} />, audit:result});
     } catch (error) {
-      if (ownsDrawer()) setMessage((error as Error).message);
+      if (ownsResult()) setComparisonError({pair:comparisonPair, message:(error as Error).message});
     }
   };
   const transitionProfile = async (action: 'publish' | 'reject' | 'retire') => {
-    if (!selected) return;
+    if (!selected || saving) return;
+    if (action === 'publish' && (changed.length || proofIdentity !== profileProofIdentity || proofCompilationIdentity !== profileProofIdentity || !profileValidation?.valid || !profileCompilation?.publishable)) return;
     if (action !== 'publish' && transitionReason.trim().length < 2) { setMessage(t("settings.m_5c725248e82f")); return; }
     setSaving(true);
     const intent = ++profileIntent.current;
@@ -3031,8 +3052,8 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
     try {
       const created=await api<ConfigBundle>('/api/v2/configuration/bundles', {method:'POST',headers:adminHeaders(),body:JSON.stringify({bundleId:base.bundleId,version:nextPatchVersion(base.version),mode:base.mode||'full',componentRevisions,scope:'global',rolloutPercentage:100,rolloutSeed:'default',supersedesRevisionId:base.revisionId,publish:false,allowDraftComponents:selected.status==='draft'})});
       const compilation=await longApi<BundleCompilation>(`/api/v2/configuration/bundles/${created.revisionId}:compile`, {method:'POST',headers:adminHeaders()});
-      setPreviewBundle(created); setProfileCompilation(compilation); setProfileCompilationError(''); setMessage(compilation.publishable?t("settings.rules_compile_ready"):t("settings.rules_compile_blocked")); await load();
-    } catch(error) { const message=configurationErrorCopy(error); setProfileCompilation(null); setProfileCompilationError(message); setPreviewBundle(null); setMessage(''); } finally { setSaving(false); }
+      setPreviewBundle(created); setProfileCompilation(compilation); setProfileCompilationError(''); setProofCompilationIdentity(profileProofIdentity); setMessage(compilation.publishable?t("settings.rules_compile_ready"):t("settings.rules_compile_blocked")); await load();
+    } catch(error) { const message=configurationErrorCopy(error); setProfileCompilation(null); setProofCompilationIdentity(''); setProfileCompilationError(message); setPreviewBundle(null); setMessage(''); } finally { setSaving(false); }
   };
   const runBundleDrawerMutation = async (mutate: () => Promise<ConfigBundle>, message:string, drawer: (result:ConfigBundle) => NonNullable<DrawerState>) => {
     const ownsDrawer = beginDrawerRequest();
@@ -3130,6 +3151,7 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
           <label className="revision-picker"><span>{t("settings.rules_revision_picker")}</span><select disabled={!editorReady} value={familyRevisionRead && familyRevisionRead.state !== 'ready' ? familyRevisionRead.item.revisionId : selected.revisionId} onChange={(event) => selectRevision(event.currentTarget.value, event.currentTarget)}>{profiles.filter((item)=>item.family===family&&item.profileId===selected.profileId).sort((left,right)=>right.sequence-left.sequence).map((item)=><option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {statusLabel[item.status]||item.status}</option>)}</select></label>
           {editorReady && <>
           <div className="config-compare"><label><span>{t("settings.m_6dd224c3be6a")}</span><select value={compareRevision} disabled={Boolean(familyRevisionRead)} onChange={(event)=>{setDrawer(null);setCompareRevision(event.target.value);}}><option value="">{t("settings.m_b8dbfafadb8e")}</option>{visibleSiblingRevisions.map((item) => <option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {date.format(new Date(item.updatedAt))} · {statusLabel[item.status] || item.status}</option>)}</select></label><button className="quiet" disabled={!canCompare} onClick={compareProfile}>{t("settings.m_f40dce86288e")}</button>{siblingRevisions.length > 12 && <button className="quiet" type="button" onClick={() => setShowAllRevisions((current) => !current)}>{showAllRevisions ? t("workflow.revision_history_recent") : t("workflow.revision_history_all")}</button>}</div>
+          {comparisonError && comparisonError.pair === comparisonPair && <div className="configuration-incompatibility" role="alert">{comparisonError.message}</div>}
           {selected.localSchedule && <dl className="profile-schedule-fields profile-schedule-saved" aria-label={t("settings.profile_schedule_saved")}>
             {selected.localSchedule.effectiveFrom && <div><dt>{t("settings.profile_schedule_start")}</dt><dd><bdi dir="ltr">{selected.localSchedule.effectiveFrom}</bdi></dd></div>}
             {selected.localSchedule.effectiveUntil && <div><dt>{t("settings.profile_schedule_end")}</dt><dd><bdi dir="ltr">{selected.localSchedule.effectiveUntil}</bdi></dd></div>}
