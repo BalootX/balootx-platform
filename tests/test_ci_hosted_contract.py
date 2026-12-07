@@ -1067,10 +1067,19 @@ _Changelog_:
     assert run_pr_format(root, tmp_path, event=pr_event(title="a" * 70, body=body)).returncode == 0
 
 
+def test_pull_request_format_uses_real_changelog_after_fenced_example(root, tmp_path):
+    body = PR_BODY.replace(
+        "Changelog: none",
+        "> ~~~markdown\n> Changelog: Example only.\n> ~~~\nChangelog: Add the new check.",
+    )
+    assert run_pr_format(root, tmp_path, event=pr_event(body=body)).returncode == 0
+
+
 @pytest.mark.parametrize(("title", "message"), [
     (" ", "empty"), ("Update\nchecks", "single line"), ("a" * 71, "70 characters"),
     ("[WIP] Update checks", "status tag"), ("Draft: Update checks", "status tag"),
     ("Update checks (do not merge)", "status tag"), ("Update checks 2026-01-01", "YYYY-MM-DD"),
+    ("Update checks DRAFT:", "status tag"), ("\nUpdate checks", "single line"),
 ])
 def test_pull_request_format_rejects_invalid_titles(root, tmp_path, title, message):
     result = run_pr_format(root, tmp_path, event=pr_event(title=title))
@@ -1082,10 +1091,20 @@ def test_pull_request_format_rejects_invalid_titles(root, tmp_path, title, messa
     ("Refs #42", "No issue: <!-- no reason -->", "Closes #n"),
     ("Refs #42", "Background\nRefs #42", "Closes #n"),
     ("Refs #42", "Closes #42oops", "Closes #n"),
+    ("Refs #42", "Closes #0", "Closes #n"),
+    ("Refs #42", "Closes #42-typo", "Closes #n"),
+    ("Refs #42", "Closes #42_typo", "Closes #n"),
     ("What: Update the record.", "What: **", "What:"),
+    ("What: Update the record.", "What: <br>", "What:"),
+    ("What: Update the record.", "What: &nbsp;", "What:"),
     ("What: Update the record.", "What:\n## Notes\nOther detail.", "What:"),
     ("Why: Preserve evidence.", "**Why:** <!--\nfill me\n-->", "Why:"),
     ("Changelog: none", "Changelog: <!-- unfinished comment", "Changelog:"),
+    ("Changelog: none", "Changelog: Document the change. <!-- unfinished", "unfinished HTML comment"),
+    ("Changelog: none", "Changelog:\nRefs #42v2 adds tagged proof.", "Changelog:"),
+    ("Changelog: none", "Changelog:\n> ---", "Changelog:"),
+    ("Changelog: none", "Changelog:\n```markdown\nExample text.\n```", "Changelog:"),
+    ("Changelog: none", "~~~markdown\nChangelog: Example text.\n~~~", "Changelog:"),
 ])
 def test_pull_request_format_rejects_missing_values(root, tmp_path, old, new, message):
     result = run_pr_format(root, tmp_path, event=pr_event(body=PR_BODY.replace(old, new)))

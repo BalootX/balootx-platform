@@ -1,6 +1,7 @@
 """Check PR metadata from the GitHub Actions event without echoing its values."""
 
 import argparse
+from html import unescape
 import json
 from pathlib import Path
 import re
@@ -10,7 +11,9 @@ import sys
 DEPENDENCY_BOTS = {"dependabot[bot]", "renovate[bot]", "app/dependabot", "app/renovate"}
 TITLE_LIMIT = 70
 STATUS = r"(?:wip|draft|do\s+not\s+merge|dnm|todo|blocked|in\s+progress)"
-STATUS_TAG = re.compile(rf"^[\[(]{STATUS}[\])]|^{STATUS}\s*:|[\[(]{STATUS}[\])]$", re.I)
+STATUS_TAG = re.compile(
+    rf"^[\[(]{STATUS}[\])]|^{STATUS}\s*:|[\[(]{STATUS}[\])]$|(?:^|\s){STATUS}\s*:$", re.I,
+)
 ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 FIELDS = ("What", "Why", "Test", "Changelog")
 FIELD_NAMES = "|".join(FIELDS)
@@ -20,15 +23,21 @@ FIELD = re.compile(
     rf"^(?:{EMPHASIS}(?P<formatted>{FIELD_NAMES}){SEPARATOR}|(?P<plain>{FIELD_NAMES}):)(?P<value>.*)$"
 )
 NO_ISSUE = re.compile(rf"^(?:{EMPHASIS}no issue{SEPARATOR}|no issue:)(?P<reason>.*)$", re.I)
-ISSUE = re.compile(r"^(?:\*{1,3}|_{1,3})?(?:closes|refs)\s+(?:[\w.-]+/[\w.-]+)?#\d+\b", re.I)
-HTML_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
+ISSUE_PREFIX = r"^(?:\*{1,3}|_{1,3})?(?:closes|refs)\s+(?:[\w.-]+/[\w.-]+)?#"
+ISSUE_DIRECTIVE = re.compile(ISSUE_PREFIX, re.I)
+CLOSING_EMPHASIS = r"(?:\*{1,3}|_{1,3})?"
+ISSUE = re.compile(rf"{ISSUE_PREFIX}[1-9][0-9]*(?={CLOSING_EMPHASIS}(?:$|\s|[,.;:)\]](?=$|\s)))", re.I)
+HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+HTML_TAG = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?/?>")
 HEADING = re.compile(r"^#{1,6}(?:\s|$)")
 RULE = re.compile(r"^(?:[-*_]\s*){3,}$")
+FENCE = re.compile(r"(?P<marker>`{3,}|~{3,})(?P<ending>.*)")
 PREFIX = re.compile(r"^(?:(?:>\s*)+|(?:(?:#{1,6}|[-*+])\s+))+")
 
 
 def has_value(text):
-    return bool(re.search(r"[^\s*_~`]", text))
+    normalized = unescape(HTML_TAG.sub("", PREFIX.sub("", text.strip()))).strip()
+    return bool(re.search(r"[^\s*_~`]", normalized)) and not RULE.fullmatch(normalized)
 
 
 def is_issue_link(row):
@@ -37,13 +46,32 @@ def is_issue_link(row):
 
 
 def body_errors(body):
+    cleaned, unfinished_comment, _ = HTML_COMMENT.sub("", body).partition("<!--")
+    if unfinished_comment:
+        yield "Close the unfinished HTML comment in the PR body."
+
     has_link = None
     fields = set()
     pending = None
-    for line in HTML_COMMENT.sub("", body).splitlines():
+    fence_marker = ""
+    for line in cleaned.splitlines():
         line = line.strip()
         row = PREFIX.sub("", line).strip()
-        if not row or RULE.fullmatch(line):
+        fence = FENCE.fullmatch(row)
+        if fence_marker:
+            if fence and fence["marker"].startswith(fence_marker) and not fence["ending"].strip():
+                fence_marker = ""
+            continue
+        if fence:
+            if has_link is None:
+                has_link = False
+            pending = None
+            fence_marker = fence["marker"]
+            continue
+        if not row:
+            continue
+        if RULE.fullmatch(row):
+            pending = None
             continue
         if has_link is None:
             has_link = is_issue_link(row)
@@ -55,12 +83,11 @@ def body_errors(body):
             else:
                 pending = name
         elif pending:
-            # An empty label can take a value on the next content line in its section.
-            if HEADING.match(line) or is_issue_link(row):
-                pending = None
-            elif has_value(row):
+            # A field's continuation is content, never an issue directive or a new section.
+            starts_section = HEADING.match(line) or ISSUE_DIRECTIVE.match(row) or NO_ISSUE.match(row)
+            if not starts_section and has_value(row):
                 fields.add(pending)
-                pending = None
+            pending = None
 
     if not has_link:
         yield "Start the body with Closes #n, Refs #n, or No issue: <reason>."
@@ -73,7 +100,7 @@ def title_errors(title):
     cleaned = title.strip()
     if not cleaned:
         yield "PR title is empty."
-    if "\n" in cleaned or "\r" in cleaned:
+    if title and title.splitlines() != [title]:
         yield "PR title must be a single line."
     if len(cleaned) > TITLE_LIMIT:
         yield f"PR title exceeds {TITLE_LIMIT} characters."
