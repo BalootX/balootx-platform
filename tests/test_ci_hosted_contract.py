@@ -1085,11 +1085,46 @@ def test_pull_request_format_uses_real_changelog_after_fenced_example(root, tmp_
     assert pr_format_check.body_metadata(body)[1]["Changelog"] == "Add the new check."
 
 
+@pytest.mark.parametrize("example", [
+    "- ~~~\n  Changelog: Example only.\n\n",
+    "1. Example\n\n   ~~~\n   Changelog: Example only.\n\n",
+    "> - ~~~\n>   Changelog: Example only.\n>\n",
+])
+def test_pull_request_format_resumes_after_list_fence_outdent(root, tmp_path, example):
+    body = PR_BODY.replace("Changelog: none", f"{example}Changelog: Add the new check.")
+    assert run_pr_format(root, tmp_path, event=pr_event(body=body)).returncode == 0
+    assert pr_format_check.body_metadata(body)[1]["Changelog"] == "Add the new check."
+
+
+@pytest.mark.parametrize("example", [
+    "\n    Changelog: Example only.",
+    "\n\tChangelog: Example only.",
+    ">\n>     Changelog: Example only.",
+    "\nUse `sample\nChangelog: Example only.\nend` in help.",
+    "> Use `sample\n> Changelog: Example only.\n> end` in help.",
+    "> Use `sample\nChangelog: Example only.\n> end` in help.",
+    "- Use `sample\nChangelog: Example only.\n  end` in help.",
+    "\nUse ``<!-- sample\nChangelog: Example only.`` in help.",
+])
+def test_pull_request_format_ignores_labels_inside_code(root, tmp_path, example):
+    body = PR_BODY.replace("Changelog: none", example)
+    result = run_pr_format(root, tmp_path, event=pr_event(body=body))
+    assert result.returncode == 1
+    assert "Fill in Changelog:" in result.stderr
+    assert "Changelog" not in pr_format_check.body_metadata(body)[1]
+
+    body += "\nChangelog: Add the new check."
+    assert run_pr_format(root, tmp_path, event=pr_event(body=body)).returncode == 0
+    assert pr_format_check.body_metadata(body)[1]["Changelog"] == "Add the new check."
+
+
 @pytest.mark.parametrize(("value", "selected"), [
     ("Add the check. <!-- unfinished", "Add the check."),
     ("Explain \\(syntax\\) and `<!--` markers.", "Explain \\(syntax\\) and `<!--` markers."),
     ("`<!-- hidden -->` stays visible.", "`<!-- hidden -->` stays visible."),
     ("Write \\`<!-- omitted -->\\` in docs.", "Write \\`\\` in docs."),
+    ("Explain `<!--\nmarker` in the guide.", "Explain `<!-- marker` in the guide."),
+    ("\n    Record the test.", "Record the test."),
     ("\n[](/example)\n1. Record the test.", "Record the test."),
 ])
 def test_pull_request_format_keeps_active_field_text(value, selected):

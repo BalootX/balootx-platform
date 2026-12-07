@@ -54,9 +54,10 @@ BACKTICKS = re.compile(r"`+")
 CODE_LINE_END = re.compile(r"[\r\n]")
 
 
-def strip_comments(text):
-    """Return visible text and whether an HTML comment extends beyond it."""
-    if "<!--" not in text:
+def scan_inline(text, *, fold_at_depth=None):
+    """Strip comments, or fold code spans within a Markdown paragraph."""
+    fold_code = fold_at_depth is not None
+    if "<!--" not in text and not (fold_code and "`" in text):
         return text, False
     output = []
     cursor = 0
@@ -66,6 +67,11 @@ def strip_comments(text):
         output.extend(text[cursor : match.start()])
         cursor = match.end()
         if match[0] == "<!--":
+            if fold_code:
+                end = text.find("-->", cursor)
+                cursor = len(text) if end < 0 else end + 3
+                output.extend(text[match.start() : cursor])
+                continue
             while True:
                 end = text.find("-->", cursor)
                 if end < 0:
@@ -98,7 +104,7 @@ def strip_comments(text):
         if not size:
             continue
         if start >= line_end:
-            newline = CODE_LINE_END.search(text, start)
+            newline = None if fold_code else CODE_LINE_END.search(text, start)
             line_end = newline.start() if newline else len(text)
             runs.clear()
             for run in BACKTICKS.finditer(text, start, line_end):
@@ -107,7 +113,13 @@ def strip_comments(text):
         closer = bisect_left(candidates, cursor)
         if closer < len(candidates):
             cursor = candidates[closer] + size
-        output.extend(text[start:cursor])
+        span = text[start:cursor]
+        if fold_code and CODE_LINE_END.search(span):
+            first, *rest = re.split(r"\r\n|[\r\n]", span)
+            span = " ".join(
+                [first, *(block_line(line, fold_at_depth, lazy=True) for line in rest)]
+            )
+        output.extend(span)
 
     output.extend(text[cursor:])
     return "".join(output), False
@@ -125,7 +137,7 @@ def advance_columns(columns, prefix):
     return columns - offset + len((" " * offset + prefix).expandtabs(4))
 
 
-def opening_block(line):
+def line_layout(line):
     depth = columns = position = 0
     while True:
         if quote := QUOTE.match(line, position):
@@ -139,38 +151,78 @@ def opening_block(line):
             break
     line = line[position:]
     content = line.lstrip(" \t")
-    marker = opens_fence(content)
-    if marker is None:
-        return None
     indent = advance_columns(columns, line[: len(line) - len(content)])
-    return depth, 3 if columns == 0 and indent <= 3 else indent + 3, marker
+    return depth, columns, indent, content
 
 
-def block_line(line, quote_depth):
+def block_line(line, quote_depth, *, lazy=False):
     position = 0
     for _ in range(quote_depth):
         quote = QUOTE_CONTINUATION.match(line, position)
         if not quote:
-            return None
+            if not lazy:
+                return None
+            break
         position = quote.end()
     return line[position:].rstrip("\r\n")
 
 
+def indentation(line):
+    return len(line[: len(line) - len(line.lstrip(" \t"))].expandtabs(4))
+
+
+def fold_paragraph(lines, start, depth, list_indent):
+    # A code span may cross soft line breaks within a paragraph. A blank line
+    # or the start of another block stops the search for its closing delimiter.
+    end = start + 1
+    while end < len(lines):
+        line = block_line(lines[end], depth, lazy=True)
+        indent = indentation(line) - list_indent
+        text = line.lstrip(" \t")
+        if not text:
+            break
+        if indent < 4 and (
+            QUOTE.match(text)
+            or LIST_PREFIX.match(text)
+            or HEADING.match(text)
+            or RULE.fullmatch(text)
+            or opens_fence(text)
+        ):
+            break
+        end += 1
+    if end > start + 1:
+        folded, _ = scan_inline("".join(lines[start:end]), fold_at_depth=depth)
+        normalized = folded.splitlines(keepends=True)
+        lines[start:end] = normalized
+        end = start + len(normalized)
+    return end
+
+
 def prose_blocks(body):
-    """Yield prose with comments removed and None for each fenced block."""
+    """Yield prose with comments removed and None for each code block."""
     block = None
+    paragraph = False
+    quote_depth = 0
+    lists = []
     comment = False
     prefix = ""
     visible = []
-    for line in body.splitlines(keepends=True):
+    lines = body.splitlines(keepends=True)
+    position = folded_until = 0
+    while position < len(lines):
+        start = position
+        line = lines[position]
+        position += 1
         if block:
-            depth, max_indent, marker = block
+            depth, min_indent, max_indent, marker = block
             candidate = block_line(line, depth)
-            if candidate is not None:
+            if candidate is not None and (
+                not candidate.strip() or indentation(candidate) >= min_indent
+            ):
                 content = candidate.lstrip(" \t")
-                indent = len(candidate[: len(candidate) - len(content)].expandtabs(4))
                 if (
-                    indent <= max_indent
+                    marker
+                    and indentation(candidate) <= max_indent
                     and content.startswith(marker)
                     and not content.lstrip(marker[0]).strip(" \t")
                 ):
@@ -188,14 +240,50 @@ def prose_blocks(body):
             else:
                 visible.append(prefix)
             prefix = ""
-        elif block := opening_block(line.rstrip("\r\n")):
-            if visible:
-                yield "".join(visible)
-                visible.clear()
-            yield None
-            continue
+        else:
+            depth, item_indent, indent, content = line_layout(line.rstrip("\r\n"))
+            if depth != quote_depth and line.strip():
+                quote_depth = depth
+                lists.clear()
+                paragraph = False
+            quoted = block_line(line, depth)
+            leading = indentation(quoted if quoted is not None else line)
+            if content.strip():
+                while lists and leading < lists[-1]:
+                    lists.pop()
+                    paragraph = False
+            list_indent = lists[-1] if lists else 0
+            if content.strip() and leading >= list_indent + 4 and not paragraph:
+                block = depth, list_indent + 4, 0, None
+            else:
+                if item_indent:
+                    lists.append(item_indent)
+                    list_indent = item_indent
+                if marker := opens_fence(content):
+                    max_indent = 3 if list_indent == 0 and indent <= 3 else indent + 3
+                    block = depth, list_indent, max_indent, marker
+            if block:
+                if visible:
+                    yield "".join(visible)
+                    visible.clear()
+                paragraph = False
+                yield None
+                continue
+            if (
+                start >= folded_until
+                and "`" in line
+                and content
+                and not HEADING.match(content)
+            ):
+                folded_until = fold_paragraph(lines, start, depth, list_indent)
+                line = lines[start]
+            paragraph = bool(
+                content.strip()
+                and not HEADING.match(content)
+                and not RULE.fullmatch(content)
+            )
 
-        cleaned, comment = strip_comments(line)
+        cleaned, comment = scan_inline(line)
         if comment:
             prefix = cleaned
         elif cleaned:
