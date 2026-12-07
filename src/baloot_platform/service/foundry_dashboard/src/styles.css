@@ -20,7 +20,8 @@ input:focus,select:focus,textarea:focus,button:focus-visible,a:focus-visible{bor
 .comparison-picker select { min-inline-size:0; text-overflow:ellipsis; }
 .comparison-picker-details { display:none; }
 @container (max-width:26rem) {
-  .comparison-picker-details { display:block; font:inherit; }
+  .comparison-picker-details { display:block; font:inherit; overflow-wrap:anywhere; }
+  .comparison-picker-details bdi { display:block; text-align:end; color:var(--text); }
 }
 .comparison-revisions {
   display:grid;

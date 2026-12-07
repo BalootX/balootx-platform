@@ -1,4 +1,4 @@
-import {expect, test} from '@playwright/test';
+import {expect, test, type Response} from '@playwright/test';
 
 const profilesPath = '/api/v1/configuration-registry/profiles';
 const comparePath = `${profilesPath}:compare`;
@@ -6,9 +6,10 @@ const displayedTimestamp = '2026-01-15T12:00:00Z';
 
 test.use({timezoneId: 'UTC'});
 
-for (const mobile of [false, true]) {
-  test(`Settings comparison identifies both revisions ${mobile ? '@mobile' : 'with keyboard'}`, async ({page}, testInfo) => {
-    if (!mobile) await page.setViewportSize({width: 1280, height: 900});
+for (const width of [1280, 901, 390]) {
+  const mobile = width === 390;
+  test(`Settings comparison identifies both revisions at ${width}px ${mobile ? '@mobile' : 'with keyboard'}`, async ({page}, testInfo) => {
+    if (!mobile) await page.setViewportSize({width, height: 900});
     await page.route(`**${profilesPath}?limit=1000`, async route => {
       const response = await route.fetch();
       const payload = await response.json();
@@ -45,16 +46,7 @@ for (const mobile of [false, true]) {
     );
     expect.soft(first.label).not.toBe(second.label);
 
-    const requested = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    await page.route(`**${comparePath}?*`, async route => {
-      requested.resolve();
-      await release.promise;
-      await route.continue();
-    }, {times: 1});
-
-    for (const revision of [first, second]) {
-      expect.soft(revision.label).toContain(`\u2066${revision.id}\u2069`);
+    async function selectReference(revision: typeof first) {
       if (mobile) {
         await picker.selectOption(revision.id);
       } else {
@@ -62,43 +54,94 @@ for (const mobile of [false, true]) {
         for (let i = 0; i < revision.index; i += 1) await picker.press('ArrowDown');
       }
       await expect(picker).toHaveValue(revision.id);
-      await picker.scrollIntoViewIfNeeded();
-      await page.screenshot({path: testInfo.outputPath(`picker-${revision.index}.png`)});
+    }
 
-      const responsePromise = page.waitForResponse(response => new URL(response.url()).pathname === comparePath);
+    async function activateCompare() {
       if (mobile) await trigger.tap();
       else {
         await picker.press('Tab');
         await expect(trigger).toBeFocused();
         await page.keyboard.press('Enter');
       }
-      if (revision === first) {
-        try {
-          await requested.promise;
-          await picker.selectOption(second.id);
-          await expect(picker).toHaveValue(second.id);
-        } finally {
-          release.resolve();
-        }
-      }
+    }
 
-      const response = await responsePromise;
+    const waitForComparison = () => page.waitForResponse(response => new URL(response.url()).pathname === comparePath);
+    async function verifyReceipt(response: Response, reference: string) {
       expect(response.status()).toBe(200);
       const params = new URL(response.url()).searchParams;
-      expect([params.get('left'), params.get('right')]).toEqual([revision.id, current]);
+      expect([params.get('left'), params.get('right')]).toEqual([reference, current]);
       const receipt = await response.json();
-      expect([receipt.left.revisionId, receipt.right.revisionId]).toEqual([revision.id, current]);
+      expect([receipt.left.revisionId, receipt.right.revisionId]).toEqual([reference, current]);
+    }
+
+    for (const revision of [first, second]) {
+      expect.soft(revision.label).toContain(`\u2066${revision.id}\u2069`);
+      await selectReference(revision);
+      await picker.scrollIntoViewIfNeeded();
+      await page.screenshot({path: testInfo.outputPath(`picker-${revision.index}.png`)});
+      if (width === 901) {
+        const layout = await picker.evaluate(async (control: HTMLSelectElement) => {
+          await document.fonts.ready;
+          const pickerBounds = control.closest('label')!.getBoundingClientRect();
+          const details = control.closest('label')!.querySelector('bdi[dir="ltr"]');
+          const text = document.createRange();
+          if (details) text.selectNodeContents(details);
+          const lines = details ? Array.from(text.getClientRects()) : [];
+          const style = getComputedStyle(control);
+          const canvas = document.createElement('canvas').getContext('2d')!;
+          canvas.font = style.font;
+          return {
+            viewportWidth: innerWidth,
+            documentWidth: document.documentElement.scrollWidth,
+            nativeTextSpace: control.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+            idTextWidth: canvas.measureText(control.value).width,
+            shownId: details?.textContent ?? '',
+            lineWidths: lines.map(line => line.width),
+            textFits: lines.length > 0 && lines.every(line =>
+              line.width > 0
+              && line.left >= Math.max(0, pickerBounds.left)
+              && line.right <= Math.min(innerWidth, pickerBounds.right)),
+          };
+        });
+        await testInfo.attach(`picker-${revision.index}-layout`, {body: JSON.stringify(layout), contentType: 'application/json'});
+        expect(layout).toMatchObject({viewportWidth: width, shownId: revision.id, textFits: true});
+      }
+
+      const responsePromise = waitForComparison();
+      await activateCompare();
+      await verifyReceipt(await responsePromise, revision.id);
 
       const drawer = page.getByRole('dialog', {name: 'مقارنة نسختين'});
       await expect(drawer).toBeVisible();
       expect.soft(await drawer.locator('dl dt').allTextContents()).toEqual(['قارن مع نسخة', 'نسخة الملف']);
       expect.soft(await drawer.locator('dl dd bdi[dir="ltr"]').allTextContents()).toEqual([revision.id, current]);
-      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(mobile ? 390 : 1280);
+      if (width !== 901) {
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+      }
       await page.screenshot({path: testInfo.outputPath(`drawer-${revision.index}.png`)});
       await page.keyboard.press('Escape');
       await expect(drawer).toHaveCount(0);
       await expect(trigger).toBeFocused();
       expect(await trigger.evaluate(button => button.matches(':focus-visible'))).toBe(true);
     }
+
+    await selectReference(first);
+    const requested = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    await page.route(`**${comparePath}?*`, async route => {
+      requested.resolve();
+      await release.promise;
+      await route.continue();
+    }, {times: 1});
+    const superseded = waitForComparison();
+    try {
+      await activateCompare();
+      await requested.promise;
+      await picker.selectOption(second.id);
+      await expect(picker).toHaveValue(second.id);
+    } finally {
+      release.resolve();
+    }
+    await verifyReceipt(await superseded, first.id);
   });
 }
