@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from urllib.parse import urlsplit, urlunsplit
 
 from baloot_platform.research.calibration.score import engine_interest_rank_key_v1
@@ -22,6 +23,7 @@ from baloot_platform.research.slot_sequencer import (
     load_portable_gate,
     pinned_bytes,
     require,
+    simulated_post,
     write_handoff,
 )
 from baloot_platform.video.media_validation import EncodedLoudnessError
@@ -388,7 +390,127 @@ def candidate_binding(row, caption_sha):
     }
 
 
+_DATETIME = datetime
+
+
+def _projection_slots(chronology):
+    stamps = [
+        stamp
+        for entry in chronology
+        if isinstance(entry, tuple) and len(entry) >= 2
+        for stamp in entry[:2]
+        if isinstance(stamp, _DATETIME)
+    ]
+    anchor = max(stamps, default=_DATETIME(2026, 1, 1, tzinfo=UTC))
+    if anchor.tzinfo is None:
+        anchor = anchor.replace(tzinfo=UTC)
+    anchor = anchor.astimezone(UTC)
+    first_day = (anchor + timedelta(days=1)).replace(
+        hour=9, minute=0, second=0, microsecond=0
+    )
+    slots = []
+    for index in range(PICKS):
+        day, offset = divmod(index, SLOT_COUNT)
+        stamp = first_day + timedelta(days=day, hours=3 * offset)
+        slots.append((stamp, stamp.isoformat().replace("+00:00", "Z")))
+    return slots
+
+
+def _simulated_ids(known):
+    known_ids = {row.get("id") for row in known if isinstance(row, dict)}
+    ids = []
+    next_id = 9 * 10**18
+    while len(ids) < PICKS:
+        post_id = str(next_id)
+        if post_id not in known_ids:
+            ids.append(post_id)
+        next_id += 1
+    return ids
+
+
+def _projected_post(gate, row, caption, slot_utc, post_id):
+    binding = {
+        **candidate_binding(row, caption),
+        "account": "shadow",
+        "slotUtc": slot_utc,
+    }
+    route = SimpleNamespace(binding=binding, mechanism=binding["opener"]["mechanism"])
+    return simulated_post(gate, route, post_id)
+
+
+def _projected_state(gate, known, recent_captions, chronology, prior):
+    simulated = [post for _, post in prior]
+    actual = [*known, *simulated]
+    projected = [*chronology, *((stamp, stamp, post) for stamp, post in prior)]
+    latest, _ = gate.variety_windows(projected)
+    used = set(recent_captions) | {post["captionSha256"] for post in simulated}
+    return actual, used, latest, projected
+
+
+def _evaluate_projected(gate, state, forbidden, row, caption):
+    actual, used, latest, projected = state
+    binding = candidate_binding(row, caption)
+    reasons, variety = gate.check_history(
+        actual, used, latest, forbidden, binding, projected
+    )
+    card = row["scorecard"]
+    parts = {**card["parts"], "V": float(variety)}
+    base = sum(value for key, value in parts.items() if key != "V")
+    if reasons or gate.check_score(base, variety, parts["D"], parts["S"]):
+        return None
+    return engine_interest_rank_key_v1({**card, "parts": parts})
+
+
+def _can_complete_mechanisms(rem_slots, mech_counts, last_mech, *, require_fallbacks):
+    total = sum(mech_counts.values())
+    extra = 2 if require_fallbacks else 0
+    if total < rem_slots + extra:
+        return False
+    margin = 1 if require_fallbacks else 0
+    for mech, count in mech_counts.items():
+        needed_other = (rem_slots + 1) // 2 if mech == last_mech else rem_slots // 2
+        if total - count < needed_other + margin:
+            return False
+    return True
+
+
+def _day_viable_reserves(
+    gate,
+    known,
+    recent_captions,
+    forbidden,
+    chronology,
+    base_prior,
+    day_prior,
+    candidates,
+    unused_indices,
+):
+    prefix_states = [
+        _projected_state(
+            gate, known, recent_captions, chronology, base_prior + day_prior[:k]
+        )
+        for k in range(SLOT_COUNT)
+    ]
+    day_mechs = [post["mechanism"] for _, post in day_prior]
+    day_captions = [post["captionSha256"] for _, post in day_prior]
+    viable = []
+    for idx in unused_indices:
+        row, mech = candidates[idx]
+        for k in range(SLOT_COUNT):
+            state = prefix_states[k]
+            if any(
+                day_mechs[i] != mech
+                and _evaluate_projected(gate, state, forbidden, row, day_captions[i])
+                is not None
+                for i in range(k, SLOT_COUNT)
+            ):
+                viable.append(idx)
+                break
+    return frozenset(viable)
+
+
 def select(gate, rows, captions, live):
+    require(len(captions) >= PICKS, "INSUFFICIENT_APPROVED_CAPTIONS")
     known, recent_captions, _, forbidden, chronology, _ = live
     latest, _ = gate.variety_windows(chronology)
     eligible = []
@@ -396,6 +518,7 @@ def select(gate, rows, captions, live):
     score_rejected = Counter()
     eligible_mechanisms = Counter()
     history_rejected = 0
+    observed_varieties = set()
     for row in rows:
         binding = candidate_binding(row, captions[0])
         opener = binding["opener"]
@@ -414,6 +537,7 @@ def select(gate, rows, captions, live):
             binding,
             chronology,
         )
+        observed_varieties.add(float(variety))
         # Other positions may follow a different mechanism. The first pick
         # must differ from the latest observed post.
         if set(reasons) - {"CONSECUTIVE_MECHANISM"}:
@@ -439,40 +563,205 @@ def select(gate, rows, captions, live):
             "stopSlotIndex": stop_slot_index,
         })
 
-    previous = latest[-1]["mechanism"]
-    picks = []
-    for slot_index, caption in enumerate(captions[:PICKS], start=1):
-        candidates = [item for item in eligible if item[2]["mechanism"] != previous]
-        if not candidates:
-            raise hold("INSUFFICIENT_DIVERSE_CANDIDATES", slot_index)
-        # Prefer the most supplied eligible mechanism to leave alternatives
-        # for the remaining picks. Score breaks ties within equal supply.
-        _, row, opener = choice = min(
-            candidates,
-            key=lambda item: (
-                -sum(
-                    other[2]["mechanism"] == item[2]["mechanism"] for other in eligible
-                ),
-                item[0],
-            ),
-        )
-        eligible.remove(choice)
-        picks.append(
-            {
-                "id": row["id"],
-                "mechanism": opener["mechanism"],
-                "captionSha256": caption,
-            }
-        )
-        previous = opener["mechanism"]
+    slot_captions = tuple(captions[:PICKS])
+    slot_schedule = _projection_slots(chronology)
+    sim_ids = _simulated_ids(known)
+    candidates = [(row, opener["mechanism"]) for _, row, opener in eligible]
+    n = len(candidates)
+    all_indices = tuple(range(n))
+    initial_last_mech = latest[-1]["mechanism"] if latest else None
 
-    fallbacks = [
-        {"id": row["id"], "mechanism": opener["mechanism"]}
-        for _, row, opener in eligible
-    ]
-    if len(fallbacks) < 2 or len({item["mechanism"] for item in fallbacks}) < 2:
+    # Identify any shared conflict keys and Policy C score tiers so search
+    # deduplicates interchangeable candidates without skipping distinct tiers.
+    conflict_fields = ("exactStateId", "dealHash", "visibleOpenerSha256", "scenarioFamily")
+    field_counts = {
+        field: Counter(row["scoreInputs"].get(field) for row, _ in candidates)
+        for field in conflict_fields
+    }
+    media_counts = Counter(row["video"]["sha256"] for row, _ in candidates)
+    id_counts = Counter(row["id"] for row, _ in candidates)
+    variety_probes = tuple(sorted({0.0, 7.5, 15.0} | observed_varieties))
+
+    shared_conflicts = []
+    buckets = []
+    post_profiles = []
+    for row, mech in candidates:
+        inputs = row["scoreInputs"]
+        conflicts = (
+            *(
+                inputs.get(field) if field_counts[field][inputs.get(field)] > 1 else None
+                for field in conflict_fields
+            ),
+            row["video"]["sha256"] if media_counts[row["video"]["sha256"]] > 1 else None,
+            row["id"] if id_counts[row["id"]] > 1 else None,
+        )
+        parts = row["scorecard"]["parts"]
+        base = sum(value for key, value in parts.items() if key != "V")
+        score_profile = tuple(
+            bool(gate.check_score(base, probe, parts["D"], parts["S"]))
+            for probe in variety_probes
+        )
+        cell = (inputs.get("contract"), inputs.get("trickBand"))
+        shared_conflicts.append(conflicts)
+        buckets.append((mech, cell, conflicts, score_profile))
+        post_profiles.append((mech, cell, conflicts))
+
+    def slot_representatives(slot_index, prior, remaining, day1_viable=None):
+        state = _projected_state(gate, known, recent_captions, chronology, prior)
+        caption = slot_captions[slot_index]
+        supply = Counter(candidates[idx][1] for idx in remaining)
+        passing = []
+        for idx in remaining:
+            rank = _evaluate_projected(gate, state, forbidden, candidates[idx][0], caption)
+            if rank is not None:
+                passing.append(((-supply[candidates[idx][1]], rank), idx))
+        passing.sort(key=lambda item: item[0])
+        seen_buckets = set()
+        reps = []
+        for _, idx in passing:
+            bucket = (
+                (buckets[idx], idx in day1_viable)
+                if day1_viable is not None and slot_index >= SLOT_COUNT
+                else buckets[idx]
+            )
+            if bucket not in seen_buckets:
+                seen_buckets.add(bucket)
+                reps.append(idx)
+        return reps
+
+    def make_prior_entry(slot_index, idx):
+        stamp, slot_utc = slot_schedule[slot_index]
+        post = _projected_post(
+            gate, candidates[idx][0], slot_captions[slot_index], slot_utc, sim_ids[slot_index]
+        )
+        return stamp, post
+
+    dead_states = set()
+
+    def search_schedule(slot_index, picked, prior, remaining, day1_viable):
+        rem_slots = PICKS - slot_index
+        last_mech = prior[-1][1]["mechanism"] if prior else initial_last_mech
+        mech_counts = Counter(candidates[idx][1] for idx in remaining)
+        if not _can_complete_mechanisms(
+            rem_slots, mech_counts, last_mech, require_fallbacks=True
+        ):
+            return None
+
+        if slot_index == SLOT_COUNT:
+            day1_viable = _day_viable_reserves(
+                gate,
+                known,
+                recent_captions,
+                forbidden,
+                chronology,
+                (),
+                prior,
+                candidates,
+                remaining,
+            )
+
+        if slot_index >= SLOT_COUNT:
+            viable_remaining = [idx for idx in remaining if idx in day1_viable]
+            if len({candidates[idx][1] for idx in viable_remaining}) < 2:
+                return None
+
+        if slot_index == PICKS:
+            day2_viable = _day_viable_reserves(
+                gate,
+                known,
+                recent_captions,
+                forbidden,
+                chronology,
+                prior[:SLOT_COUNT],
+                prior[SLOT_COUNT:],
+                candidates,
+                viable_remaining,
+            )
+            viable = [idx for idx in viable_remaining if idx in day2_viable]
+            if len(viable) >= 2 and len({candidates[idx][1] for idx in viable}) >= 2:
+                return picked, viable
+            return None
+
+        used_conflicts = frozenset(
+            shared_conflicts[idx] for idx in picked if any(shared_conflicts[idx])
+        )
+        if slot_index < SLOT_COUNT:
+            tail = tuple(post_profiles[idx] for idx in picked)
+            rem_key = frozenset(Counter(buckets[idx] for idx in remaining).items())
+        else:
+            tail_start = max(0, SLOT_COUNT - 3)
+            tail = tuple(post_profiles[idx] for idx in picked[tail_start:])
+            rem_key = frozenset(
+                Counter((buckets[idx], idx in day1_viable) for idx in remaining).items()
+            )
+        state_key = (slot_index, tail, used_conflicts, rem_key)
+        if state_key in dead_states:
+            return None
+
+        for idx in slot_representatives(slot_index, prior, remaining, day1_viable):
+            next_prior = (*prior, make_prior_entry(slot_index, idx))
+            next_remaining = tuple(other for other in remaining if other != idx)
+            result = search_schedule(
+                slot_index + 1,
+                (*picked, idx),
+                next_prior,
+                next_remaining,
+                day1_viable,
+            )
+            if result is not None:
+                return result
+
+        dead_states.add(state_key)
+        return None
+
+    solution = search_schedule(0, (), (), all_indices, frozenset())
+    if solution is not None:
+        picked_indices, fallback_indices = solution
+        picks = [
+            {
+                "id": candidates[idx][0]["id"],
+                "mechanism": candidates[idx][1],
+                "captionSha256": slot_captions[slot_index],
+            }
+            for slot_index, idx in enumerate(picked_indices)
+        ]
+        fallbacks = [
+            {"id": candidates[idx][0]["id"], "mechanism": candidates[idx][1]}
+            for idx in fallback_indices
+        ]
+        return [picks[:SLOT_COUNT], picks[SLOT_COUNT:]], fallbacks
+
+    depth_memo = {}
+
+    def max_fillable(slot_index, picked, prior, remaining):
+        if slot_index == PICKS:
+            return 0
+        used_conflicts = frozenset(
+            shared_conflicts[idx] for idx in picked if any(shared_conflicts[idx])
+        )
+        tail = tuple(post_profiles[idx] for idx in picked[-3:])
+        rem_key = frozenset(Counter(buckets[idx] for idx in remaining).items())
+        key = (slot_index, tail, used_conflicts, rem_key)
+        if key in depth_memo:
+            return depth_memo[key]
+        best = 0
+        for idx in slot_representatives(slot_index, prior, remaining):
+            next_prior = (*prior, make_prior_entry(slot_index, idx))
+            next_remaining = tuple(other for other in remaining if other != idx)
+            depth = 1 + max_fillable(
+                slot_index + 1, (*picked, idx), next_prior, next_remaining
+            )
+            if depth > best:
+                best = depth
+                if slot_index + best == PICKS:
+                    break
+        depth_memo[key] = best
+        return best
+
+    best_depth = max_fillable(0, (), (), all_indices)
+    if best_depth == PICKS:
         raise hold("INSUFFICIENT_DISTINCT_FALLBACKS")
-    return [picks[:SLOT_COUNT], picks[SLOT_COUNT:]], fallbacks
+    raise hold("INSUFFICIENT_DIVERSE_CANDIDATES", best_depth + 1)
 
 
 def load_nightly_gate(args):
