@@ -212,29 +212,201 @@ async function openDraft(page: Page, testInfo: TestInfo, caseNumber: number) {
   };
 }
 
-async function holdReply(page: Page, path: string, method = 'GET') {
+async function holdReply(page: Page, path: string, method = 'GET', mock?: {status: number; json: unknown}) {
   let seen!: () => void;
   let release!: () => void;
   const requested = new Promise<void>(resolve => { seen = resolve; });
   const held = new Promise<void>(resolve => { release = resolve; });
   const match = (url: URL) => url.pathname === path;
+  let used = false;
+  // Keep the interception installed so Chromium leaves other held requests paused.
   await page.route(match, async route => {
+    if (used || route.request().method() !== method) return route.fallback();
+    used = true;
     seen();
     await held;
-    await route.continue();
-  }, {times: 1});
+    if (mock) await route.fulfill(mock);
+    else await route.continue();
+  });
   return {
     requested, release,
     async finish() {
       const reply = page.waitForResponse(response => match(new URL(response.url())) && response.request().method() === method);
       release();
       const response = await reply;
-      expect(response.ok()).toBe(true);
+      if (mock) expect(response.status()).toBe(mock.status);
+      else expect(response.ok()).toBe(true);
       await response.finished();
       // Let the served client consume the completed response and paint its state.
       await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      return response;
     },
   };
+}
+
+for (const mode of ['desktop', '@mobile']) {
+  for (const patchFirst of [true, false]) {
+    test(`Settings reconciles a save after a superseded switch with ${patchFirst ? 'PATCH' : 'revision'} first ${mode}`, async ({page}, testInfo) => {
+      const {activate, revisions, draftId, publishedId, field, discard, stay, overview, save} = await openDraft(page, testInfo, patchFirst ? 5 : 6);
+      const patchPath = `${profiles}/${draftId}`;
+      const patch = await holdReply(page, patchPath, 'PATCH');
+      const revision = await holdReply(page, `${registry}/profiles/${publishedId}`);
+      let savedEtag: number;
+      try {
+        await field.fill(unsavedValue);
+        await activate(save);
+        await patch.requested;
+        await revisions.selectOption(publishedId);
+        await activate(discard);
+        await revision.requested;
+        await activate(overview);
+        await expect(stay).toBeFocused();
+        if (!patchFirst) await revision.finish();
+        savedEtag = (await (await patch.finish()).json()).etag;
+        await activate(stay);
+        await expect(overview).toBeFocused();
+        if (patchFirst) await revision.finish();
+        await expect(revisions).toHaveValue(draftId);
+        await expect(field).toHaveValue(unsavedValue);
+      } finally {
+        patch.release();
+        revision.release();
+      }
+      await expect(field).toBeEnabled();
+      await field.fill('0.81');
+      const next = page.waitForResponse(response => new URL(response.url()).pathname === patchPath && response.request().method() === 'PATCH');
+      await activate(save);
+      const response = await next;
+      expect(response.status()).toBe(200);
+      expect(response.request().postDataJSON().expectedEtag).toBe(savedEtag);
+      await expect(field).toBeEnabled();
+      await expect(save).toBeDisabled();
+      const success = page.getByText('انحفظت مسودة جديدة. ما تغيّر تشغيل المحرك ولا نُشر شيء.', {exact: true});
+      await expect(success).toBeVisible();
+      await revisions.selectOption(publishedId);
+      await expect(revisions).toHaveValue(publishedId);
+      await expect(success).toHaveCount(0);
+    });
+  }
+
+  test(`Settings keeps the acknowledged ETag when a save refresh fails ${mode}`, async ({page}, testInfo) => {
+    const {activate, draftId, field, save} = await openDraft(page, testInfo, 7);
+    const patchPath = `${profiles}/${draftId}`;
+    const patchResponse = () => page.waitForResponse(response => new URL(response.url()).pathname === patchPath && response.request().method() === 'PATCH');
+    const refreshPath = `${registry}/profiles`;
+    const failedRefresh = page.waitForResponse(response => new URL(response.url()).pathname === refreshPath && response.status() === 503);
+    await page.route(url => url.pathname === refreshPath, route => route.fulfill({
+      status: 503, json: {detail: 'Synthetic Settings list refresh refused'},
+    }), {times: 1});
+    await field.fill(unsavedValue);
+    const first = patchResponse();
+    await activate(save);
+    expect((await first).status()).toBe(200);
+    const acknowledged = await (await first).json();
+    await failedRefresh;
+    await expect(field).toBeEnabled();
+    await expect(field).toHaveValue(unsavedValue);
+    await field.fill('0.81');
+    const second = patchResponse();
+    await activate(save);
+    expect((await second).status()).toBe(200);
+    expect((await second).request().postDataJSON().expectedEtag).toBe(acknowledged.etag);
+    const updated = await (await second).json();
+    await expect(field).toBeEnabled();
+    updated.payload.budgets.legal_moves_p95_ms = 0.82;
+    const external = await page.request.patch(patchPath, {data: {payload:updated.payload, expectedEtag:updated.etag}});
+    expect(external.status()).toBe(200);
+    await field.fill('0.83');
+    const conflict = patchResponse();
+    await activate(save);
+    expect((await conflict).status()).toBe(409);
+    await expect(field).toHaveValue('0.83');
+    await expect(save).toBeEnabled();
+  });
+
+  for (const fails of [false, true]) {
+    test(`Settings ignores an outgoing comparison ${fails ? 'failure' : 'success'} ${mode}`, async ({page}, testInfo) => {
+      const {activate, revisions, publishedId, field, compare} = await openDraft(page, testInfo, fails ? 9 : 8);
+      const revision = await holdReply(page, `${registry}/profiles/${publishedId}`);
+      const comparePath = `${registry}/profiles:compare`;
+      const drawer = page.getByRole('dialog', {name: 'مقارنة نسختين'});
+      const comparisonError = 'Synthetic outgoing comparison refused';
+      try {
+        await revisions.selectOption(publishedId);
+        await revision.requested;
+        await expect(field).toBeDisabled();
+        // The reviewed UI lets this action start against the outgoing revision.
+        if (await compare.isEnabled()) {
+          const outgoing = await holdReply(page, comparePath, 'GET', fails ? {status:503, json:{detail:comparisonError}} : undefined);
+          try {
+            await activate(compare);
+            await outgoing.requested;
+            await revision.finish();
+            await expect(revisions).toHaveValue(publishedId);
+            await outgoing.finish();
+          } finally {
+            outgoing.release();
+          }
+        } else {
+          await revision.finish();
+          await expect(revisions).toHaveValue(publishedId);
+        }
+        await expect(drawer).toHaveCount(0, {timeout: 5_000});
+        await expect(page.getByText(comparisonError, {exact:true})).toHaveCount(0, {timeout: 5_000});
+      } finally {
+        revision.release();
+      }
+      await activate(compare);
+      await expect(drawer).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(drawer).toHaveCount(0);
+      await expect(compare).toBeFocused();
+    });
+  }
+
+  for (const operation of ['compose', 'rollback']) {
+    test(`Settings confirmation outranks a delayed bundle ${operation} ${mode}`, async ({page}, testInfo) => {
+      const {activate, field, overview, alert, stay} = await openDraft(page, testInfo, operation === 'compose' ? 10 : 11);
+      const bundlePath = `${registry}/bundles`;
+      const bundles = await page.request.get(bundlePath);
+      expect(bundles.ok()).toBe(true);
+      const {items} = await bundles.json();
+      const published = items.filter((item: {status:string}) => item.status === 'published');
+      const result = {...published[0], status:'draft', revisionId:'synthetic-bundle-drawer'};
+      const rollback = page.locator('.bundle-rollback select');
+      const path = operation === 'compose' ? bundlePath : `${bundlePath}/${await rollback.inputValue()}:rollback`;
+      const action = page.getByRole('button', {name:operation === 'compose' ? 'اجمع التغييرات' : 'جهّز الرجوع', exact:true});
+      const control = page.locator(operation === 'compose' ? '.bundle-control .governance-actions > button' : '.bundle-rollback > button');
+      const drawer = page.getByRole('dialog', {name:operation === 'compose' ? 'حزمة إعدادات مسودة' : 'رجوع لحزمة سابقة'});
+      await field.fill(unsavedValue);
+      const pending = await holdReply(page, path, 'POST', {status:201, json:result});
+      try {
+        await activate(action);
+        await pending.requested;
+        await activate(overview);
+        await expect(stay).toBeFocused();
+        const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === bundlePath && response.request().method() === 'GET');
+        await pending.finish();
+        expect((await refreshed).ok()).toBe(true);
+        await (await refreshed).finished();
+        // The mutation should finish refreshing even when its drawer no longer owns focus.
+        await expect(control).toBeEnabled();
+        await expect(stay).toBeFocused({timeout: 5_000});
+        await expect(drawer).toHaveCount(0);
+        await page.keyboard.press('Escape');
+        await expect(alert).toHaveCount(0);
+        await expect(overview).toBeFocused();
+        await expect(field).toHaveValue(unsavedValue);
+      } finally {
+        pending.release();
+      }
+      await page.route(url => url.pathname === path, route => route.fulfill({status:201, json:result}), {times:1});
+      await activate(action);
+      await expect(drawer).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(drawer).toHaveCount(0);
+    });
+  }
 }
 
 for (const mode of ['desktop', '@mobile']) {
@@ -248,7 +420,7 @@ for (const mode of ['desktop', '@mobile']) {
     await raw.fill(unappliedText);
     const patchPath = `${profiles}/${draftId}`;
     const patch = await holdReply(page, patchPath, 'PATCH');
-    const refresh = await holdReply(page, `${registry}/profiles/${draftId}`);
+    const refresh = await holdReply(page, `${registry}/profiles`);
     try {
       await activate(save);
       await patch.requested;
