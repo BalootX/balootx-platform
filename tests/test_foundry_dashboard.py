@@ -1094,7 +1094,38 @@ def test_dashboard_connects_operator_workflow_and_governed_configuration(root):
     )
     assert "/api/v2/research-recipes:validate" in research_scenario_source
     assert "/api/v2/research-recipes:estimate" in research_scenario_source
-    assert "if (!validation?.valid || validatedFingerprint !== submittedFingerprint)" in research_scenario_source
+    assert (
+        "const matchingReceipts = receipts?.fingerprint === payloadFingerprint ? receipts : null;"
+        in research_scenario_source
+    )
+    assert (
+        "const validation = matchingReceipts?.validation ?? null;"
+        in research_scenario_source
+    )
+    assert (
+        "const estimate = matchingReceipts?.estimate ?? null;"
+        in research_scenario_source
+    )
+    assert (
+        "const validationFresh = validation?.valid === true;"
+        in research_scenario_source
+    )
+    assert (
+        "const estimateFresh = estimate?.valid === true && estimate.launchAdmissible === true;"
+        in research_scenario_source
+    )
+    assert (
+        "const submittedFingerprint = payloadFingerprint;"
+        in research_scenario_source
+    )
+    assert (
+        "if (!validationFresh) {\n          throw new Error('scenario_validation_required');"
+        in research_scenario_source
+    )
+    assert (
+        "if (!validationFresh || !estimateFresh) {\n          throw new Error('scenario_estimate_required');"
+        in research_scenario_source
+    )
     assert "round_state" not in research_scenario_source.lower()
     assert "setTacticMinimumScore(70)" not in source
     assert "titleAr:tacticTitle" not in source
