@@ -2563,7 +2563,7 @@ function ArchivedLaffaDetails({item,renders,busy,onPrepare}:{item:ArchivedLaffa;
   </>;
 }
 
-function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpenHelp, setDrawer, setMessage}: {navigationRef:Ref<SettingsNavigationRequest>; runtimeProfile:FoundryProfile|null; openHelp:string|null; setOpenHelp:(value:string|null)=>void; setDrawer:(value:DrawerState)=>void; setMessage:(value:SetStateAction<string>)=>void}) {
+function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpenHelp, setDrawer, setMessage}: {navigationRef:Ref<SettingsNavigationRequest>; runtimeProfile:FoundryProfile|null; openHelp:string|null; setOpenHelp:(value:string|null)=>void; setDrawer:(value:DrawerState)=>()=>boolean; setMessage:(value:SetStateAction<string>)=>void}) {
   const [profiles, setProfiles] = useState<ConfigProfile[]>([]);
   const [bundles, setBundles] = useState<ConfigBundle[]>([]);
   const [compilerCoverage, setCompilerCoverage] = useState<CompilerCoverageSummary | null>(null);
@@ -2576,11 +2576,13 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
   const [family, setFamily] = useState('rules');
   const [selected, setSelected] = useState<ConfigProfile | null>(null);
   const [draft, setDraft] = useState<JsonObject | null>(null);
+  const [rawInput, setRawInput] = useState<{revisionId: string; text: string} | null>(null);
   // A mutation's follow-up read keeps the intent that started the mutation.
   const profileIntent = useRef(0);
   const [revisionRead, setRevisionRead] = useState<Promise<void> | null>(null);
   const [pendingNavigation, setPendingNavigation] = useState<{navigate: () => void; trigger?: HTMLElement} | null>(null);
   const [saving, setSaving] = useState(false);
+  const [savingRevisionId, setSavingRevisionId] = useState<string | null>(null);
   const clonePending = useRef(false);
   const scheduleForm = useRef<HTMLFormElement>(null);
   const [schedule, setSchedule] = useState(blankProfileSchedule);
@@ -2628,6 +2630,7 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
   useEffect(() => () => { ++profileIntent.current; }, []);
   const applyProfile = useCallback((full: ConfigProfile, nextDraft: JsonObject) => {
     setSelected(full); setDraft(nextDraft); setProfileValidation(null); setProfileCompilation(null); setProfileCompilationError(''); setPreviewBundle(null);
+    setRawInput((current) => current?.revisionId === full.revisionId ? current : null);
     setSchedule(blankProfileSchedule); setScheduleError(null);
   }, []);
   const openProfile = useCallback((item: ConfigProfile, intent?: number) => openConfigurationRevision(
@@ -2643,17 +2646,28 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
   useEffect(() => { setCompareRevision(siblingRevisions[0]?.revisionId || ''); }, [selected?.revisionId, siblingRevisions[0]?.revisionId]);
   useEffect(() => { setShowAllRevisions(false); }, [selected?.revisionId]);
   const changed = useMemo(() => diffPaths((selected?.payload || {}) as JsonValue, (draft || {}) as JsonValue), [selected, draft]);
+  const draftText = useMemo(() => draft ? JSON.stringify(draft, null, 2) : '', [draft]);
+  const rawText = rawInput && rawInput.revisionId === selected?.revisionId ? rawInput.text : draftText;
+  const rawChanged = rawText !== draftText;
   const requestNavigation: SettingsNavigationRequest = (navigate, trigger) => {
-    if (changed.length) setPendingNavigation({navigate, trigger});
-    else navigate();
+    setDrawer(null);
+    // A new choice must be based on the revision the operator can still see.
+    if (revisionRead) {
+      ++profileIntent.current;
+      setRevisionRead(null);
+    }
+    const proceed = () => {
+      ++profileIntent.current;
+      navigate();
+    };
+    if (changed.length || rawChanged) setPendingNavigation({navigate:proceed, trigger});
+    else proceed();
   };
   useImperativeHandle(navigationRef, () => requestNavigation);
   const selectFamily = (nextFamily: string, trigger: HTMLElement) => {
     if (nextFamily === family) return;
     requestNavigation(() => {
-      ++profileIntent.current;
-      setRevisionRead(null);
-      setFamily(nextFamily); setSelected(null); setDraft(null);
+      setFamily(nextFamily); setSelected(null); setDraft(null); setRawInput(null);
     }, trigger);
   };
   const selectRevision = (revisionId: string, trigger: HTMLSelectElement) => {
@@ -2661,13 +2675,14 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
     if (!item || item.revisionId === selected?.revisionId) return;
     requestNavigation(async () => {
       // Keep the outgoing revision read-only while a replacement is loading.
-      const read = openProfile(item);
+      const read = openProfile(item, profileIntent.current);
       setRevisionRead(read);
       await read;
       setRevisionRead((current) => current === read ? null : current);
     }, trigger);
   };
-  const draftEditable = selected?.status === 'draft' && !revisionRead;
+  const savingDraft = selected?.revisionId === savingRevisionId;
+  const draftEditable = selected?.status === 'draft' && !revisionRead && !savingDraft;
   const updateAt = (path: (string | number)[], value: JsonValue) => {
     if (!draftEditable) return;
     setProfileValidation(null); setProfileCompilation(null); setProfileCompilationError(''); setPreviewBundle(null);
@@ -2679,13 +2694,22 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
     });
   };
   const saveDraft = async () => {
-    if (!selected || !draftEditable || !draft || !changed.length) return; setSaving(true);
+    if (!selected || !draftEditable || saving || !draft || !changed.length) return;
+    setSaving(true);
+    setSavingRevisionId(selected.revisionId);
     const intent = ++profileIntent.current;
     try {
       const result = await api<ConfigProfile>(`/api/v2/configuration/profiles/${selected.revisionId}`, {method:'PATCH', headers:adminHeaders(), body:JSON.stringify({payload:draft, expectedEtag:selected.etag})});
-      if (intent === profileIntent.current) setMessage(t("settings.m_257862e1d0ee"));
-      await load(); await openProfile(result, intent);
-    } catch (error) { if (intent === profileIntent.current) setMessage((error as Error).message); } finally { setSaving(false); }
+      if (intent !== profileIntent.current) return;
+      setMessage(t("settings.m_257862e1d0ee"));
+      await load();
+      await openProfile(result, intent);
+    } catch (error) {
+      if (intent === profileIntent.current) setMessage((error as Error).message);
+    } finally {
+      setSavingRevisionId(null);
+      setSaving(false);
+    }
   };
   const adminHeaders = () => ({'x-baloot-role':'admin', ...(adminKey ? {'x-api-key':adminKey} : {})});
   const cloneDraft = async () => {
@@ -2782,10 +2806,15 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
   };
   const compareProfile = async () => {
     if (!selected || !compareRevision) return;
+    const stillOpen = setDrawer(null);
+    const intent = profileIntent.current;
     try {
       const result = await api<JsonObject>(`/api/v1/configuration-registry/profiles:compare?left=${encodeURIComponent(compareRevision)}&right=${encodeURIComponent(selected.revisionId)}`);
+      if (!stillOpen() || intent !== profileIntent.current) return;
       setDrawer({kind:'config-compare', title:t("settings.m_98653333fd6a"), subtitle:`${familyMeta[selected.family]?.label || selected.family}`, content:<ConfigComparison value={result} />, audit:result});
-    } catch (error) { setMessage((error as Error).message); }
+    } catch (error) {
+      if (stillOpen() && intent === profileIntent.current) setMessage((error as Error).message);
+    }
   };
   const transitionProfile = async (action: 'publish' | 'reject' | 'retire') => {
     if (!selected) return;
@@ -2941,8 +2970,27 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
           {selected.status==='published'&&profileCompilation&&<button className="quiet" type="button" onClick={()=>setDrawer({kind:'draft-compilation',title:t("settings.rules_compile_preview"),subtitle:profileCompilation.publishable?t("settings.rules_compile_ready"):t("settings.rules_compile_blocked"),content:<CompilerCoverageDetails coverage={profileCompilation.coverage}/>,audit:profileCompilation as unknown as JsonObject})}>{t("settings.compiler_coverage_open")}</button>}
           {selected.status === 'published' && <><FieldLabel label={t("settings.m_ec37ff02a796")} help={t("settings.m_bdc72ddc8eed")} example={t("settings.m_a91f20a81250")} id="retire-reason" openHelp={openHelp} setOpenHelp={setOpenHelp}><input value={transitionReason} onChange={(event)=>setTransitionReason(event.target.value)} placeholder={t("settings.m_068a30795bb2")} /></FieldLabel><button className="quiet danger" disabled={saving || transitionReason.trim().length < 2} onClick={() => transitionProfile('retire')}>{t("settings.m_9f09d363a73e")}</button></>}
         </div>}
-        <div className="config-actions"><div><b>{changed.length ? ("" + number.format(changed.length) + t("settings.m_608ed1b9e8ba")) : t("settings.m_9998d2d0675a")}</b><small>{selected?.status==='draft'?(changed.length ? t("settings.m_a6d50f3a8854") : t("settings.m_fa7feb486745")):t("settings.rules_clone_help")}</small></div><button className="primary" onClick={saveDraft} disabled={saving || !draftEditable || !changed.length}>{t("settings.m_6d148c6fb480")}</button></div>
-        {draft ? <><JsonEditor value={draft} schema={profileSchema} rootSchema={profileSchema} disabled={!draftEditable} path={[]} onChange={updateAt} openHelp={openHelp} setOpenHelp={setOpenHelp} /><RawJsonFallback value={draft} disabled={!draftEditable} onApply={(value)=>{setDraft(value);setProfileValidation(null);setProfileCompilation(null);setProfileCompilationError('');}} /></> : <Empty title={t("settings.m_8d76bccee86a")} body={t("settings.m_4abffef67dae")} />}
+        <div className="config-actions">
+          <div>
+            <b>{changed.length
+              ? ("" + number.format(changed.length) + t("settings.m_608ed1b9e8ba"))
+              : rawChanged ? t("settings.unsaved_changes_title") : t("settings.m_9998d2d0675a")}</b>
+            <small role="status">{savingDraft ? t("settings.unsaved_changes_save_pending")
+              : rawChanged ? t("settings.unsaved_changes_raw_pending")
+              : selected?.status !== 'draft' ? t("settings.rules_clone_help")
+              : changed.length ? t("settings.m_a6d50f3a8854") : t("settings.m_fa7feb486745")}</small>
+          </div>
+          <button className="primary" onClick={saveDraft} disabled={saving || !draftEditable || !changed.length}>{t("settings.m_6d148c6fb480")}</button>
+        </div>
+        {draft ? <>
+          <JsonEditor value={draft} schema={profileSchema} rootSchema={profileSchema} disabled={!draftEditable} path={[]} onChange={updateAt} openHelp={openHelp} setOpenHelp={setOpenHelp} />
+          <RawJsonFallback text={rawText} disabled={!draftEditable} onChange={(text) => {
+            if (selected && draftEditable) setRawInput(text === draftText ? null : {revisionId:selected.revisionId, text});
+          }} onApply={(value) => {
+            setRawInput(null);
+            updateAt([], value);
+          }} />
+        </> : <Empty title={t("settings.m_8d76bccee86a")} body={t("settings.m_4abffef67dae")} />}
         {selected && <details className="audit-details"><summary>{t("settings.m_572e856db09d")}</summary><div className="audit-grid"><span>{t("settings.m_7e5f90820719")}</span><code>{selected.revisionId}</code><span>{t("settings.m_85cc164fdd41")}</span><code>{selected.payloadSha256}</code><span>{t("settings.m_0004b39f98b4")}</span><code>{selected.sequence}</code></div></details>}
       </article>
     </section>
@@ -3097,17 +3145,30 @@ function ConfigField({name, technicalKey, value, schema, disabled, path, onChang
   if (Array.isArray(value)&&value.every((item)=>['string','number'].includes(typeof item))) return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><input disabled={disabled} value={value.join(', ')} onChange={(event)=>{const parts=event.target.value.split(new RegExp('[,\\u060c]')).map((item)=>item.trim()).filter(Boolean);onChange(path,typeof value[0]==='number'?parts.map(Number):parts);}} /></FieldLabel>;
   if (Array.isArray(value)) return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><textarea disabled={disabled} value={JSON.stringify(value, null, 2)} onChange={(event) => {try {const parsed=JSON.parse(event.target.value); if(Array.isArray(parsed)) onChange(path, parsed);} catch {/* keep last valid value */}}} dir="ltr" /></FieldLabel>;
   if (typeof value === 'number' || schema?.type === 'number' || schema?.type === 'integer') return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp} onRemove={onRemove} disabled={disabled}><input id={id} aria-label={name} aria-describedby={`${id}-help-content`} disabled={disabled} type="number" min={schema?.minimum} max={schema?.maximum} step={schema?.type === 'integer' ? 1 : 'any'} value={value == null ? '' : Number(value)} onChange={(event) => onChange(path, event.target.value === '' ? null : event.target.valueAsNumber)} /></FieldLabel>;
-  if (technicalKey === 'assumedBuyer') return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><select value={String(value)} onChange={(event) => onChange(path, event.target.value)}>{Object.entries(seatLabel).map(([seat, label]) => <option key={seat} value={seat}>{label}</option>)}</select></FieldLabel>;
+  if (technicalKey === 'assumedBuyer') return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><select disabled={disabled} value={String(value)} onChange={(event) => onChange(path, event.target.value)}>{Object.entries(seatLabel).map(([seat, label]) => <option key={seat} value={seat}>{label}</option>)}</select></FieldLabel>;
   if (technicalKey === 'backend' && value === 'ortools_cp_sat_v1') return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><select value="ortools_cp_sat_v1" onChange={() => undefined}><option value="ortools_cp_sat_v1">OR-Tools CP-SAT</option></select></FieldLabel>;
-  if (technicalKey === 'renderPolicy') return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><select value={String(value)} onChange={(event) => onChange(path, event.target.value)}><option value="on_demand">{t("workflow.batch_render_policy_on_demand")}</option><option value="automatic">{t("workflow.batch_render_policy_automatic")}</option></select></FieldLabel>;
-  if (technicalKey === 'explanation_voice_mode') return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><select value={String(value)} onChange={(event) => onChange(path, event.target.value)}><option value="exact_transcript_only">{t("evidence.m_774fdbec4e7c")}</option></select></FieldLabel>;
+  if (technicalKey === 'renderPolicy') return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><select disabled={disabled} value={String(value)} onChange={(event) => onChange(path, event.target.value)}><option value="on_demand">{t("workflow.batch_render_policy_on_demand")}</option><option value="automatic">{t("workflow.batch_render_policy_automatic")}</option></select></FieldLabel>;
+  if (technicalKey === 'explanation_voice_mode') return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><select disabled={disabled} value={String(value)} onChange={(event) => onChange(path, event.target.value)}><option value="exact_transcript_only">{t("evidence.m_774fdbec4e7c")}</option></select></FieldLabel>;
   return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp} onRemove={onRemove} disabled={disabled}><input id={id} disabled={disabled||schema?.const!==undefined} dir={templateDirection} value={value == null ? '' : String(value)} onChange={(event) => onChange(path, event.target.value)} /></FieldLabel>;
 }
-function RawJsonFallback({value,disabled,onApply}:{value:JsonObject;disabled:boolean;onApply:(value:JsonObject)=>void}) {
-  const [text,setText]=useState(()=>JSON.stringify(value,null,2)); const [valid,setValid]=useState(true);
-  const id=useId();
-  useEffect(()=>{setText(JSON.stringify(value,null,2));setValid(true);},[value]);
-  return <details className="raw-json-fallback"><summary id={`${id}-title`}>{t("settings.rules_advanced_json")}</summary><p id={`${id}-help`}>{t("settings.rules_advanced_json_help")}</p><textarea dir="ltr" aria-labelledby={`${id}-title`} aria-describedby={`${id}-help ${id}-error`} aria-invalid={!valid} disabled={disabled} value={text} onChange={(event)=>{setText(event.target.value);try{const parsed=JSON.parse(event.target.value);setValid(Boolean(parsed)&&typeof parsed==='object'&&!Array.isArray(parsed));}catch{setValid(false);}}}/><span id={`${id}-error`} role="status">{valid?'':t("workflow.research_scenario_json_invalid")}</span><button className="secondary" type="button" disabled={disabled||!valid} onClick={()=>onApply(JSON.parse(text) as JsonObject)}>{t("settings.rules_advanced_json_apply")}</button></details>;
+function RawJsonFallback({text, disabled, onChange, onApply}: {text:string; disabled:boolean; onChange:(text:string)=>void; onApply:(value:JsonObject)=>void}) {
+  const id = useId();
+  const parsed = useMemo(() => {
+    try {
+      const value: unknown = JSON.parse(text);
+      return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : null;
+    } catch {
+      return null;
+    }
+  }, [text]);
+  return <details className="raw-json-fallback">
+    <summary id={`${id}-title`}>{t("settings.rules_advanced_json")}</summary>
+    <p id={`${id}-help`}>{t("settings.rules_advanced_json_help")}</p>
+    <textarea dir="ltr" aria-labelledby={`${id}-title`} aria-describedby={`${id}-help ${id}-error`}
+      aria-invalid={!parsed} disabled={disabled} value={text} onChange={(event) => onChange(event.target.value)} />
+    <span id={`${id}-error`} role="status">{parsed ? '' : t("workflow.research_scenario_json_invalid")}</span>
+    <button className="secondary" type="button" disabled={disabled || !parsed} onClick={() => parsed && onApply(parsed)}>{t("settings.rules_advanced_json_apply")}</button>
+  </details>;
 }
 function diffPaths(left: JsonValue, right: JsonValue, path = ''): string[] {
   if (JSON.stringify(left) === JSON.stringify(right)) return [];
