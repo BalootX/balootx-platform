@@ -1,11 +1,12 @@
 """Generate and qualify a bounded batch of synthetic decision clips."""
 
 import argparse
-from collections import Counter, deque
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
+from math import fsum
 import os
 from pathlib import Path
 import random
@@ -71,8 +72,14 @@ MINIMUM_MECHANISMS = 3
 MINIMUM_NON_DOMINANT_SUPPLY = 6
 COMPLEMENTARY_SHARD = 1
 COMPLEMENTARY_MECHANISM = PublicPlayMechanism.VOID_OFF_SUIT_DISCARD.value
+COMPLEMENTARY_MECHANISMS = {
+    COMPLEMENTARY_SHARD: COMPLEMENTARY_MECHANISM,
+    2: PublicPlayMechanism.TRUMP_RUFF.value,
+    3: PublicPlayMechanism.FOLLOW_SUIT_UNDERPLAY.value,
+}
 COMPLEMENTARY_BUDGET_DIVISOR = 4
 PROVISIONAL_FILL_BUDGET_DIVISOR = 3
+PROVISIONAL_FILL_RESERVE_SHARE = 0.72
 CANDIDATE_ID = re.compile(r"candidate-[0-9a-f]{16}-[0-9]+")
 SYNTHETIC_IDENTITY = notice.ROOT / "examples/synthetic-clip-identity.json"
 PUBLICATION_PENDING = {"V_history_unavailable", "publication_qa_unverified"}
@@ -101,6 +108,14 @@ class ScoredCandidate:
     final: dict
     bundle: RenderBundleV1 | None = None
     hook_passed: bool = False
+
+
+def candidate_base_score(card):
+    return fsum(value for name, value in card["parts"].items() if name != "V")
+
+
+def nonlead_score_target(target):
+    return (target + 1) // 2 if target >= 3 else target // 2
 
 
 def supplies_score_qualified_nonlead(mechanism, card):
@@ -827,10 +842,17 @@ def search(
     base_counts = counts["qualifiedWithoutVariety"]
     qualified = index["qualified"]
     target = index["target"]
-    score_target = target // 2
+    score_target = nonlead_score_target(target)
     retained_limit = min(index["roundBudget"], target + bool(score_target))
-    fill_budget = (deadline - time.monotonic()) / PROVISIONAL_FILL_BUDGET_DIVISOR
-    fill_start = deadline - fill_budget
+    total_budget = max(0.0, deadline - time.monotonic())
+
+    def fill_start():
+        needed = max(0, target - len(qualified))
+        if not needed or not target:
+            return deadline
+        return deadline - (
+            total_budget * PROVISIONAL_FILL_RESERVE_SHARE * needed / target
+        )
 
     def score_supply_short():
         return (
@@ -844,7 +866,7 @@ def search(
 
     def prioritizing_score_supply():
         return score_supply_short() and (
-            len(qualified) >= target or time.monotonic() < fill_start
+            len(qualified) >= target or time.monotonic() < fill_start()
         )
 
     def done():
@@ -906,7 +928,7 @@ def search(
                 prefer_score_qualified_nonlead=prefer_score_qualified_nonlead,
                 deadline=deadline,
                 priority_cutoff=(
-                    fill_start
+                    fill_start()
                     if prefer_score_qualified_nonlead and len(qualified) < target
                     else None
                 ),
@@ -930,7 +952,8 @@ def search(
 
     remaining = deals()
     complementary_fallbacks = []
-    if index["shard"] == COMPLEMENTARY_SHARD:
+    complementary_mechanism = COMPLEMENTARY_MECHANISMS.get(index["shard"])
+    if complementary_mechanism is not None:
         # Bound priority within the same deal stream and leave most of the budget for fill.
         now = time.monotonic()
         priority_deadline = now + (deadline - now) / COMPLEMENTARY_BUDGET_DIVISOR
@@ -941,7 +964,7 @@ def search(
             fallback = []
             for prefix, hints in prefixes:
                 if (
-                    COMPLEMENTARY_MECHANISM not in hints
+                    complementary_mechanism not in hints
                     or time.monotonic() >= priority_deadline
                 ):
                     fallback.append((prefix, hints, None))
@@ -951,7 +974,7 @@ def search(
                     contract,
                     prefix,
                     hints,
-                    preferred_mechanism=COMPLEMENTARY_MECHANISM,
+                    preferred_mechanism=complementary_mechanism,
                     prefer_score_qualified_nonlead=score_supply_short(),
                 )
                 if result is True:
@@ -963,38 +986,105 @@ def search(
                 continue
             break
 
+    provisional_deals = []
+
+    def has_lead_buffer():
+        if qualified_counts[PublicPlayMechanism.LEAD] > 0:
+            return True
+        return any(
+            candidate.row["provedMechanism"] == PublicPlayMechanism.LEAD
+            and engine_interest_base_meets_floor_v1(candidate.row["scorecard"])
+            for deal in provisional_deals
+            for candidate in deal
+        )
+
     def supply_key(prefix_and_hints):
         _, hints = prefix_and_hints
         total = len(qualified)
+        prefer_nonlead = prioritizing_score_supply()
         return min(
-            ((qualified_counts[hint], base_counts[hint]) for hint in hints),
-            default=(total, total),
+            (
+                (
+                    prefer_nonlead and hint == PublicPlayMechanism.LEAD,
+                    qualified_counts[hint],
+                    base_counts[hint],
+                    hint == PublicPlayMechanism.LEAD,
+                )
+                for hint in hints
+            ),
+            default=(True, total, total, True),
         )
 
     def fill_order():
         yield from complementary_fallbacks
         for seed, contract, prefixes in remaining:
-            if qualified_counts:
-                # Keep looking for alternatives throughout fill. At equal supply,
-                # prioritize mechanisms with fewer results that can pass at V=0.
+            if qualified_counts or provisional_deals:
+                # Keep looking for alternatives throughout fill. Prioritize non-LEAD
+                # while score-qualified non-LEAD supply is short, then favor less
+                # supplied mechanisms and fewer V=0-capable clips.
                 prefixes = sorted(prefixes, key=supply_key)
             yield seed, contract, ((prefix, hints, None) for prefix, hints in prefixes)
 
-    provisional_deals = deque()
-
-    def fill_deal(candidates):
-        return any(
-            attempt(cached=candidate) is True
-            for candidate in candidates
-            if len(qualified) < target
-            or supplies_score_qualified_nonlead(
-                candidate.row["provedMechanism"], candidate.row["scorecard"]
-            )
+    def eligible_for_fill(candidate):
+        return len(qualified) < target or supplies_score_qualified_nonlead(
+            candidate.row["provedMechanism"], candidate.row["scorecard"]
         )
 
-    def fill_provisionals(keep=0):
-        while len(provisional_deals) > keep and not done():
-            fill_deal(provisional_deals.popleft())
+    def provisional_rank_key(candidate):
+        mechanism = candidate.row["provedMechanism"]
+        card = candidate.row["scorecard"]
+        base = candidate_base_score(card)
+        is_lead = mechanism == PublicPlayMechanism.LEAD
+        if supplies_score_qualified_nonlead(mechanism, card):
+            tier = 0
+            supply = (qualified_counts[mechanism], base_counts[mechanism])
+        elif not is_lead and qualified_counts[mechanism] == 0:
+            tier = 1
+            supply = (0, 0)
+        elif (
+            is_lead
+            and qualified_counts[mechanism] == 0
+            and engine_interest_base_meets_floor_v1(card)
+        ):
+            tier = 2
+            supply = (0, 0)
+        elif not is_lead:
+            tier = 3
+            supply = (qualified_counts[mechanism], base_counts[mechanism])
+        else:
+            tier = 4
+            supply = (qualified_counts[mechanism], 0)
+        return (tier, supply, -base)
+
+    def fill_deal(candidates):
+        ordered = sorted(
+            (
+                (provisional_rank_key(candidate), position, candidate)
+                for position, candidate in enumerate(candidates)
+                if eligible_for_fill(candidate)
+            ),
+            key=lambda item: (item[0], item[1]),
+        )
+        return any(attempt(cached=candidate) is True for _, _, candidate in ordered)
+
+    def fill_provisionals(*, until_ready=False):
+        while provisional_deals and not done():
+            if until_ready and prioritizing_score_supply():
+                break
+            best_index = None
+            best_key = None
+            for deal_index, candidates in enumerate(provisional_deals):
+                for position, candidate in enumerate(candidates):
+                    if not eligible_for_fill(candidate):
+                        continue
+                    key = (provisional_rank_key(candidate), deal_index, position)
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_index = deal_index
+            if best_index is None:
+                provisional_deals.clear()
+                break
+            fill_deal(provisional_deals.pop(best_index))
 
     if done():
         return
@@ -1003,15 +1093,25 @@ def search(
         for prefix, hints, cached in prefixes:
             prefer_nonlead = prioritizing_score_supply()
             if not prefer_nonlead:
-                fill_provisionals()
+                fill_provisionals(until_ready=True)
                 if done():
                     return
                 if fill_deal(provisional):
                     break
                 provisional.clear()
                 # Backfill may have filled the raw target while supply is short.
-                prefer_nonlead = len(qualified) >= target
-            if len(qualified) >= target and hints == {PublicPlayMechanism.LEAD}:
+                prefer_nonlead = prioritizing_score_supply()
+            if (
+                (
+                    len(qualified) >= target
+                    or (
+                        prefer_nonlead
+                        and len(qualified) + len(provisional_deals) >= target
+                        and has_lead_buffer()
+                    )
+                )
+                and hints == {PublicPlayMechanism.LEAD}
+            ):
                 continue
             result = attempt(
                 seed,
@@ -1023,19 +1123,20 @@ def search(
             )
             if result is True:
                 break
-            if isinstance(result, ScoredCandidate) and len(qualified) < target:
+            if isinstance(result, ScoredCandidate) and eligible_for_fill(result):
                 provisional.append(result)
         else:
             if provisional:
-                provisional_deals.append(provisional)
-        # Bound the queued deals and spend the reserved part of the existing
-        # deadline on normal fill if independently score-qualified supply is scarce.
-        keep = (
-            score_target - 1
-            if len(qualified) < target and prioritizing_score_supply()
-            else 0
-        )
-        fill_provisionals(keep=keep)
+                if any(
+                    candidate.row.get("reasons") == ["provisional_fill_due"]
+                    for candidate in provisional
+                ):
+                    fill_provisionals()
+                    if not done():
+                        fill_deal(provisional)
+                else:
+                    provisional_deals.append(provisional)
+        fill_provisionals(until_ready=True)
         if done():
             return
     fill_provisionals()
@@ -1102,10 +1203,21 @@ def seal_pool(shards, output, *, source, tree, run_id):
 
     mechanisms = Counter(row["scoreInputs"]["mechanism"] for _, row in admitted.values())
     non_dominant_supply = len(admitted) - max(mechanisms.values(), default=0)
+    score_qualified_nonlead = sum(
+        supplies_score_qualified_nonlead(
+            row["scoreInputs"]["mechanism"], row["scorecard"]
+        )
+        for _, row in admitted.values()
+    )
+    nonlead_mechanisms = sum(
+        1 for mechanism in mechanisms if mechanism != PublicPlayMechanism.LEAD
+    )
     print(
         f"pool_admission_counts qualified={len(rows)} admitted={len(admitted)} "
         f"excluded={len(exclusions)} mechanisms={len(mechanisms)} "
-        f"non_dominant_supply={non_dominant_supply}"
+        f"non_dominant_supply={non_dominant_supply} "
+        f"score_qualified_nonlead={score_qualified_nonlead} "
+        f"nonlead_mechanisms={nonlead_mechanisms}"
     )
     failures = []
     if len(admitted) < MINIMUM_POOL_SIZE:
