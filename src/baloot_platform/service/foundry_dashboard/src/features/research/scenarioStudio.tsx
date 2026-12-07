@@ -2,7 +2,7 @@ import {useEffect, useId, useMemo, useRef, useState, type ReactNode} from 'react
 
 import type {JsonObject, JsonValue} from '../../shared/json';
 import {hasFoundryCopy, number, t, tCatalog} from '../../shared/localization';
-import {researchRunStatusLabel, scenarioStatusLabel} from '../../shared/presentation';
+import {researchRunStatusLabel, scenarioStatusLabel, type DrawerFocusFallback} from '../../shared/presentation';
 import {researchRunDisplayStatus} from './model';
 import type {ConfigBundle, ConfigProfile} from '../configuration/model';
 import {
@@ -125,7 +125,7 @@ type ScenarioStudioProps = {
   setBusy: (value: boolean) => void;
   setMessage: (value: string) => void;
   refresh: () => Promise<void>;
-  onOpenRun: (item: ResearchRun) => void;
+  onOpenRun: (item: ResearchRun, focusFallback?: DrawerFocusFallback) => void;
   onOpenResult: (item: ResearchResult) => void;
   runs: ResearchRun[];
 };
@@ -2295,6 +2295,7 @@ export function ScenarioStudio({
   const renderIntentKeys = useRef(new Map<string, string>());
   const renderBatchRun = useRef('');
   const [activeRunCode, setActiveRunCode] = useState('');
+  const runSelector = useRef<HTMLSelectElement>(null);
   const initialRunSelected = useRef(false);
   const [resultFilters, setResultFilters] = useState<ResearchV4ResultFilters>({});
   const [lessonTagFilters, setLessonTagFilters] = useState<ResearchLessonTagQuery>({});
@@ -3837,13 +3838,17 @@ export function ScenarioStudio({
         <div className="scenario-run-filter">
           <label className="field-label">
             <span>{t('workflow.research_scenario_facet_run')}</span>
-            <select value={activeRunCode} onChange={(event)=>setActiveRunCode(event.target.value)}>
+            <select ref={runSelector} value={activeRunCode} onChange={(event)=>setActiveRunCode(event.target.value)}>
               <option value="">{t('workflow.research_scenario_facet_all')}</option>
               {runs.map((run)=><option value={run.runCode} key={run.runCode}>{run.runCode}</option>)}
             </select>
           </label>
           {olderSelectedRun && (
-            <button type="button" className="secondary" aria-haspopup="dialog" onClick={()=>onOpenRun(olderSelectedRun)}>
+            <button type="button" className="secondary" aria-haspopup="dialog"
+              onClick={(event)=>onOpenRun(olderSelectedRun, {
+                opener: event.currentTarget,
+                getTarget: () => runSelector.current,
+              })}>
               {t('workflow.research_run_details')}
             </button>
           )}

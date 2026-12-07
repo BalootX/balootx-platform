@@ -5,12 +5,18 @@ import type {JsonObject} from './json';
 import {hasFoundryCopy, number, t} from './localization';
 import {researchRunDisplayStatus, type ResearchRun} from '../features/research/model';
 
+export type DrawerFocusFallback = {
+  opener: HTMLElement;
+  getTarget: () => HTMLElement | null;
+};
+
 export type DrawerState = {
   kind: string;
   title: string;
   subtitle?: string;
   content: ReactNode;
   audit?: JsonObject;
+  focusFallback?: DrawerFocusFallback;
 } | null;
 
 export const statusLabel: Record<string, string> = {

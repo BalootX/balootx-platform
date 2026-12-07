@@ -35,8 +35,8 @@ for (const touch of [false, true]) {
     const bundle = page.locator('#research-bundle-select');
     await bundle.selectOption(await nativeResearchBundleRevision(page, bundle));
     const filters = page.locator('#scenario-results');
-    const selector = filters.getByRole('combobox', {name: 'تشغيل البحث', exact: true});
-    const opener = filters.getByRole('button', {name: detailsLabel, exact: true});
+    const selector = filters.getByRole('combobox', {name: 'تشغيل البحث', exact: true, includeHidden: true});
+    const opener = filters.getByRole('button', {name: detailsLabel, exact: true, includeHidden: true});
     const runRows = page.locator('section.panel').filter({
       has: page.getByRole('heading', {name: 'عمليات البحث', exact: true}),
     }).getByRole('button');
@@ -51,6 +51,14 @@ for (const touch of [false, true]) {
     if (touch) await visibleRun.tap();
     else await visibleRun.click();
     const drawer = page.getByRole('dialog');
+    const audit = drawer.locator('.audit-details pre');
+    const expectAuditReceipt = async (code: string) => {
+      await expect(drawer.getByRole('heading', {name: `${detailsLabel} · ${code}`})).toBeVisible();
+      await expect(drawer.locator('.research-run-details')).toBeVisible();
+      await drawer.getByText('بيانات التدقيق', {exact: true}).click();
+      expect(JSON.parse(await audit.innerText()).run)
+        .toMatchObject({runCode: code, resultCount: 0, scenarioYieldCounts: {attempted: 1}});
+    };
     await expect(drawer.getByRole('heading', {name: `${detailsLabel} · ${runCode(3)}`})).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(drawer).toBeHidden();
@@ -83,6 +91,39 @@ for (const touch of [false, true]) {
       expect(await page.locator('html').evaluate((html) => [html.lang, html.dir, html.scrollWidth]))
         .toEqual(['ar', 'rtl', touch ? 390 : 1280]);
 
+      if (!touch && ordinal === 1) {
+        for (const width of [980, 981, 1024]) {
+          await page.setViewportSize({width, height: 900});
+          await opener.scrollIntoViewIfNeeded();
+          const group = filters.getByRole('combobox', {name: 'تجميع النتائج حسب', exact: true});
+          const groupBounds = (await group.boundingBox())!;
+          const measured = await opener.evaluate((button, adjacent) => {
+            const {left, top, right, bottom, width, height} = button.getBoundingClientRect();
+            const slot = button.parentElement!.getBoundingClientRect();
+            const sharedWidth = Math.max(0, Math.min(right, adjacent.x + adjacent.width) - Math.max(left, adjacent.x));
+            const sharedHeight = Math.max(0, Math.min(bottom, adjacent.y + adjacent.height) - Math.max(top, adjacent.y));
+            const hits = [left + 2, (left + right) / 2, right - 2].map((x) =>
+              button.contains(document.elementFromPoint(x, (top + bottom) / 2)));
+            return {
+              button: {left, top, right, bottom, width, height},
+              slot: {left: slot.left, right: slot.right},
+              group: adjacent,
+              overlap: sharedWidth * sharedHeight,
+              hits,
+            };
+          }, groupBounds);
+          await testInfo.attach(`audit-layout-${width}`, {
+            body: JSON.stringify(measured, null, 2), contentType: 'application/json',
+          });
+          expect.soft(measured.button.width).toBeGreaterThanOrEqual(44);
+          expect.soft(measured.button.height).toBeGreaterThanOrEqual(44);
+          expect.soft(measured.button.left).toBeGreaterThanOrEqual(measured.slot.left);
+          expect.soft(measured.button.right).toBeLessThanOrEqual(measured.slot.right);
+          expect.soft(measured.overlap).toBe(0);
+          expect.soft(measured.hits).toEqual([true, true, true]);
+        }
+        await page.setViewportSize({width: 1280, height: 900});
+      }
       if (!touch) {
         await selector.focus();
         await page.keyboard.press('Tab');
@@ -96,12 +137,7 @@ for (const touch of [false, true]) {
       }
       if (touch) await opener.tap();
       else await page.keyboard.press('Enter');
-      await expect(drawer.getByRole('heading', {name: `${detailsLabel} · ${code}`})).toBeVisible();
-      await expect(drawer.locator('.research-run-details')).toBeVisible();
-      await drawer.getByText('بيانات التدقيق', {exact: true}).click();
-      const audit = drawer.locator('.audit-details pre');
-      const receipt = JSON.parse(await audit.innerText());
-      expect(receipt.run).toMatchObject({runCode: code, resultCount: 0, scenarioYieldCounts: {attempted: 1}});
+      await expectAuditReceipt(code);
       if (ordinal === 1) {
         await audit.scrollIntoViewIfNeeded();
         const path = testInfo.outputPath('run-audit.png');
@@ -114,11 +150,18 @@ for (const touch of [false, true]) {
       await expect(selector).toHaveValue(code);
     }
 
-    // A running list entry finishing triggers the normal refresh and can age out a selected run.
+    // A running list entry finishing triggers the normal refresh while the older audit is open.
+    if (touch) await opener.tap();
+    else await page.keyboard.press('Enter');
+    await expectAuditReceipt(runCode(1));
     latestFinished = true;
     await expect(selector.locator(`option[value="${runCode(1)}"]`)).toHaveCount(0);
     await expect(page.locator('.scenario-live-candidates')).toHaveCount(0);
     await expect(opener).toHaveCount(0);
+    await expect(drawer.getByRole('heading', {name: `${detailsLabel} · ${runCode(1)}`})).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(drawer).toBeHidden();
+    await expect(selector).toBeFocused({timeout: 5000});
     await selector.selectOption(runCode(2));
     await expect(opener).toBeVisible();
     await selector.selectOption('');

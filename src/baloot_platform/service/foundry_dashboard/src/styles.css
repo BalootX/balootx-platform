@@ -86,15 +86,20 @@ input:focus,select:focus,textarea:focus,button:focus-visible,a:focus-visible{bor
 
 .scenario-run-filter {
   display:flex;
+  flex-wrap:wrap;
   align-items:flex-end;
   gap:8px;
 }
 .scenario-run-filter > .field-label {
-  flex:1 0 auto;
+  flex:1 1 auto;
+  min-inline-size:0;
 }
 .scenario-run-filter > button {
+  flex:1 0 min-content;
+  max-inline-size:max-content;
   padding-inline:10px;
   font-size:13px;
+  line-height:1.5;
   min-inline-size:44px;
   min-block-size:44px;
 }
