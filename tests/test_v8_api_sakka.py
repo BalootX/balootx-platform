@@ -687,6 +687,7 @@ def test_http_operator_route_scopes(monkeypatch, role, operator_scope):
     from baloot_platform.service import api
 
     learning = "/api/v1/learning"
+    research_runs = "/api/v2/research-runs"
     operations = {
         ("GET", f"{learning}/queue"): "baloot.model.admin",
         ("GET", f"{learning}/datasets"): "baloot.model.admin",
@@ -696,6 +697,9 @@ def test_http_operator_route_scopes(monkeypatch, role, operator_scope):
         ("POST", f"{learning}/models/{{model_id}}:evaluate"): "baloot.model.admin",
         ("POST", f"{learning}/models/{{model_id}}:promote"): "baloot.model.admin",
         ("POST", "/api/v1/challenges/{challenge_id}:recalibrate"): "baloot.config.admin",
+        ("GET", research_runs): "baloot.config.admin",
+        ("GET", f"{research_runs}/{{run_code}}"): "baloot.config.admin",
+        ("GET", f"{research_runs}/{{run_code}}/events"): "baloot.config.admin",
     }
     # Exercise dispatch through the policy while keeping the service operations inert.
     for method, path in operations:
@@ -728,7 +732,9 @@ def test_http_operator_route_scopes(monkeypatch, role, operator_scope):
 
     with TestClient(app, headers=headers) as client:
         for (method, path), scope in operations.items():
-            path = path.format(model_id="fixture-model", challenge_id="fixture-challenge")
+            path = path.format(
+                model_id="fixture-model", challenge_id="fixture-challenge", run_code="RUN-FIXTURE"
+            )
             if role == "anonymous":
                 expected = 401
             else:
