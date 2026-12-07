@@ -1,4 +1,4 @@
-import {useEffect, useId, useMemo, useRef, useState, type ReactNode} from 'react';
+import {useEffect, useId, useMemo, useRef, useState, type ReactNode, type SetStateAction} from 'react';
 
 import type {JsonObject, JsonValue} from '../../shared/json';
 import {hasFoundryCopy, number, t, tCatalog} from '../../shared/localization';
@@ -110,6 +110,8 @@ const resultFacetParameters: Record<keyof ResearchV4ResultFilters,ResearchV4Resu
 type ScenarioExpressionDraft = PredicateDraft | ExpressionGroupDraft;
 
 type ScenarioStudioProps = {
+  draft: ScenarioDraft | null;
+  updateAuthoringDraft: (update: (current: ScenarioDraft | null) => ScenarioDraft) => void;
   configuration: ResearchScenarioConfigurationV1;
   recipeConfiguration: ResearchRecipeConfigurationCatalog;
   scenarioResearchV4?: ScenarioResearchV4CapabilityV1;
@@ -1985,7 +1987,137 @@ export function scenarioCatalogReady(
   return true;
 }
 
+function scenarioPlayingQuality(
+  scenarioCatalog: ScenarioAuthoringCatalogV1,
+  {utility, horizonUnit, horizonValue}: {utility: string; horizonUnit: string; horizonValue: number},
+  mode: string,
+  current: JsonObject | null = null,
+  qualityVisibility = String(current?.visibility ?? scenarioCatalog.playingQuality?.legacyVisibility ?? ''),
+): JsonObject {
+  const catalog = scenarioCatalog.playingQuality!;
+  const qualityExecution = jsonObject(catalog.execution);
+  return {
+    schemaVersion: catalog.policySchemaVersion??catalog.schemaVersion,
+    ...(catalog.policySchemaVersion ? {visibility:qualityVisibility} : {}),
+    mode,
+    decisions: Object.fromEntries(catalog.decisionKinds.map((kind)=>{
+      const previous = jsonObject(jsonObject(current?.decisions)[kind]);
+      const budgetMode = playingQualityBudgetDefaultMode(mode, kind, qualityExecution.exactTailProof);
+      const base = {
+        utility: String(previous.utility??utility),
+        budgetProfile: preferredPlayingQualityBudget(mode, current?.mode, previous.budgetProfile,
+          Object.keys(scenarioCatalog.proof.budgetProfiles),
+          catalog.defaultBudgetProfileByModeAndVisibility?.[budgetMode]?.[qualityVisibility]
+          ?? catalog.defaultBudgetProfileByMode[budgetMode]
+          ?? catalog.defaultBudgetProfile),
+      };
+      if(mode==='exact') return [kind,base];
+      if(current?.mode===mode && previous.horizon && previous.boundaryEvaluator) return [kind,{...previous,...base}];
+      const boundaryEvaluator = catalog.defaultBoundaryEvaluatorByDecision[kind];
+      const evaluator = catalog.boundaryEvaluatorDefinitions[boundaryEvaluator];
+      const allowedUnits = catalog.horizonUnitsByDecision[kind] ?? [];
+      const unit = allowedUnits.includes(horizonUnit) && evaluator?.horizonUnits.includes(horizonUnit)
+        ? horizonUnit : evaluator?.horizonUnits.find((value)=>allowedUnits.includes(value)) ?? allowedUnits[0]!;
+      return [kind,{...base,
+        utility:evaluator?.utilities?.includes(base.utility)?base.utility:evaluator?.utilities?.[0]??base.utility,
+        horizon:{unit,value:evaluator?.horizonValue??horizonValue},boundaryEvaluator}];
+    })),
+  };
+}
+
+function scenarioQualityModes(catalog: ScenarioAuthoringCatalogV1, origin: ScenarioDraftOrigin) {
+  return catalog.playingQuality?.modesByOrigin?.[origin]
+    ?? (catalog.playingQuality?.modes ?? []).filter((mode) => origin === 'search' || mode === 'budgeted');
+}
+
+type ScenarioDraftOrigin = ResearchScenarioConfigurationV1['origins'][number];
+
+function initialScenarioDraft(
+  configuration: ResearchScenarioConfigurationV1,
+  catalog: ScenarioAuthoringCatalogV1,
+  options: ScenarioAuthoringOptions,
+  combination: ReturnType<typeof preferredScenarioExecutionCombination>,
+  playTrickIndex: number,
+  playRemainingCards: number,
+) {
+  const origin = combination?.origin ?? configuration.origins[0]!;
+  const qualityModes = scenarioQualityModes(catalog, origin);
+  const utility = catalog.proof.utilities[0]!;
+  const horizonUnit = catalog.proof.horizonUnits[0]!;
+  const horizonValue = 3;
+  const emptyExpression = (nodeId: string): ExpressionGroupDraft => ({
+    nodeId, op: 'all', minimum: 1, maximum: 1, children: [],
+  });
+  return {
+    titleAr: catalogTextDefault(catalog, 'titleAr'),
+    origin,
+    generationPolicy: 'scenario_guided_actor_safe' as 'natural_policy' | 'scenario_guided_actor_safe',
+    constraintExpression: emptyExpression('EXPR-CONSTRAINTS'),
+    outcomeExpression: emptyExpression('EXPR-OUTCOME'),
+    targetSection: 'constraints' as 'constraints' | 'outcome',
+    activeExpressionTarget: 'EXPR-CONSTRAINTS',
+    nextPredicate: 1,
+    nextExpression: 1,
+    decisionKind: combination?.decisionKind ?? configuration.decisionCapabilities.find((item) => item.authoringSupported)!.kind,
+    decisionSeat: '',
+    decisionActionIndex: 0,
+    decisionTrickIndex: playTrickIndex,
+    decisionPosition: undefined as number | undefined,
+    decisionRemainingCards: playRemainingCards,
+    projectIndex: 0,
+    proofMode: combination?.mode ?? catalog.proof.modes[0]!,
+    visibility: combination?.visibility ?? catalog.proof.visibilities[0]!,
+    lineUniverse: combination?.lineUniverses[0] ?? catalog.proof.lineUniverses[0]!,
+    utility,
+    claim: combination?.claims[0] ?? catalog.proof.claims[0]!,
+    targetTeam: options.teams[0]!,
+    threshold: 1,
+    selectedAction: '',
+    budgetProfile: String(catalog.fields['resources.proofBudgetProfile'].default),
+    horizonUnit,
+    horizonValue,
+    boundaryEvaluator: catalog.proof.boundaryEvaluators[0]!,
+    policyProfiles: catalog.policyCatalog.defaultProfiles as JsonObject,
+    exactTraceRaw: JSON.stringify(defaultExactTrace(options), null, 2),
+    playingQuality: catalog.playingQuality
+      && researchCatalogInitial(catalog, 'qualification.requireAllDecisionAudit', {}) === true
+      && qualityModes.length
+      ? scenarioPlayingQuality(catalog, {utility, horizonUnit, horizonValue}, qualityModes[0]!) : null,
+    recordedEscalationOpportunities: [] as JsonObject[],
+    qualification: {
+      minimumTruth: researchCatalogInitial<JsonValue>(catalog, 'qualification.minimumTruth', {}),
+      minimumConfidence: researchCatalogInitial<JsonValue>(catalog, 'qualification.minimumConfidence', {}),
+      minimumSurroundingQuality: researchCatalogInitial<JsonValue>(catalog, 'qualification.minimumSurroundingQuality', {}),
+      requireObserverSafety: researchCatalogInitial<JsonValue>(catalog, 'qualification.requireObserverSafety', {}),
+      requireAllDecisionAudit: researchCatalogInitial<JsonValue>(catalog, 'qualification.requireAllDecisionAudit', {}),
+      maximumRegret: researchCatalogInitial<JsonValue>(catalog, 'qualification.maximumRegret', {}),
+    } as JsonObject,
+    resources: Object.fromEntries(authoredResourceFieldNames(catalog).map((field) => [
+      field, researchCatalogInitial<JsonValue>(catalog, `resources.${field}`, {}),
+    ])) as JsonObject,
+    diversity: {
+      schemaVersion: 1,
+      cellDimensions: researchCatalogInitial<JsonValue>(catalog, 'diversity.cellDimensions', {}),
+      topKPerCell: researchCatalogInitial<JsonValue>(catalog, 'diversity.topKPerCell', {}),
+      rejectedAuditModulus: researchCatalogInitial<JsonValue>(catalog, 'diversity.rejectedAuditModulus', {}),
+    } as JsonObject,
+    outputKind: researchCatalogInitial<'laffa' | 'laffa_collection'>(catalog, 'output.kind', {}),
+    renderPolicy: {
+      mode: researchCatalogInitial<JsonValue>(catalog, 'renderPolicy.mode', {}),
+      videoCount: researchCatalogInitial<JsonValue>(catalog, 'renderPolicy.videoCount', {}),
+    } as JsonObject,
+    recipeStatus: researchCatalogInitial<'draft' | 'published' | 'retired'>(catalog, 'status', {}),
+    desiredResultCount: researchCatalogInitial<number>(catalog, 'output.resultCount', {}),
+    generation: null as ResearchGenerationRequest | null,
+    loadedSource: '',
+  };
+}
+
+export type ScenarioDraft = ReturnType<typeof initialScenarioDraft>;
+
 export function ScenarioStudio({
+  draft,
+  updateAuthoringDraft,
   configuration,
   scenarioResearchV4,
   selectedBundle,
@@ -2007,7 +2139,6 @@ export function ScenarioStudio({
   if (!ortools || !authoringCatalog || authoringCatalog.recipeSchemaVersion !== 4) {
     throw new Error('scenario_v4_authoring_catalog_unavailable');
   }
-  const scenarioCatalog = authoringCatalog;
   const fieldCatalog: ResearchFieldCatalog = authoringCatalog;
   const executionCombinations = ortools
     ? scenarioResearchV4.executionCapabilities.combinations
@@ -2067,29 +2198,36 @@ export function ScenarioStudio({
     projects: configuration.projectOptions,
     playActions: configuration.ruleOptions.playActionOptions,
   }),[allDefinitions,authoringCatalog.tacticKinds,configuration.cardOptions,configuration.projectOptions,configuration.ruleOptions,configuration.tacticOptions,ortools,playSelectorSchema]);
-  const [titleAr, setTitleAr] = useState(
-    catalogTextDefault(authoringCatalog, 'titleAr'),
-  );
-  const [origin, setOrigin] = useState<'search' | 'exact_trace_prefix'>(
-    defaultExecutionCombination?.origin ?? configuration.origins[0]!,
-  );
-  const [generationPolicy, setGenerationPolicy] = useState<'natural_policy' | 'scenario_guided_actor_safe'>('scenario_guided_actor_safe');
-  const [constraintExpression, setConstraintExpression] = useState<ExpressionGroupDraft>({
-    nodeId: 'EXPR-CONSTRAINTS', op: 'all', minimum: 1, maximum: 1, children: [],
-  });
-  const [outcomeExpression, setOutcomeExpression] = useState<ExpressionGroupDraft>({
-    nodeId: 'EXPR-OUTCOME', op: 'all', minimum: 1, maximum: 1, children: [],
-  });
+  const [initialDraft] = useState(() => initialScenarioDraft(
+    configuration, authoringCatalog, authoringOptions, defaultExecutionCombination,
+    playTrickBounds.default, playRemainingBounds.default,
+  ));
+  const studioRef = useRef<HTMLElement>(null);
+  const draftField = <Key extends keyof ScenarioDraft>(key: Key) => {
+    type Value = ScenarioDraft[Key];
+    const setField = (update: SetStateAction<Value>) => {
+      // A recipe read or policy digest can finish after this editor closes.
+      if (!studioRef.current) return;
+      updateAuthoringDraft((current) => {
+        const previous = current ?? initialDraft;
+        const value = typeof update === 'function' ? update(previous[key]) : update;
+        return Object.is(value, previous[key]) ? previous : {...previous, [key]: value};
+      });
+    };
+    return [(draft ?? initialDraft)[key], setField] as const;
+  };
+  const [titleAr, setTitleAr] = draftField('titleAr');
+  const [origin, setOrigin] = draftField('origin');
+  const [generationPolicy, setGenerationPolicy] = draftField('generationPolicy');
+  const [constraintExpression, setConstraintExpression] = draftField('constraintExpression');
+  const [outcomeExpression, setOutcomeExpression] = draftField('outcomeExpression');
   const [selectedKind, setSelectedKind] = useState(allDefinitions[0]?.kind ?? '');
   const [catalogQuery, setCatalogQuery] = useState('');
-  const [targetSection, setTargetSection] = useState<'constraints' | 'outcome'>('constraints');
-  const [activeExpressionTarget, setActiveExpressionTarget] = useState('EXPR-CONSTRAINTS');
-  const [nextPredicate, setNextPredicate] = useState(1);
-  const [nextExpression, setNextExpression] = useState(1);
-  const [decisionKind, setDecisionKind] = useState<'bid' | 'escalation' | 'project' | 'play'>(
-    defaultExecutionCombination?.decisionKind
-      ?? configuration.decisionCapabilities.find((item)=>item.authoringSupported)!.kind,
-  );
+  const [targetSection, setTargetSection] = draftField('targetSection');
+  const [activeExpressionTarget, setActiveExpressionTarget] = draftField('activeExpressionTarget');
+  const [nextPredicate, setNextPredicate] = draftField('nextPredicate');
+  const [nextExpression, setNextExpression] = draftField('nextExpression');
+  const [decisionKind, setDecisionKind] = draftField('decisionKind');
   const activeSelectorSchema = scenarioDecisionSelectorSchema(scenarioResearchV4, decisionKind);
   const supportedDecisionKinds = useMemo(
     () => configuration.decisionCapabilities.filter((item) =>
@@ -2103,29 +2241,16 @@ export function ScenarioStudio({
     [configuration.decisionCapabilities, origin, ortools, scenarioResearchV4],
   );
   const selectedDecisionCapability = supportedDecisionKinds.find((item) => item.kind === decisionKind) ?? null;
-  const [decisionSeat, setDecisionSeat] = useState(
-    ortools ? '' : stringSchemaDefault(
-      playSelectorSchema,
-      'actingSeat',
-      authoringOptions.seats[0] ?? 'south',
-    ),
-  );
-  const [decisionActionIndex, setDecisionActionIndex] = useState(0);
-  const [decisionTrickIndex, setDecisionTrickIndex] = useState(playTrickBounds.default);
-  const [decisionPosition, setDecisionPosition] = useState<number | undefined>();
-  const [decisionRemainingCards, setDecisionRemainingCards] = useState(playRemainingBounds.default);
-  const [projectIndex, setProjectIndex] = useState(0);
-  const [proofMode, setProofMode] = useState<'exact' | 'bounded' | 'policy_conditioned'>(
-    defaultExecutionCombination?.mode ?? authoringCatalog.proof.modes[0]!,
-  );
-  const [visibility, setVisibility] = useState<'complete_state' | 'actor_information_set'>(
-    defaultExecutionCombination?.visibility ?? authoringCatalog.proof.visibilities[0]!,
-  );
-  const [lineUniverse, setLineUniverse] = useState(
-    defaultExecutionCombination?.lineUniverses[0]
-      ?? authoringCatalog.proof.lineUniverses[0]!,
-  );
-  const [utility, setUtility] = useState(authoringCatalog.proof.utilities[0]!);
+  const [decisionSeat, setDecisionSeat] = draftField('decisionSeat');
+  const [decisionActionIndex, setDecisionActionIndex] = draftField('decisionActionIndex');
+  const [decisionTrickIndex, setDecisionTrickIndex] = draftField('decisionTrickIndex');
+  const [decisionPosition, setDecisionPosition] = draftField('decisionPosition');
+  const [decisionRemainingCards, setDecisionRemainingCards] = draftField('decisionRemainingCards');
+  const [projectIndex, setProjectIndex] = draftField('projectIndex');
+  const [proofMode, setProofMode] = draftField('proofMode');
+  const [visibility, setVisibility] = draftField('visibility');
+  const [lineUniverse, setLineUniverse] = draftField('lineUniverse');
+  const [utility, setUtility] = draftField('utility');
   const scenarioSelection = {origin, decisionKind, proofMode, visibility, lineUniverse, utility} as const;
   const executionSelection = {origin, decisionKind, proofMode, visibility} as const;
   const executionContractValues = ortools
@@ -2225,70 +2350,38 @@ export function ScenarioStudio({
       : configuration.proofLineUniverses,
     [configuration.proofLineUniverses, decisionKind, origin, ortools, proofMode, scenarioResearchV4, visibility],
   );
-  const [claim, setClaim] = useState(defaultExecutionCombination?.claims[0] ?? authoringCatalog.proof.claims[0]!);
-  const [targetTeam, setTargetTeam] = useState(targetTeamOptions[0]!);
-  const [threshold, setThreshold] = useState(1);
-  const [selectedAction, setSelectedAction] = useState('');
-  const [budgetProfile, setBudgetProfile] = useState(String(fieldCatalog.fields['resources.proofBudgetProfile'].default));
-  const [horizonUnit, setHorizonUnit] = useState(authoringCatalog.proof.horizonUnits[0]!);
-  const [horizonValue, setHorizonValue] = useState(3);
-  const [boundaryEvaluator, setBoundaryEvaluator] = useState(authoringCatalog.proof.boundaryEvaluators[0]!);
-  const [policyProfiles, setPolicyProfiles] = useState<JsonObject>(authoringCatalog.policyCatalog.defaultProfiles);
-  const [exactTraceRaw, setExactTraceRaw] = useState(()=>JSON.stringify(defaultExactTrace(authoringOptions), null, 2));
+  const [claim, setClaim] = draftField('claim');
+  const [targetTeam, setTargetTeam] = draftField('targetTeam');
+  const [threshold, setThreshold] = draftField('threshold');
+  const [selectedAction, setSelectedAction] = draftField('selectedAction');
+  const [budgetProfile, setBudgetProfile] = draftField('budgetProfile');
+  const [horizonUnit, setHorizonUnit] = draftField('horizonUnit');
+  const [horizonValue, setHorizonValue] = draftField('horizonValue');
+  const [boundaryEvaluator, setBoundaryEvaluator] = draftField('boundaryEvaluator');
+  const [policyProfiles, setPolicyProfiles] = draftField('policyProfiles');
+  const [exactTraceRaw, setExactTraceRaw] = draftField('exactTraceRaw');
   const [exactTracePreview, setExactTracePreview] = useState<ExactTraceLegalActionsPreviewV1 | null>(null);
   const [exactTracePreviewAttempt, setExactTracePreviewAttempt] = useState(0);
   const [exactTracePreviewBusy, setExactTracePreviewBusy] = useState(false);
   const qualityExecution = jsonObject(authoringCatalog.playingQuality?.execution);
-  const qualityModes = authoringCatalog.playingQuality?.modesByOrigin?.[origin]
-    ?? (authoringCatalog.playingQuality?.modes ?? []).filter((mode)=>origin==='search'||mode==='budgeted');
-  const [playingQuality, setPlayingQuality] = useState<JsonObject | null>(() =>
-    authoringCatalog.playingQuality
-      && researchCatalogInitial(fieldCatalog,'qualification.requireAllDecisionAudit',{}) === true
-      && qualityModes.length
-      ? buildPlayingQuality(qualityModes[0]!) : null);
-  const [recordedEscalationOpportunities, setRecordedEscalationOpportunities] = useState<JsonObject[]>([]);
-  const [qualification, setQualification] = useState<JsonObject>(() => ({
-    minimumTruth: researchCatalogInitial(fieldCatalog,'qualification.minimumTruth',{}),
-    minimumConfidence: researchCatalogInitial(fieldCatalog,'qualification.minimumConfidence',{}),
-    minimumSurroundingQuality: researchCatalogInitial(fieldCatalog,'qualification.minimumSurroundingQuality',{}),
-    requireObserverSafety: researchCatalogInitial(fieldCatalog,'qualification.requireObserverSafety',{}),
-    requireAllDecisionAudit: researchCatalogInitial(fieldCatalog,'qualification.requireAllDecisionAudit',{}),
-    maximumRegret: researchCatalogInitial(fieldCatalog,'qualification.maximumRegret',{}),
-  }));
+  const qualityModes = scenarioQualityModes(authoringCatalog, origin);
+  const [playingQuality, setPlayingQuality] = draftField('playingQuality');
+  const [recordedEscalationOpportunities, setRecordedEscalationOpportunities] = draftField('recordedEscalationOpportunities');
+  const [qualification, setQualification] = draftField('qualification');
   const resourceFieldNames = authoredResourceFieldNames(fieldCatalog);
-  const [resources, setResources] = useState<JsonObject>(() => Object.fromEntries(
-    resourceFieldNames.map((field)=>[
-      field,
-      researchCatalogInitial(fieldCatalog,`resources.${field}`,{}),
-    ]),
-  ));
-  const [diversity, setDiversity] = useState<JsonObject>(() => {
-    return {schemaVersion: 1,
-      cellDimensions: researchCatalogInitial(fieldCatalog,'diversity.cellDimensions',{}),
-      topKPerCell: researchCatalogInitial(fieldCatalog,'diversity.topKPerCell',{}),
-      rejectedAuditModulus: researchCatalogInitial(fieldCatalog,'diversity.rejectedAuditModulus',{}),
-    };
-  });
-  const [outputKind, setOutputKind] = useState<'laffa' | 'laffa_collection'>(
-    () => researchCatalogInitial(fieldCatalog,'output.kind',{}),
-  );
-  const [renderPolicy, setRenderPolicy] = useState<JsonObject>(() => ({
-    mode: researchCatalogInitial(fieldCatalog,'renderPolicy.mode',{}),
-    videoCount: researchCatalogInitial(fieldCatalog,'renderPolicy.videoCount',{}),
-  }));
-  const [recipeStatus, setRecipeStatus] = useState<'draft' | 'published' | 'retired'>(
-    () => researchCatalogInitial(fieldCatalog,'status',{}),
-  );
-  const [desiredResultCount, setDesiredResultCount] = useState<number>(
-    () => researchCatalogInitial(fieldCatalog,'output.resultCount',{}),
-  );
+  const [resources, setResources] = draftField('resources');
+  const [diversity, setDiversity] = draftField('diversity');
+  const [outputKind, setOutputKind] = draftField('outputKind');
+  const [renderPolicy, setRenderPolicy] = draftField('renderPolicy');
+  const [recipeStatus, setRecipeStatus] = draftField('recipeStatus');
+  const [desiredResultCount, setDesiredResultCount] = draftField('desiredResultCount');
   const [validation, setValidation] = useState<ResearchRecipeValidationV2 | null>(null);
   const [estimate, setEstimate] = useState<ResearchEstimate | null>(null);
   const [validatedFingerprint, setValidatedFingerprint] = useState('');
   const [estimatedFingerprint, setEstimatedFingerprint] = useState('');
   const [availableRecipes, setAvailableRecipes] = useState<ResearchRecipe[]>([]);
   const [selectedRecipeCode, setSelectedRecipeCode] = useState('');
-  const [loadedSource, setLoadedSource] = useState('');
+  const [loadedSource, setLoadedSource] = draftField('loadedSource');
   const [loadingRecipe, setLoadingRecipe] = useState(false);
   const [conversionPreview, setConversionPreview] = useState<ResearchRecipeV4ConversionPreview | null>(null);
   const [renderBatch, setRenderBatch] = useState<JsonObject | null>(null);
@@ -2298,15 +2391,16 @@ export function ScenarioStudio({
   const initialRunSelected = useRef(false);
   const [resultFilters, setResultFilters] = useState<ResearchV4ResultFilters>({});
   const [lessonTagFilters, setLessonTagFilters] = useState<ResearchLessonTagQuery>({});
-  const [generation, setGeneration] = useState<ResearchGenerationRequest | null>(null);
+  const [generation, setGeneration] = draftField('generation');
   const [auctionSeedError, setAuctionSeedError] = useState(false);
   const [resultGroupBy, setResultGroupBy] = useState<ResearchV4ResultFacetName|''>('');
   const [resultGroups, setResultGroups] = useState<ResearchResultPage['groups']>([]);
   const [studioResults, setStudioResults] = useState<ResearchResult[]>([]);
   const [studioResultTotal, setStudioResultTotal] = useState(0);
   const [resultBusy, setResultBusy] = useState(false);
+  const previousDecisionKind = useRef(draft?.decisionKind ?? null);
   const fingerprintRef = useRef('');
-  const studioRef = useRef<HTMLElement>(null);
+  const pendingRequest = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (initialRunSelected.current || !runs.length) return;
@@ -2321,7 +2415,8 @@ export function ScenarioStudio({
     }
   }, [selectedDecisionCapability, supportedDecisionKinds]);
   useEffect(() => {
-    if (!ortools) return;
+    if (!ortools || previousDecisionKind.current === decisionKind) return;
+    previousDecisionKind.current = decisionKind;
     if (decisionKind === 'bid' || decisionKind === 'escalation') {
       setDecisionActionIndex(integerSchemaBounds(activeSelectorSchema,'actionIndex').default);
     }
@@ -2736,6 +2831,7 @@ export function ScenarioStudio({
     setEstimate(null);
     setValidatedFingerprint('');
     setEstimatedFingerprint('');
+    return () => pendingRequest.current?.abort();
   }, [payloadFingerprint]);
 
   const runRequest = async (action: 'validate' | 'estimate' | 'run') => {
@@ -2753,13 +2849,17 @@ export function ScenarioStudio({
       return;
     }
     setBusy(true);
+    const controller = new AbortController();
+    pendingRequest.current = controller;
     const submittedFingerprint = fingerprintRef.current;
-    const requestIsCurrent = () => Boolean(studioRef.current)
+    const requestIsCurrent = () => !controller.signal.aborted
+      && Boolean(studioRef.current)
       && fingerprintRef.current === submittedFingerprint;
     try {
       const payload = recipePayload();
+      const requestInit = {method: 'POST', body: JSON.stringify(payload), signal: controller.signal};
       if (action === 'validate') {
-        const result = await request<ResearchRecipeValidationV2>('/api/v2/research-recipes:validate', {method: 'POST', body: JSON.stringify(payload)});
+        const result = await request<ResearchRecipeValidationV2>('/api/v2/research-recipes:validate', requestInit);
         if (!requestIsCurrent()) return;
         setValidation(result);
         setValidatedFingerprint(submittedFingerprint);
@@ -2768,7 +2868,7 @@ export function ScenarioStudio({
         if (!validation?.valid || validatedFingerprint !== submittedFingerprint) {
           throw new Error('scenario_validation_required');
         }
-        const result = await request<ResearchEstimate>('/api/v2/research-recipes:estimate', {method: 'POST', body: JSON.stringify(payload)});
+        const result = await request<ResearchEstimate>('/api/v2/research-recipes:estimate', requestInit);
         if (!requestIsCurrent()) return;
         setEstimate(result);
         setEstimatedFingerprint(submittedFingerprint);
@@ -2779,7 +2879,7 @@ export function ScenarioStudio({
           || estimatedFingerprint !== submittedFingerprint) {
           throw new Error('scenario_estimate_required');
         }
-        const launchEstimate = await request<ResearchEstimate>('/api/v2/research-recipes:estimate', {method: 'POST', body: JSON.stringify(payload)});
+        const launchEstimate = await request<ResearchEstimate>('/api/v2/research-recipes:estimate', requestInit);
         if (!requestIsCurrent()) return;
         setEstimate(launchEstimate);
         setEstimatedFingerprint(submittedFingerprint);
@@ -2807,6 +2907,7 @@ export function ScenarioStudio({
         || key === 'workflow.research_lesson_tag_generation_requires_play'
         ? key : 'workflow.research_scenario_request_failed'));
     } finally {
+      if (pendingRequest.current === controller) pendingRequest.current = null;
       setBusy(false);
     }
   };
@@ -2821,6 +2922,7 @@ export function ScenarioStudio({
       const document = suppliedDocument ?? await request<ResearchRecipeV4Document & ResearchRecipe>(
         `/api/v2/research-recipes/${encodeURIComponent(selectedRecipeCode)}`,
       );
+      if (!studioRef.current) return;
       if (Number(document.schemaVersion) !== 4) {
         setMessage(t('workflow.research_scenario_recipe_v4_only'));
         return;
@@ -2987,6 +3089,7 @@ export function ScenarioStudio({
       setLoadedSource(identity);
       setMessage(t('workflow.research_scenario_recipe_loaded'));
     } catch (error) {
+      if (!studioRef.current) return;
       const key = error instanceof Error ? error.message : '';
       if (key === 'workflow.research_lesson_tag_search_invalid' && hasFoundryCopy('workflow.research_lesson_tag_search_invalid')) {
         setMessage(t('workflow.research_lesson_tag_search_invalid'));
@@ -3645,37 +3748,8 @@ export function ScenarioStudio({
       .replace('{policyEnd}', number.format(qualityExactFrom - 1))
       .replace('{exactFrom}', number.format(qualityExactFrom))
     : qualityExactFrom === 1 ? t('workflow.research_quality_native_from_first') : null;
-  function buildPlayingQuality(mode:string, current:JsonObject|null=null,
-    qualityVisibility=String(current?.visibility??scenarioCatalog.playingQuality?.legacyVisibility??'')):JsonObject {
-    const catalog = scenarioCatalog.playingQuality!;
-    return {
-    schemaVersion: catalog.policySchemaVersion??catalog.schemaVersion,
-    ...(catalog.policySchemaVersion ? {visibility:qualityVisibility} : {}),
-    mode,
-    decisions: Object.fromEntries(catalog.decisionKinds.map((kind)=>{
-      const previous = jsonObject(jsonObject(current?.decisions)[kind]);
-      const budgetMode = playingQualityBudgetDefaultMode(mode, kind, qualityExecution.exactTailProof);
-      const base = {
-        utility: String(previous.utility??utility),
-        budgetProfile: preferredPlayingQualityBudget(mode, current?.mode, previous.budgetProfile,
-          Object.keys(scenarioCatalog.proof.budgetProfiles),
-          catalog.defaultBudgetProfileByModeAndVisibility?.[budgetMode]?.[qualityVisibility]
-          ?? catalog.defaultBudgetProfileByMode[budgetMode]
-          ?? catalog.defaultBudgetProfile),
-      };
-      if(mode==='exact') return [kind,base];
-      if(current?.mode===mode && previous.horizon && previous.boundaryEvaluator) return [kind,{...previous,...base}];
-      const boundaryEvaluator = catalog.defaultBoundaryEvaluatorByDecision[kind];
-      const evaluator = catalog.boundaryEvaluatorDefinitions[boundaryEvaluator];
-      const allowedUnits = catalog.horizonUnitsByDecision[kind] ?? [];
-      const unit = allowedUnits.includes(horizonUnit) && evaluator?.horizonUnits.includes(horizonUnit)
-        ? horizonUnit : evaluator?.horizonUnits.find((value)=>allowedUnits.includes(value)) ?? allowedUnits[0]!;
-      return [kind,{...base,
-        utility:evaluator?.utilities?.includes(base.utility)?base.utility:evaluator?.utilities?.[0]??base.utility,
-        horizon:{unit,value:evaluator?.horizonValue??horizonValue},boundaryEvaluator}];
-    })),
-    };
-  }
+  const buildPlayingQuality = (mode: string, current?: JsonObject | null, qualityVisibility?: string) =>
+    scenarioPlayingQuality(authoringCatalog, {utility, horizonUnit, horizonValue}, mode, current, qualityVisibility);
   const proofPanels = <>
     {authoringCatalog.playingQuality ? <section className="panel" data-field-path="playingQuality">
       <h3>{t('workflow.research_all_decisions_required')}</h3>

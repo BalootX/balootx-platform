@@ -693,3 +693,166 @@ test('hard continuation counts expose their required proof controls', async ({pa
     return (payload.proof as JsonObject)?.selectedAction;
   }).toBe(options[0]);
 });
+
+for (const mobile of [false, true]) {
+  test(`${mobile ? '@mobile ' : ''}Scenario keeps a same-bundle draft across workspace visits`, async ({page}, testInfo) => {
+    if (!mobile) await page.setViewportSize({width: 1280, height: 900});
+    await page.goto('/foundry?section=research');
+    const bundle = page.locator('#research-bundle-select');
+    await expect(page.locator('#scenario-studio-title')).toBeVisible();
+    const initialBundle = await bundle.inputValue();
+    const resetNotice = page.locator('#research-bundle-reset');
+    const resetCopy = await resetNotice.innerText();
+    const predicates = page.locator('[id^="scenario-PRED-"]');
+    const contract = page.locator('[data-field-path="PRED-0001.arguments.contract"] select');
+    const mode = page.locator('[data-field-path="proof.mode"] select');
+    const horizon = page.locator('[data-field-path="proof.horizon.value"] input');
+    const seat = page.locator('#research-decision-seat');
+    const validation = page.locator('.scenario-validation-status .context-proof');
+    const estimatePanel = page.locator('.scenario-estimate');
+    const [validate, estimate, launch] = await page.locator('.scenario-action-buttons button').all();
+    const activate = (locator: Locator) => mobile ? locator.tap() : locator.click();
+    const recipeResponse = (action: 'validate' | 'estimate') => page.waitForResponse(
+      (response) => new URL(response.url()).pathname === `/api/v2/research-recipes:${action}`,
+    );
+    const validateDraft = async () => {
+      const [response] = await Promise.all([recipeResponse('validate'), activate(validate)]);
+      expect(response.ok()).toBeTruthy();
+      expect((await response.json()).valid).toBe(true);
+      await expect(validation).toBeVisible();
+      return response.request().postDataJSON();
+    };
+    const estimateDraft = async () => {
+      const [response] = await Promise.all([recipeResponse('estimate'), activate(estimate)]);
+      expect(response.ok()).toBeTruthy();
+      expect((await response.json()).launchAdmissible).toBe(true);
+      await expect(estimatePanel).toBeVisible();
+      await expect(launch).toBeEnabled();
+      return response.request().postDataJSON();
+    };
+    const visitLibrary = async (expectedBundle = initialBundle) => {
+      const nav = page.locator('aside nav');
+      await activate(nav.getByRole('button', {name: /مكتبة اللفات/}));
+      await expect(page.locator('.laffa-library-panel table')).toBeVisible();
+      await expect(page.locator('#scenario-studio-title')).toHaveCount(0);
+      await activate(nav.getByRole('button', {name: /مختبر البحث/}));
+      await expect(page.locator('#scenario-studio-title')).toBeVisible();
+      await expect(bundle).toHaveValue(expectedBundle);
+    };
+
+    const writes: string[] = [];
+    await page.route(/\/api\/v2\/research-(recipes|runs)$/, async (route) => {
+      if (route.request().method() === 'POST') {
+        writes.push(new URL(route.request().url()).pathname);
+        await route.abort();
+      } else {
+        await route.continue();
+      }
+    });
+    await addPredicate(page, 'auction.contract', 'EXPR-CONSTRAINTS', 1);
+    await contract.selectOption('sun');
+    await addPredicate(page, 'outcome.team_round', 'EXPR-OUTCOME', 2);
+    await seat.selectOption('south');
+    await mode.selectOption('bounded');
+    await horizon.fill('4');
+    const originalPayload = await validateDraft();
+    expect(await estimateDraft()).toEqual(originalPayload);
+
+    await test.step('resume authoring and require new receipts for the same payload', async () => {
+      await visitLibrary();
+      await expect(predicates).toHaveCount(2, {timeout: 5_000});
+      await expect(contract).toHaveValue('sun');
+      await expect(seat).toHaveValue('south');
+      await expect(mode).toHaveValue('bounded');
+      await expect(horizon).toHaveValue('4');
+      await expect(validation).toHaveCount(0);
+      await expect(estimatePanel).toHaveCount(0);
+      await expect(estimate).toBeDisabled();
+      await expect(launch).toBeDisabled();
+      await mode.scrollIntoViewIfNeeded();
+      await testInfo.attach('resumed-draft', {body: await page.screenshot(), contentType: 'image/png'});
+      expect(await validateDraft()).toEqual(originalPayload);
+    });
+
+    await test.step('ignore an estimate that completes after leaving Research', async () => {
+      const fetched = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const handled = Promise.withResolvers<void>();
+      await page.route('**/api/v2/research-recipes:estimate', async (route) => {
+        try {
+          const response = await route.fetch();
+          expect((await response.json()).launchAdmissible).toBe(true);
+          fetched.resolve();
+          await release.promise;
+          await route.fulfill({response});
+        } catch (error) {
+          fetched.reject(error);
+          throw error;
+        } finally {
+          handled.resolve();
+        }
+      }, {times: 1});
+      await activate(estimate);
+      await fetched.promise;
+      try {
+        await visitLibrary();
+        await expect(horizon).toHaveValue('4');
+      } finally {
+        release.resolve();
+      }
+      await handled.promise;
+      await expect(validate).toBeEnabled();
+      await expect(estimatePanel).toHaveCount(0);
+      await expect(launch).toBeDisabled();
+      expect(await validateDraft()).toEqual(originalPayload);
+      expect(await estimateDraft()).toEqual(originalPayload);
+    });
+
+    await test.step('invalidate edited payloads and re-estimate before issuing a launch', async () => {
+      await horizon.fill('5');
+      await expect(validation).toHaveCount(0);
+      await expect(estimatePanel).toHaveCount(0);
+      await expect(estimate).toBeDisabled();
+      await expect(launch).toBeDisabled();
+      const edited = await validateDraft();
+      expect(edited).not.toEqual(originalPayload);
+      expect(edited.proof.horizon.value).toBe(5);
+      expect(await estimateDraft()).toEqual(edited);
+      await page.route('**/api/v2/research-recipes:estimate', async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({response, json: {...await response.json(), launchAdmissible: false}});
+      }, {times: 1});
+      const [freshCheck] = await Promise.all([recipeResponse('estimate'), activate(launch)]);
+      expect(freshCheck.request().postDataJSON()).toEqual(edited);
+      await expect(launch).toBeDisabled();
+      expect(writes).toEqual([]);
+    });
+
+    await test.step('discard the draft on an explicit bundle change', async () => {
+      const alternate = await bundle.locator('option').filter({hasText: 'optional_project'}).getAttribute('value');
+      expect(alternate).not.toBe(initialBundle);
+      await bundle.selectOption(alternate!);
+      await expect(bundle).toHaveValue(alternate!);
+      await expect(page.locator('#scenario-studio-title')).toBeVisible();
+      await expect(predicates).toHaveCount(0);
+      await expect(mode).toHaveValue('exact');
+      await expect(estimate).toBeDisabled();
+      await expect(launch).toBeDisabled();
+      await expect(bundle).toHaveAttribute('aria-describedby', 'research-bundle-reset');
+      await expect(resetNotice).toBeVisible();
+      await expect(resetNotice).toHaveText(resetCopy);
+      await addPredicate(page, 'auction.contract', 'EXPR-CONSTRAINTS', 1);
+      await visitLibrary(alternate!);
+      await expect(predicates).toHaveCount(1);
+      await bundle.selectOption(initialBundle);
+      await expect(page.locator('#scenario-studio-title')).toBeVisible();
+      await expect(predicates).toHaveCount(0);
+      await expect(launch).toBeDisabled();
+      await addPredicate(page, 'auction.contract', 'EXPR-CONSTRAINTS', 1);
+      await page.reload();
+      await expect(page.locator('#scenario-studio-title')).toBeVisible();
+      await expect(predicates).toHaveCount(0);
+      expect(writes).toEqual([]);
+    });
+  });
+}

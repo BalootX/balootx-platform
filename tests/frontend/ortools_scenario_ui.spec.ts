@@ -52,6 +52,7 @@ describe('Scenario Studio request lifecycle', () => {
     const context = {
       studioRef: {current: {querySelectorAll: () => []} as object | null},
       fingerprintRef: {current: 'bundle-A-payload'},
+      pendingRequest: {current: null as AbortController | null},
       launchBlockReason: null, launchStatusBlocked: false,
       recipePayload: () => ({configuration: {schemaVersion: 1, bundleRevisionId: 'bundle-A'}}),
       validation: {valid: true}, validatedFingerprint: 'bundle-A-payload',
@@ -71,12 +72,13 @@ describe('Scenario Studio request lifecycle', () => {
   }
 
   for (const action of ['validate', 'estimate', 'run'] as const) {
-    test.each(['current', 'changed', 'unmounted'] as const)(`${action} response for %s studio`, async (state) => {
+    test.each(['current', 'changed', 'unmounted', 'aborted'] as const)(`${action} response for %s studio`, async (state) => {
       const {context, handler, resolve} = await setup();
       const completion = handler(action);
       expect(context.request).toHaveBeenCalledTimes(1);
       if (state === 'changed') context.fingerprintRef.current = 'bundle-B-payload';
       if (state === 'unmounted') context.studioRef.current = null;
+      if (state === 'aborted') context.pendingRequest.current?.abort();
       resolve({valid: true, launchAdmissible: true});
       await completion;
       const accepted = state === 'current';

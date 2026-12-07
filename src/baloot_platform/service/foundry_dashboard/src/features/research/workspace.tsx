@@ -1,4 +1,4 @@
-import {Fragment, type FormEvent, useEffect, useMemo, useRef, useState} from 'react';
+import {Fragment, type FormEvent, type Dispatch, type SetStateAction, useEffect, useMemo, useRef, useState} from 'react';
 
 import {
   mergeResearchPatch,
@@ -54,7 +54,7 @@ import {
 import {PreviewCardFace} from './audit';
 import {researchRecipeErrorMessage} from './errorCopy';
 import {preferredNativeResearchBundle, resultAllowsNormalMedia, resultHasReplayTrace} from './ortoolsScenarioUi';
-import {ScenarioStudio, scenarioCatalogReady} from './scenarioStudio';
+import {ScenarioStudio, scenarioCatalogReady, type ScenarioDraft} from './scenarioStudio';
 
 export type ResearchWorkspaceRequest = <T>(
   path: string,
@@ -100,7 +100,14 @@ function researchPerformanceStageLabel(stage:string) {
   return labels[stage]||stage;
 }
 
+export type ResearchAuthoringState = {
+  bundleRevisionId: string;
+  draft: ScenarioDraft | null;
+};
+
 type ResearchStudioProps = {
+  authoring:ResearchAuthoringState;
+  setAuthoring:Dispatch<SetStateAction<ResearchAuthoringState>>;
   bundles:ConfigBundle[];
   runtimeBundleRevisionId:string|null;
   recipes:ResearchRecipe[];
@@ -132,13 +139,13 @@ function ResearchConfigurationDetails({bundle,selection,profiles}:{bundle:Config
 }
 
 export function ResearchStudio(props:ResearchStudioProps) {
-  const {bundles,runtimeBundleRevisionId,request,setDrawer,setMessage}=props;
+  const {authoring,setAuthoring,bundles,runtimeBundleRevisionId,request,setDrawer,setMessage}=props;
+  const {bundleRevisionId:selectedBundleRevisionId,draft}=authoring;
   const publishedBundles=useMemo(()=>bundles
     .filter((item)=>item.status==='published')
     .sort((left,right)=>Number(right.sequence||0)-Number(left.sequence||0)||right.version.localeCompare(left.version,undefined,{numeric:true})),[bundles]);
   const nativeBundle=publishedBundles.find((item)=>item.bundleId==='baloot_ortools_research_native_v3');
   const preferredNativeBundle=preferredNativeResearchBundle(publishedBundles);
-  const [selectedBundleRevisionId,setSelectedBundleRevisionId]=useState('');
   const [capabilities,setCapabilities]=useState<ResearchCapabilities|null>(null);
   const [capabilityState,setCapabilityState]=useState<'idle'|'loading'|'ready'|'failed'>('idle');
   const [requestRevision,setRequestRevision]=useState(0);
@@ -147,12 +154,13 @@ export function ResearchStudio(props:ResearchStudioProps) {
   const selectedBundle=publishedBundles.find((item)=>item.revisionId===selectedBundleRevisionId)||null;
   const officialRulesRevisionId=nativeBundle?.componentRevisions.rules??null;
   useEffect(()=>{
-    setSelectedBundleRevisionId((current)=>{
-      if(current&&publishedBundles.some((item)=>item.revisionId===current)) return current;
+    setAuthoring((current)=>{
+      if(publishedBundles.some((item)=>item.revisionId===current.bundleRevisionId)) return current;
       const initial=preferredNativeBundle||publishedBundles.find((item)=>item.revisionId===runtimeBundleRevisionId)||publishedBundles[0];
-      return initial?.revisionId||'';
+      const bundleRevisionId=initial?.revisionId||'';
+      return bundleRevisionId===current.bundleRevisionId ? current : {bundleRevisionId,draft:null};
     });
-  },[publishedBundles,runtimeBundleRevisionId,preferredNativeBundle]);
+  },[publishedBundles,runtimeBundleRevisionId,preferredNativeBundle,setAuthoring]);
   useEffect(()=>{
     selectResearchWorkflowCopy(null);
     if(!selectedBundleRevisionId){setCapabilities(null);setCapabilityState('idle');return;}
@@ -160,7 +168,7 @@ export function ResearchStudio(props:ResearchStudioProps) {
     const sequence=++requestSequence.current;
     setCapabilities(null);setCapabilityState('loading');
     request<ResearchCapabilities>(`/api/v2/domain-capabilities?bundleRevisionId=${encodeURIComponent(selectedBundleRevisionId)}`,{signal:controller.signal})
-      .then((value)=>{if(sequence!==requestSequence.current)return;selectResearchWorkflowCopy(value.research.scenarioResearchV4?.localization??null,selectedBundleRevisionId);setCapabilities(value);setCapabilityState('ready');})
+      .then((value)=>{if(controller.signal.aborted||sequence!==requestSequence.current)return;selectResearchWorkflowCopy(value.research.scenarioResearchV4?.localization??null,selectedBundleRevisionId);setCapabilities(value);setCapabilityState('ready');})
       .catch(()=>{if(controller.signal.aborted||sequence!==requestSequence.current)return;selectResearchWorkflowCopy(null);setCapabilities(null);setCapabilityState('failed');});
     return()=>controller.abort();
   },[requestRevision,selectedBundleRevisionId]);
@@ -203,15 +211,25 @@ export function ResearchStudio(props:ResearchStudioProps) {
       });
     } catch(error) { setMessage(researchRecipeErrorMessage(error)); }
   };
+  const selectBundle = (bundleRevisionId: string) => setAuthoring((current) =>
+    bundleRevisionId === current.bundleRevisionId ? current : {bundleRevisionId, draft: null},
+  );
+  const updateAuthoringDraft = (update: (current: ScenarioDraft | null) => ScenarioDraft) => {
+    setAuthoring((current) => {
+      if (current.bundleRevisionId !== selectedBundleRevisionId) return current;
+      const nextDraft = update(current.draft);
+      return nextDraft === current.draft ? current : {...current, draft: nextDraft};
+    });
+  };
   const capabilityBlocked=capabilityState==='ready'&&(!authorityMatches||!scenarioReady);
   return <>
     <section className="panel research-bundle-selector" aria-labelledby="research-bundle-title" data-field-path="configuration.bundleRevisionId">
       <header><span className="eyebrow">{t("workflow.research_bundle_selected")}</span><h3 id="research-bundle-title">{t("workflow.research_bundle_title")}</h3><p>{t("workflow.research_bundle_help")}</p></header>
-      <div className="research-bundle-control"><label htmlFor="research-bundle-select">{t("workflow.research_bundle_label")}</label><select id="research-bundle-select" aria-describedby="research-bundle-reset" value={selectedBundleRevisionId} disabled={!publishedBundles.length} onChange={(event)=>setSelectedBundleRevisionId(event.target.value)}>{publishedBundles.map((item)=><option key={item.revisionId} value={item.revisionId}>{item.bundleId} · {item.version} · {item.revisionId}{item.revisionId===runtimeBundleRevisionId?` · ${t("workflow.research_bundle_current")}`:''}</option>)}</select><small id="research-bundle-reset">{t("workflow.research_bundle_reset_notice")}</small><div className="research-bundle-meta">{selectedBundle&&<span>{t("workflow.research_bundle_selected")} · <bdi>{selectedBundle.bundleId} · {selectedBundle.version} · {selectedBundle.revisionId}</bdi></span>}{selectedBundle?.revisionId===runtimeBundleRevisionId&&<span className="current">{t("workflow.research_bundle_current")}</span>}<InfoBadge id="research-bundle-help" text={t("workflow.research_bundle_help")} example={t("workflow.research_bundle_example")} openHelp={bundleHelp} setOpenHelp={setBundleHelp}/></div></div>
+      <div className="research-bundle-control"><label htmlFor="research-bundle-select">{t("workflow.research_bundle_label")}</label><select id="research-bundle-select" aria-describedby="research-bundle-reset" value={selectedBundleRevisionId} disabled={!publishedBundles.length} onChange={(event)=>selectBundle(event.target.value)}>{publishedBundles.map((item)=><option key={item.revisionId} value={item.revisionId}>{item.bundleId} · {item.version} · {item.revisionId}{item.revisionId===runtimeBundleRevisionId?` · ${t("workflow.research_bundle_current")}`:''}</option>)}</select><small id="research-bundle-reset">{t("workflow.research_bundle_reset_notice")}</small><div className="research-bundle-meta">{selectedBundle&&<span>{t("workflow.research_bundle_selected")} · <bdi>{selectedBundle.bundleId} · {selectedBundle.version} · {selectedBundle.revisionId}</bdi></span>}{selectedBundle?.revisionId===runtimeBundleRevisionId&&<span className="current">{t("workflow.research_bundle_current")}</span>}<InfoBadge id="research-bundle-help" text={t("workflow.research_bundle_help")} example={t("workflow.research_bundle_example")} openHelp={bundleHelp} setOpenHelp={setBundleHelp}/></div></div>
       <div className="research-bundle-status">{authorityMatches&&scenarioReady?<><strong>{t("workflow.research_bundle_identity_ready")}</strong><small>{t("workflow.research_bundle_identity_help")}</small><button type="button" className="secondary" onClick={()=>void openBundleDetails()}>{t("workflow.research_bundle_details")}</button></>:capabilityState==='loading'?<small>{t("workflow.research_bundle_loading")}</small>:publishedBundles.length===0?<small>{t("workflow.research_bundle_missing")}</small>:<><strong>{t("workflow.research_bundle_load_failed")}</strong><small>{capabilityBlocked?t("workflow.research_configuration_unavailable_help"):t("workflow.research_bundle_mismatch")}</small><button type="button" className="secondary" onClick={()=>setRequestRevision((value)=>value+1)}>{t("workflow.research_bundle_retry")}</button></>}</div>
     </section>
     {authorityMatches&&scenarioReady&&selectedBundle&&capabilities
-      ? <ScenarioStudio key={selectedBundle.revisionId} configuration={capabilities.research.scenarioConfiguration} recipeConfiguration={capabilities.research.recipeConfiguration} scenarioResearchV4={scenarioResearchV4} selectedBundle={selectedBundle} availableBundles={publishedBundles} officialRulesRevisionId={officialRulesRevisionId} rulesHash={capabilities.rulesHash} busy={props.busy} request={request} createRecipeAndRun={props.createRecipeAndRun} setBusy={props.setBusy} setMessage={props.setMessage} refresh={props.refresh} onOpenRun={props.onOpenRun} onOpenResult={props.onOpenResult} runs={props.runs}/>
+      ? <ScenarioStudio key={selectedBundle.revisionId} draft={draft} updateAuthoringDraft={updateAuthoringDraft} configuration={capabilities.research.scenarioConfiguration} recipeConfiguration={capabilities.research.recipeConfiguration} scenarioResearchV4={scenarioResearchV4} selectedBundle={selectedBundle} availableBundles={publishedBundles} officialRulesRevisionId={officialRulesRevisionId} rulesHash={capabilities.rulesHash} busy={props.busy} request={request} createRecipeAndRun={props.createRecipeAndRun} setBusy={props.setBusy} setMessage={props.setMessage} refresh={props.refresh} onOpenRun={props.onOpenRun} onOpenResult={props.onOpenResult} runs={props.runs}/>
       : <section className="panel research-bundle-loading" role={capabilityBlocked||capabilityState==='failed'?'alert':'status'}>{capabilityState==='loading'?t("workflow.research_bundle_loading"):publishedBundles.length===0?t("workflow.research_bundle_missing"):t("workflow.research_bundle_mismatch")}</section>}
     {props.disagreements.length>0&&<section className="panel" aria-labelledby="research-disagreements-title"><header><span className="eyebrow">{t("workflow.research_quarantine_status")}</span><h3 id="research-disagreements-title">{t("workflow.research_quarantine_title")}</h3><p>{t("workflow.research_quarantine_retained")}</p></header><div className="research-run-events"><ol>{props.disagreements.map((item)=><li key={item.disagreementId}><span><b dir="ltr">{item.disagreementId}</b><small>{disagreementLabel[item.effectiveCategory||item.category]||item.category}</small></span><button type="button" className="secondary" onClick={()=>props.onOpenDisagreement(item)}>{t("workflow.research_quarantine_details")}</button></li>)}</ol></div></section>}
   </>;
