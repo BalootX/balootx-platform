@@ -1,7 +1,9 @@
 import {expect, test, type Response} from '@playwright/test';
 
-const profilesPath = '/api/v1/configuration-registry/profiles';
+const registryPath = '/api/v1/configuration-registry';
+const profilesPath = `${registryPath}/profiles`;
 const comparePath = `${profilesPath}:compare`;
+const family = 'performance';
 const displayedTimestamp = '2026-01-15T12:00:00Z';
 
 test.use({timezoneId: 'UTC'});
@@ -10,13 +12,32 @@ for (const width of [1280, 901, 390]) {
   const mobile = width === 390;
   test(`Settings comparison identifies both revisions at ${width}px ${mobile ? '@mobile' : 'with keyboard'}`, async ({page}, testInfo) => {
     if (!mobile) await page.setViewportSize({width, height: 900});
+    const resolved = await page.request.get(`${registryPath}/resolve`);
+    expect(resolved.status()).toBe(200);
+    const active = await resolved.json();
+    const current = active.profileRevisions[family].revisionId;
+    const references: string[] = [];
+    // The shared fixture also contains revisions written by other Settings tests.
+    // Use two real published room profiles with the active profile's version.
+    for (const name of ['first', 'second']) {
+      const created = await page.request.post('/api/v2/configuration/profiles', {data: {
+        family,
+        payload: active.profiles[family],
+        scope: 'room',
+        scopeKey: `foundry-comparison-${width}-${testInfo.repeatEachIndex}-${testInfo.retry}-${name}`,
+        tenantId: 'fixture-settings-comparison',
+        environment: 'fixture-settings',
+        publish: true,
+      }});
+      expect(created.status()).toBe(201);
+      references.push((await created.json()).revisionId);
+    }
     await page.route(`**${profilesPath}?limit=1000`, async route => {
       const response = await route.fetch();
       const payload = await response.json();
-      // Put the existing Performance seed rows in the same displayed minute.
-      // Keep their stored identities and the real comparison reads.
+      // Give just the two references the same displayed timestamp.
       for (const item of payload.items) {
-        if (item.family === 'performance') item.updatedAt = displayedTimestamp;
+        if (references.includes(item.revisionId)) item.updatedAt = displayedTimestamp;
       }
       await route.fulfill({response, json: payload});
     });
@@ -29,18 +50,25 @@ for (const width of [1280, 901, 390]) {
     else await page.locator('.family-nav').getByRole('button', {name: familyName}).press('Enter');
 
     const editor = page.locator('.config-governance');
+    const revisionPicker = editor.locator('.revision-picker select');
+    await expect(revisionPicker.locator(`option[value="${current}"]`)).toBeAttached();
+    if (await revisionPicker.inputValue() !== current) await revisionPicker.selectOption(current);
+    await expect(revisionPicker).toHaveValue(current);
+
     const picker = editor.getByRole('combobox', {name: 'قارن مع نسخة', exact: true});
     const trigger = editor.getByRole('button', {name: 'عرض الفروقات', exact: true});
     await expect(trigger).toBeEnabled();
-    const current = await editor.locator('.revision-picker select').inputValue();
-    await expect(picker.locator('option').filter({hasText: 'منشور'}).nth(1)).toBeAttached();
-    const published = await picker.locator('option').evaluateAll(options => options.flatMap((node, index) => {
+    const showAll = editor.getByRole('button', {name: 'عرض كل النسخ', exact: true});
+    if (await showAll.isVisible()) await showAll.click();
+    const published = await picker.locator('option').evaluateAll((options, revisionIds) => options.flatMap((node, index) => {
       const option = node as HTMLOptionElement;
-      return option.text.includes('منشور') ? [{id: option.value, label: option.text, index}] : [];
-    }));
-    expect(published.length).toBeGreaterThanOrEqual(2);
+      return revisionIds.includes(option.value) ? [{id: option.value, label: option.text, index}] : [];
+    }), references);
+    expect(published.map(({id}) => id)).toEqual(expect.arrayContaining(references));
     const [first, second] = published;
     expect(new Set([current, first.id, second.id]).size).toBe(3);
+    expect(first.label).toContain('منشور');
+    expect(second.label).toContain('منشور');
     expect(first.label.replace(`\u2066${first.id}\u2069 · `, '')).toBe(
       second.label.replace(`\u2066${second.id}\u2069 · `, ''),
     );
