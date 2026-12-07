@@ -42,6 +42,7 @@ import {
   suitName,
   tacticDisplayName,
   truthLabel,
+  type DrawerFocusFallback,
   type DrawerState,
 } from '../../shared/presentation';
 import type {ConfigBundle, ConfigProfile} from '../configuration/model';
@@ -115,7 +116,7 @@ type ResearchStudioProps = {
   createRecipeAndRun:(payload:JsonObject)=>Promise<{recipe:ResearchRecipe;run:ResearchRun}>;
   refresh:()=>Promise<void>;
   onOpenResult:(item:ResearchResult, queryStillActive:()=>boolean)=>void;
-  onOpenRun:(item:ResearchRun)=>void;
+  onOpenRun:(item:ResearchRun, focusFallback?:DrawerFocusFallback)=>void;
   onOpenDisagreement:(item:SemanticDisagreement)=>void;
 };
 
