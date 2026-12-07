@@ -1,4 +1,4 @@
-import {CSSProperties, FormEvent, Fragment, ReactNode, SetStateAction, useCallback, useEffect, useId, useMemo, useRef, useState} from 'react';
+import {CSSProperties, FormEvent, Fragment, ReactNode, SetStateAction, useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {
   createColumnHelper,
@@ -962,9 +962,11 @@ const longApi = <T,>(path: string, init?: RequestInit) => api<T>(path, init, fet
 const loadResearchPerspectives = (code: string, seat: SeatName) =>
   api<{items:JsonObject[]}>(`/api/v2/research-results/${encodeURIComponent(code)}/perspectives?observerSeat=${encodeURIComponent(seat)}`);
 
+const configurationAdminScopeError = 'missing required scope: baloot.config.admin';
+
 function configurationErrorCopy(error: unknown): string {
   const message=(error as Error)?.message||'';
-  return message.includes('missing required scope: baloot.config.admin')
+  return message.includes(configurationAdminScopeError)
     ? t("settings.m_16f5c65b587c")
     : message;
 }
@@ -1362,9 +1364,14 @@ function App() {
     }
   };
 
+  const reportStartupError = useEffectEvent((error: Error) => {
+    const settingsAccessDenied = view === 'settings' && error instanceof ApiResponseError
+      && error.status === 403 && error.message === configurationAdminScopeError;
+    setMessage(settingsAccessDenied ? t("settings.profile_load_dashboard_forbidden") : error.message);
+  });
   useEffect(() => {
-    const reportStartupError = (error: Error) => setMessage(error.message);
-    void refresh(reportStartupError).catch(reportStartupError).finally(() => setReadinessLoaded(true));
+    const report = (error: Error) => reportStartupError(error);
+    void refresh(report).catch(report).finally(() => setReadinessLoaded(true));
   }, [refresh]);
   useEffect(() => {
     if ((view !== 'overview' && view !== 'research') || !researchRuns.length) return;
@@ -2555,6 +2562,13 @@ function ArchivedLaffaDetails({item,renders,busy,onPrepare}:{item:ArchivedLaffa;
 }
 
 function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawer, setMessage}: {runtimeProfile:FoundryProfile|null; openHelp:string|null; setOpenHelp:(value:string|null)=>void; setDrawer:(value:DrawerState)=>void; setMessage:(value:SetStateAction<string>)=>void}) {
+  const [profileLoadState, setProfileLoadState] = useState<'loading' | 'ready' | 'failed' | 'forbidden' | 'retrying'>('loading');
+  const profilesReady = profileLoadState === 'ready';
+  const profilesLoading = profileLoadState === 'loading' || profileLoadState === 'retrying';
+  const profilesUnavailable = !profilesReady && !profilesLoading;
+  const retryButton = useRef<HTMLButtonElement>(null);
+  const settingsSidebar = useRef<HTMLElement>(null);
+  const loadAlert = useRef<HTMLDivElement>(null);
   const [profiles, setProfiles] = useState<ConfigProfile[]>([]);
   const [bundles, setBundles] = useState<ConfigBundle[]>([]);
   const [compilerCoverage, setCompilerCoverage] = useState<CompilerCoverageSummary | null>(null);
@@ -2605,13 +2619,30 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
     setProfiles(profilePage.items); setBundles(bundlePage.items);
     setCompilerCoverage(capabilities.compilerV3?.compiledDomain?.coverage || null);
   }, []);
-  useEffect(() => { load().catch((error:Error) => setMessage(error.message)); }, [load, setMessage]);
   useEffect(() => {
+    if (!profilesLoading) return;
+    let disposed = false;
+    const finish = (state: 'ready' | 'failed' | 'forbidden') => {
+      if (disposed) return;
+      if (retryButton.current === document.activeElement) {
+        if (state === 'ready') settingsSidebar.current?.focus();
+        if (state === 'forbidden') loadAlert.current?.focus();
+      }
+      setProfileLoadState(state);
+    };
+    void load().then(() => finish('ready'), (error: unknown) => {
+      const forbidden = error instanceof ApiResponseError && (error.status === 401 || error.status === 403);
+      finish(forbidden ? 'forbidden' : 'failed');
+    });
+    return () => { disposed = true; };
+  }, [load, profilesLoading]);
+  useEffect(() => {
+    if (!profilesReady) return;
     setProfileSchema(null);
     api<JsonSchema>(`/api/v2/configuration/profile-schemas/${encodeURIComponent(family)}`)
       .then(setProfileSchema)
       .catch((error:Error) => setMessage(error.message));
-  }, [family, setMessage]);
+  }, [family, profilesReady, setMessage]);
   const families = useMemo(() => [...new Set(profiles.map((item) => item.family))].sort((a,b) => (familyMeta[a]?.label || a).localeCompare(familyMeta[b]?.label || b, 'ar')), [profiles]);
   const latest = useMemo(() => profiles.filter((item) => item.family === family && item.status === 'published').sort((a,b) => b.sequence - a.sequence)[0] || profiles.find((item) => item.family === family), [profiles, family]);
   useEffect(() => () => { ++profileIntent.current; }, []);
@@ -2843,13 +2874,25 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   };
   const selectedFamilyLabel = familyMeta[family]?.label || t("settings.m_5fd9563e6846");
   return <main className="settings-layout">
-    <aside className="settings-sidebar panel">
+    <div className="panel settings-load-feedback" hidden={profilesReady || profileLoadState === 'loading'}>
+      <div ref={loadAlert} role="alert" tabIndex={-1}>
+        {profilesUnavailable && (profileLoadState === 'forbidden' ? t("settings.profile_load_forbidden") : t("settings.profile_load_error"))}
+      </div>
+      <div role="status">{profileLoadState === 'retrying' && t("settings.profile_load_pending")}</div>
+      {profileLoadState !== 'forbidden' && <button className="secondary" type="button" ref={retryButton}
+        aria-disabled={profileLoadState === 'retrying'}
+        onClick={() => { if (profileLoadState === 'failed') setProfileLoadState('retrying'); }}>
+        {t("settings.profile_load_retry")}
+      </button>}
+    </div>
+    <aside ref={settingsSidebar} className="settings-sidebar panel" tabIndex={-1} aria-label={t("settings.m_3988d2354c99")}>
       <PanelTitle kicker={t("settings.m_d817347b32c4")} title={t("settings.m_3988d2354c99")} help={t("settings.m_8f3cb700222e")} example={t("settings.m_925d63afaf43")} openHelp={openHelp} setOpenHelp={setOpenHelp} />
-      <label className="search-box"><span>{t("settings.m_f7a9f4607a42")}</span><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("settings.m_6c744321c488")} /></label>
-      <label className="family-select"><span>{t("settings.label_family_picker")}</span><select value={family} onChange={(event) => selectFamily(event.target.value)}>{filteredFamilies.map((item) => <option key={item} value={item}>{familyMeta[item]?.label || t("settings.m_f224d86b5a90")}</option>)}</select></label>
+      <label className="search-box"><span>{t("settings.m_f7a9f4607a42")}</span><input disabled={!profilesReady} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("settings.m_6c744321c488")} /></label>
+      <label className="family-select"><span>{t("settings.label_family_picker")}</span><select disabled={!profilesReady} value={family} onChange={(event) => selectFamily(event.target.value)}>{filteredFamilies.map((item) => <option key={item} value={item}>{familyMeta[item]?.label || t("settings.m_f224d86b5a90")}</option>)}</select></label>
       <div className="family-nav">{filteredFamilies.map((item) => <button key={item} className={family === item ? 'active' : ''} onClick={() => selectFamily(item)}><span>{familyMeta[item]?.label || t("settings.m_f224d86b5a90")}</span><small>{familyMeta[item]?.description || t("settings.m_097648632423")}</small></button>)}</div>
     </aside>
     <section className="settings-main">
+      {!profilesUnavailable && <>
       <article className="panel bundle-summary">
         <div><span className="eyebrow">{t("settings.m_ff783005f7a9")}</span><h2>{runtimeBundle ? t("settings.m_fe3770a2635e") + String(runtimeProfile?.runtimeBundleVersion || runtimeBundle.version) : t("settings.m_effe18d1a1f1")}</h2><p>{t("settings.m_83e7aa9ea7c1")}{number.format(Object.keys(runtimeBundle?.componentRevisions || {}).length)}{t("settings.m_c690c0227a79")}{restartPending ? t("settings.m_5f13c68a72d2") : pendingFamilies.length ? (t("settings.m_2dfacf650d48") + number.format(pendingFamilies.length) + t("settings.m_169c4a1d6e1b")) : t("settings.m_68b181f3c00f")}</p></div>
         <button className="secondary" onClick={() => runtimeBundle && setDrawer({kind:'bundle', title:t("settings.m_ff783005f7a9"), subtitle:(t("settings.m_507e5fe82beb") + runtimeBundle.version + ""), content:<ConfigBundleDetails bundle={runtimeBundle} profiles={profiles} />, audit:runtimeBundle as unknown as JsonObject})} disabled={!runtimeBundle}>{t("settings.m_2ea791312e84")}</button>
@@ -2876,9 +2919,10 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
         <div className="governance-actions">{bundleDraft ? <button className="primary" disabled={saving} onClick={()=>publishBundle()}>{t("settings.m_f266e8ad7bb8")}</button> : <button className="primary" disabled={saving || !pendingFamilies.length || restartPending} onClick={composeBundle}>{t("settings.m_bc69672095c5")}</button>}<InfoBadge id="bundle-activation" text={t("settings.m_b55ece3e8286")} example={t("settings.m_ba2d65627ac7")} openHelp={openHelp} setOpenHelp={setOpenHelp} /></div>
         {rollbackBundles.length>0&&<div className="bundle-rollback"><label><span>{t("settings.rules_rollback_title")}</span><select value={rollbackRevision} onChange={(event)=>setRollbackRevision(event.target.value)}>{rollbackBundles.map((item)=><option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version}</option>)}</select></label><button className="quiet" type="button" disabled={saving||!rollbackRevision} onClick={()=>{const source=rollbackBundles.find((item)=>item.revisionId===rollbackRevision);if(source) rollbackBundle(source);}}>{t("settings.rules_rollback_action")}</button><InfoBadge id="bundle-rollback" text={t("settings.rules_rollback_help")} example={t("settings.rules_rollback_example")} openHelp={openHelp} setOpenHelp={setOpenHelp}/></div>}
       </article>
-      <article className="panel config-editor">
-        <div className="config-header"><div><span className="eyebrow">{familyMeta[family]?.label || t("settings.m_f224d86b5a90")}</span><h2>{selected ? (t("settings.m_e2b40627f00d") + selectedFamilyLabel + "") : t("settings.m_8acf4eccc2e7")}</h2><p>{familyMeta[family]?.description}</p></div>{selected && <div className="config-status"><span className={`status ${selected.status}`}>{statusLabel[selected.status] || selected.status}</span><small>{t("settings.m_f14158b9c061")}{selected.version}</small></div>}</div>
-        <FieldLabel label={t("settings.m_654f70bad2c9")} help={t("settings.m_16f5c65b587c")} example={t("settings.m_8e3e081eae03")} id="admin-key" openHelp={openHelp} setOpenHelp={setOpenHelp}><input type="password" value={adminKey} onChange={(event)=>setAdminKey(event.target.value)} placeholder={t("settings.m_b6dabbc23e59")} autoComplete="off" /></FieldLabel>
+      </>}
+      <article className="panel config-editor" aria-busy={profilesLoading}>
+        <div className="config-header"><div><span className="eyebrow">{familyMeta[family]?.label || t("settings.m_f224d86b5a90")}</span><h2>{selected ? (t("settings.m_e2b40627f00d") + selectedFamilyLabel + "") : profilesUnavailable ? t("settings.profile_load_editor_unavailable") : t("settings.m_8acf4eccc2e7")}</h2><p>{familyMeta[family]?.description}</p></div>{selected && <div className="config-status"><span className={`status ${selected.status}`}>{statusLabel[selected.status] || selected.status}</span><small>{t("settings.m_f14158b9c061")}{selected.version}</small></div>}</div>
+        <FieldLabel label={t("settings.m_654f70bad2c9")} help={t("settings.m_16f5c65b587c")} example={t("settings.m_8e3e081eae03")} id="admin-key" openHelp={openHelp} setOpenHelp={setOpenHelp}><input type="password" disabled={!selected} value={adminKey} onChange={(event)=>setAdminKey(event.target.value)} placeholder={t("settings.m_b6dabbc23e59")} autoComplete="off" /></FieldLabel>
         {selected && <div className="config-governance">
           <label className="revision-picker"><span>{t("settings.rules_revision_picker")}</span><select value={selected.revisionId} onChange={(event)=>{const item=profiles.find((profile)=>profile.revisionId===event.target.value);if(item) openProfile(item);}}>{profiles.filter((item)=>item.family===family&&item.profileId===selected.profileId).sort((left,right)=>right.sequence-left.sequence).map((item)=><option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {statusLabel[item.status]||item.status}</option>)}</select></label>
           <div className="config-compare"><label><span>{t("settings.m_6dd224c3be6a")}</span><select value={compareRevision} onChange={(event)=>setCompareRevision(event.target.value)}><option value="">{t("settings.m_b8dbfafadb8e")}</option>{visibleSiblingRevisions.map((item) => <option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {date.format(new Date(item.updatedAt))} · {statusLabel[item.status] || item.status}</option>)}</select></label><button className="quiet" disabled={!compareRevision} onClick={compareProfile}>{t("settings.m_f40dce86288e")}</button>{siblingRevisions.length > 12 && <button className="quiet" type="button" onClick={() => setShowAllRevisions((current) => !current)}>{showAllRevisions ? t("workflow.revision_history_recent") : t("workflow.revision_history_all")}</button>}</div>
@@ -2910,7 +2954,7 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
           {selected.status === 'published' && <><FieldLabel label={t("settings.m_ec37ff02a796")} help={t("settings.m_bdc72ddc8eed")} example={t("settings.m_a91f20a81250")} id="retire-reason" openHelp={openHelp} setOpenHelp={setOpenHelp}><input value={transitionReason} onChange={(event)=>setTransitionReason(event.target.value)} placeholder={t("settings.m_068a30795bb2")} /></FieldLabel><button className="quiet danger" disabled={saving || transitionReason.trim().length < 2} onClick={() => transitionProfile('retire')}>{t("settings.m_9f09d363a73e")}</button></>}
         </div>}
         <div className="config-actions"><div><b>{changed.length ? ("" + number.format(changed.length) + t("settings.m_608ed1b9e8ba")) : t("settings.m_9998d2d0675a")}</b><small>{selected?.status==='draft'?(changed.length ? t("settings.m_a6d50f3a8854") : t("settings.m_fa7feb486745")):t("settings.rules_clone_help")}</small></div><button className="primary" onClick={saveDraft} disabled={saving || selected?.status!=='draft' || !changed.length}>{t("settings.m_6d148c6fb480")}</button></div>
-        {draft ? <><JsonEditor value={draft} schema={profileSchema} rootSchema={profileSchema} disabled={selected?.status!=='draft'} path={[]} onChange={updateAt} openHelp={openHelp} setOpenHelp={setOpenHelp} /><RawJsonFallback value={draft} disabled={selected?.status!=='draft'} onApply={(value)=>{setDraft(value);setProfileValidation(null);setProfileCompilation(null);setProfileCompilationError('');}} /></> : <Empty title={t("settings.m_8d76bccee86a")} body={t("settings.m_4abffef67dae")} />}
+        {draft ? <><JsonEditor value={draft} schema={profileSchema} rootSchema={profileSchema} disabled={selected?.status!=='draft'} path={[]} onChange={updateAt} openHelp={openHelp} setOpenHelp={setOpenHelp} /><RawJsonFallback value={draft} disabled={selected?.status!=='draft'} onApply={(value)=>{setDraft(value);setProfileValidation(null);setProfileCompilation(null);setProfileCompilationError('');}} /></> : !profilesUnavailable && <Empty title={t("settings.m_8d76bccee86a")} body={t("settings.m_4abffef67dae")} />}
         {selected && <details className="audit-details"><summary>{t("settings.m_572e856db09d")}</summary><div className="audit-grid"><span>{t("settings.m_7e5f90820719")}</span><code>{selected.revisionId}</code><span>{t("settings.m_85cc164fdd41")}</span><code>{selected.payloadSha256}</code><span>{t("settings.m_0004b39f98b4")}</span><code>{selected.sequence}</code></div></details>}
       </article>
     </section>

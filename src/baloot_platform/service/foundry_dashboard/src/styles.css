@@ -117,3 +117,14 @@ body:has(dialog.drawer-layer[open]){overflow:hidden}dialog.drawer-layer{width:10
 .profile-schedule-saved { margin:0; }
 .profile-schedule-saved dt { color:var(--muted); }
 .profile-schedule-saved dd { margin:0; overflow-wrap:anywhere; }
+
+.settings-load-feedback:not([hidden]) {
+  grid-column:1 / -1;
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:12px 20px;
+}
+.settings-load-feedback > div:empty { position:absolute; }
+.settings-load-feedback [role="alert"] { color:var(--red); }
+.settings-load-feedback button[aria-disabled="true"] { opacity:.45; cursor:not-allowed; }
