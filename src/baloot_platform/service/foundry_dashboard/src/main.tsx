@@ -2638,10 +2638,12 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   }, [load, profilesLoading]);
   useEffect(() => {
     if (!profilesReady) return;
+    const request = new AbortController();
     setProfileSchema(null);
-    api<JsonSchema>(`/api/v2/configuration/profile-schemas/${encodeURIComponent(family)}`)
-      .then(setProfileSchema)
-      .catch((error:Error) => setMessage(error.message));
+    void api<JsonSchema>(`/api/v2/configuration/profile-schemas/${encodeURIComponent(family)}`, {signal: request.signal})
+      .then((schema) => { if (!request.signal.aborted) setProfileSchema(schema); })
+      .catch((error: Error) => { if (!request.signal.aborted) setMessage(error.message); });
+    return () => request.abort();
   }, [family, profilesReady, setMessage]);
   const families = useMemo(() => [...new Set(profiles.map((item) => item.family))].sort((a,b) => (familyMeta[a]?.label || a).localeCompare(familyMeta[b]?.label || b, 'ar')), [profiles]);
   const latest = useMemo(() => profiles.filter((item) => item.family === family && item.status === 'published').sort((a,b) => b.sequence - a.sequence)[0] || profiles.find((item) => item.family === family), [profiles, family]);
