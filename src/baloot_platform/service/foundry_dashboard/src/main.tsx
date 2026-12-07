@@ -1,4 +1,4 @@
-import {CSSProperties, FormEvent, Fragment, ReactNode, SetStateAction, useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState} from 'react';
+import {CSSProperties, FormEvent, Fragment, ReactNode, Ref, SetStateAction, useCallback, useEffect, useEffectEvent, useId, useImperativeHandle, useMemo, useRef, useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {
   createColumnHelper,
@@ -433,6 +433,7 @@ type DomainCapabilitiesResponse = {
   compilerV3?: {compiledDomain?: {coverage?: CompilerCoverageSummary}};
 };
 type DrawerState = {kind: string; title: string; subtitle?: string; content: ReactNode; audit?: JsonObject} | null;
+type SettingsNavigationRequest = (navigate: () => void, trigger?: HTMLElement) => void;
 
 function assertPreparedObserver(prepared: ResearchPreparedRender, requested: SeatName): ResearchPreparedRender {
   const source=prepared.source;
@@ -1163,6 +1164,7 @@ function App() {
     const requested = new URLSearchParams(window.location.search).get('section') as FoundrySection | null;
     return requested && foundrySectionIds.includes(requested) ? requested : 'overview';
   });
+  const requestSettingsNavigation = useRef<SettingsNavigationRequest>(null);
   const [profile, setProfile] = useState<FoundryProfile | null>(null);
   const [readinessLoaded, setReadinessLoaded] = useState(false);
   const [researchBundles, setResearchBundles] = useState<ConfigBundle[]>([]);
@@ -1705,12 +1707,19 @@ function App() {
     {section: 'renders', label: t("workflow.nav_renders"), description: t("workflow.nav_renders_help")},
     {section: 'settings', label: t("workflow.nav_settings"), description: t("workflow.nav_settings_help")},
   ] as const;
-  const selectView = (next: FoundrySection) => {
-    setMessage('');
-    setView(next);
-    const url = next === 'overview' ? '/foundry' : `/foundry?section=${next}`;
-    window.history.replaceState(null, '', url);
-    window.scrollTo({top: 0});
+  const selectView = (next: FoundrySection, trigger?: HTMLElement) => {
+    const navigate = () => {
+      setMessage('');
+      setView(next);
+      const url = next === 'overview' ? '/foundry' : `/foundry?section=${next}`;
+      window.history.replaceState(null, '', url);
+      window.scrollTo({top: 0, behavior: 'smooth'});
+    };
+    if (next !== 'settings' && requestSettingsNavigation.current) {
+      requestSettingsNavigation.current(navigate, trigger);
+    } else {
+      navigate();
+    }
   };
 
   const ensureGuest = async () => {
@@ -2310,7 +2319,7 @@ function App() {
         <div className="sidebar-heading"><span>{t("workflow.workspace_nav_kicker")}</span><b>{t("workflow.workspace_nav_title")}</b><small>{t("workflow.workspace_nav_help")}</small></div>
         <nav className="workspace-nav" aria-label={t("workflow.workspace_nav_title")}>
           {workspaceLinks.map(({section, label, description}, index) => (
-            <button key={section} type="button" aria-current={view === section ? 'page' : undefined} onClick={() => selectView(section)}>
+            <button key={section} type="button" aria-current={view === section ? 'page' : undefined} onClick={(event) => selectView(section, event.currentTarget)}>
               <i aria-hidden="true">{String(index + 1).padStart(2, '0')}</i>
               <span><b>{label}</b><small>{description}</small></span>
             </button>
@@ -2560,7 +2569,7 @@ function App() {
         <div className="publishing-lock"><span>🔒</span><div><b>{t("settings.m_2382f4a3fe95")}</b><small>{t("settings.m_12c8c831be2c")}</small></div><a href={renderJob?.status === 'completed' ? '#render-output' : '#video-workflow'}>{t("settings.m_94d1f1049135")}</a></div>
       </section>
       </>}
-    </main> : <ConfigurationWorkspace runtimeProfile={profile} openHelp={openHelp} setOpenHelp={setOpenHelp} setDrawer={setDrawer} setMessage={setMessage} />}
+    </main> : <ConfigurationWorkspace navigationRef={requestSettingsNavigation} runtimeProfile={profile} openHelp={openHelp} setOpenHelp={setOpenHelp} setDrawer={setDrawer} setMessage={setMessage} />}
       </div>
     </div>
 
@@ -2594,16 +2603,7 @@ function ArchivedLaffaDetails({item,renders,busy,onPrepare}:{item:ArchivedLaffa;
   </>;
 }
 
-function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawer, setMessage}: {runtimeProfile:FoundryProfile|null; openHelp:string|null; setOpenHelp:(value:string|null)=>void; setDrawer:(value:DrawerState)=>void; setMessage:(value:SetStateAction<string>)=>void}) {
-  const [registryState, setRegistryState] = useState<SettingsReadState>('loading');
-  const [schemaState, setSchemaState] = useState<SettingsReadState>('loading');
-  const [revisionRead, setRevisionRead] = useState<{state: SettingsReadState; item: ConfigProfile} | null>(null);
-  const [schemaAttempt, setSchemaAttempt] = useState(0);
-  const [retrying, setRetrying] = useState(false);
-  const registryReady = registryState === 'ready';
-  const workspace = useRef<HTMLElement>(null);
-  const settingsSidebar = useRef<HTMLElement>(null);
-  const loadAlert = useRef<HTMLDivElement>(null);
+function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpenHelp, setDrawer, setMessage}: {navigationRef:Ref<SettingsNavigationRequest>; runtimeProfile:FoundryProfile|null; openHelp:string|null; setOpenHelp:(value:string|null)=>void; setDrawer:(value:DrawerState)=>void; setMessage:(value:SetStateAction<string>)=>void}) {
   const [profiles, setProfiles] = useState<ConfigProfile[]>([]);
   const [bundles, setBundles] = useState<ConfigBundle[]>([]);
   const [compilerCoverage, setCompilerCoverage] = useState<CompilerCoverageSummary | null>(null);
@@ -2622,6 +2622,8 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   const [draft, setDraft] = useState<JsonObject | null>(null);
   // A mutation's follow-up read keeps the intent that started the mutation.
   const profileIntent = useRef(0);
+  const [revisionRead, setRevisionRead] = useState<Promise<void> | null>(null);
+  const [pendingNavigation, setPendingNavigation] = useState<{navigate: () => void; trigger?: HTMLElement} | null>(null);
   const [saving, setSaving] = useState(false);
   const clonePending = useRef(false);
   const scheduleForm = useRef<HTMLFormElement>(null);
@@ -2695,16 +2697,18 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   const families = useMemo(() => [...new Set(profiles.map((item) => item.family))].sort((a,b) => (familyMeta[a]?.label || a).localeCompare(familyMeta[b]?.label || b, 'ar')), [profiles]);
   const latest = useMemo(() => profiles.filter((item) => item.family === family && item.status === 'published').sort((a,b) => b.sequence - a.sequence)[0] || profiles.find((item) => item.family === family), [profiles, family]);
   useEffect(() => () => { ++profileIntent.current; }, []);
-  const selectFamily = (nextFamily: string) => {
+  const selectFamily = (nextFamily: string, trigger?: HTMLElement) => {
     if (nextFamily === family && !selected) return;
-    familyIntent.current = nextFamily;
-    ++profileIntent.current;
-    if (nextFamily !== family) {
-      setProfileSchema(null);
-      setSchemaState('loading');
-    }
-    setRevisionRead(null);
-    setFamily(nextFamily); setLoadedProfile(null); setDraft(null);
+    requestNavigation(() => {
+      familyIntent.current = nextFamily;
+      ++profileIntent.current;
+      if (nextFamily !== family) {
+        setProfileSchema(null);
+        setSchemaState('loading');
+      }
+      setRevisionRead(null);
+      setFamily(nextFamily); setLoadedProfile(null); setDraft(null);
+    }, trigger);
   };
   const applyProfile = useCallback((full: ConfigProfile, nextDraft: JsonObject) => {
     if (full.family !== familyIntent.current) return;
@@ -2775,7 +2779,34 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   const visibleSiblingRevisions = showAllRevisions ? siblingRevisions : siblingRevisions.slice(0, 12);
   useEffect(() => { setCompareRevision(siblingRevisions[0]?.revisionId || ''); }, [selected?.revisionId, siblingRevisions[0]?.revisionId]);
   useEffect(() => { setShowAllRevisions(false); }, [selected?.revisionId]);
+  const changed = useMemo(() => diffPaths((selected?.payload || {}) as JsonValue, (draft || {}) as JsonValue), [selected, draft]);
+  const requestNavigation: SettingsNavigationRequest = (navigate, trigger) => {
+    if (changed.length) setPendingNavigation({navigate, trigger});
+    else navigate();
+  };
+  useImperativeHandle(navigationRef, () => requestNavigation);
+  const selectFamily = (nextFamily: string, trigger: HTMLElement) => {
+    if (nextFamily === family) return;
+    requestNavigation(() => {
+      ++profileIntent.current;
+      setRevisionRead(null);
+      setFamily(nextFamily); setSelected(null); setDraft(null);
+    }, trigger);
+  };
+  const selectRevision = (revisionId: string, trigger: HTMLSelectElement) => {
+    const item = profiles.find((profile) => profile.revisionId === revisionId);
+    if (!item || item.revisionId === selected?.revisionId) return;
+    requestNavigation(async () => {
+      // Keep the outgoing revision read-only while a replacement is loading.
+      const read = openProfile(item);
+      setRevisionRead(read);
+      await read;
+      setRevisionRead((current) => current === read ? null : current);
+    }, trigger);
+  };
+  const draftEditable = selected?.status === 'draft' && !revisionRead;
   const updateAt = (path: (string | number)[], value: JsonValue) => {
+    if (!draftEditable) return;
     setProfileValidation(null); setProfileCompilation(null); setProfileCompilationError(''); setPreviewBundle(null);
     setDraft((current) => {
       if (path.length === 0 && value && typeof value === 'object' && !Array.isArray(value)) return copyJson(value);
@@ -2784,9 +2815,8 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
       cursor[path[path.length - 1]] = value; return next;
     });
   };
-  const changed = useMemo(() => diffPaths((selected?.payload || {}) as JsonValue, (draft || {}) as JsonValue), [selected, draft]);
   const saveDraft = async () => {
-    if (!selected || selected.status !== 'draft' || !draft || !changed.length) return; setSaving(true);
+    if (!selected || !draftEditable || !draft || !changed.length) return; setSaving(true);
     const intent = ++profileIntent.current;
     try {
       const result = await api<ConfigProfile>(`/api/v2/configuration/profiles/${selected.revisionId}`, {method:'PATCH', headers:adminHeaders(), body:JSON.stringify({payload:draft, expectedEtag:selected.etag})});
@@ -2995,8 +3025,8 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
     <aside ref={settingsSidebar} className="settings-sidebar panel" tabIndex={-1} aria-label={t("settings.m_3988d2354c99")}>
       <PanelTitle kicker={t("settings.m_d817347b32c4")} title={t("settings.m_3988d2354c99")} help={t("settings.m_8f3cb700222e")} example={t("settings.m_925d63afaf43")} openHelp={openHelp} setOpenHelp={setOpenHelp} />
       <label className="search-box"><span>{t("settings.m_f7a9f4607a42")}</span><input disabled={!registryReady} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("settings.m_6c744321c488")} /></label>
-      <label className="family-select"><span>{t("settings.label_family_picker")}</span><select disabled={!registryReady} value={family} onChange={(event) => selectFamily(event.target.value)}>{filteredFamilies.map((item) => <option key={item} value={item}>{familyMeta[item]?.label || t("settings.m_f224d86b5a90")}</option>)}</select></label>
-      <div className="family-nav">{filteredFamilies.map((item) => <button key={item} className={family === item ? 'active' : ''} onClick={() => selectFamily(item)}><span>{familyMeta[item]?.label || t("settings.m_f224d86b5a90")}</span><small>{familyMeta[item]?.description || t("settings.m_097648632423")}</small></button>)}</div>
+      <label className="family-select"><span>{t("settings.label_family_picker")}</span><select disabled={!registryReady} value={family} onChange={(event) => selectFamily(event.currentTarget.value, event.currentTarget)}>{filteredFamilies.map((item) => <option key={item} value={item}>{familyMeta[item]?.label || t("settings.m_f224d86b5a90")}</option>)}</select></label>
+      <div className="family-nav">{filteredFamilies.map((item) => <button key={item} className={family === item ? 'active' : ''} onClick={(event) => selectFamily(item, event.currentTarget)}><span>{familyMeta[item]?.label || t("settings.m_f224d86b5a90")}</span><small>{familyMeta[item]?.description || t("settings.m_097648632423")}</small></button>)}</div>
     </aside>
     <section className="settings-main">
       {(registryReady || registryState === 'loading') && <>
@@ -3031,7 +3061,7 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
         <div className="config-header"><div><span className="eyebrow">{familyMeta[family]?.label || t("settings.m_f224d86b5a90")}</span><h2>{editorReady ? (t("settings.m_e2b40627f00d") + selectedFamilyLabel + "") : editorUnavailable ? t("settings.profile_load_editor_unavailable") : t("settings.m_8acf4eccc2e7")}</h2><p>{familyMeta[family]?.description}</p></div>{editorReady && selected && <div className="config-status"><span className={`status ${selected.status}`}>{statusLabel[selected.status] || selected.status}</span><small>{t("settings.m_f14158b9c061")}{selected.version}</small></div>}</div>
         <FieldLabel label={t("settings.m_654f70bad2c9")} help={t("settings.m_16f5c65b587c")} example={t("settings.m_8e3e081eae03")} id="admin-key" openHelp={openHelp} setOpenHelp={setOpenHelp}><input type="password" disabled={!editorReady} value={adminKey} onChange={(event)=>setAdminKey(event.target.value)} placeholder={t("settings.m_b6dabbc23e59")} autoComplete="off" /></FieldLabel>
         {selected && <div className="config-governance">
-          <label className="revision-picker"><span>{t("settings.rules_revision_picker")}</span><select value={familyRevisionRead && familyRevisionRead.state !== 'ready' ? familyRevisionRead.item.revisionId : selected.revisionId} onChange={(event)=>{const item=profiles.find((profile)=>profile.revisionId===event.target.value);if(item) void readRevision(item);}}>{profiles.filter((item)=>item.family===family&&item.profileId===selected.profileId).sort((left,right)=>right.sequence-left.sequence).map((item)=><option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {statusLabel[item.status]||item.status}</option>)}</select></label>
+          <label className="revision-picker"><span>{t("settings.rules_revision_picker")}</span><select disabled={!editorReady} value={familyRevisionRead && familyRevisionRead.state !== 'ready' ? familyRevisionRead.item.revisionId : selected.revisionId} onChange={(event) => selectRevision(event.currentTarget.value, event.currentTarget)}>{profiles.filter((item)=>item.family===family&&item.profileId===selected.profileId).sort((left,right)=>right.sequence-left.sequence).map((item)=><option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {statusLabel[item.status]||item.status}</option>)}</select></label>
           {editorReady && <>
           <div className="config-compare"><label><span>{t("settings.m_6dd224c3be6a")}</span><select value={compareRevision} onChange={(event)=>setCompareRevision(event.target.value)}><option value="">{t("settings.m_b8dbfafadb8e")}</option>{visibleSiblingRevisions.map((item) => <option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {date.format(new Date(item.updatedAt))} · {statusLabel[item.status] || item.status}</option>)}</select></label><button className="quiet" disabled={!compareRevision} onClick={compareProfile}>{t("settings.m_f40dce86288e")}</button>{siblingRevisions.length > 12 && <button className="quiet" type="button" onClick={() => setShowAllRevisions((current) => !current)}>{showAllRevisions ? t("workflow.revision_history_recent") : t("workflow.revision_history_all")}</button>}</div>
           {selected.localSchedule && <dl className="profile-schedule-fields profile-schedule-saved" aria-label={t("settings.profile_schedule_saved")}>
@@ -3062,11 +3092,16 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
           {selected.status === 'published' && <><FieldLabel label={t("settings.m_ec37ff02a796")} help={t("settings.m_bdc72ddc8eed")} example={t("settings.m_a91f20a81250")} id="retire-reason" openHelp={openHelp} setOpenHelp={setOpenHelp}><input value={transitionReason} onChange={(event)=>setTransitionReason(event.target.value)} placeholder={t("settings.m_068a30795bb2")} /></FieldLabel><button className="quiet danger" disabled={saving || transitionReason.trim().length < 2} onClick={() => transitionProfile('retire')}>{t("settings.m_9f09d363a73e")}</button></>}
           </>}
         </div>}
-        <div className="config-actions"><div><b>{editorReady && changed.length ? ("" + number.format(changed.length) + t("settings.m_608ed1b9e8ba")) : t("settings.m_9998d2d0675a")}</b><small>{editorReady && selected?.status==='draft'?(changed.length ? t("settings.m_a6d50f3a8854") : t("settings.m_fa7feb486745")):t("settings.rules_clone_help")}</small></div><button className="primary" onClick={saveDraft} disabled={!editorReady || saving || selected?.status!=='draft' || !changed.length}>{t("settings.m_6d148c6fb480")}</button></div>
-        {editorReady && draft ? <><JsonEditor value={draft} schema={profileSchema} rootSchema={profileSchema} disabled={selected?.status!=='draft'} path={[]} onChange={updateAt} openHelp={openHelp} setOpenHelp={setOpenHelp} /><RawJsonFallback value={draft} disabled={selected?.status!=='draft'} onApply={(value)=>{setDraft(value);setProfileValidation(null);setProfileCompilation(null);setProfileCompilationError('');}} /></> : editorLoading && <Empty title={t("settings.m_8d76bccee86a")} body={t("settings.m_4abffef67dae")} />}
+        <div className="config-actions"><div><b>{editorReady && changed.length ? ("" + number.format(changed.length) + t("settings.m_608ed1b9e8ba")) : t("settings.m_9998d2d0675a")}</b><small>{editorReady && selected?.status==='draft'?(changed.length ? t("settings.m_a6d50f3a8854") : t("settings.m_fa7feb486745")):t("settings.rules_clone_help")}</small></div><button className="primary" onClick={saveDraft} disabled={!editorReady || saving || !draftEditable || !changed.length}>{t("settings.m_6d148c6fb480")}</button></div>
+        {editorReady && draft ? <><JsonEditor value={draft} schema={profileSchema} rootSchema={profileSchema} disabled={!draftEditable} path={[]} onChange={updateAt} openHelp={openHelp} setOpenHelp={setOpenHelp} /><RawJsonFallback value={draft} disabled={!draftEditable} onApply={(value)=>{setDraft(value);setProfileValidation(null);setProfileCompilation(null);setProfileCompilationError('');}} /></> : editorLoading && <Empty title={t("settings.m_8d76bccee86a")} body={t("settings.m_4abffef67dae")} />}
         {editorReady && selected && <details className="audit-details"><summary>{t("settings.m_572e856db09d")}</summary><div className="audit-grid"><span>{t("settings.m_7e5f90820719")}</span><code>{selected.revisionId}</code><span>{t("settings.m_85cc164fdd41")}</span><code>{selected.payloadSha256}</code><span>{t("settings.m_0004b39f98b4")}</span><code>{selected.sequence}</code></div></details>}
       </article>
     </section>
+    {pendingNavigation && <UnsavedSettingsDialog onDecision={(discard) => {
+      setPendingNavigation(null);
+      if (discard) pendingNavigation.navigate();
+      else pendingNavigation.trigger?.focus();
+    }} />}
   </main>;
 }
 
@@ -3865,12 +3900,32 @@ function JobProgress({title, status, progress, error, onDetails}: {title:string;
 function JsonSummary({value}: {value:JsonObject}) { return <div className="json-summary">{Object.entries(value).slice(0,20).map(([key,item]) => <div key={key}><span>{humanKey(key)}</span><b>{typeof item === 'object' ? t("evidence.m_032f46c959bf") : String(item)}</b></div>)}</div>; }
 function Stat({label, value}: {label:string; value:string}) { return <div><span>{label}</span><b>{value}</b></div>; }
 function Empty({title, body}: {title:string; body:string}) { return <div className="empty-state"><b>{title}</b><span>{body}</span></div>; }
-function Drawer({state, onClose}: {state:NonNullable<DrawerState>; onClose:()=>void}) {
+function useModalDialog() {
   const dialogRef = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = dialogRef.current;
     if (dialog && !dialog.open) dialog.showModal();
   }, []);
+  return dialogRef;
+}
+
+function UnsavedSettingsDialog({onDecision}: {onDecision: (discard: boolean) => void}) {
+  const dialogRef = useModalDialog();
+  const id = useId();
+  return <dialog ref={dialogRef} className="settings-discard-dialog" role="alertdialog" aria-modal="true"
+    aria-labelledby={`${id}-title`} aria-describedby={`${id}-description`}
+    onClose={(event) => onDecision(event.currentTarget.returnValue === 'discard')}>
+    <h2 id={`${id}-title`}>{t("settings.unsaved_changes_title")}</h2>
+    <p id={`${id}-description`}>{t("settings.unsaved_changes_description")}</p>
+    <div className="drawer-actions">
+      <button type="button" className="primary" autoFocus onClick={() => dialogRef.current?.close()}>{t("settings.unsaved_changes_stay")}</button>
+      <button type="button" className="secondary danger" onClick={() => dialogRef.current?.close('discard')}>{t("settings.unsaved_changes_discard")}</button>
+    </div>
+  </dialog>;
+}
+
+function Drawer({state, onClose}: {state:NonNullable<DrawerState>; onClose:()=>void}) {
+  const dialogRef = useModalDialog();
   const close = () => dialogRef.current?.close();
   return <dialog ref={dialogRef} className="drawer-layer" aria-modal="true" aria-labelledby="drawer-title" onClose={onClose} onMouseDown={(event) => event.target === event.currentTarget && close()}><aside className="drawer"><header><div><span>{state.subtitle}</span><h2 id="drawer-title">{state.title}</h2></div><button type="button" autoFocus onClick={close} aria-label={t("evidence.m_45c61be18c6c")}>×</button></header><div className="drawer-body">{state.content}{state.audit && <details className="audit-details"><summary>{t("evidence.m_97b7815c26dc")}</summary><pre dir="ltr">{JSON.stringify(state.audit,null,2)}</pre></details>}</div></aside></dialog>;
 }
