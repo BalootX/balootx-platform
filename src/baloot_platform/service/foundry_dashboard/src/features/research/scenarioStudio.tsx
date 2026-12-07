@@ -1,8 +1,4 @@
-<<<<<<< HEAD
 import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SetStateAction} from 'react';
-=======
-import {useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SetStateAction} from 'react';
->>>>>>> 15682a7f (Keep matching Scenario receipts on workspace return)
 
 import type {JsonObject, JsonValue} from '../../shared/json';
 import {hasFoundryCopy, number, t, tCatalog} from '../../shared/localization';
