@@ -19534,6 +19534,9 @@
                     "research_scenario_exact_state_derived": {
                       "type": "string"
                     },
+                    "research_scenario_exact_state_filter_format": {
+                      "type": "string"
+                    },
                     "research_scenario_exact_state_id": {
                       "type": "string"
                     },
@@ -33752,6 +33755,9 @@
                   "type": "string"
                 },
                 "research_scenario_exact_state_derived": {
+                  "type": "string"
+                },
+                "research_scenario_exact_state_filter_format": {
                   "type": "string"
                 },
                 "research_scenario_exact_state_id": {
