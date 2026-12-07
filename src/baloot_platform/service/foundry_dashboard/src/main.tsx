@@ -54,7 +54,7 @@ import {ResearchRecipeController} from './features/research/recipes';
 import {researchRecipeErrorMessage} from './features/research/errorCopy';
 import {researchRecipeApi} from './api/research';
 import type {LocalSchedule, ProfileCreateRequest, StoredLocalSchedule} from './api/generated/types.gen';
-import {ResearchPerformanceSummary, ResearchStudio, type ResearchAuthoringState} from './features/research/workspace';
+import {ResearchPerformanceSummary, ResearchStudio, initialResearchAuthoring} from './features/research/workspace';
 import {copyJson, isSeatName, type JsonObject, type JsonValue, type SeatName} from './shared/json';
 import {date, number, hasFoundryCopy, requestTimeoutMessage, t, tCatalog, tVariant, useResearchWorkflowCopyRevision} from './shared/localization';
 import {fetchWithDeadline, fetchWithLongDeadline, isDeadlineError} from '../../static/shared/request.js';
@@ -1147,9 +1147,7 @@ function App() {
   const [profile, setProfile] = useState<FoundryProfile | null>(null);
   const [readinessLoaded, setReadinessLoaded] = useState(false);
   const [researchBundles, setResearchBundles] = useState<ConfigBundle[]>([]);
-  const [researchAuthoring, setResearchAuthoring] = useState<ResearchAuthoringState>({
-    bundleRevisionId: '', draft: null,
-  });
+  const [researchAuthoring, setResearchAuthoring] = useState(initialResearchAuthoring);
   const researchRecipeController = useMemo(
     () => new ResearchRecipeController(researchRecipeApi),
     [],

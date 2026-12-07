@@ -1,4 +1,4 @@
-import {useEffect, useId, useMemo, useRef, useState, type ReactNode, type SetStateAction} from 'react';
+import {useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SetStateAction} from 'react';
 
 import type {JsonObject, JsonValue} from '../../shared/json';
 import {hasFoundryCopy, number, t, tCatalog} from '../../shared/localization';
@@ -109,9 +109,20 @@ const resultFacetParameters: Record<keyof ResearchV4ResultFilters,ResearchV4Resu
 
 type ScenarioExpressionDraft = PredicateDraft | ExpressionGroupDraft;
 
-type ScenarioStudioProps = {
+type ScenarioReceipts = {
+  fingerprint: string;
+  validation?: ResearchRecipeValidationV2;
+  estimate?: ResearchEstimate;
+};
+
+export type ScenarioAuthoring = {
   draft: ScenarioDraft | null;
-  updateAuthoringDraft: (update: (current: ScenarioDraft | null) => ScenarioDraft) => void;
+  receipts: ScenarioReceipts | null;
+};
+
+type ScenarioStudioProps = {
+  authoring: ScenarioAuthoring;
+  updateAuthoring: (update: (current: ScenarioAuthoring) => ScenarioAuthoring) => void;
   configuration: ResearchScenarioConfigurationV1;
   recipeConfiguration: ResearchRecipeConfigurationCatalog;
   scenarioResearchV4?: ScenarioResearchV4CapabilityV1;
@@ -2116,8 +2127,8 @@ function initialScenarioDraft(
 export type ScenarioDraft = ReturnType<typeof initialScenarioDraft>;
 
 export function ScenarioStudio({
-  draft,
-  updateAuthoringDraft,
+  authoring,
+  updateAuthoring,
   configuration,
   scenarioResearchV4,
   selectedBundle,
@@ -2134,6 +2145,7 @@ export function ScenarioStudio({
   onOpenResult,
   runs,
 }: ScenarioStudioProps) {
+  const {draft, receipts} = authoring;
   const ortools = isOrToolsScenarioCapability(scenarioResearchV4);
   const authoringCatalog = scenarioResearchV4?.executionCapabilities.authoringCatalog;
   if (!ortools || !authoringCatalog || authoringCatalog.recipeSchemaVersion !== 4) {
@@ -2208,10 +2220,10 @@ export function ScenarioStudio({
     const setField = (update: SetStateAction<Value>) => {
       // A recipe read or policy digest can finish after this editor closes.
       if (!studioRef.current) return;
-      updateAuthoringDraft((current) => {
-        const previous = current ?? initialDraft;
+      updateAuthoring((current) => {
+        const previous = current.draft ?? initialDraft;
         const value = typeof update === 'function' ? update(previous[key]) : update;
-        return Object.is(value, previous[key]) ? previous : {...previous, [key]: value};
+        return Object.is(value, previous[key]) ? current : {...current, draft: {...previous, [key]: value}};
       });
     };
     return [(draft ?? initialDraft)[key], setField] as const;
@@ -2375,10 +2387,6 @@ export function ScenarioStudio({
   const [renderPolicy, setRenderPolicy] = draftField('renderPolicy');
   const [recipeStatus, setRecipeStatus] = draftField('recipeStatus');
   const [desiredResultCount, setDesiredResultCount] = draftField('desiredResultCount');
-  const [validation, setValidation] = useState<ResearchRecipeValidationV2 | null>(null);
-  const [estimate, setEstimate] = useState<ResearchEstimate | null>(null);
-  const [validatedFingerprint, setValidatedFingerprint] = useState('');
-  const [estimatedFingerprint, setEstimatedFingerprint] = useState('');
   const [availableRecipes, setAvailableRecipes] = useState<ResearchRecipe[]>([]);
   const [selectedRecipeCode, setSelectedRecipeCode] = useState('');
   const [loadedSource, setLoadedSource] = draftField('loadedSource');
@@ -2582,28 +2590,6 @@ export function ScenarioStudio({
   const compiledStages = ortools
     ? scenarioCompiledStages(allDefinitions, authoredPredicates, origin)
     : [];
-  const structuralInfeasibility = structuralInfeasibilityDiagnostic([
-    ...(validation?.issues ?? []),
-    ...(estimate?.issues ?? []),
-  ]);
-  const launchBlockReason = !ortools
-    ? ''
-    : structuralInfeasibility
-      ? structuralInfeasibility.code
-      : !authoringCatalog.playingQuality
-      ? 'all_decision_quality_evidence_unavailable'
-      : !scenarioResearchV4.executionReady
-      ? 'ortools_stage_coverage_incomplete'
-      : !scenarioResearchV4.launchAdmissible
-        ? 'research_launch_not_admissible'
-        : !proofVisibilitySupported
-          ? 'proof_visibility_unsupported'
-          : !executionSupported
-            ? 'research_launch_not_admissible'
-          : unsupportedPredicateIds.length
-            ? 'predicate_cp_sat_unsupported'
-            : '';
-  const launchStatusBlocked = recipeStatus !== 'published';
   const updateDraft = (predicateId: string, change: Partial<PredicateDraft>) => {
     const update = (root: ExpressionGroupDraft) => {
       const candidate = normalizeExpression(
@@ -2825,14 +2811,42 @@ export function ScenarioStudio({
       renderPolicy, recipeStatus, bundleRevisionId:selectedBundle.revisionId,
     });
   }
-  fingerprintRef.current = payloadFingerprint;
-  useEffect(() => {
-    setValidation(null);
-    setEstimate(null);
-    setValidatedFingerprint('');
-    setEstimatedFingerprint('');
+  const matchingReceipts = receipts?.fingerprint === payloadFingerprint ? receipts : null;
+  const validation = matchingReceipts?.validation ?? null;
+  const estimate = matchingReceipts?.estimate ?? null;
+  const validationFresh = validation?.valid === true;
+  const estimateFresh = estimate?.valid === true && estimate.launchAdmissible === true;
+  useLayoutEffect(() => {
+    fingerprintRef.current = payloadFingerprint;
+    // Discard a mismatched receipt so reverting an edit cannot revive it.
+    updateAuthoring((current) => current.receipts && current.receipts.fingerprint !== payloadFingerprint
+      ? {...current, receipts: null}
+      : current);
     return () => pendingRequest.current?.abort();
-  }, [payloadFingerprint]);
+  }, [payloadFingerprint, updateAuthoring]);
+
+  const structuralInfeasibility = structuralInfeasibilityDiagnostic([
+    ...(validation?.issues ?? []),
+    ...(estimate?.issues ?? []),
+  ]);
+  const launchBlockReason = !ortools
+    ? ''
+    : structuralInfeasibility
+      ? structuralInfeasibility.code
+      : !authoringCatalog.playingQuality
+      ? 'all_decision_quality_evidence_unavailable'
+      : !scenarioResearchV4.executionReady
+      ? 'ortools_stage_coverage_incomplete'
+      : !scenarioResearchV4.launchAdmissible
+        ? 'research_launch_not_admissible'
+        : !proofVisibilitySupported
+          ? 'proof_visibility_unsupported'
+          : !executionSupported
+            ? 'research_launch_not_admissible'
+          : unsupportedPredicateIds.length
+            ? 'predicate_cp_sat_unsupported'
+            : '';
+  const launchStatusBlocked = recipeStatus !== 'published';
 
   const runRequest = async (action: 'validate' | 'estimate' | 'run') => {
     const invalidControl = [...(studioRef.current?.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
@@ -2851,38 +2865,43 @@ export function ScenarioStudio({
     setBusy(true);
     const controller = new AbortController();
     pendingRequest.current = controller;
-    const submittedFingerprint = fingerprintRef.current;
+    const submittedFingerprint = payloadFingerprint;
     const requestIsCurrent = () => !controller.signal.aborted
       && Boolean(studioRef.current)
       && fingerprintRef.current === submittedFingerprint;
+    const saveReceipt = (receipt: Omit<ScenarioReceipts, 'fingerprint'>) => {
+      updateAuthoring((current) => ({
+        ...current,
+        receipts: {
+          ...(current.receipts?.fingerprint === submittedFingerprint ? current.receipts : {}),
+          fingerprint: submittedFingerprint,
+          ...receipt,
+        },
+      }));
+    };
     try {
       const payload = recipePayload();
       const requestInit = {method: 'POST', body: JSON.stringify(payload), signal: controller.signal};
       if (action === 'validate') {
         const result = await request<ResearchRecipeValidationV2>('/api/v2/research-recipes:validate', requestInit);
         if (!requestIsCurrent()) return;
-        setValidation(result);
-        setValidatedFingerprint(submittedFingerprint);
+        saveReceipt({validation: result});
         setMessage(result.valid ? t('workflow.research_validation_ok') : t('workflow.research_validation_failed'));
       } else if (action === 'estimate') {
-        if (!validation?.valid || validatedFingerprint !== submittedFingerprint) {
+        if (!validationFresh) {
           throw new Error('scenario_validation_required');
         }
         const result = await request<ResearchEstimate>('/api/v2/research-recipes:estimate', requestInit);
         if (!requestIsCurrent()) return;
-        setEstimate(result);
-        setEstimatedFingerprint(submittedFingerprint);
+        saveReceipt({estimate: result});
         setMessage(result.valid ? t('workflow.research_estimate_title') : t('workflow.research_validation_failed'));
       } else {
-        if (!validation?.valid || validatedFingerprint !== submittedFingerprint
-          || !estimate?.valid || estimate.launchAdmissible !== true
-          || estimatedFingerprint !== submittedFingerprint) {
+        if (!validationFresh || !estimateFresh) {
           throw new Error('scenario_estimate_required');
         }
         const launchEstimate = await request<ResearchEstimate>('/api/v2/research-recipes:estimate', requestInit);
         if (!requestIsCurrent()) return;
-        setEstimate(launchEstimate);
-        setEstimatedFingerprint(submittedFingerprint);
+        saveReceipt({estimate: launchEstimate});
         if (!launchEstimate.valid || launchEstimate.launchAdmissible !== true) {
           setMessage(launchEstimate.output?.reason ?? launchEstimate.proof?.reason ?? t('workflow.research_scenario_estimate_refused'));
           return;
@@ -3472,10 +3491,6 @@ export function ScenarioStudio({
     scenarioCategory:t('workflow.research_scenario_target_section'),
     variantCollection:t('workflow.research_scenario_facet_run'),
   };
-  const validationFresh = validation?.valid === true && validatedFingerprint === payloadFingerprint;
-  const estimateFresh = estimate?.valid === true
-    && estimate.launchAdmissible === true
-    && estimatedFingerprint === payloadFingerprint;
   const actionGuidance = busy
     ? t('workflow.research_status_running')
     : launchStatusBlocked
