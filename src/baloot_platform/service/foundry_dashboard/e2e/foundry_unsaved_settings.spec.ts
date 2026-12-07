@@ -245,6 +245,121 @@ async function holdReply(page: Page, path: string, method = 'GET', mock?: {statu
 }
 
 for (const mode of ['desktop', '@mobile']) {
+  for (const fails of [false, true]) {
+    test(`Settings keeps a comparison ${fails ? 'failure' : 'result'} on its source revision when cloning ${mode}`, async ({page}, testInfo) => {
+      const {activate, publishedId, revisions, field, compare} = await openDraft(page, testInfo, fails ? 13 : 12);
+      await revisions.selectOption(publishedId);
+      await expect(revisions).toHaveValue(publishedId);
+      const clone = await holdReply(page, profiles, 'POST');
+      const failure = 'Synthetic comparison of the source revision failed';
+      const outgoing = await holdReply(page, `${registry}/profiles:compare`, 'GET', fails ? {status:503, json:{detail:failure}} : undefined);
+      const drawer = page.getByRole('dialog', {name: 'مقارنة نسختين'});
+      try {
+        await activate(page.getByRole('button', {name:'سوّ مسودة جديدة', exact:true}));
+        await clone.requested;
+        await activate(compare);
+        await outgoing.requested;
+        const created = await (await clone.finish()).json();
+        expect(created.revisionId).not.toBe(publishedId);
+        await expect(revisions).toHaveValue(created.revisionId);
+        await expect(field).toBeEnabled();
+        await outgoing.finish();
+        await expect(drawer).toHaveCount(0, {timeout: 5_000});
+        await expect(page.getByText(failure, {exact:true})).toHaveCount(0, {timeout: 5_000});
+        await expect(page.locator('.notice-region')).toContainText('جهزنا مسودة جديدة مستقلة');
+      } finally {
+        clone.release();
+        outgoing.release();
+      }
+      await activate(compare);
+      await expect(drawer).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(drawer).toHaveCount(0);
+      await expect(compare).toBeFocused();
+    });
+  }
+
+  test(`Settings clears a displayed comparison error when switching revisions ${mode}`, async ({page}, testInfo) => {
+    const {activate, publishedId, revisions, compare} = await openDraft(page, testInfo, 14);
+    const failure = 'Synthetic comparison unavailable';
+    await page.route(url => url.pathname === `${registry}/profiles:compare`, route => route.fulfill({
+      status:503, json:{detail:failure},
+    }), {times:1});
+    await activate(compare);
+    const message = page.getByText(failure, {exact:true});
+    await expect(message).toBeVisible();
+    await revisions.selectOption(publishedId);
+    await expect(revisions).toHaveValue(publishedId);
+    await expect(message).toHaveCount(0, {timeout: 5_000});
+  });
+
+  for (const saveFirst of [false, true]) {
+    test(`Settings requires fresh compilation after editing with ${saveFirst ? 'save' : 'compile'} first ${mode}`, async ({page}, testInfo) => {
+      const {activate, draftId, field, save} = await openDraft(page, testInfo, saveFirst ? 16 : 15);
+      const {items} = await (await page.request.get(`${registry}/bundles`)).json();
+      const base = items.find((item: {status:string; componentRevisions:Record<string,string>}) =>
+        item.status === 'published' && item.componentRevisions.performance);
+      const preview = page.locator('.config-governance').getByLabel(/^حزمة المعاينة/);
+      const validate = page.getByRole('button', {name:'افحص المسودة', exact:true});
+      const compile = page.getByRole('button', {name:'جرّب التجميع', exact:true});
+      const publish = page.getByRole('button', {name:'نشر النسخة', exact:true});
+      const proof = page.locator('.draft-proof-flow');
+      await preview.selectOption(base.revisionId);
+      await activate(validate);
+      await expect(proof.locator('.status')).toHaveText('المسودة سليمة');
+
+      const bundlePath = '/api/v2/configuration/bundles';
+      let previewNumber = 0;
+      await page.route(url => url.pathname === bundlePath, async route => {
+        const body = route.request().postDataJSON();
+        expect(body.publish).toBe(false);
+        expect(body.componentRevisions.performance).toBe(draftId);
+        previewNumber++;
+        await route.fulfill({status:201, json:{...base, componentRevisions:body.componentRevisions,
+          status:'draft', revisionId:`synthetic-preview-${previewNumber}`, version:`99.20.${previewNumber}`}});
+      });
+      const old = await holdReply(page, `${bundlePath}/synthetic-preview-1:compile`, 'POST', {status:200, json:{publishable:true}});
+      const saveNew = async () => {
+        await expect(save).toBeEnabled({timeout: 5_000});
+        const saved = page.waitForResponse(response => new URL(response.url()).pathname === `${profiles}/${draftId}` && response.request().method() === 'PATCH');
+        await activate(save);
+        const response = await saved;
+        expect(response.status()).toBe(200);
+        expect((await response.json()).payload.budgets.legal_moves_p95_ms).toBe(Number(unsavedValue));
+        await expect(field).toBeEnabled();
+        await expect(save).toBeDisabled();
+      };
+      try {
+        await activate(compile);
+        await old.requested;
+        await field.fill(unsavedValue);
+        if (saveFirst) await saveNew();
+        await old.finish();
+        if (!saveFirst) await saveNew();
+      } finally {
+        old.release();
+      }
+      const validated = page.waitForResponse(response =>
+        new URL(response.url()).pathname === `${profiles}/${draftId}:validate` && response.request().method() === 'POST');
+      await expect(validate).toBeEnabled();
+      await activate(validate);
+      expect((await validated).ok()).toBe(true);
+      await expect(validate).toBeEnabled();
+      await expect(publish).toBeDisabled();
+      await expect(proof.locator('.status')).toHaveText('المسودة سليمة');
+      await expect(proof.getByText(/99\.20\.1/)).toHaveCount(0);
+
+      await page.route(url => url.pathname === `${bundlePath}/synthetic-preview-2:compile`,
+        route => route.fulfill({status:200, json:{publishable:true}}), {times:1});
+      await activate(compile);
+      await expect(proof.getByText(/99\.20\.2/)).toBeVisible();
+      await expect(proof.locator('.status')).toHaveText('التغطية كاملة');
+      await expect(publish).toBeEnabled();
+    });
+  }
+}
+
+for (const mode of ['desktop', '@mobile']) {
   for (const patchFirst of [true, false]) {
     test(`Settings reconciles a save after a superseded switch with ${patchFirst ? 'PATCH' : 'revision'} first ${mode}`, async ({page}, testInfo) => {
       const {activate, revisions, draftId, publishedId, field, discard, stay, overview, save} = await openDraft(page, testInfo, patchFirst ? 5 : 6);
