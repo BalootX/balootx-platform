@@ -56,6 +56,18 @@ pass at zero variety. Legal moves guide the search order. Only the proved move
 of a fully qualified clip counts toward supply. Each deal contributes at most
 one clip.
 
+While fewer than half the shard target, rounded down, are qualified non-LEAD
+clips that meet the base score floor, the producer prefers those clips before
+building a bundle or rendering. It checks the exact proof and ordinary score
+gates first. Provisional clips remain eligible for fill. The producer reuses
+their fixture, proof, replay result and scorecard when it resumes them. The
+fill queue is bounded by that supply goal in deals, and the final third of
+the remaining search window is reserved for normal fill below the raw target.
+After reaching the raw target, a shard that is still short can use the
+remaining round and time budgets to retain up to one additional qualifying
+non-LEAD clip that meets the base floor. The hosted target of five therefore
+permits at most six retained clips per shard.
+
 The shard index records fixed encoded meter rejection codes.
 `encoded_meter_decode_short` identifies an AAC decode shorter than its packet
 duration. `encoded_meter_integrated_block_count_invalid` identifies a decode

@@ -1,7 +1,7 @@
 """Generate and qualify a bounded batch of synthetic decision clips."""
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
@@ -71,6 +71,7 @@ MINIMUM_NON_DOMINANT_SUPPLY = 6
 COMPLEMENTARY_SHARD = 1
 COMPLEMENTARY_MECHANISM = PublicPlayMechanism.VOID_OFF_SUIT_DISCARD.value
 COMPLEMENTARY_BUDGET_DIVISOR = 4
+PROVISIONAL_FILL_BUDGET_DIVISOR = 3
 CANDIDATE_ID = re.compile(r"candidate-[0-9a-f]{16}-[0-9]+")
 SYNTHETIC_IDENTITY = notice.ROOT / "examples/synthetic-clip-identity.json"
 PUBLICATION_PENDING = {"V_history_unavailable", "publication_qa_unverified"}
@@ -91,6 +92,19 @@ class DeferredCandidate:
     fixture: dict
     round_win: dict[str, int]
     variety: dict
+
+
+@dataclass(frozen=True, slots=True)
+class ScoredCandidate:
+    row: dict
+    final: dict
+
+
+def supplies_score_qualified_nonlead(mechanism, card):
+    return (
+        mechanism != PublicPlayMechanism.LEAD
+        and engine_interest_base_meets_floor_v1(card)
+    )
 
 
 def budget_seconds():
@@ -492,77 +506,102 @@ def qualify(
     library,
     ffmpeg,
     preferred_mechanism=None,
-    cached: DeferredCandidate | None = None,
-) -> bool | DeferredCandidate:
+    prefer_score_qualified_nonlead=False,
+    cached: DeferredCandidate | ScoredCandidate | None = None,
+) -> bool | DeferredCandidate | ScoredCandidate:
     stage = "input"
     try:
-        if cached is None:
-            exact = ExactStateNormalizerV1(engine.rules).normalize(prefix)
-            row["exactStateId"] = exact.exact_state_id
-            if not 2 <= len(engine.legal_actions(exact.round_state)) <= 4:
-                raise Rejected("G1_clarity")
-            fixture, round_win = winning_fixture(
-                exact, prefix, proof_service, canonical_sha256(profile), row["id"]
-            )
-            variety = variety_inputs(exact, fixture["expected"]["selectedAction"], engine.rules)
-            row["provedMechanism"] = variety["mechanism"]
-            if preferred_mechanism is not None and row["provedMechanism"] != preferred_mechanism:
-                row.update(status="deferred", stage="mechanism", reasons=["preferred_mechanism_differs"])
-                return DeferredCandidate(row, exact, fixture, round_win, variety)
-        else:
-            exact, fixture = cached.exact, cached.fixture
-            round_win, variety = cached.round_win, cached.variety
         fixture_path = directory / "fixture.json"
-        row["fixture"] = write_json(fixture_path, fixture)
+        if isinstance(cached, ScoredCandidate):
+            scored = cached
+        else:
+            if cached is None:
+                exact = ExactStateNormalizerV1(engine.rules).normalize(prefix)
+                row["exactStateId"] = exact.exact_state_id
+                if not 2 <= len(engine.legal_actions(exact.round_state)) <= 4:
+                    raise Rejected("G1_clarity")
+                fixture, round_win = winning_fixture(
+                    exact, prefix, proof_service, canonical_sha256(profile), row["id"]
+                )
+                variety = variety_inputs(
+                    exact, fixture["expected"]["selectedAction"], engine.rules
+                )
+                row["provedMechanism"] = variety["mechanism"]
+                if (
+                    preferred_mechanism is not None
+                    and row["provedMechanism"] != preferred_mechanism
+                ):
+                    row.update(
+                        status="deferred",
+                        stage="mechanism",
+                        reasons=["preferred_mechanism_differs"],
+                    )
+                    return DeferredCandidate(row, exact, fixture, round_win, variety)
+            else:
+                exact, fixture = cached.exact, cached.fixture
+                round_win, variety = cached.round_win, cached.variety
+            row["fixture"] = write_json(fixture_path, fixture)
 
-        stage = "viewer_proof"
-        proof = viewer.prove_fixture(
-            fixture_path.read_bytes(),
-            fixture_sha=row["fixture"]["sha256"],
-            source_sha=source,
-            maximum_allocations=4096,
-            maximum_nodes=2_000_000,
-            cp_work=1,
-            backend="native",
-            native_library=library,
-        )
-        row["viewerProof"] = write_json(directory / "viewer-proof.json", proof)
-        inputs = exact_viewer_inputs(proof, rules_sha=engine.rules.sha256)
+            stage = "viewer_proof"
+            proof = viewer.prove_fixture(
+                fixture_path.read_bytes(),
+                fixture_sha=row["fixture"]["sha256"],
+                source_sha=source,
+                maximum_allocations=4096,
+                maximum_nodes=2_000_000,
+                cp_work=1,
+                backend="native",
+                native_library=library,
+            )
+            row["viewerProof"] = write_json(directory / "viewer-proof.json", proof)
+            inputs = exact_viewer_inputs(proof, rules_sha=engine.rules.sha256)
 
-        stage = "input"
-        final = notice.engine_round_result(engine.rules, fixture_path)
-        points = final["roundScore"]["awardedPoints"]
+            stage = "input"
+            final = notice.engine_round_result(engine.rules, fixture_path)
+            points = final["roundScore"]["awardedPoints"]
+            stage = "score"
+            card, measurements = candidate_score(
+                exact,
+                proof,
+                inputs,
+                row["viewerProof"]["sha256"],
+                round_win,
+                abs(points[0] - points[1]),
+                engine,
+                solver,
+                profile,
+            )
+            row["scorecard"] = card
+            row["scoreInputs"] = {
+                **measurements,
+                **variety,
+            }
+            failures = [
+                reason
+                for reason in card["gateReasons"]
+                if reason not in PUBLICATION_PENDING
+            ]
+            if failures:
+                row.update(status="rejected", stage=stage, reasons=failures)
+                return False
+            scored = ScoredCandidate(row, final)
+
         stage = "score"
-        card, measurements = candidate_score(
-            exact,
-            proof,
-            inputs,
-            row["viewerProof"]["sha256"],
-            round_win,
-            abs(points[0] - points[1]),
-            engine,
-            solver,
-            profile,
-        )
-        row["scorecard"] = card
-        row["scoreInputs"] = {
-            **measurements,
-            **variety,
-        }
-        failures = [
-            reason
-            for reason in card["gateReasons"]
-            if reason not in PUBLICATION_PENDING
-        ]
-        if failures:
-            row.update(status="rejected", stage=stage, reasons=failures)
-            return False
+        if prefer_score_qualified_nonlead and not supplies_score_qualified_nonlead(
+            row["provedMechanism"], row["scorecard"]
+        ):
+            row.update(
+                status="deferred",
+                stage=stage,
+                reasons=["score_qualified_nonlead_preferred"],
+            )
+            return scored
 
         stage = "input"
         bundle = notice.build_notice_bundle(
             engine.rules, profile, fixture=fixture_path, golden=row["id"]
         )
-        notice.validate_notice_bundle(bundle, final, fixture=fixture_path)
+        notice.validate_notice_bundle(bundle, scored.final, fixture=fixture_path)
         check_names(bundle.value["identity"])
         bundle_file = directory / "bundle.json"
         row["bundle"] = write_json(bundle_file, bundle.to_dict())
@@ -611,13 +650,16 @@ def qualify(
             row.update(status="rejected", stage=stage, reasons=[cause.code])
             if stage == "media_preflight":
                 row["encodedAudioRejection"] = retain_meter_refusal(
-                    cause, bundle_sha256=bundle.bundle_sha256,
+                    cause,
+                    bundle_sha256=bundle.bundle_sha256,
                 )
         raise
     except EncodedLoudnessError as error:
         row.update(status="rejected", stage=stage, reasons=[error.code])
         if stage == "media_preflight":
-            row["encodedAudioRejection"] = retain_meter_refusal(error, bundle_sha256=bundle.bundle_sha256)
+            row["encodedAudioRejection"] = retain_meter_refusal(
+                error, bundle_sha256=bundle.bundle_sha256
+            )
         return False
     except (
         ValueError,
@@ -727,10 +769,42 @@ def search(
     rng = random.Random(f"{index['runId']}:{index['shard']}")
     counts = index["mechanismCounts"] = {
         name: Counter()
-        for name in ("hinted", "proved", "rejected", "qualified", "qualifiedWithoutVariety")
+        for name in (
+            "hinted",
+            "proved",
+            "rejected",
+            "qualified",
+            "qualifiedWithoutVariety",
+        )
     }
     qualified_counts = counts["qualified"]
     base_counts = counts["qualifiedWithoutVariety"]
+    qualified = index["qualified"]
+    target = index["target"]
+    score_target = target // 2
+    retained_limit = min(index["roundBudget"], target + bool(score_target))
+    fill_budget = (deadline - time.monotonic()) / PROVISIONAL_FILL_BUDGET_DIVISOR
+    fill_start = deadline - fill_budget
+
+    def score_supply_short():
+        return (
+            sum(
+                count
+                for mechanism, count in base_counts.items()
+                if mechanism != PublicPlayMechanism.LEAD
+            )
+            < score_target
+        )
+
+    def prioritizing_score_supply():
+        return score_supply_short() and (
+            len(qualified) >= target or time.monotonic() < fill_start
+        )
+
+    def done():
+        return len(qualified) >= retained_limit or (
+            len(qualified) >= target and not score_supply_short()
+        )
 
     def deals():
         for trial in range(index["roundBudget"]):
@@ -740,7 +814,16 @@ def search(
             contract = (Contract.SUN, Contract.HOKUM)[trial % 2]
             yield seed, contract, synthetic_prefixes(engine, seed, contract)
 
-    def attempt(seed, contract, prefix, hints, *, preferred_mechanism=None, cached=None):
+    def attempt(
+        seed=None,
+        contract=None,
+        prefix=None,
+        hints=(),
+        *,
+        preferred_mechanism=None,
+        prefer_score_qualified_nonlead=False,
+        cached=None,
+    ):
         if time.monotonic() >= deadline:
             stop_search()
         if cached is None:
@@ -774,6 +857,7 @@ def search(
                 library=library,
                 ffmpeg=ffmpeg,
                 preferred_mechanism=preferred_mechanism,
+                prefer_score_qualified_nonlead=prefer_score_qualified_nonlead,
                 cached=cached,
             )
         finally:
@@ -781,19 +865,19 @@ def search(
             if cached is None and mechanism is not None:
                 counts["proved"][mechanism] += 1
             if result is False:
-                # A mismatch remains eligible for fill and counts only on its final outcome.
+                # Deferred rows count only when their final attempt has an outcome.
                 counts["rejected"][mechanism or "UNPROVED"] += 1
         if result is True:
             mechanism = row["scoreInputs"]["mechanism"]
             qualified_counts[mechanism] += 1
             if engine_interest_base_meets_floor_v1(row["scorecard"]):
                 base_counts[mechanism] += 1
-            index["qualified"].append(row["id"])
+            qualified.append(row["id"])
         write_json(index_path, index)
         return result
 
     remaining = deals()
-    deferred = []
+    complementary_fallbacks = []
     if index["shard"] == COMPLEMENTARY_SHARD:
         # Bound priority within the same deal stream and leave most of the budget for fill.
         now = time.monotonic()
@@ -804,31 +888,39 @@ def search(
             seed, contract, prefixes = next(remaining)
             fallback = []
             for prefix, hints in prefixes:
-                if COMPLEMENTARY_MECHANISM not in hints or time.monotonic() >= priority_deadline:
+                if (
+                    COMPLEMENTARY_MECHANISM not in hints
+                    or time.monotonic() >= priority_deadline
+                ):
                     fallback.append((prefix, hints, None))
                     continue
                 result = attempt(
-                    seed, contract, prefix, hints, preferred_mechanism=COMPLEMENTARY_MECHANISM
+                    seed,
+                    contract,
+                    prefix,
+                    hints,
+                    preferred_mechanism=COMPLEMENTARY_MECHANISM,
+                    prefer_score_qualified_nonlead=prioritizing_score_supply(),
                 )
                 if result is True:
                     break
-                if isinstance(result, DeferredCandidate):
+                if isinstance(result, (DeferredCandidate, ScoredCandidate)):
                     fallback.append((prefix, hints, result))
             else:
-                deferred.append((seed, contract, fallback))
+                complementary_fallbacks.append((seed, contract, fallback))
                 continue
             break
 
     def supply_key(prefix_and_hints):
         _, hints = prefix_and_hints
-        total = len(index["qualified"])
+        total = len(qualified)
         return min(
             ((qualified_counts[hint], base_counts[hint]) for hint in hints),
             default=(total, total),
         )
 
     def fill_order():
-        yield from deferred
+        yield from complementary_fallbacks
         for seed, contract, prefixes in remaining:
             if qualified_counts:
                 # Keep looking for alternatives throughout fill. At equal supply,
@@ -836,14 +928,50 @@ def search(
                 prefixes = sorted(prefixes, key=supply_key)
             yield seed, contract, ((prefix, hints, None) for prefix, hints in prefixes)
 
-    if len(index["qualified"]) == index["target"]:
+    provisional_deals = deque()
+
+    def fill_deal(candidates):
+        return any(attempt(cached=candidate) is True for candidate in candidates)
+
+    def fill_provisionals(keep=0):
+        while len(provisional_deals) > keep and len(qualified) < target:
+            fill_deal(provisional_deals.popleft())
+
+    if done():
         return
     for seed, contract, prefixes in fill_order():
+        provisional = []
         for prefix, hints, cached in prefixes:
-            if attempt(seed, contract, prefix, hints, cached=cached):
+            if not prioritizing_score_supply():
+                fill_provisionals()
+                if done():
+                    return
+                if len(qualified) < target and fill_deal(provisional):
+                    break
+                provisional.clear()
+            if len(qualified) >= target and hints == {PublicPlayMechanism.LEAD}:
+                continue
+            result = attempt(
+                seed,
+                contract,
+                prefix,
+                hints,
+                cached=cached,
+                prefer_score_qualified_nonlead=prioritizing_score_supply(),
+            )
+            if result is True:
                 break
-        if len(index["qualified"]) == index["target"]:
-            break
+            if isinstance(result, ScoredCandidate) and len(qualified) < target:
+                provisional.append(result)
+        else:
+            if provisional:
+                provisional_deals.append(provisional)
+        # Bound the queued deals and spend the reserved part of the existing
+        # deadline on normal fill if independently score-qualified supply is scarce.
+        fill_provisionals(keep=score_target - 1 if prioritizing_score_supply() else 0)
+        if done():
+            return
+    fill_provisionals()
 
 
 def seal_pool(shards, output, *, source, tree, run_id):
