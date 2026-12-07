@@ -2906,6 +2906,7 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
                 </option>)}
               </select>
               {comparisonReference && <small className="comparison-picker-details" aria-hidden="true">
+                <bdi dir="ltr">{comparisonReference.revisionId}</bdi>
                 {profileComparisonMetadata(comparisonReference)}
               </small>}
             </label>
