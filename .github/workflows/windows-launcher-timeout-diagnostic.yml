@@ -244,8 +244,8 @@ jobs:
         shell: powershell
         run: >-
           python -m scripts.run_required_pytest
-          'tests/test_local_cpu_launcher.py::test_trace_launcher_distinguishes_timeout_states[launcher-running]'
-          'tests/test_local_cpu_launcher.py::test_trace_launcher_distinguishes_timeout_states[descendant-holds-stdout]'
+          'tests/windows_launcher_timeout_diagnostic.py::test_trace_launcher_distinguishes_timeout_states[launcher-running]'
+          'tests/windows_launcher_timeout_diagnostic.py::test_trace_launcher_distinguishes_timeout_states[descendant-holds-stdout]'
       - name: Retain diagnostic receipts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
