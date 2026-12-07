@@ -14,7 +14,7 @@ certifi==2026.11.20
 cffi==2.1.1
 click==8.5.1
 coverage==7.17.5
-cryptography==50.0.2
+cryptography==51.0.1
 fastapi==0.165.0
 grpcio-tools==1.81.2
 grpcio==1.85.4
