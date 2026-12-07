@@ -719,3 +719,154 @@ for (const load of [sakkaDrawerLoad, laffaDrawerLoad, researchResultDrawerLoad, 
     }
   });
 }
+
+for (const variant of ['desktop', '@mobile']) {
+  test(`keeps Research results and recovery tied to the current query ${variant}`, async ({page, isMobile}, testInfo) => {
+    if (!isMobile) await page.setViewportSize({width: 1280, height: 900});
+    const firstRun = 'RUN-RESULT-QUERY-10';
+    const currentRun = 'RUN-RESULT-QUERY-09';
+    const firstCode = 'LAF-RESULT-QUERY-10';
+    const currentCode = 'LAF-RESULT-QUERY-09';
+    const staleCode = 'LAF-RESULT-QUERY-LATE';
+    const runs = [firstRun, currentRun].map((runCode) => ({
+      runCode, recipeCode: 'RCP-RESULT-QUERY', status: 'completed', progress: 1,
+      resultCount: 2, selectedCount: 2, qualifiedCount: 2, quarantineCount: 0,
+    }));
+    await answer(page, '/api/v2/research-runs', {items: runs});
+    const failure = Promise.withResolvers<void>();
+    const recovery = Promise.withResolvers<void>();
+    const superseded = Promise.withResolvers<void>();
+    let currentReads = 0;
+    const resultsPath = '/api/v2/research-results';
+    await page.route((url) => url.pathname === resultsPath, async (route) => {
+      const {searchParams: query} = new URL(route.request().url());
+      const runCode = query.get('runCode');
+      const groupBy = query.get('groupBy');
+      let codes = [firstCode];
+      if (runCode === currentRun) {
+        if (groupBy === 'proof_completion') {
+          await superseded.promise;
+          codes = [staleCode];
+        } else {
+          currentReads += 1;
+          if (currentReads === 1) {
+            await failure.promise;
+            return route.fulfill({status: 503, json: {detail: 'Synthetic results unavailable'}});
+          }
+          if (currentReads === 2) {
+            await recovery.promise;
+            codes = [];
+          } else codes = [currentCode, `${currentCode}-B`];
+        }
+      }
+      const items = codes.map((resultCode) => ({
+        resultCode, runCode, classification: 'scenario_v4', disposition: 'qualified',
+        researchBackend: 'ortools_cp_sat_v3', runtimeCompatibilityStatus: 'passed',
+        scenarioProjection: {decisionKind: 'play', status: 'satisfied'},
+        proofOutcome: {achievedMode: 'exact', completionStatus: 'exact_complete'},
+      }));
+      await route.fulfill({json: {
+        items, total: items.length,
+        groups: groupBy && items.length ? [{value: 'play', count: items.length}] : [],
+      }});
+    });
+
+    const runQuery = (runCode: string, groupBy = 'decision_kind') => (request: Request) => {
+      const url = new URL(request.url());
+      return url.pathname === resultsPath && url.searchParams.get('runCode') === runCode
+        && url.searchParams.get('groupBy') === groupBy && url.searchParams.get('decisionKind') === 'play';
+    };
+    try {
+      await page.goto('/foundry?section=research');
+      const bundle = page.locator('#research-bundle-select');
+      await bundle.selectOption(await nativeResearchBundleRevision(page, bundle));
+      await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
+      await expect(page.locator('html')).toHaveAttribute('lang', /^ar/);
+      await expect(page.locator('#scenario-studio-title')).toBeVisible();
+      const facets = page.locator('#scenario-results');
+      const run = facets.getByRole('combobox', {name: 'تشغيل البحث', exact: true});
+      const grouping = facets.getByRole('combobox', {name: 'تجميع النتائج حسب'});
+      const count = facets.locator(':scope > header > [aria-live]');
+      const groups = facets.locator('.research-server-groups');
+      const firstCard = page.getByRole('button', {name: new RegExp(firstCode)});
+      const currentCard = page.getByRole('button', {name: new RegExp(`^${currentCode} `)});
+      const render = facets.getByRole('button', {name: 'جهّز الفيديوهات المختارة'});
+      const empty = page.getByText('ما فيه نتائج محفوظة إلى الآن', {exact: true});
+      await page.locator('[data-field-path="renderPolicy.mode"] select').selectOption('on_demand');
+      await page.locator('[data-field-path="renderPolicy.videoCount"] input').fill('1');
+      await facets.getByRole('combobox', {name: 'نوع القرار', exact: true}).selectOption('play');
+      await grouping.selectOption('decision_kind');
+      await expect(run).toHaveValue(firstRun);
+      await expect(firstCard).toBeEnabled();
+      await expect(groups.locator('i')).toHaveText('1');
+      await expect(count).toHaveText('1');
+      await expect(render).toBeEnabled();
+
+      const failedRequest = page.waitForRequest(runQuery(currentRun));
+      await run.selectOption(currentRun);
+      const requested = await failedRequest;
+      expect(await firstCard.count()).toBe(0);
+      await expect(count).toHaveText('جاري تحميل النتائج…');
+      await expect(groups).toHaveCount(0);
+      await expect(empty).toHaveCount(0);
+      await expect(render).toBeDisabled();
+      const failedResponse = page.waitForResponse((response) => response.request() === requested);
+      failure.resolve();
+      expect((await failedResponse).status()).toBe(503);
+      const error = facets.getByRole('alert');
+      const retry = facets.getByRole('button', {name: 'حاول مرة ثانية', exact: true});
+      await expect(error).toHaveText('تعذر تحميل نتائج السيناريو المفلترة.');
+      await expect(firstCard).toHaveCount(0);
+      await expect(count).toHaveCount(0);
+      await expect(groups).toHaveCount(0);
+      await expect(empty).toHaveCount(0);
+      await expect(render).toBeDisabled();
+      await retry.scrollIntoViewIfNeeded();
+      const failureImage = testInfo.outputPath('research-results-error.png');
+      await page.screenshot({path: failureImage});
+      await testInfo.attach('research-results-error', {path: failureImage, contentType: 'image/png'});
+
+      const retryRequest = page.waitForRequest(runQuery(currentRun));
+      if (isMobile) await retry.tap();
+      else await retry.press('Enter');
+      const retried = await retryRequest;
+      expect(retried.url()).toBe(requested.url());
+      await expect(error).toHaveCount(0);
+      await expect(count).toHaveText('جاري تحميل النتائج…');
+      const recoveryResponse = page.waitForResponse((response) => response.request() === retried);
+      recovery.resolve();
+      expect((await recoveryResponse).status()).toBe(200);
+      await expect(empty).toBeVisible();
+      await expect(count).toHaveText('0');
+      await expect(retry).toHaveCount(0);
+
+      const lateRequest = page.waitForRequest(runQuery(currentRun, 'proof_completion'));
+      await grouping.selectOption('proof_completion');
+      const late = await lateRequest;
+      await expect(empty).toHaveCount(0);
+      await grouping.selectOption('decision_kind');
+      await expect(currentCard).toBeEnabled();
+      await expect(count).toHaveText('2');
+      await expect(groups.locator('i')).toHaveText('2');
+      await expect(render).toBeEnabled();
+      const lateResponse = page.waitForResponse((response) => response.request() === late);
+      superseded.resolve();
+      expect(await (await lateResponse).finished()).toBeNull();
+      await page.evaluate(() => new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      }));
+      await expect(run).toHaveValue(currentRun);
+      await expect(grouping).toHaveValue('decision_kind');
+      await expect(currentCard).toBeEnabled();
+      await expect(count).toHaveText('2');
+      await expect(groups.locator('i')).toHaveText('2');
+      await expect(page.getByRole('button', {name: new RegExp(staleCode)})).toHaveCount(0);
+      await expect(error).toHaveCount(0);
+      await expect(page.locator('.notice-region')).toBeEmpty();
+    } finally {
+      failure.resolve();
+      recovery.resolve();
+      superseded.resolve();
+    }
+  });
+}

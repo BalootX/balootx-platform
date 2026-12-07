@@ -2301,10 +2301,13 @@ export function ScenarioStudio({
   const [generation, setGeneration] = useState<ResearchGenerationRequest | null>(null);
   const [auctionSeedError, setAuctionSeedError] = useState(false);
   const [resultGroupBy, setResultGroupBy] = useState<ResearchV4ResultFacetName|''>('');
-  const [resultGroups, setResultGroups] = useState<ResearchResultPage['groups']>([]);
-  const [studioResults, setStudioResults] = useState<ResearchResult[]>([]);
-  const [studioResultTotal, setStudioResultTotal] = useState(0);
-  const [resultBusy, setResultBusy] = useState(false);
+  const [resultRead, setResultRead] = useState<{
+    query: string;
+    status: 'loading' | 'ready' | 'failed';
+    page?: ResearchResultPage;
+  } | null>(null);
+  const [resultAttempt, setResultAttempt] = useState(0);
+  const resultRunFilter = useRef<HTMLSelectElement>(null);
   const fingerprintRef = useRef('');
   const studioRef = useRef<HTMLElement>(null);
 
@@ -3168,7 +3171,6 @@ export function ScenarioStudio({
     const card=action.card&&typeof action.card==='object'&&!Array.isArray(action.card)?action.card as JsonObject:null;
     if(code&&card) playActionLabels.set(code,`${String(card.label??code)}${action.ekka===true?` · ${t('workflow.research_scenario_action_ekka')}`:''}`);
   });
-  const filterFingerprint = JSON.stringify({resultFilters, lessonTagFilters});
   const lessonTagCatalog = authoringCatalog.lessonTags;
   const familyGeneration = frozenFamilyGeneration(authoringCatalog);
   const tagControlsReady = lessonTagCatalogReady(lessonTagCatalog, (key) => hasFoundryCopy(`workflow.${key}`))
@@ -3282,34 +3284,44 @@ export function ScenarioStudio({
       window.clearTimeout(timer);
     };
   }, [refresh, renderBatchActive, renderBatchJobId, request, setMessage]);
+  const resultParameters = new URLSearchParams({
+    limit: String(Math.min(500,Math.max(1,desiredResultCount,Number(activeRun?.resultCount??0)))),
+    offset: '0',
+    sort: 'score_desc',
+  });
+  if (activeRunCode) resultParameters.set('runCode',activeRunCode);
+  Object.entries(resultFilters).forEach(([field,value])=>{
+    if (field==='exactStateId' && !/^STATE-[A-F0-9]{20}$/.test(String(value))) return;
+    if (value) resultParameters.set(field,value);
+  });
+  if (resultGroupBy) resultParameters.set('groupBy',resultGroupBy);
+  if (lessonTagCatalog && tagControlsReady) appendLessonTagQuery(resultParameters,lessonTagCatalog,lessonTagFilters);
+  resultParameters.sort();
+  const resultQuery = resultParameters.toString();
+  const currentResultRead = resultRead?.query === resultQuery ? resultRead : null;
+  const resultBusy = !currentResultRead || currentResultRead.status === 'loading';
+  const resultFailed = currentResultRead?.status === 'failed';
+  const studioResults = currentResultRead?.page?.items ?? [];
+  const resultGroups = currentResultRead?.page?.groups ?? [];
   useEffect(() => {
     let disposed = false;
+    // A background refresh can keep the last page for this exact query.
+    setResultRead((current) => ({
+      query: resultQuery,
+      status: 'loading',
+      page: current?.query === resultQuery ? current.page : undefined,
+    }));
     const timer = window.setTimeout(() => {
-      const query = new URLSearchParams({
-        limit: String(Math.min(500,Math.max(1,desiredResultCount,Number(activeRun?.resultCount??0)))),
-        offset: '0',
-        sort: 'score_desc',
-      });
-      if (activeRunCode) query.set('runCode',activeRunCode);
-      Object.entries(resultFilters).forEach(([field,value])=>{
-        if (field==='exactStateId' && !/^STATE-[A-F0-9]{20}$/.test(String(value))) return;
-        if (value) query.set(field,value);
-      });
-      if (resultGroupBy) query.set('groupBy',resultGroupBy);
-      if (lessonTagCatalog && tagControlsReady) appendLessonTagQuery(query,lessonTagCatalog,lessonTagFilters);
-      setResultBusy(true);
-      request<ResearchResultPage>(`/api/v2/research-results?${query.toString()}`)
-        .then((page)=>{
-          if (disposed) return;
-          setStudioResults(page.items);
-          setStudioResultTotal(page.total);
-          setResultGroups(page.groups);
+      request<ResearchResultPage>(`/api/v2/research-results?${resultQuery}`)
+        .then((page) => {
+          if (!disposed) setResultRead({query: resultQuery, status: 'ready', page});
         })
-        .catch(()=>{ if (!disposed) setMessage(t('workflow.research_scenario_results_load_failed')); })
-        .finally(()=>{ if (!disposed) setResultBusy(false); });
+        .catch(() => {
+          if (!disposed) setResultRead({query: resultQuery, status: 'failed'});
+        });
     },250);
     return ()=>{ disposed=true; window.clearTimeout(timer); };
-  },[activeRun?.resultCount,activeRunCode,desiredResultCount,filterFingerprint,ortools,resultGroupBy,request,setMessage,terminalRunRefresh,lessonTagCatalog,tagControlsReady]);
+  },[activeRun?.resultCount,desiredResultCount,request,resultAttempt,resultQuery,terminalRunRefresh]);
 
   const v4Recipes = availableRecipes.filter((item)=>Number(item.schemaVersion)===4);
   const legacyRecipeCount = availableRecipes.length-v4Recipes.length;
@@ -3338,13 +3350,14 @@ export function ScenarioStudio({
     configurationBundle: [selectedBundle.revisionId],
     scenarioCategory: authoringCatalog.sections,
   };
-  const facetOptions = Object.fromEntries(facetFields.map((field)=>[
-    field,
-    [...new Set([
+  const facetOptions = Object.fromEntries(facetFields.map((field)=>{
+    const selected = resultFilters[field];
+    return [field,[...new Set([
       ...(facetSeedOptions[field] ?? []),
       ...studioResults.flatMap((result)=>resultFacetValues(result,field)),
-    ])].sort(),
-  ])) as Record<keyof ResearchV4ResultFilters,string[]>;
+      ...(selected ? [selected] : []),
+    ])].sort()];
+  })) as Record<keyof ResearchV4ResultFilters,string[]>;
   const facetLabels: Record<keyof ResearchV4ResultFilters,string> = {
     scenarioTemplate:t('workflow.research_scenario_facet_template'),
     scenarioOrigin:t('workflow.research_scenario_facet_origin'),
@@ -3830,9 +3843,16 @@ export function ScenarioStudio({
     </section> : null}
 
     <section className="panel scenario-result-facets" id="scenario-results">
-      <header><div><h3>{t('workflow.research_scenario_facets_title')}</h3><p>{t('workflow.research_scenario_facets_help')}</p></div><span aria-live="polite">{resultBusy?t('workflow.research_scenario_results_loading'):`${studioResultTotal}`}</span></header>
+      <header><div><h3>{t('workflow.research_scenario_facets_title')}</h3><p>{t('workflow.research_scenario_facets_help')}</p></div>{!resultFailed?<span aria-live="polite">{resultBusy?t('workflow.research_scenario_results_loading'):currentResultRead?.page?.total}</span>:null}</header>
+      {resultFailed ? <div className="scenario-launch-block scenario-result-actions">
+        <p role="alert">{t('workflow.research_scenario_results_load_failed')}</p>
+        <button type="button" className="secondary" onClick={()=>{
+          setResultAttempt((attempt)=>attempt+1);
+          resultRunFilter.current?.focus();
+        }}>{t('workflow.research_bundle_retry')}</button>
+      </div> : null}
       <div className="scenario-grid">
-        <label className="field-label"><span>{t('workflow.research_scenario_facet_run')}</span><select value={activeRunCode} onChange={(event)=>setActiveRunCode(event.target.value)}><option value="">{t('workflow.research_scenario_facet_all')}</option>{runs.map((run)=><option value={run.runCode} key={run.runCode}>{run.runCode}</option>)}</select></label>
+        <label className="field-label"><span>{t('workflow.research_scenario_facet_run')}</span><select ref={resultRunFilter} value={activeRunCode} onChange={(event)=>setActiveRunCode(event.target.value)}><option value="">{t('workflow.research_scenario_facet_all')}</option>{runs.map((run)=><option value={run.runCode} key={run.runCode}>{run.runCode}</option>)}</select></label>
         <label className="field-label"><span>{t('workflow.research_scenario_group_by')}</span><select value={resultGroupBy} onChange={(event)=>setResultGroupBy(event.target.value as ResearchV4ResultFacetName|'')}><option value="">{t('workflow.research_group_none')}</option>{groupFields.map((field)=><option value={resultFacetParameters[field]} key={field}>{facetLabels[field]}</option>)}</select></label>
         {facetFields.map((field)=><label className="field-label" key={field}><span>{facetLabels[field]}</span>{field==='exactStateId'?<input dir="ltr" pattern="STATE-[A-F0-9]{20}" maxLength={26} value={resultFilters.exactStateId??''} onChange={(event)=>setResultFilters((current)=>({...current,exactStateId:event.target.value.toUpperCase()||undefined}))}/>:<select value={resultFilters[field]??''} onChange={(event)=>setResultFilters((current)=>({...current,[field]:event.target.value||undefined}))}><option value="">{t('workflow.research_scenario_facet_all')}</option>{facetOptions[field].map((value)=><option value={value} key={value}>{resultFacetValueLabel(authoringCatalog,value)}</option>)}</select>}</label>)}
       </div>
@@ -3848,7 +3868,7 @@ export function ScenarioStudio({
 
     <section className="scenario-expression-grid">
       <section className="panel"><h3>{t('workflow.research_runs_title')}</h3>{runs.length ? <div className="friendly-list">{runs.slice(0,8).map((run)=><button type="button" className="list-item" key={run.runCode} onClick={()=>{setActiveRunCode(run.runCode);onOpenRun(run);}}><i className={`status-dot ${researchRunDisplayStatus(run)}`}/><span className="list-copy"><b dir="ltr">{run.runCode}</b><small>{researchRunStatusLabel(run)} · {scenarioStatusLabel(String(run.scenarioStatus??''))}</small></span><span className="chevron">‹</span></button>)}</div> : <p className="empty-state">{t('workflow.research_empty_runs')}</p>}</section>
-      <section className="panel"><h3>{t('workflow.research_results_title')}</h3>{provisionalResults.length?<div className="friendly-list" role="status" aria-live="polite" aria-atomic="true">{provisionalResults.map((result)=>{const candidateHash=String(result.candidateHash??'');return <article className="list-item" key={candidateHash}><i className="status-dot running"/><span className="list-copy"><b>{t('workflow.research_truth_provisional')}</b><code dir="ltr">{candidateHash}</code><small>{String(result.decisionKind??'')} · {String(result.contract??'')} · {String(result.actingSeat??'')}</small><small><span>{t('workflow.research_scenario_exact_state_id')}</span> <code dir="ltr">{String(result.exactStateId??'—')}</code> · <span>{t('workflow.research_scenario_winning_actions')}</span> {String(result.winningRootActionCount??'—')} · <span>{t('workflow.research_scenario_selected_action')}</span> <code dir="ltr">{String(result.selectedAction??'—')}</code></small></span></article>;})}</div>:null}{studioResults.length ? <div className="friendly-list">{studioResults.slice(0,Math.max(desiredResultCount,Number(activeRun?.resultCount??0))).map((result)=>{const projection=jsonObject(result.scenarioProjection);const proof=jsonObject(result.proofOutcome);const compatibility=resultRuntimeCompatibilityStatus(result);const timing=result.executionReceipt?.stageTimings;const tags=tagControlsReady&&lessonTagCatalog?lessonTagResultLabels(lessonTagCatalog,jsonObject(jsonObject(projection.lessonTags).tags)):[];return <button type="button" className="list-item" key={result.resultCode} onClick={()=>onOpenResult(result)}><i className={`status-dot ${String(projection.status??result.disposition)}`}/><span className="list-copy"><b dir="ltr">{result.resultCode}</b><small>{String(projection.decisionKind??'')} · {String(proof.achievedMode??'none')} · {String(proof.completionStatus??'')}</small>{tags.length?<small>{tags.map(tCatalog).join(' · ')}</small>:null}{compatibility!=='legacy'?<small>{tCatalog('research_scenario_runtime_compatibility')} · {tCatalog(`research_scenario_runtime_compatibility_${compatibility}`)}{timing?` · ${Number(timing.total??Object.values(timing).reduce((sum,value)=>sum+Number(value),0)).toFixed(3)}s`:''}</small>:null}</span><span className="chevron">‹</span></button>;})}</div> : provisionalResults.length ? null : <p className="empty-state">{t('workflow.research_empty_results')}</p>}</section>
+      <section className="panel"><h3>{t('workflow.research_results_title')}</h3>{provisionalResults.length?<div className="friendly-list" role="status" aria-live="polite" aria-atomic="true">{provisionalResults.map((result)=>{const candidateHash=String(result.candidateHash??'');return <article className="list-item" key={candidateHash}><i className="status-dot running"/><span className="list-copy"><b>{t('workflow.research_truth_provisional')}</b><code dir="ltr">{candidateHash}</code><small>{String(result.decisionKind??'')} · {String(result.contract??'')} · {String(result.actingSeat??'')}</small><small><span>{t('workflow.research_scenario_exact_state_id')}</span> <code dir="ltr">{String(result.exactStateId??'—')}</code> · <span>{t('workflow.research_scenario_winning_actions')}</span> {String(result.winningRootActionCount??'—')} · <span>{t('workflow.research_scenario_selected_action')}</span> <code dir="ltr">{String(result.selectedAction??'—')}</code></small></span></article>;})}</div>:null}{studioResults.length ? <div className="friendly-list">{studioResults.slice(0,Math.max(desiredResultCount,Number(activeRun?.resultCount??0))).map((result)=>{const projection=jsonObject(result.scenarioProjection);const proof=jsonObject(result.proofOutcome);const compatibility=resultRuntimeCompatibilityStatus(result);const timing=result.executionReceipt?.stageTimings;const tags=tagControlsReady&&lessonTagCatalog?lessonTagResultLabels(lessonTagCatalog,jsonObject(jsonObject(projection.lessonTags).tags)):[];return <button type="button" className="list-item" key={result.resultCode} onClick={()=>onOpenResult(result)}><i className={`status-dot ${String(projection.status??result.disposition)}`}/><span className="list-copy"><b dir="ltr">{result.resultCode}</b><small>{String(projection.decisionKind??'')} · {String(proof.achievedMode??'none')} · {String(proof.completionStatus??'')}</small>{tags.length?<small>{tags.map(tCatalog).join(' · ')}</small>:null}{compatibility!=='legacy'?<small>{tCatalog('research_scenario_runtime_compatibility')} · {tCatalog(`research_scenario_runtime_compatibility_${compatibility}`)}{timing?` · ${Number(timing.total??Object.values(timing).reduce((sum,value)=>sum+Number(value),0)).toFixed(3)}s`:''}</small>:null}</span><span className="chevron">‹</span></button>;})}</div> : currentResultRead?.status==='ready'&&!provisionalResults.length ? <p className="empty-state">{t('workflow.research_empty_results')}</p> : null}</section>
     </section>
   </>;
   return <section ref={studioRef} className="scenario-studio" aria-labelledby="scenario-studio-title">

@@ -37117,7 +37117,7 @@
       "templateFields": []
     }
   ],
-  "sha256": "044a0e8d709d40542dab396f26ac372d41c8c88d1b0e4b307b54b29c6eb43b42",
+  "sha256": "a292dab54fd2529cd26e9df4c53e4f3fb2ff5eb1d2ee7fe15997de5bc72e28a2",
   "sources": {
     "configs/product/foundry_settings_copy_v1.yaml": "dd83c97ac247b1a61f1bfd4b70e639e7219280502db50c89cfc345b245c3e467",
     "schemas/profiles/challenge.schema.json": "5f1c300a375345eea30be2c7bf239903326b0d39edba030be4a195aebd594b46",
@@ -37142,7 +37142,7 @@
     "src/baloot_platform/service/foundry_dashboard/src/features/research/recipeLedger.tsx": "5fc92045ada41501ce7efc0e318af81d0f4cc0cd9551ec8d1c8da404ab07450e",
     "src/baloot_platform/service/foundry_dashboard/src/features/research/recipes.ts": "a22324c4afa3db493c201c9122f9eff24f25cf721b5c4d7b2f94287ebdfa4d3e",
     "src/baloot_platform/service/foundry_dashboard/src/features/research/ruleAuthority.ts": "c707c094c7b235d9c629040c07bcfbc82698541a56ea42d01a3ba98c13f769ae",
-    "src/baloot_platform/service/foundry_dashboard/src/features/research/scenarioStudio.tsx": "d017fadbb33fb565712d8a62ec51c265909feff18245c66cc17738332631e107",
+    "src/baloot_platform/service/foundry_dashboard/src/features/research/scenarioStudio.tsx": "c90d73ce15cb3cdfe838d60bf3dd193d26e34b50617727f2dc6d1ce090f197e4",
     "src/baloot_platform/service/foundry_dashboard/src/features/research/workspace.tsx": "3fee276419a4288ab3ff87509172af3de03461532f8064cb659d7a766c6f54c1",
     "src/baloot_platform/service/foundry_dashboard/src/features/videos/model.ts": "b00bed40ca5b05ec165115949331d4165579b335b37bbc31c2bcd343de7146db",
     "src/baloot_platform/service/foundry_dashboard/src/main.tsx": "34e06ef09ab78b544afb8b077de85f92605c79823bd0f02c80bab86b25b607bc",
