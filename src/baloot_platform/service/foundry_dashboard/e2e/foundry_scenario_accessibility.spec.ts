@@ -1039,8 +1039,17 @@ for (const tag of ['', '@mobile '] as const) {
 
       const recipe = JSON.parse((await page.locator('#scenario-execution > details > pre').textContent())!);
       const filter = page.locator('.scenario-result-facets input[pattern]');
-      const resultsQuery = (response: {url(): string}) => new URL(response.url()).pathname === '/api/v2/research-results';
-      const partialQuery = page.waitForResponse(resultsQuery);
+      const resultsQuery = (message: {url(): string}) => new URL(message.url()).pathname === '/api/v2/research-results';
+      const exactStateId = 'STATE-0123456789ABCDEF0123';
+      const queryWithExactStateId = (response: {url(): string}) => resultsQuery(response)
+        && new URL(response.url()).searchParams.get('exactStateId') === exactStateId;
+      const initialQuery = page.waitForResponse(queryWithExactStateId);
+      await filter.fill(exactStateId);
+      const initialResponse = await initialQuery;
+      expect(initialResponse.status()).toBe(200);
+      expect(await initialResponse.finished()).toBeNull();
+
+      const partialQuery = page.waitForRequest(resultsQuery);
       await filter.fill('STATE-12');
       expect(new URL((await partialQuery).url()).searchParams.has('exactStateId')).toBe(false);
 
@@ -1083,9 +1092,7 @@ for (const tag of ['', '@mobile '] as const) {
       await expect(trick).toBeFocused();
       expect(submissions).toHaveLength(2);
 
-      const exactStateId = 'STATE-0123456789ABCDEF0123';
-      const completeQuery = page.waitForResponse((response) => resultsQuery(response)
-        && new URL(response.url()).searchParams.get('exactStateId') === exactStateId);
+      const completeQuery = page.waitForResponse(queryWithExactStateId);
       await filter.fill(exactStateId.toLowerCase());
       expect((await completeQuery).status()).toBe(200);
       await expect(filter).toHaveValue(exactStateId);

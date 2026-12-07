@@ -46,11 +46,11 @@ const runRequestFactory = readFile(new URL(
 });
 
 describe('Scenario Studio request lifecycle', () => {
-  async function setup() {
+  async function setup(invalidControls: {form: object | null; reportValidity: () => boolean}[] = []) {
     let resolve!: (value: object) => void;
     const pending = new Promise<object>((done) => {resolve = done;});
     const context = {
-      studioRef: {current: {querySelectorAll: () => []} as object | null},
+      authoringRef: {current: {querySelectorAll: () => invalidControls} as object | null},
       fingerprintRef: {current: 'bundle-A-payload'},
       launchBlockReason: null, launchStatusBlocked: false,
       recipePayload: () => ({configuration: {schemaVersion: 1, bundleRevisionId: 'bundle-A'}}),
@@ -70,13 +70,38 @@ describe('Scenario Studio request lifecycle', () => {
     return {context, handler, resolve};
   }
 
+  test('validates the recipe with an invalid control in the opening Add form', async () => {
+    const openingControl = {form: {}, reportValidity: vi.fn(() => false)};
+    const {context, handler, resolve} = await setup([openingControl]);
+    const completion = handler('validate');
+    resolve({valid: true});
+    await completion;
+
+    expect(openingControl.reportValidity).not.toHaveBeenCalled();
+    expect(context.request).toHaveBeenCalledOnce();
+    expect(context.setValidation).toHaveBeenCalledWith({valid: true});
+  });
+
+  test('reports the invalid recipe control before submitting', async () => {
+    const openingControl = {form: {}, reportValidity: vi.fn(() => false)};
+    const recipeControl = {form: null, reportValidity: vi.fn(() => false)};
+    const {context, handler, resolve} = await setup([openingControl, recipeControl]);
+    const completion = handler('validate');
+    resolve({valid: true});
+    await completion;
+
+    expect(openingControl.reportValidity).not.toHaveBeenCalled();
+    expect(recipeControl.reportValidity).toHaveBeenCalledOnce();
+    expect(context.request).not.toHaveBeenCalled();
+  });
+
   for (const action of ['validate', 'estimate', 'run'] as const) {
     test.each(['current', 'changed', 'unmounted'] as const)(`${action} response for %s studio`, async (state) => {
       const {context, handler, resolve} = await setup();
       const completion = handler(action);
       expect(context.request).toHaveBeenCalledTimes(1);
       if (state === 'changed') context.fingerprintRef.current = 'bundle-B-payload';
-      if (state === 'unmounted') context.studioRef.current = null;
+      if (state === 'unmounted') context.authoringRef.current = null;
       resolve({valid: true, launchAdmissible: true});
       await completion;
       const accepted = state === 'current';
@@ -91,7 +116,7 @@ describe('Scenario Studio request lifecycle', () => {
 
   test.each(['creation', 'refresh', 'read'] as const)('does not open an abandoned run after %s', async (stage) => {
     const {context, handler, resolve} = await setup();
-    const unmount = () => {context.studioRef.current = null;};
+    const unmount = () => {context.authoringRef.current = null;};
     if (stage === 'creation') context.createRecipeAndRun.mockImplementationOnce(async () => {
       unmount();
       return {run: {runCode: 'run-A'}};
@@ -113,7 +138,7 @@ describe('Scenario Studio request lifecycle', () => {
   test('does not publish an abandoned request error into the current studio', async () => {
     const {context, handler, resolve} = await setup();
     const completion = handler('run');
-    context.studioRef.current = null;
+    context.authoringRef.current = null;
     resolve(Promise.reject(new Error('old-bundle-estimate-failed')));
     await completion;
     expect(context.createRecipeAndRun).not.toHaveBeenCalled();
@@ -128,10 +153,9 @@ test('quality execution is initialized before the required-policy state initiali
   expect(source.indexOf('const qualityExecution =')).toBeLessThan(source.indexOf('const [playingQuality, setPlayingQuality]'));
 });
 
-test('optional opening-entry drafts keep their own validation outside recipe admission', async () => {
+test('optional opening-entry drafts require their own seed and dealer', async () => {
   const source = await readFile(new URL('../../src/baloot_platform/service/foundry_dashboard/src/features/research/scenarioStudio.tsx', import.meta.url), 'utf8');
   expect(source).toContain('<form className="scenario-grid" data-research-opening-draft');
-  expect(source).toContain(".find((control) => !control.closest('[data-research-opening-draft]'))");
   expect(source).toContain('name="auctionSeed" type="number" required step={1}');
   expect(source).toContain('name="auctionDealer" required defaultValue=""');
 });
