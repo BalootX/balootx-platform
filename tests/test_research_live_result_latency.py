@@ -30,7 +30,7 @@ def _measurement(latencies: list[float]) -> dict:
         "uiPath": UI_PATH,
         "eventPathTemplate": EVENT_PATH_TEMPLATE,
         "visibleSignal": VISIBLE_SIGNAL,
-        "browser": {"name": "chrome", "version": "140.0.0.0"},
+        "browser": {"name": "chrome", "version": "140.0.0"},
         "latenciesMilliseconds": latencies,
     }
 
