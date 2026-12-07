@@ -1678,7 +1678,7 @@ describe('OR-Tools Scenario Studio capability integration', () => {
     expect(studio).toContain("/api/v2/render-batches/${encodeURIComponent(renderBatchJobId)}:cancel");
     expect(studio).toContain("if (selectedAction && !selectedActionOptions.includes(selectedAction))");
     expect(studio).toContain('renderedMedia.map');
-    expect(studio).toContain('renderBatchPlayerEntries(renderJob)');
+    expect(studio).toContain('renderBatchPlayerEntries(renderBatch)');
     expect(studio).toContain('data-testid="scenario-prepared-player-link"');
     expect(studio).toContain('data-testid="scenario-player-link"');
     expect(studio).toContain('role="status" aria-live="polite"');

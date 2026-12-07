@@ -786,7 +786,7 @@ for (const variant of ['desktop', '@mobile']) {
       const facets = page.locator('#scenario-results');
       const run = facets.getByRole('combobox', {name: 'تشغيل البحث', exact: true});
       const grouping = facets.getByRole('combobox', {name: 'تجميع النتائج حسب'});
-      const count = facets.locator(':scope > header > [aria-live]');
+      const count = facets.locator('header [aria-live="polite"]');
       const groups = facets.locator('.research-server-groups');
       const firstCard = page.getByRole('button', {name: new RegExp(firstCode)});
       const currentCard = page.getByRole('button', {name: new RegExp(`^${currentCode} `)});
@@ -801,6 +801,7 @@ for (const variant of ['desktop', '@mobile']) {
       await expect(groups.locator('i')).toHaveText('1');
       await expect(count).toHaveText('1');
       await expect(render).toBeEnabled();
+      const statusNode = await count.elementHandle();
 
       const failedRequest = page.waitForRequest(runQuery(currentRun));
       await run.selectOption(currentRun);
@@ -813,11 +814,13 @@ for (const variant of ['desktop', '@mobile']) {
       const failedResponse = page.waitForResponse((response) => response.request() === requested);
       failure.resolve();
       expect((await failedResponse).status()).toBe(503);
-      const error = facets.getByRole('alert');
+      const errorText = 'تعذر تحميل نتائج السيناريو المفلترة.';
+      const error = facets.getByText(errorText, {exact: true});
       const retry = facets.getByRole('button', {name: 'حاول مرة ثانية', exact: true});
-      await expect(error).toHaveText('تعذر تحميل نتائج السيناريو المفلترة.');
+      await expect(error).toBeVisible();
       await expect(firstCard).toHaveCount(0);
-      await expect(count).toHaveCount(0);
+      expect.soft(await statusNode.evaluate((node, text) => node.isConnected && node.textContent === text, errorText),
+        'the live region stays mounted and reports the current failure').toBe(true);
       await expect(groups).toHaveCount(0);
       await expect(empty).toHaveCount(0);
       await expect(render).toBeDisabled();
@@ -833,6 +836,9 @@ for (const variant of ['desktop', '@mobile']) {
       expect(retried.url()).toBe(requested.url());
       await expect(error).toHaveCount(0);
       await expect(count).toHaveText('جاري تحميل النتائج…');
+      expect.soft(await statusNode.evaluate((node) => node.isConnected && node.textContent === 'جاري تحميل النتائج…'),
+        'the same live region announces retry loading').toBe(true);
+      await expect(run).toBeFocused();
       const recoveryResponse = page.waitForResponse((response) => response.request() === retried);
       recovery.resolve();
       expect((await recoveryResponse).status()).toBe(200);
@@ -867,6 +873,179 @@ for (const variant of ['desktop', '@mobile']) {
       failure.resolve();
       recovery.resolve();
       superseded.resolve();
+    }
+  });
+}
+
+for (const variant of ['desktop', '@mobile']) {
+  test(`keeps Research batch and drawer actions with their originating selection ${variant}`, async ({page, isMobile}) => {
+    if (!isMobile) await page.setViewportSize({width: 1280, height: 900});
+    const firstRun = 'RUN-ACTION-QUERY-A';
+    const secondRun = 'RUN-ACTION-QUERY-B';
+    const resultsPath = '/api/v2/research-results';
+    const recipeCode = 'RCP-ACTION-QUERY';
+    await answer(page, `/api/v2/research-recipes/${recipeCode}`, {
+      code: recipeCode, schemaVersion: 4, sha256: 'b'.repeat(64), lifecycleStatus: 'published',
+      configuration: {bundleVersion: '24.0.0'},
+    });
+    const results = [firstRun, secondRun].map((runCode, index) => ({
+      resultCode: `LAF-ACTION-QUERY-${index + 1}`, runCode, recipeCode,
+      schemaVersion: 2, classification: 'scenario_v4', disposition: 'qualified', score: 75,
+      researchBackend: 'ortools_cp_sat_v3', runtimeCompatibilityStatus: 'passed',
+      qualification: {failures: []}, tacticalTags: [],
+      scenarioProjection: {decisionKind: 'play', status: 'satisfied', exactStateAvailable: true},
+      proofOutcome: {requestedMode: 'exact', achievedMode: 'exact', completionStatus: 'exact_complete'},
+    }));
+    await answer(page, '/api/v2/research-runs', {items: results.map(({runCode}) => ({
+      runCode, recipeCode, status: 'completed', progress: 1, resultCount: 1, selectedCount: 1, qualifiedCount: 1, quarantineCount: 0,
+    }))});
+    const firstFailure = Promise.withResolvers<void>();
+    const delayedBatch = Promise.withResolvers<void>();
+    const delayedDetail = Promise.withResolvers<void>();
+    const secondRunRead = (request: Request) => {
+      const url = new URL(request.url());
+      return url.pathname === resultsPath && url.searchParams.get('runCode') === secondRun;
+    };
+    let secondRunUnavailable = true;
+    await page.route((url) => url.pathname === resultsPath, async (route) => {
+      if (secondRunRead(route.request()) && secondRunUnavailable) {
+        await firstFailure.promise;
+        return route.fulfill({status: 503, json: {detail: 'Synthetic results unavailable'}});
+      }
+      const selected = new URL(route.request().url()).searchParams.get('runCode');
+      const items = results.filter(({runCode}) => !selected || runCode === selected);
+      await route.fulfill({json: {items, total: items.length, groups: []}});
+    });
+    for (const result of results) {
+      const path = `${resultsPath}/${result.resultCode}`;
+      await answer(page, path, result);
+      await answer(page, `${path}/renders`, {items: []});
+      await page.route((url) => url.pathname === `${path}/decisions`, async (route) => {
+        if (result.runCode === firstRun) await delayedDetail.promise;
+        await route.fulfill({json: {items: []}});
+      });
+    }
+
+    const runRenderPath = `/api/v2/research-runs/${firstRun}:render-selected`;
+    const batch = (jobId: string) => ({
+      jobId, status: 'running',
+      request: {items: [{
+        source: {code: results[0].resultCode},
+        locator: {universalLink: `/c/${results[0].resultCode}`},
+      }]},
+      result: {
+        outputBaseUrl: '/outputs/render-batches/batch-abc123',
+        readyItems: [{ordinal: 0, basename: 'synthetic-query', manifestName: 'synthetic-query-manifest.json',
+          manifestSha256: 'a'.repeat(64)}],
+      },
+    });
+    const existing = batch('RENDER-QUERY-EXISTING');
+    const delayed = batch('RENDER-QUERY-DELAYED');
+    let prepared = 0;
+    let cancelled = 0;
+    let existingStatus = existing;
+    await page.route((url) => url.pathname === runRenderPath, async (route) => {
+      expect(route.request().method()).toBe('POST');
+      prepared += 1;
+      if (prepared > 1) await delayedBatch.promise;
+      await route.fulfill({status: 202, json: prepared === 1 ? existing : delayed});
+    });
+    await page.route(`**/api/v2/render-batches/${existing.jobId}`, (route) => route.fulfill({json: existingStatus}));
+    await answer(page, `/api/v2/render-batches/${delayed.jobId}`, delayed);
+    await page.route(`**/api/v2/render-batches/${existing.jobId}:cancel`, (route) => {
+      expect(route.request().method()).toBe('POST');
+      cancelled += 1;
+      existingStatus = {...existing, status: 'cancelled'};
+      return route.fulfill({json: existingStatus});
+    });
+    const activate = async (control: Locator) => {
+      await expect(control).toBeEnabled();
+      if (isMobile) await control.tap();
+      else await control.press('Enter');
+    };
+    const painted = () => page.evaluate(() => new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    }));
+    try {
+      await page.goto('/foundry?section=research');
+      const bundle = page.locator('#research-bundle-select');
+      await bundle.selectOption(await nativeResearchBundleRevision(page, bundle));
+      await expect(page.locator('html')).toHaveAttribute('dir', 'rtl');
+      await expect(page.locator('html')).toHaveAttribute('lang', /^ar/);
+      const facets = page.locator('#scenario-results');
+      const run = facets.getByRole('combobox', {name: 'تشغيل البحث', exact: true});
+      const prepare = facets.getByRole('button', {name: 'جهّز الفيديوهات المختارة'});
+      const cancel = facets.getByRole('button', {name: 'أوقف الدفعة', exact: true});
+      const status = facets.locator('[data-render-status]');
+      const player = facets.getByTestId('scenario-prepared-player-link');
+      const video = facets.locator('a[href$="synthetic-query.mp4"]');
+      const evidence = facets.locator('a[href$="synthetic-query-manifest.json"]');
+      const hiddenBatch = async (phase: string) => {
+        for (const control of [status, cancel, player, video, evidence]) {
+          expect.soft(await control.count(), `A's batch controls are absent ${phase}`).toBe(0);
+        }
+      };
+      await page.locator('[data-field-path="renderPolicy.mode"] select').selectOption('on_demand');
+      await page.locator('[data-field-path="renderPolicy.videoCount"] input').fill('1');
+      await expect(run).toHaveValue(firstRun);
+      await expect(prepare).toBeEnabled();
+      await activate(prepare);
+      await expect(status).toContainText(existing.jobId);
+      for (const control of [cancel, player, video, evidence]) await expect(control).toBeVisible();
+
+      const pendingRead = page.waitForRequest(secondRunRead);
+      await run.selectOption(secondRun);
+      await pendingRead;
+      await hiddenBatch('while B loads');
+      firstFailure.resolve();
+      const error = facets.getByText('تعذر تحميل نتائج السيناريو المفلترة.', {exact: true});
+      await expect(error).toBeVisible();
+      await hiddenBatch('after B returns 503');
+      expect(cancelled).toBe(0);
+
+      await run.selectOption(firstRun);
+      await expect(status).toContainText(existing.jobId);
+      await activate(cancel);
+      await expect(status).toHaveAttribute('data-render-status', 'cancelled');
+      expect(cancelled).toBe(1);
+      const pendingBatch = page.waitForRequest((request) => new URL(request.url()).pathname === runRenderPath);
+      await activate(prepare);
+      const requestedBatch = await pendingBatch;
+      await run.selectOption(secondRun);
+      await expect(error).toBeVisible();
+      const batchResponse = page.waitForResponse((response) => response.request() === requestedBatch);
+      const refresh = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/v2/research-runs');
+      delayedBatch.resolve();
+      expect((await batchResponse).status()).toBe(202);
+      await refresh;
+      await painted();
+      await hiddenBatch('after the delayed A batch arrives under B');
+      expect(cancelled).toBe(1);
+      await run.selectOption(firstRun);
+      await expect(status).toContainText(delayed.jobId);
+
+      const card = (index: number) => page.getByRole('button', {name: new RegExp(results[index].resultCode)});
+      const decisionsPath = `${resultsPath}/${results[0].resultCode}/decisions`;
+      const detailsRequest = page.waitForRequest((request) => new URL(request.url()).pathname === decisionsPath);
+      await activate(card(0));
+      const requestedDetail = await detailsRequest;
+      secondRunUnavailable = false;
+      await run.selectOption(secondRun);
+      await expect(card(1)).toBeEnabled();
+      const detailResponse = page.waitForResponse((response) => response.request() === requestedDetail);
+      delayedDetail.resolve();
+      expect(await (await detailResponse).finished()).toBeNull();
+      await expect(facets.locator('button.primary')).toBeEnabled();
+      await painted();
+      const drawer = page.getByRole('dialog');
+      expect.soft(await drawer.count(), 'a late A detail cannot open a drawer under B').toBe(0);
+      if (await drawer.count()) await page.keyboard.press('Escape');
+      await activate(card(1));
+      await expect(drawer).toHaveAccessibleName(`تدقيق قرارات اللفة · ${results[1].resultCode}`);
+    } finally {
+      firstFailure.resolve();
+      delayedBatch.resolve();
+      delayedDetail.resolve();
     }
   });
 }
