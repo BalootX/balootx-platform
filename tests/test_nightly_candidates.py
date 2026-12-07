@@ -1,15 +1,10 @@
-from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from io import BytesIO
 import json
-import os
 from pathlib import Path
 import shutil
-import signal
 import subprocess
 import sys
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -506,148 +501,27 @@ def test_hook_check_requires_the_receipt_for_the_exact_bundle(tmp_path, monkeypa
         },
     }
 
-    def popen(args, **kwargs):
+    def run(args, **kwargs):
         assert args[2:] == ["--check-hook", str(bundle), str(hook)]
+        hook.mkdir(exist_ok=True)
+        (hook / "layout-table.json").write_bytes(table.read_bytes())
+        png = hook / "layout-hook.png"
+        png.write_bytes(b"synthetic png")
+        receipt["items"] = [
+            {
+                "phase": "hook",
+                "source": png.name,
+                "pngSha256": nightly.file_receipt(png)["sha256"],
+                "validation": {"status": "passed"},
+            }
+        ]
+        nightly.write_json(hook / "hook-layout-evidence.json", receipt)
 
-        def communicate(*, timeout):
-            assert timeout == 120
-            hook.mkdir(exist_ok=True)
-            (hook / "layout-table.json").write_bytes(table.read_bytes())
-            png = hook / "layout-hook.png"
-            png.write_bytes(b"synthetic png")
-            receipt["items"] = [
-                {
-                    "phase": "hook",
-                    "source": png.name,
-                    "pngSha256": nightly.file_receipt(png)["sha256"],
-                    "validation": {"status": "passed"},
-                }
-            ]
-            nightly.write_json(hook / "hook-layout-evidence.json", receipt)
-            return b"", b""
-
-        return SimpleNamespace(
-            communicate=communicate, returncode=0, stdout=BytesIO(), stderr=BytesIO()
-        )
-
-    monkeypatch.setattr(nightly, "os", SimpleNamespace(name="posix"))
-    monkeypatch.setattr(nightly.subprocess, "Popen", popen)
+    monkeypatch.setattr(nightly.subprocess, "run", run)
     nightly.check_hook(bundle, "a" * 64, hook)
     bundle.write_bytes(b"changed")
     with pytest.raises(nightly.Rejected, match="hook_layout_binding_failed"):
         nightly.check_hook(bundle, "a" * 64, hook)
-
-
-@pytest.fixture
-def start_hook_process(monkeypatch):
-    owned_processes = []
-    popen = subprocess.Popen
-
-    def start(source, marker):
-        process = popen(
-            [sys.executable, "-c", source, str(marker)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-        owned_processes.append(process)
-        ready_by = time.monotonic() + 5
-        while not marker.exists() and time.monotonic() < ready_by:
-            time.sleep(0.01)
-        assert marker.exists()
-        monkeypatch.setattr(nightly.subprocess, "Popen", lambda *_, **__: process)
-        return process
-
-    yield start
-
-    for process in owned_processes:
-        with suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
-        process.wait(timeout=2)
-        process.stdout.close()
-        process.stderr.close()
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux hook process groups")
-@pytest.mark.real_clock
-@pytest.mark.parametrize("priority", [None, 0.20])
-def test_hook_deadline_kills_hook_without_sigterm_grace(
-    tmp_path, start_hook_process, priority
-):
-    process = start_hook_process(
-        "import signal, sys, time\n"
-        "from pathlib import Path\n"
-        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "Path(sys.argv[1]).touch()\n"
-        "time.sleep(4)\n",
-        tmp_path / "ready",
-    )
-    expected = (
-        nightly.SearchBudgetExhausted if priority is None else nightly.PriorityBudgetExhausted
-    )
-    started = time.monotonic()
-    with pytest.raises(expected) as caught:
-        with nightly.search_deadline(0.65):
-            with nightly.priority_alarm(None if priority is None else started + priority):
-                nightly.check_hook(tmp_path / "bundle.json", "a" * 64, tmp_path / "hook")
-    assert type(caught.value) is expected
-    assert time.monotonic() - started < 1.5
-    assert process.wait(timeout=0.5) == -signal.SIGKILL
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux hook process groups and procfs")
-@pytest.mark.real_clock
-def test_hook_deadline_kills_descendant_after_leader_exits(tmp_path, start_hook_process):
-    marker = tmp_path / "child.pid"
-    process = start_hook_process(
-        "import subprocess, sys\n"
-        "from pathlib import Path\n"
-        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])\n"
-        "Path(sys.argv[1]).write_text(str(child.pid))\n",
-        marker,
-    )
-    assert process.wait(timeout=2) == 0
-    descendant = int(marker.read_text())
-    assert os.getpgid(descendant) == process.pid
-    with pytest.raises(nightly.PriorityBudgetExhausted):
-        with nightly.search_deadline(1):
-            with nightly.priority_alarm(time.monotonic() + 0.2):
-                nightly.check_hook(tmp_path / "bundle.json", "a" * 64, tmp_path / "hook")
-    proc_stat = Path(f"/proc/{descendant}/stat")
-    exit_by = time.monotonic() + 0.5
-    while time.monotonic() < exit_by:
-        try:
-            state = proc_stat.read_text().rsplit(")", 1)[1].split()[0]
-        except FileNotFoundError:
-            break
-        if state == "Z":
-            break
-        time.sleep(0.01)
-    else:
-        pytest.fail("the hook descendant survived into backfill")
-
-
-def test_pending_priority_signal_preserves_the_shard_deadline(monkeypatch):
-    clock = 0
-    scheduled = []
-    monkeypatch.setattr(nightly, "time", SimpleNamespace(monotonic=lambda: clock))
-    monkeypatch.setattr(
-        nightly,
-        "signal",
-        SimpleNamespace(
-            ITIMER_REAL=0, setitimer=lambda _, remaining: scheduled.append(remaining)
-        ),
-    )
-    alarm = nightly.SearchAlarm(30)
-    with alarm.priority_until(20):
-        clock = 19
-    clock = 20
-    alarm()
-    assert scheduled == [20, 11, 10]
-    clock = 30
-    with pytest.raises(nightly.SearchBudgetExhausted) as caught:
-        alarm()
-    assert type(caught.value) is nightly.SearchBudgetExhausted
 
 
 @pytest.fixture
@@ -2207,6 +2081,8 @@ def run_scored_search(
     target,
     shard=0,
     deadline=60,
+    bundle_seconds=None,
+    hook_seconds=None,
     render_seconds=None,
     alarm=False,
     audio_refusal=None,
@@ -2215,9 +2091,9 @@ def run_scored_search(
     clock = 0
     events = []
     planned = iter(enumerate(deals))
-    state_id = None
     pending = ["V_history_unavailable", "publication_qa_unverified"]
     alarm_at = None
+    timer_calls = []
     handler = None
     scratch_files = []
 
@@ -2228,6 +2104,7 @@ def run_scored_search(
 
     def set_timer(_timer, seconds):
         nonlocal alarm_at
+        timer_calls.append(seconds)
         alarm_at = clock + seconds if seconds else None
 
     def advance(seconds):
@@ -2294,22 +2171,34 @@ def run_scored_search(
         }
 
     def bundle(*_, fixture, **_kwargs):
-        nonlocal state_id
-        state_id = json.loads(fixture.read_bytes())["name"]
-        events.append(("bundle", state_id))
+        name = json.loads(fixture.read_bytes())["name"]
+        events.append(("bundle", name))
+        advance((bundle_seconds or {}).get(name, 0))
+        bundle_sha = sha256(name.encode()).hexdigest()
         return SimpleNamespace(
-            value={"identity": {}},
-            to_dict=lambda: {},
-            bundle_sha256="a" * 64,
+            value={"identity": {}, "case": name},
+            to_dict=lambda: {"case": name, "bundleSha256": bundle_sha},
+            bundle_sha256=bundle_sha,
+        )
+
+    def hook(bundle_file, bundle_sha, output):
+        data = json.loads(bundle_file.read_bytes())
+        assert data["bundleSha256"] == bundle_sha
+        name = data["case"]
+        events.append(("hook", name))
+        advance((hook_seconds or {}).get(name, 0))
+        nightly.write_json(
+            output / "hook-layout-evidence.json", {"bundleSha256": bundle_sha}
         )
 
     def render(bundle, _renderer, scratch, _ffmpeg):
-        events.append(("render", state_id))
+        name = bundle.value["case"]
+        events.append(("render", name))
         video = scratch / "candidate.mp4"
-        video.write_text(state_id)
+        video.write_text(name)
         scratch_files.append(video)
-        duration = (render_seconds or {}).get(state_id, 1)
-        if state_id == audio_refusal:
+        duration = (render_seconds or {}).get(name, 1)
+        if name == audio_refusal:
             try:
                 raise nightly.EncodedLoudnessError(
                     "encoded_meter_decode_short",
@@ -2355,7 +2244,6 @@ def run_scored_search(
         SimpleNamespace(
             setitimer=set_timer,
             signal=set_handler,
-            getsignal=lambda _: handler,
             SIGALRM=1,
             ITIMER_REAL=0,
         )
@@ -2384,9 +2272,7 @@ def run_scored_search(
     monkeypatch.setattr(nightly.notice, "build_notice_bundle", bundle)
     monkeypatch.setattr(nightly.notice, "validate_notice_bundle", lambda *_, **__: None)
     monkeypatch.setattr(nightly, "check_names", lambda *_: None)
-    monkeypatch.setattr(
-        nightly, "check_hook", lambda *_: events.append(("hook", state_id))
-    )
+    monkeypatch.setattr(nightly, "check_hook", hook)
     monkeypatch.setattr(nightly, "render_candidate", render)
     index = {
         "runId": binding["run_id"],
@@ -2419,6 +2305,8 @@ def run_scored_search(
         index["stopReason"] = "time_budget"
     index["status"] = "passed" if index["qualified"] else "failed"
     nightly.write_json(index_path, index)
+    if alarm:
+        assert timer_calls == [deadline, 0]
     assert all(not path.exists() for path in scratch_files)
     return index, events
 
@@ -2440,6 +2328,7 @@ def test_score_crossing_fill_cutoff_harvests_cached_fallback_first(
         target=5,
         deadline=30,
         render_seconds={"1.0": 30},
+        alarm=True,
     )
     first, second = index["candidates"]
     assert index["qualified"] == [first["id"]]
@@ -2451,8 +2340,55 @@ def test_score_crossing_fill_cutoff_harvests_cached_fallback_first(
         assert events.count((stage, "0.0")) == events.count((stage, "1.0")) == 1
 
 
+@pytest.mark.parametrize(
+    ("slow_stage", "next_stage"), [("bundle", "hook"), ("hook", "render")]
+)
+def test_between_preflight_stages_cutoff_resumes_from_completed_evidence(
+    tmp_path,
+    monkeypatch,
+    pool_binding,
+    audio_finishing_receipt,
+    slow_stage,
+    next_stage,
+):
+    lead, capture = "LEAD", "FOLLOW_SUIT_CAPTURE"
+    deals = [[(lead, 59)], [(capture, 60)]] + [[(lead, 59)]] * 3
+    output = tmp_path / "shard"
+    index, events = run_scored_search(
+        monkeypatch,
+        output,
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=5,
+        deadline=30,
+        alarm=True,
+        **{f"{slow_stage}_seconds": {"1.0": 19}},
+    )
+    first, preferred, *_ = index["candidates"]
+    assert index["qualified"][:2] == [first["id"], preferred["id"]]
+    assert events.index((slow_stage, "1.0")) < events.index(("render", "0.0"))
+    assert events.index(("render", "0.0")) < events.index((next_stage, "1.0"))
+    for stage in (
+        "round_proof",
+        "viewer_proof",
+        "replay",
+        "score",
+        "bundle",
+        "hook",
+        "render",
+    ):
+        assert events.count((stage, "0.0")) == events.count((stage, "1.0")) == 1
+    directory = output / preferred["id"]
+    bundle = json.loads((directory / "bundle.json").read_bytes())
+    hook = json.loads((directory / "hook" / "hook-layout-evidence.json").read_bytes())
+    media = json.loads((directory / "media.json").read_bytes())
+    assert bundle["bundleSha256"] == hook["bundleSha256"] == media["bundleSha256"]
+    assert (directory / "candidate.mp4").read_text() == "1.0"
+
+
 @pytest.mark.parametrize("refusal", [False, True])
-def test_running_priority_render_yields_to_cached_fallback(
+def test_running_priority_render_finishes_after_soft_cutoff(
     tmp_path,
     monkeypatch,
     pool_binding,
@@ -2470,29 +2406,36 @@ def test_running_priority_render_yields_to_cached_fallback(
         audio_finishing_receipt,
         target=5,
         deadline=30,
-        render_seconds={"1.0": 30, "4.0": 30},
+        render_seconds={"1.0": 19, "4.0": 30},
         alarm=True,
         audio_refusal="1.0" if refusal else None,
     )
-    first, interrupted, next_fill, last_fill, global_timeout = index["candidates"]
-    assert index["qualified"] == [row["id"] for row in (first, next_fill, last_fill)]
+    first, preferred, next_fill, last_fill, global_timeout = index["candidates"]
+    expected = (
+        [first, next_fill, last_fill]
+        if refusal
+        else [preferred, first, next_fill, last_fill]
+    )
+    assert index["qualified"] == [row["id"] for row in expected]
     assert index["stopReason"] == "time_budget"
     assert global_timeout["reasons"] == ["time_budget"]
-    assert (
-        interrupted["status"] == "rejected"
-        and interrupted["stage"] == "media_preflight"
-    )
-    assert interrupted["reasons"] == [
-        "encoded_meter_decode_short" if refusal else "priority_time_budget"
-    ]
+    directory = output / preferred["id"]
+    bundle = json.loads((directory / "bundle.json").read_bytes())
+    assert preferred["stage"] == "media_preflight"
     if refusal:
-        receipt = interrupted["encodedAudioRejection"]
-        assert receipt["bundleSha256"] == "a" * 64
+        assert preferred["status"] == "rejected"
+        assert preferred["reasons"] == ["encoded_meter_decode_short"]
+        receipt = preferred["encodedAudioRejection"]
+        assert receipt["bundleSha256"] == bundle["bundleSha256"]
         assert receipt["meterSamples192k"] == 191_996
+        assert not (directory / "candidate.mp4").exists()
     else:
-        assert "encodedAudioRejection" not in interrupted
-    assert not (output / interrupted["id"] / "candidate.mp4").exists()
-    assert index["mechanismCounts"]["rejected"] == {capture: 1, lead: 1}
+        assert preferred["status"] == "passed"
+        assert "encodedAudioRejection" not in preferred
+        assert (directory / "candidate.mp4").read_text() == "1.0"
+    assert index["mechanismCounts"]["rejected"] == (
+        {capture: 1, lead: 1} if refusal else {lead: 1}
+    )
     assert [name for stage, name in events if stage == "render"] == [
         "1.0",
         "0.0",
@@ -2502,6 +2445,40 @@ def test_running_priority_render_yields_to_cached_fallback(
     ]
     for stage in ("round_proof", "viewer_proof", "replay", "score"):
         assert events.count((stage, "0.0")) == events.count((stage, "1.0")) == 1
+
+
+def test_cached_preferred_clip_can_fill_the_extra_slot_after_backfill(
+    tmp_path,
+    monkeypatch,
+    pool_binding,
+    audio_finishing_receipt,
+):
+    lead, capture, underplay = "LEAD", "FOLLOW_SUIT_CAPTURE", "FOLLOW_SUIT_UNDERPLAY"
+    deals = [[(capture, 60)]] + [[(lead, 59)]] * 3 + [[(underplay, 60)]]
+    index, events = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard",
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=4,
+        deadline=30,
+        alarm=True,
+        hook_seconds={"4.0": 13},
+    )
+    assert len(index["qualified"]) == 5
+    assert events.index(("hook", "4.0")) < events.index(("render", "3.0"))
+    assert events.index(("render", "3.0")) < events.index(("render", "4.0"))
+    for stage in (
+        "round_proof",
+        "viewer_proof",
+        "replay",
+        "score",
+        "bundle",
+        "hook",
+        "render",
+    ):
+        assert events.count((stage, "4.0")) == 1
 
 
 def test_score_priority_composes_with_complementary_cache(
