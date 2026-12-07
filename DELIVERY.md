@@ -201,7 +201,7 @@ The PostgreSQL migration runner keeps the OIDC policy transition and its filenam
 
 Use an imperative, specific title on one line with at most 70 characters. Leave out dates in `YYYY-MM-DD` form and status tags such as `[WIP]` and `Draft:`. Start the body with `Closes #n` when merging meets the issue's full Done-when, `Refs #n` for partial work, or `No issue: <public-safe reason>` for a small change without a public issue.
 
-Fill in `What:`, `Why:`, and `Test:` in the [PR template](.github/pull_request_template.md). Give `Changelog:` one user-facing release note or the value `none`. The [metadata check](ci/pr_format_check.py) in `ci-gate` reads the event again on title or body edits. Put required values in the PR's prose so they are visible outside HTML comments and fenced examples. Dependabot and Renovate are exempt from the format check. The publishing App follows the same format as contributors.
+Fill in `What:`, `Why:`, and `Test:` in the [PR template](.github/pull_request_template.md). Give `Changelog:` one user-facing release note or the value `none`. The [metadata check](ci/pr_format_check.py) in `ci-gate` reads the event again on title or body edits. Put required values in the PR's prose so they are visible outside HTML comments and code examples. Dependabot and Renovate are exempt from the format check. The publishing App follows the same format as contributors.
 
 ## GitHub Releases
 

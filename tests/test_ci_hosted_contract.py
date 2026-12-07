@@ -10,6 +10,8 @@ import re
 import shlex
 import subprocess
 import sys
+import time
+import timeit
 import tomllib
 from types import SimpleNamespace
 from xml.etree import ElementTree
@@ -1052,7 +1054,8 @@ def test_pull_request_template_requires_filled_values(root, tmp_path):
 @pytest.mark.parametrize("link", [
     "Closes #42", "> **Refs example/project#42**", "- **No issue:** Update format",
     "1. _**Closes example/project#42.**_", "Refs #42; Refs #43", "Closes #42. Record the evidence.",
-    "**Closes #42, Closes #43**",
+    "**Closes #42, Closes #43**", "****Closes #42****", "***_Closes #42_***",
+    "__**Refs #42.**__", "*__Closes #42__*",
 ])
 def test_pull_request_format_accepts_markdown(root, tmp_path, link):
     body = f"""<!-- lead comment -->
@@ -1100,6 +1103,8 @@ def test_pull_request_format_resumes_after_list_fence_outdent(root, tmp_path, ex
     "\n    Changelog: Example only.",
     "\n\tChangelog: Example only.",
     ">\n>     Changelog: Example only.",
+    "- item\n\n      Changelog: Example only.",
+    "-     Changelog: Example only.",
     "\nUse `sample\nChangelog: Example only.\nend` in help.",
     "> Use `sample\n> Changelog: Example only.\n> end` in help.",
     "> Use `sample\nChangelog: Example only.\n> end` in help.",
@@ -1124,6 +1129,7 @@ def test_pull_request_format_ignores_labels_inside_code(root, tmp_path, example)
     ("`<!-- hidden -->` stays visible.", "`<!-- hidden -->` stays visible."),
     ("Write \\`<!-- omitted -->\\` in docs.", "Write \\`\\` in docs."),
     ("Explain `<!--\nmarker` in the guide.", "Explain `<!-- marker` in the guide."),
+    ("``\nWhy: example\n``", "`` Why: example ``"),
     ("\n    Record the test.", "Record the test."),
     ("\n[](/example)\n1. Record the test.", "Record the test."),
 ])
@@ -1137,7 +1143,11 @@ def test_pull_request_format_keeps_active_field_text(value, selected):
     (" ", "empty"), ("Update\nchecks", "single line"), ("a" * 71, "70 characters"),
     ("[WIP] Update checks", "status tag"), ("Draft: Update checks", "status tag"),
     ("Update checks (do not merge)", "status tag"), ("Update checks 2026-01-01", "YYYY-MM-DD"),
-    ("Update checks DRAFT:", "status tag"), ("\nUpdate checks", "single line"),
+    ("Update checks DRAFT:", "status tag"), ("Update checks —WIP:", "status tag"),
+    ("Update checks [WIP].", "status tag"), ("Update checks (Draft)!", "status tag"),
+    ("Update checks | draft.", "status tag"), ("[ WIP ] Update checks", "status tag"),
+    ("Update checks - WIP:", "status tag"), ("Update checks do not merge:", "status tag"),
+    ("draft", "status tag"), ("\nUpdate checks", "single line"),
     ("Draft — update checks", "status tag"), ("Update checks | DNM", "status tag"),
     ("Update checks: draft", "status tag"), ("Update\u2028checks", "single line"),
 ])
@@ -1147,7 +1157,11 @@ def test_pull_request_format_rejects_invalid_titles(root, tmp_path, title, messa
     assert message in result.stderr
 
 
-@pytest.mark.parametrize("title", ["Draft release notes", "Save message as draft", "Support -draft", "Add /draft"])
+@pytest.mark.parametrize("title", [
+    "Draft release notes", "Save message as draft", "Support -draft", "Add /draft",
+    "Handle todo: items in the parser", "Parse status:draft labels", "Add api/draft:",
+    "Track work in progress limits",
+])
 def test_pull_request_format_allows_status_words_used_as_prose(title):
     assert list(pr_format_check.title_errors(title)) == []
 
@@ -1163,6 +1177,10 @@ def test_pull_request_format_allows_status_words_used_as_prose(title):
     ("Refs #42", "Closes #42.3", "Closes #n"),
     ("Refs #42", "Closes #42/43", "Closes #n"),
     ("Refs #42", "**Closes #42*", "Closes #n"),
+    ("Refs #42", "****Closes #42**", "Closes #n"),
+    ("Refs #42", "**Closes #42_**", "Closes #n"),
+    ("Refs #42", "`Closes #42`", "Closes #n"),
+    ("Refs #42", "\\**Closes #42**", "Closes #n"),
     ("Refs #42", "~~~\n~~~\nCloses #42", "Closes #n"),
     ("What: Update the record.", "What: **", "What:"),
     ("What: Update the record.", "What: <br>", "What:"),
@@ -1212,6 +1230,38 @@ def test_pull_request_format_fails_closed_without_logging_invalid_event(root, tm
     assert result.returncode == 2
     assert "PR format error:" in result.stderr
     assert "private-fixture" not in result.stdout + result.stderr
+
+
+@pytest.mark.real_clock
+def test_pull_request_format_stays_linear_on_nested_containers_and_long_titles():
+    def cpu_seconds(fn):
+        return min(timeit.repeat(fn, number=1, repeat=3, timer=time.process_time))
+
+    for body in (
+        ("* " * 4000) + "x",
+        ("- " * 4000) + "x",
+        ("* " * 10000) + "**Closes #42**",
+        "".join("  " * i + "- a\n" for i in range(150)),
+        ("- " * 4000) + "a\n" + "\n" * 4000,
+        ("> " + "- " * 2000) + "a\n" + ">\n" * 2000,
+    ):
+        assert cpu_seconds(lambda: list(pr_format_check.body_errors(body))) < 0.5
+
+    def deep_indent(scale):
+        return ("- " * (125 * scale)) + "a\n" + (" " * (250 * scale) + "a\n") * (50 * scale)
+
+    def deep_quote(scale):
+        return ("> " * (125 * scale) + "a\n") * (50 * scale)
+
+    for build in (deep_indent, deep_quote):
+        small, large = build(2), build(4)
+        small_cpu = cpu_seconds(lambda: list(pr_format_check.body_errors(small)))
+        large_cpu = cpu_seconds(lambda: list(pr_format_check.body_errors(large)))
+        assert large_cpu < 0.5
+        assert large_cpu < 8 * max(small_cpu, 0.005)
+
+    long_title = "Update docs " + " " * 4000 + "draft" + " .!" * 500
+    assert cpu_seconds(lambda: list(pr_format_check.title_errors(long_title))) < 0.1
 
 
 def test_preflight_requires_an_approved_pull_request_opener(root, commit_identity_policy):
