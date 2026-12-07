@@ -13,3 +13,7 @@ settings:
   profile_schedule_zone: "المنطقة الزمنية"
   profile_schedule_zone_error: "أدخل منطقة زمنية صحيحة، مثل \u2066Asia/Riyadh\u2069."
   profile_schedule_zone_help: "إذا حددت وقت بداية أو نهاية، أدخل اسم منطقة زمنية مثل \u2066Asia/Riyadh\u2069."
+  unsaved_changes_description: "إذا غادرت الآن، بتفقد التغييرات من آخر حفظ."
+  unsaved_changes_discard: "تجاهل التغييرات"
+  unsaved_changes_stay: "البقاء في المحرر"
+  unsaved_changes_title: "تغييرات غير محفوظة"
