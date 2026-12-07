@@ -357,6 +357,11 @@ type ConfigProfile = {
   localSchedule?: StoredLocalSchedule;
   payload?: JsonObject;
 };
+type ConfigComparisonReceipt = {
+  left: {revisionId: string};
+  right: {revisionId: string};
+  changes: JsonObject[];
+};
 const blankProfileSchedule = {effectiveFrom: '', effectiveUntil: '', timeZone: ''};
 type ProfileScheduleField = keyof typeof blankProfileSchedule;
 type ProfileScheduleError = {field?: ProfileScheduleField; message: string};
@@ -2634,6 +2639,7 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   useEffect(() => { if (latest && !selected) openProfile(latest); }, [latest, selected, openProfile]);
   const siblingRevisions = useMemo(() => profiles.filter((item) => selected && item.family === selected.family && item.profileId === selected.profileId && item.revisionId !== selected.revisionId).sort((a,b) => b.sequence - a.sequence), [profiles, selected]);
   const visibleSiblingRevisions = showAllRevisions ? siblingRevisions : siblingRevisions.slice(0, 12);
+  const comparisonReference = visibleSiblingRevisions.find((item) => item.revisionId === compareRevision);
   useEffect(() => { setCompareRevision(siblingRevisions[0]?.revisionId || ''); }, [selected?.revisionId, siblingRevisions[0]?.revisionId]);
   useEffect(() => { setShowAllRevisions(false); }, [selected?.revisionId]);
   const updateAt = (path: (string | number)[], value: JsonValue) => {
@@ -2751,7 +2757,7 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   const compareProfile = async () => {
     if (!selected || !compareRevision) return;
     try {
-      const result = await api<JsonObject>(`/api/v1/configuration-registry/profiles:compare?left=${encodeURIComponent(compareRevision)}&right=${encodeURIComponent(selected.revisionId)}`);
+      const result = await api<ConfigComparisonReceipt>(`/api/v1/configuration-registry/profiles:compare?left=${encodeURIComponent(compareRevision)}&right=${encodeURIComponent(selected.revisionId)}`);
       setDrawer({kind:'config-compare', title:t("settings.m_98653333fd6a"), subtitle:`${familyMeta[selected.family]?.label || selected.family}`, content:<ConfigComparison value={result} />, audit:result});
     } catch (error) { setMessage((error as Error).message); }
   };
@@ -2881,7 +2887,22 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
         <FieldLabel label={t("settings.m_654f70bad2c9")} help={t("settings.m_16f5c65b587c")} example={t("settings.m_8e3e081eae03")} id="admin-key" openHelp={openHelp} setOpenHelp={setOpenHelp}><input type="password" value={adminKey} onChange={(event)=>setAdminKey(event.target.value)} placeholder={t("settings.m_b6dabbc23e59")} autoComplete="off" /></FieldLabel>
         {selected && <div className="config-governance">
           <label className="revision-picker"><span>{t("settings.rules_revision_picker")}</span><select value={selected.revisionId} onChange={(event)=>{const item=profiles.find((profile)=>profile.revisionId===event.target.value);if(item) openProfile(item);}}>{profiles.filter((item)=>item.family===family&&item.profileId===selected.profileId).sort((left,right)=>right.sequence-left.sequence).map((item)=><option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {statusLabel[item.status]||item.status}</option>)}</select></label>
-          <div className="config-compare"><label><span>{t("settings.m_6dd224c3be6a")}</span><select value={compareRevision} onChange={(event)=>setCompareRevision(event.target.value)}><option value="">{t("settings.m_b8dbfafadb8e")}</option>{visibleSiblingRevisions.map((item) => <option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {date.format(new Date(item.updatedAt))} · {statusLabel[item.status] || item.status}</option>)}</select></label><button className="quiet" disabled={!compareRevision} onClick={compareProfile}>{t("settings.m_f40dce86288e")}</button>{siblingRevisions.length > 12 && <button className="quiet" type="button" onClick={() => setShowAllRevisions((current) => !current)}>{showAllRevisions ? t("workflow.revision_history_recent") : t("workflow.revision_history_all")}</button>}</div>
+          <div className="config-compare">
+            <label className="comparison-picker">
+              <span>{t("settings.m_6dd224c3be6a")}</span>
+              <select value={compareRevision} onChange={(event) => setCompareRevision(event.target.value)}>
+                <option value="">{t("settings.m_b8dbfafadb8e")}</option>
+                {visibleSiblingRevisions.map((item) => <option key={item.revisionId} value={item.revisionId}>
+                  {`\u2066${item.revisionId}\u2069 · ${profileComparisonMetadata(item)}`}
+                </option>)}
+              </select>
+              {comparisonReference && <small className="comparison-picker-details" aria-hidden="true">
+                {profileComparisonMetadata(comparisonReference)}
+              </small>}
+            </label>
+            <button className="quiet" disabled={!compareRevision} onClick={compareProfile}>{t("settings.m_f40dce86288e")}</button>
+            {siblingRevisions.length > 12 && <button className="quiet" type="button" onClick={() => setShowAllRevisions((current) => !current)}>{showAllRevisions ? t("workflow.revision_history_recent") : t("workflow.revision_history_all")}</button>}
+          </div>
           {selected.localSchedule && <dl className="profile-schedule-fields profile-schedule-saved" aria-label={t("settings.profile_schedule_saved")}>
             {selected.localSchedule.effectiveFrom && <div><dt>{t("settings.profile_schedule_start")}</dt><dd><bdi dir="ltr">{selected.localSchedule.effectiveFrom}</bdi></dd></div>}
             {selected.localSchedule.effectiveUntil && <div><dt>{t("settings.profile_schedule_end")}</dt><dd><bdi dir="ltr">{selected.localSchedule.effectiveUntil}</bdi></dd></div>}
@@ -3702,9 +3723,22 @@ function CompilerCoverageDetails({coverage}: {coverage:CompilerCoverageSummary})
 function ConfigBundleDetails({bundle, profiles}: {bundle:ConfigBundle; profiles:ConfigProfile[]}) {
   return <div className="bundle-components">{Object.entries(bundle.componentRevisions).map(([family, revision]) => {const profile=profiles.find((item)=>item.revisionId===revision); return <div key={family}><span>{familyMeta[family]?.label || t("evidence.m_f224d86b5a90")}</span><b>{t("evidence.m_26dacc70780e")}</b><small>{t("evidence.m_f14158b9c061")}{profile?.version || '—'}</small></div>;})}</div>;
 }
-function ConfigComparison({value}: {value:JsonObject}) {
-  const changes = Array.isArray(value.changes) ? value.changes as JsonObject[] : [];
-  return <>{changes.length ? <div className="comparison-list">{changes.map((item,index) => <div key={`${String(item.path)}-${index}`}><span>{friendlyPath(String(item.path || ''))}</span><b>{item.change === 'added' ? t("evidence.m_eb6c834d28a1") : item.change === 'removed' ? t("evidence.m_677f12d42deb") : t("evidence.m_4dccf6155814")}</b></div>)}</div> : <Empty title={t("evidence.m_ca3550efa66f")} body={t("evidence.m_8c064d6ceff3")} />}</>;
+function profileComparisonMetadata(profile: ConfigProfile) {
+  const updated = date.format(new Date(profile.updatedAt));
+  const status = statusLabel[profile.status] || profile.status;
+  return `${t("settings.m_f14158b9c061")} \u2066${profile.version}\u2069 · ${updated} · ${status}`;
+}
+function ConfigComparison({value}: {value: ConfigComparisonReceipt}) {
+  const changes = Array.isArray(value.changes) ? value.changes : [];
+  return <>
+    <dl className="comparison-revisions">
+      <dt>{t("settings.m_6dd224c3be6a")}</dt>
+      <dd><bdi dir="ltr">{value.left.revisionId}</bdi></dd>
+      <dt>{t("settings.rules_revision_picker")}</dt>
+      <dd><bdi dir="ltr">{value.right.revisionId}</bdi></dd>
+    </dl>
+    {changes.length ? <div className="comparison-list">{changes.map((item,index) => <div key={`${String(item.path)}-${index}`}><span>{friendlyPath(String(item.path || ''))}</span><b>{item.change === 'added' ? t("evidence.m_eb6c834d28a1") : item.change === 'removed' ? t("evidence.m_677f12d42deb") : t("evidence.m_4dccf6155814")}</b></div>)}</div> : <Empty title={t("evidence.m_ca3550efa66f")} body={t("evidence.m_8c064d6ceff3")} />}
+  </>;
 }
 function JobProgress({title, status, progress, error, onDetails}: {title:string; status:string; progress:number; error?:string|null; onDetails:()=>void}) {
   return <button className="job-progress" onClick={onDetails}><div><span>{title}</span><b>{statusLabel[status] || status}</b></div><div className="progress"><i style={{transform:`scaleX(${Math.max(0,Math.min(1,progress))})`}} /></div>{error && <small>{friendlyJobError(error)}</small>}</button>;
