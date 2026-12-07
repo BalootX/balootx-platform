@@ -1281,8 +1281,8 @@
     ]
   },
   "kind": "LocalizationUsageManifestV1",
-  "productHash": "e418ef38cb16e3389a25ab7a38d48a08a972c51ec29edf711dd29112796f4424",
-  "receiptCount": 3304,
+  "productHash": "626fd5a0bf5238459c2fc9f3f876ff3384dd2d7ac8a18e22f5763b5f07cda8a2",
+  "receiptCount": 3303,
   "receipts": [
     {
       "consumers": [
@@ -26624,16 +26624,6 @@
     },
     {
       "consumers": [
-        "foundry_dashboard/src/features/research/scenarioStudio.tsx"
-      ],
-      "primitiveId": "localization.foundry_copy.groups.workflow.research_scenario_exact_state_filter_format",
-      "proofHash": "0046d9f22cc2ef3f6521e7c0b0f536064a984be4142d413c14197e96a8f73d97",
-      "proofKind": "static_ast_reference",
-      "status": "proven_behavioral",
-      "templateFields": []
-    },
-    {
-      "consumers": [
         "foundry_dashboard/src/features/research/audit.tsx",
         "foundry_dashboard/src/features/research/scenarioStudio.tsx"
       ],
@@ -36995,6 +36985,18 @@
     }
   ],
   "schemaVersion": 1,
+  "servedHelperReceipts": [
+    {
+      "consumers": [
+        "foundry_dashboard/src/features/research/scenarioStudio.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.helpers.research_scenario_exact_state_filter_format",
+      "proofHash": "264b3e370ae76465168f63de949394222fb874834fcc846b24ad611d74440ef0",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    }
+  ],
   "servedSettingsReceipts": [
     {
       "consumers": [
@@ -37127,9 +37129,9 @@
       "templateFields": []
     }
   ],
-  "sha256": "54fa0d720612a78c322ac16210ff6eaa19a299b0e5300c213397ad6b7b1608cd",
+  "sha256": "6bd53c94b77d9dc98549a6a6fd80acb11b82ae862414f3d4d4a51794a0e5abab",
   "sources": {
-    "configs/product/foundry_settings_copy_v1.yaml": "dd83c97ac247b1a61f1bfd4b70e639e7219280502db50c89cfc345b245c3e467",
+    "configs/product/foundry_settings_copy_v1.yaml": "d85d4ccf4938194e48f3993a423fb034a42f89ee7b3bed5b706a70b4de09b2eb",
     "schemas/profiles/challenge.schema.json": "5f1c300a375345eea30be2c7bf239903326b0d39edba030be4a195aebd594b46",
     "src/baloot_platform/guide.py": "0a80e1079d71c55a9606d1094f4f7ac798b7507b12af66a058af3ec2134a603e",
     "src/baloot_platform/research/contracts.py": "38dd7e31fa009249d9e97098f92eee5c4604e35f0c171ed9c3dd0c17b3c08d06",
@@ -37152,7 +37154,7 @@
     "src/baloot_platform/service/foundry_dashboard/src/features/research/recipeLedger.tsx": "5fc92045ada41501ce7efc0e318af81d0f4cc0cd9551ec8d1c8da404ab07450e",
     "src/baloot_platform/service/foundry_dashboard/src/features/research/recipes.ts": "a22324c4afa3db493c201c9122f9eff24f25cf721b5c4d7b2f94287ebdfa4d3e",
     "src/baloot_platform/service/foundry_dashboard/src/features/research/ruleAuthority.ts": "c707c094c7b235d9c629040c07bcfbc82698541a56ea42d01a3ba98c13f769ae",
-    "src/baloot_platform/service/foundry_dashboard/src/features/research/scenarioStudio.tsx": "032dbbd24cd5eb44b8da770822b4f67d38346862822e60033e404067ff205cf9",
+    "src/baloot_platform/service/foundry_dashboard/src/features/research/scenarioStudio.tsx": "899a8dd2c12ee95b1ed67c5c133d72fda4aa1e7f858586241616123862905daf",
     "src/baloot_platform/service/foundry_dashboard/src/features/research/workspace.tsx": "3fee276419a4288ab3ff87509172af3de03461532f8064cb659d7a766c6f54c1",
     "src/baloot_platform/service/foundry_dashboard/src/features/videos/model.ts": "b00bed40ca5b05ec165115949331d4165579b335b37bbc31c2bcd343de7146db",
     "src/baloot_platform/service/foundry_dashboard/src/main.tsx": "34e06ef09ab78b544afb8b077de85f92605c79823bd0f02c80bab86b25b607bc",

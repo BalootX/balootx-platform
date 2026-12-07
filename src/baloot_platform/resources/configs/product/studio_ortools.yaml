@@ -1207,7 +1207,6 @@ foundry_copy:
       research_scenario_exact_state_unavailable: "غير متاحة للعب"
       research_scenario_exact_state_unavailable_en: "Playable state unavailable"
       research_scenario_exact_state_id: "معرّف الحالة"
-      research_scenario_exact_state_filter_format: "أكمل معرّف الحالة بهذا الشكل"
       research_scenario_exact_state_phase: "مرحلة الجولة"
       research_scenario_next_actor: "اللاعب التالي"
       research_scenario_legal_actions: "عدد الخيارات القانونية"

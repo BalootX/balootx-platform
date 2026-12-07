@@ -13,3 +13,5 @@ settings:
   profile_schedule_zone: "المنطقة الزمنية"
   profile_schedule_zone_error: "أدخل منطقة زمنية صحيحة، مثل \u2066Asia/Riyadh\u2069."
   profile_schedule_zone_help: "إذا حددت وقت بداية أو نهاية، أدخل اسم منطقة زمنية مثل \u2066Asia/Riyadh\u2069."
+helpers:
+  research_scenario_exact_state_filter_format: "أكمل معرّف الحالة بهذا الشكل"

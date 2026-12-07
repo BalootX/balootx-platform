@@ -921,7 +921,6 @@ def main() -> None:
                 workflow["required"] = [
                     key for key in workflow["required"]
                     if not key.startswith(("research_lesson_tag", "research_auction_seeds_", "research_native_delayed_payoff_")) and key not in {
-                        "research_scenario_exact_state_filter_format",
                         "research_quality_exact_tail_boundary",
                         "research_quality_exact_tail_boundary_en",
                         "research_quality_video_interest",
