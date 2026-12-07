@@ -18,7 +18,7 @@ import pytest
 import yaml
 from jsonschema import Draft202012Validator, ValidationError
 
-from ci import commit_screen, critical_review, source_literals
+from ci import commit_screen, critical_review, pr_format_check, source_literals
 from ci import review_verdict_poster, tier3
 from scripts import ci_scope
 from scripts import run_required_pytest
@@ -1051,6 +1051,8 @@ def test_pull_request_template_requires_filled_values(root, tmp_path):
 
 @pytest.mark.parametrize("link", [
     "Closes #42", "> **Refs example/project#42**", "- **No issue:** Update format",
+    "1. _**Closes example/project#42.**_", "Refs #42; Refs #43", "Closes #42. Record the evidence.",
+    "**Closes #42, Closes #43**",
 ])
 def test_pull_request_format_accepts_markdown(root, tmp_path, link):
     body = f"""<!-- lead comment -->
@@ -1067,12 +1069,33 @@ _Changelog_:
     assert run_pr_format(root, tmp_path, event=pr_event(title="a" * 70, body=body)).returncode == 0
 
 
-def test_pull_request_format_uses_real_changelog_after_fenced_example(root, tmp_path):
+@pytest.mark.parametrize("example", [
+    "> ~~~markdown\n> Changelog: Example only.\n> ~~~",
+    "1. ```text\n   Changelog: Example only. <!-- unclosed inside the fence\n   ```",
+    "-\t~~~\n        Changelog: Example only.\n\t~~~",
+    "<!--\n```\nChangelog: Example only.\n--> ",
+    "``<!-- hidden -->`\nChangelog: Example only.\n`<!-- hidden -->``",
+])
+def test_pull_request_format_uses_real_changelog_after_fenced_example(root, tmp_path, example):
     body = PR_BODY.replace(
         "Changelog: none",
-        "> ~~~markdown\n> Changelog: Example only.\n> ~~~\nChangelog: Add the new check.",
+        f"{example}\nChangelog: Add the new check.\nChangelog: Later note.",
     )
     assert run_pr_format(root, tmp_path, event=pr_event(body=body)).returncode == 0
+    assert pr_format_check.body_metadata(body)[1]["Changelog"] == "Add the new check."
+
+
+@pytest.mark.parametrize(("value", "selected"), [
+    ("Add the check. <!-- unfinished", "Add the check."),
+    ("Explain \\(syntax\\) and `<!--` markers.", "Explain \\(syntax\\) and `<!--` markers."),
+    ("`<!-- hidden -->` stays visible.", "`<!-- hidden -->` stays visible."),
+    ("Write \\`<!-- omitted -->\\` in docs.", "Write \\`\\` in docs."),
+    ("\n[](/example)\n1. Record the test.", "Record the test."),
+])
+def test_pull_request_format_keeps_active_field_text(value, selected):
+    body = PR_BODY.replace("Changelog: none", f"Changelog: {value}")
+    assert list(pr_format_check.body_errors(body)) == []
+    assert pr_format_check.body_metadata(body)[1]["Changelog"] == selected
 
 
 @pytest.mark.parametrize(("title", "message"), [
@@ -1080,11 +1103,18 @@ def test_pull_request_format_uses_real_changelog_after_fenced_example(root, tmp_
     ("[WIP] Update checks", "status tag"), ("Draft: Update checks", "status tag"),
     ("Update checks (do not merge)", "status tag"), ("Update checks 2026-01-01", "YYYY-MM-DD"),
     ("Update checks DRAFT:", "status tag"), ("\nUpdate checks", "single line"),
+    ("Draft — update checks", "status tag"), ("Update checks | DNM", "status tag"),
+    ("Update checks: draft", "status tag"), ("Update\u2028checks", "single line"),
 ])
 def test_pull_request_format_rejects_invalid_titles(root, tmp_path, title, message):
     result = run_pr_format(root, tmp_path, event=pr_event(title=title))
     assert result.returncode == 1
     assert message in result.stderr
+
+
+@pytest.mark.parametrize("title", ["Draft release notes", "Save message as draft", "Support -draft", "Add /draft"])
+def test_pull_request_format_allows_status_words_used_as_prose(title):
+    assert list(pr_format_check.title_errors(title)) == []
 
 
 @pytest.mark.parametrize(("old", "new", "message"), [
@@ -1094,14 +1124,23 @@ def test_pull_request_format_rejects_invalid_titles(root, tmp_path, title, messa
     ("Refs #42", "Closes #0", "Closes #n"),
     ("Refs #42", "Closes #42-typo", "Closes #n"),
     ("Refs #42", "Closes #42_typo", "Closes #n"),
+    ("Refs #42", "Closes #042", "Closes #n"),
+    ("Refs #42", "Closes #42.3", "Closes #n"),
+    ("Refs #42", "Closes #42/43", "Closes #n"),
+    ("Refs #42", "**Closes #42*", "Closes #n"),
+    ("Refs #42", "~~~\n~~~\nCloses #42", "Closes #n"),
     ("What: Update the record.", "What: **", "What:"),
     ("What: Update the record.", "What: <br>", "What:"),
     ("What: Update the record.", "What: &nbsp;", "What:"),
+    ("What: Update the record.", "What: [](/example)", "What:"),
+    ("What: Update the record.", "What: 1.", "What:"),
+    ("What: Update the record.", "What: |", "What:"),
     ("What: Update the record.", "What:\n## Notes\nOther detail.", "What:"),
+    ("What: Update the record.", "What:\n> 1. ## Notes\nOther detail.", "What:"),
     ("Why: Preserve evidence.", "**Why:** <!--\nfill me\n-->", "Why:"),
     ("Changelog: none", "Changelog: <!-- unfinished comment", "Changelog:"),
-    ("Changelog: none", "Changelog: Document the change. <!-- unfinished", "unfinished HTML comment"),
-    ("Changelog: none", "Changelog:\nRefs #42v2 adds tagged proof.", "Changelog:"),
+    ("Changelog: none", "Changelog: <!<!-- hidden -->-- unfinished", "Changelog:"),
+    ("Changelog: none", "Changelog:\nRefs #42", "Changelog:"),
     ("Changelog: none", "Changelog:\n> ---", "Changelog:"),
     ("Changelog: none", "Changelog:\n```markdown\nExample text.\n```", "Changelog:"),
     ("Changelog: none", "~~~markdown\nChangelog: Example text.\n~~~", "Changelog:"),
