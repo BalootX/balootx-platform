@@ -38,9 +38,9 @@ ISSUE_REF = re.compile(
     r"(?:[\w.-]+/[\w.-]+)?#[1-9]\d*(?=$|[\s,;:)\]]|\.(?=$|[\s)\]]))"
 )
 LINK_KEYWORDS = frozenset({"closes", "refs"})
-HTML_TAG = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s+[^<>]*)?\s*/?>")
+HTML_TAG = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?:/|\s[^<>]*)?>")
 MARKDOWN_LINK = re.compile(
-    r"!?\[([^\]]*)\](?:\((?:[^()\n]+|\([^()\n]*\))*\)|\[[^\]]*\])"
+    r"!?\[([^\[\]\n]*)\](?:\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)|\[[^\[\]\n]*\])"
 )
 ORDERED_PREFIX = re.compile(r"^\d+[.)](?:\s+|$)")
 PREFIX = re.compile(r"^(?:>\s*|(?:#{1,6}|[-*+]|\d+[.)])\s+)+")
@@ -534,6 +534,15 @@ def resolve_emphasis(text):
     )
 
 
+def strip_markdown_links(text):
+    for _ in range(2):
+        updated = MARKDOWN_LINK.sub(r"\1", text)
+        if updated == text:
+            break
+        text = updated
+    return text
+
+
 def has_value(text):
     """Return True when text holds alphanumeric content outside comments, code, and markup."""
     stripped = text.strip()
@@ -550,7 +559,7 @@ def has_value(text):
         if not cleaned or RULE.fullmatch(cleaned) or opens_fence(cleaned) is not None:
             continue
         visible = ORDERED_PREFIX.sub("", cleaned)
-        visible = MARKDOWN_LINK.sub(r"\1", visible)
+        visible = strip_markdown_links(visible)
         visible = unescape(HTML_TAG.sub(" ", visible))
         if any(char.isalnum() for char in visible):
             return True

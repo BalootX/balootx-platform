@@ -1046,8 +1046,15 @@ def test_pull_request_template_requires_filled_values(root, tmp_path):
     assert empty.returncode == 1
     for field in ("Closes #n", "What:", "Why:", "Test:", "Changelog:"):
         assert field in empty.stderr
-    values = iter(["42", "Record the checks.", "Preserve evidence.", "pytest", "none"])
-    filled = re.sub(r"<!--.*?-->", lambda _: next(values), template)
+    filled = (
+        template
+        .replace("<!-- issue number, or Refs #n, or No issue: <reason> -->", "42")
+        .replace("<!-- one or two sentences describing the change -->", "Record the checks.")
+        .replace("<!-- the reason or who asked -->", "Preserve evidence.")
+        .replace("<!-- the test added or check that proves it -->", "pytest")
+        .replace("<!-- one user-facing line for release notes, or none -->", "none")
+    )
+    assert "<!--" not in filled
     assert run_pr_format(root, tmp_path, event=pr_event(body=filled)).returncode == 0
 
 
@@ -1130,6 +1137,9 @@ def test_pull_request_format_ignores_labels_inside_code(root, tmp_path, example)
     ("Write \\`<!-- omitted -->\\` in docs.", "Write \\`\\` in docs."),
     ("Explain `<!--\nmarker` in the guide.", "Explain `<!-- marker` in the guide."),
     ("``\nWhy: example\n``", "`` Why: example ``"),
+    ("<a/x>", "<a/x>"),
+    ("[![Badge](https://example.com/badge.svg)](https://example.com)", "[![Badge](https://example.com/badge.svg)](https://example.com)"),
+    ("[#42](https://example.com/issues/42_(test))", "[#42](https://example.com/issues/42_(test))"),
     ("\n    Record the test.", "Record the test."),
     ("\n[](/example)\n1. Record the test.", "Record the test."),
 ])
@@ -1184,8 +1194,14 @@ def test_pull_request_format_allows_status_words_used_as_prose(title):
     ("Refs #42", "~~~\n~~~\nCloses #42", "Closes #n"),
     ("What: Update the record.", "What: **", "What:"),
     ("What: Update the record.", "What: <br>", "What:"),
+    ("What: Update the record.", "What: <br/>", "What:"),
+    ("What: Update the record.", "What: <br />", "What:"),
+    ("What: Update the record.", "What: <div></div>", "What:"),
+    ("What: Update the record.", 'What: <a href="x"></a>', "What:"),
+    ("What: Update the record.", "What: <a   /  >", "What:"),
     ("What: Update the record.", "What: &nbsp;", "What:"),
     ("What: Update the record.", "What: [](/example)", "What:"),
+    ("What: Update the record.", "What: [![](https://example.com/pic.png)](https://example.com)", "What:"),
     ("What: Update the record.", "What: 1.", "What:"),
     ("What: Update the record.", "What: |", "What:"),
     ("What: Update the record.", "What:\n## Notes\nOther detail.", "What:"),
@@ -1262,6 +1278,15 @@ def test_pull_request_format_stays_linear_on_nested_containers_and_long_titles()
 
     long_title = "Update docs " + " " * 4000 + "draft" + " .!" * 500
     assert cpu_seconds(lambda: list(pr_format_check.title_errors(long_title))) < 0.1
+
+    for adversarial in (
+        "Closes #12\nWhat: [a](" + "x" * 20000,
+        "Closes #12\nWhat: " + "[" * 10000 + "a](" + "x" * 10000,
+        "Closes #12\nWhat: <a" + " " * 20000 + "!",
+        "Closes #12\nWhat: " + "[a](()" * 5000,
+        "Closes #12\nWhat: " + "<a " * 10000 + "!",
+    ):
+        assert cpu_seconds(lambda: list(pr_format_check.body_errors(adversarial))) < 0.1
 
 
 def test_preflight_requires_an_approved_pull_request_opener(root, commit_identity_policy):
