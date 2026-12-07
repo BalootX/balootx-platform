@@ -1,25 +1,28 @@
-import {expect, test, type Locator, type Page, type TestInfo} from '@playwright/test';
+import {expect, test, type Locator, type Page, type Route, type TestInfo} from '@playwright/test';
 
 const registry = '/api/v1/configuration-registry';
 const profiles = '/api/v2/configuration/profiles';
 const savedValue = '0.57';
 const unsavedValue = '0.79';
 
-async function seedPerformanceDraft(page: Page, testInfo: TestInfo, caseNumber = 0) {
+async function seedPerformanceDraft(page: Page, testInfo: TestInfo, caseNumber = 0, seedPublished = true) {
   const active = await page.request.get(`${registry}/resolve`);
   expect(active.ok()).toBe(true);
-  const {performance: payload} = (await active.json()).profiles;
+  const {profiles: {performance: payload}, profileRevisions} = await active.json();
   const seed = {family: 'performance', scope: 'room', scopeKey: `unsaved-settings-${testInfo.project.name}-${caseNumber}`};
   payload.profile.version = `99.7.${caseNumber * 2 + (testInfo.project.name === 'mobile-touch-chrome' ? 2 : 1)}`;
-  const sourceResponse = await page.request.post(profiles, {data: {...seed, payload, publish: true}});
-  expect(sourceResponse.status()).toBe(201);
-  const {revisionId: publishedId} = await sourceResponse.json();
+  let publishedId = profileRevisions.performance.revisionId as string;
+  if (seedPublished) {
+    const sourceResponse = await page.request.post(profiles, {data: {...seed, payload, publish: true}});
+    expect(sourceResponse.status()).toBe(201);
+    publishedId = (await sourceResponse.json()).revisionId;
+  }
   payload.profile.status = 'draft';
   payload.budgets.legal_moves_p95_ms = Number(savedValue);
   const draftResponse = await page.request.post(profiles, {data: {...seed, payload, publish: false}});
   expect(draftResponse.status()).toBe(201);
   const {revisionId: draftId} = await draftResponse.json();
-  return {publishedId: publishedId as string, draftId: draftId as string};
+  return {publishedId, draftId: draftId as string};
 }
 
 for (const mobile of [false, true]) {
@@ -184,8 +187,8 @@ for (const mobile of [false, true]) {
   });
 }
 
-async function openDraft(page: Page, testInfo: TestInfo, caseNumber: number) {
-  const ids = await seedPerformanceDraft(page, testInfo, caseNumber);
+async function openDraft(page: Page, testInfo: TestInfo, caseNumber: number, seedPublished = true) {
+  const ids = await seedPerformanceDraft(page, testInfo, caseNumber, seedPublished);
   await page.goto('/configuration-studio');
   const families = page.locator('.family-select select');
   const performance = families.locator('option[value="performance"]');
@@ -357,6 +360,160 @@ for (const mode of ['desktop', '@mobile']) {
       await expect(publish).toBeEnabled();
     });
   }
+}
+
+async function openDraftProof(page: Page, testInfo: TestInfo, caseNumber: number) {
+  const draft = await openDraft(page, testInfo, caseNumber, false);
+  const {items} = await (await page.request.get(`${registry}/bundles`)).json();
+  const base = items.find((item: {status:string; componentRevisions:Record<string,string>}) =>
+    item.status === 'published' && item.componentRevisions.performance);
+  const basePicker = page.locator('.config-governance').getByLabel(/^حزمة المعاينة/);
+  const validate = page.getByRole('button', {name:'افحص المسودة', exact:true});
+  const compile = page.getByRole('button', {name:'جرّب التجميع', exact:true});
+  const publish = page.getByRole('button', {name:'نشر النسخة', exact:true});
+  const proof = page.locator('.draft-proof-flow');
+  await basePicker.selectOption(base.revisionId);
+  await draft.activate(validate);
+  await expect(proof.locator('.status')).toHaveText('المسودة سليمة');
+  await expect(compile).toBeEnabled();
+  return {...draft, validate, compile, publish, proof};
+}
+
+const bundlesPath = '/api/v2/configuration/bundles';
+const compileBundle = (url: URL) => url.pathname.startsWith(`${bundlesPath}/`) && url.pathname.endsWith(':compile');
+
+async function deliverPublishableCompilation(route: Route, beforeReply?: () => Promise<void>) {
+  const response = await route.fetch();
+  expect(response.ok()).toBe(true);
+  await beforeReply?.();
+  // Make eligibility observable even when the fixture's domain coverage is incomplete.
+  await route.fulfill({response, json:{...await response.json(), publishable:true}});
+}
+
+for (const mode of ['desktop', '@mobile']) {
+  test(`Settings refuses compilation from a concurrent save ${mode}`, async ({page, request}, testInfo) => {
+    const {activate, draftId, publishedId, revisions, field, validate, compile, publish, proof} =
+      await openDraftProof(page, testInfo, 17);
+    const path = `${profiles}/${draftId}`;
+    const initial = await request.get(path);
+    expect(initial.ok()).toBe(true);
+    const {payload, etag} = await initial.json();
+    payload.budgets.legal_moves_p95_ms = Number(unsavedValue);
+    const sourceMismatch = 'تغيّرت النسخة أثناء الفحص. افتحها مرة ثانية قبل النشر.';
+    const notice = page.getByRole('alert').filter({hasText:sourceMismatch});
+    let compilations = 0;
+    await page.route(compileBundle, async route => {
+      if (++compilations === 1) {
+        // Use a separate client to save B after validation of A and before the compiler reads.
+        const saved = await request.patch(path, {data:{payload, expectedEtag:etag}});
+        expect(saved.status()).toBe(200);
+        const {etag: savedEtag, payloadSha256} = await saved.json();
+        expect(savedEtag).toBeGreaterThan(etag);
+        const bundleRevision = new URL(route.request().url()).pathname.slice(bundlesPath.length + 1, -':compile'.length);
+        const resolved = await request.get(`${registry}/bundles/${bundleRevision}:resolve?allowDraft=true`);
+        expect(resolved.status()).toBe(200);
+        expect((await resolved.json()).profileRevisions.performance.payloadSha256).toBe(payloadSha256);
+      }
+      await deliverPublishableCompilation(route);
+    });
+    await activate(compile);
+    await expect(validate).toBeEnabled();
+    await expect(publish).toBeDisabled({timeout:5_000});
+    await expect(compile).toBeDisabled();
+    await expect(notice).toBeVisible();
+    await expect(proof.getByText(/حزمة المعاينة/)).toHaveCount(0);
+    await expect(field).toHaveValue(savedValue);
+
+    // Reopen the version to get B, then produce fresh proof against that ETag.
+    await revisions.selectOption(publishedId);
+    await expect(revisions).toHaveValue(publishedId);
+    await revisions.selectOption(draftId);
+    await expect(field).toHaveValue(unsavedValue);
+    await activate(validate);
+    await expect(compile).toBeEnabled();
+    await activate(compile);
+    await expect(publish).toBeEnabled();
+    await expect(notice).toHaveCount(0);
+  });
+
+  test(`Settings blocks Publish with unapplied JSON during compilation ${mode}`, async ({page}, testInfo) => {
+    const {activate, openRaw, raw, field, save, validate, compile, publish, proof} =
+      await openDraftProof(page, testInfo, 18);
+    let publishRequests = 0;
+    await page.route(url => url.pathname.endsWith(':publish'), async route => {
+      publishRequests++;
+      await route.fulfill({status:409, json:{detail:'synthetic publish prevention'}});
+    });
+    await openRaw();
+    const original = await raw.inputValue();
+    const invalid = original.slice(0, -1);
+    let started!: () => void;
+    let complete!: () => void;
+    const requested = new Promise<void>(resolve => { started = resolve; });
+    const held = new Promise<void>(resolve => { complete = resolve; });
+    await page.route(compileBundle, route => deliverPublishableCompilation(route, async () => {
+      started();
+      await held;
+    }));
+    try {
+      await activate(compile);
+      await requested;
+      await raw.fill(invalid);
+      await expect(raw).toHaveAttribute('aria-invalid', 'true');
+    } finally {
+      complete();
+    }
+    await expect(proof.locator('.status')).toHaveText('التغطية كاملة');
+    await expect(publish).toBeDisabled({timeout:5_000});
+    await expect(compile).toBeDisabled();
+    await expect(validate).toBeDisabled();
+    await publish.dispatchEvent('click');
+    await expect(raw).toHaveValue(invalid);
+    const pending = JSON.parse(original);
+    pending.budgets.legal_moves_p95_ms = Number(unsavedValue);
+    await raw.fill(JSON.stringify(pending, null, 2));
+    await expect(publish).toBeDisabled();
+    await activate(page.locator('.raw-json-fallback').getByRole('button', {name:'طبّق JSON الصحيح', exact:true}));
+    await expect(field).toHaveValue(unsavedValue);
+    await activate(save);
+    await expect(validate).toBeEnabled();
+    await expect(publish).toBeDisabled();
+    await activate(validate);
+    await expect(compile).toBeEnabled();
+    await activate(compile);
+    await expect(publish).toBeEnabled();
+    expect(publishRequests).toBe(0);
+  });
+
+  test(`Settings clears proof on an unavailable identity check and retains raw text ${mode}`, async ({page}, testInfo) => {
+    const {activate, draftId, openRaw, raw, validate, compile, publish, proof} =
+      await openDraftProof(page, testInfo, 19);
+    await openRaw();
+    const original = await raw.inputValue();
+    const invalid = original.slice(0, -1);
+    await page.route(compileBundle, route => deliverPublishableCompilation(route));
+    const path = `${registry}/profiles/${draftId}`;
+    const unavailable = await holdReply(page, path, 'GET', {status:503, json:{detail:'synthetic read failure'}});
+    try {
+      await activate(compile);
+      await unavailable.requested;
+      await raw.fill(invalid);
+      await unavailable.finish();
+    } finally {
+      unavailable.release();
+    }
+    await expect(page.getByRole('alert').filter({hasText:'تعذّر التحقق من النسخة بعد التجميع.'})).toBeVisible();
+    await expect(raw).toHaveValue(invalid);
+    await expect(proof.getByText(/حزمة المعاينة/)).toHaveCount(0);
+    await expect(publish).toBeDisabled();
+    await raw.fill(original);
+    await expect(validate).toBeEnabled();
+    await expect(compile).toBeDisabled();
+    await activate(validate);
+    await expect(compile).toBeEnabled();
+    await activate(compile);
+    await expect(publish).toBeEnabled();
+  });
 }
 
 for (const mode of ['desktop', '@mobile']) {
