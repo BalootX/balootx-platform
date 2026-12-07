@@ -710,6 +710,8 @@ for (const mobile of [false, true]) {
     const seat = page.locator('#research-decision-seat');
     const validation = page.locator('.scenario-validation-status .context-proof');
     const estimatePanel = page.locator('.scenario-estimate');
+    const estimateDigest = estimatePanel.locator(':scope > dl > div')
+      .filter({has: page.getByText('بصمة التقدير', {exact: true})}).locator('dd');
     const [validate, estimate, launch] = await page.locator('.scenario-action-buttons button').all();
     const activate = (locator: Locator) => mobile ? locator.tap() : locator.click();
     const recipeResponse = (action: 'validate' | 'estimate') => page.waitForResponse(
@@ -762,7 +764,8 @@ for (const mobile of [false, true]) {
     await horizon.fill('4');
     const originalPayload = await validateDraft();
     expect(await estimateDraft()).toEqual(originalPayload);
-    const originalEstimate = await estimatePanel.innerText();
+    const originalEstimate = await estimateDigest.innerText();
+    expect(originalEstimate).toMatch(/^[a-f0-9]{64}$/);
 
     await test.step('resume the draft and matching settled receipts without another request', async () => {
       await visitLibrary();
@@ -772,7 +775,7 @@ for (const mobile of [false, true]) {
       await expect(mode).toHaveValue('bounded');
       await expect(horizon).toHaveValue('4');
       await expect(validation).toBeVisible({timeout: 5_000});
-      await expect(estimatePanel).toHaveText(originalEstimate);
+      await expect(estimateDigest).toHaveText(originalEstimate);
       await expect(estimate).toBeEnabled();
       await expect(launch).toBeEnabled();
       await mode.scrollIntoViewIfNeeded();
