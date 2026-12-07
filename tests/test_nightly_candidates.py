@@ -1,10 +1,15 @@
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from io import BytesIO
 import json
+import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -485,8 +490,6 @@ def test_only_passing_media_enters_the_artifact(
 
 
 def test_hook_check_requires_the_receipt_for_the_exact_bundle(tmp_path, monkeypatch):
-    from contextlib import nullcontext
-
     bundle = tmp_path / "bundle.json"
     bundle.write_bytes(b"synthetic bundle")
     hook = tmp_path / "hook"
@@ -523,10 +526,11 @@ def test_hook_check_requires_the_receipt_for_the_exact_bundle(tmp_path, monkeypa
             nightly.write_json(hook / "hook-layout-evidence.json", receipt)
             return b"", b""
 
-        return nullcontext(
-            SimpleNamespace(communicate=communicate, poll=lambda: 0, returncode=0)
+        return SimpleNamespace(
+            communicate=communicate, returncode=0, stdout=BytesIO(), stderr=BytesIO()
         )
 
+    monkeypatch.setattr(nightly, "os", SimpleNamespace(name="posix"))
     monkeypatch.setattr(nightly.subprocess, "Popen", popen)
     nightly.check_hook(bundle, "a" * 64, hook)
     bundle.write_bytes(b"changed")
@@ -534,21 +538,93 @@ def test_hook_check_requires_the_receipt_for_the_exact_bundle(tmp_path, monkeypa
         nightly.check_hook(bundle, "a" * 64, hook)
 
 
-def test_interrupted_hook_terminates_its_process(tmp_path, monkeypatch):
-    from contextlib import nullcontext
+@pytest.fixture
+def start_hook_process(monkeypatch):
+    owned_processes = []
+    popen = subprocess.Popen
 
-    def communicate(**_):
-        raise nightly.PriorityBudgetExhausted
+    def start(source, marker):
+        process = popen(
+            [sys.executable, "-c", source, str(marker)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        owned_processes.append(process)
+        ready_by = time.monotonic() + 5
+        while not marker.exists() and time.monotonic() < ready_by:
+            time.sleep(0.01)
+        assert marker.exists()
+        monkeypatch.setattr(nightly.subprocess, "Popen", lambda *_, **__: process)
+        return process
 
-    process = SimpleNamespace(communicate=communicate, poll=lambda: None)
-    terminated = []
-    monkeypatch.setattr(
-        nightly.subprocess, "Popen", lambda *_, **__: nullcontext(process)
+    yield start
+
+    for process in owned_processes:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=2)
+        process.stdout.close()
+        process.stderr.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux hook process groups")
+@pytest.mark.real_clock
+@pytest.mark.parametrize("priority", [None, 0.20])
+def test_hook_deadline_kills_hook_without_sigterm_grace(
+    tmp_path, start_hook_process, priority
+):
+    process = start_hook_process(
+        "import signal, sys, time\n"
+        "from pathlib import Path\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "Path(sys.argv[1]).touch()\n"
+        "time.sleep(4)\n",
+        tmp_path / "ready",
     )
-    monkeypatch.setattr(nightly, "_terminate_process_tree", terminated.append)
+    expected = (
+        nightly.SearchBudgetExhausted if priority is None else nightly.PriorityBudgetExhausted
+    )
+    started = time.monotonic()
+    with pytest.raises(expected) as caught:
+        with nightly.search_deadline(0.65):
+            with nightly.priority_alarm(None if priority is None else started + priority):
+                nightly.check_hook(tmp_path / "bundle.json", "a" * 64, tmp_path / "hook")
+    assert type(caught.value) is expected
+    assert time.monotonic() - started < 1.5
+    assert process.wait(timeout=0.5) == -signal.SIGKILL
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux hook process groups and procfs")
+@pytest.mark.real_clock
+def test_hook_deadline_kills_descendant_after_leader_exits(tmp_path, start_hook_process):
+    marker = tmp_path / "child.pid"
+    process = start_hook_process(
+        "import subprocess, sys\n"
+        "from pathlib import Path\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'])\n"
+        "Path(sys.argv[1]).write_text(str(child.pid))\n",
+        marker,
+    )
+    assert process.wait(timeout=2) == 0
+    descendant = int(marker.read_text())
+    assert os.getpgid(descendant) == process.pid
     with pytest.raises(nightly.PriorityBudgetExhausted):
-        nightly.check_hook(tmp_path / "bundle.json", "a" * 64, tmp_path / "hook")
-    assert terminated == [process]
+        with nightly.search_deadline(1):
+            with nightly.priority_alarm(time.monotonic() + 0.2):
+                nightly.check_hook(tmp_path / "bundle.json", "a" * 64, tmp_path / "hook")
+    proc_stat = Path(f"/proc/{descendant}/stat")
+    exit_by = time.monotonic() + 0.5
+    while time.monotonic() < exit_by:
+        try:
+            state = proc_stat.read_text().rsplit(")", 1)[1].split()[0]
+        except FileNotFoundError:
+            break
+        if state == "Z":
+            break
+        time.sleep(0.01)
+    else:
+        pytest.fail("the hook descendant survived into backfill")
 
 
 def test_pending_priority_signal_preserves_the_shard_deadline(monkeypatch):

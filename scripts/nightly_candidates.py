@@ -2,7 +2,7 @@
 
 import argparse
 from collections import Counter, deque
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -57,8 +57,6 @@ from baloot_platform.video.media_validation import (
     verify_snapshot_audio_stream,
     verify_snapshot_loudness,
 )
-from baloot_platform.video.remotion_renderer import _terminate_process_tree
-
 from scripts import render_research_notice as notice
 from scripts import viewer_seat_proof as viewer
 from scripts.remotion_image_parity import check_parity
@@ -478,18 +476,26 @@ def candidate_score(
 def check_hook(bundle_file, bundle_sha, output):
     renderer = REMOTION / "scripts/render-decision-clip.mjs"
     command = ["node", str(renderer), "--check-hook", str(bundle_file), str(output)]
-    with subprocess.Popen(
-        command,
-        cwd=REMOTION,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=os.name != "nt",
-    ) as process:
+    if os.name == "nt":
+        subprocess.run(command, cwd=REMOTION, capture_output=True, check=True, timeout=120)
+    else:
+        process = subprocess.Popen(
+            command, cwd=REMOTION, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
         try:
             stdout, stderr = process.communicate(timeout=120)
+        except BaseException:
+            # The group may outlive its leader. Kill it without a grace period
+            # or Popen's unbounded context-manager wait when time has run out.
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=0.05)
+            raise
         finally:
-            if process.poll() is None:
-                _terminate_process_tree(process)
+            process.stdout.close()
+            process.stderr.close()
         if process.returncode:
             raise subprocess.CalledProcessError(
                 process.returncode, command, stdout, stderr
