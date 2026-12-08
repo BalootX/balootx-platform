@@ -22,6 +22,7 @@ CustodyStatus = Literal["VERIFIED", "REFUSED", "UNKNOWN"]
 Record = Literal[
     "gate-admission", "gate-conflict", "intent", "terminal", "reconciliation", "withdrawal", "post-ack-health",
     "custody-attempt", "custody-check", "custody-staged", "custody-refusal", "custody-unknown-intake", "master-notice",
+    "gate-nonrelease", "gate-hold-resolved",
 ]
 _POST_ID = re.compile(r"[0-9]{19}")
 _CONFIRMATION_WINDOW = timedelta(seconds=120)

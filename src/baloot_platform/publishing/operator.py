@@ -4,12 +4,11 @@ from __future__ import annotations
 
 from base64 import b64decode
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import InitVar, asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
 import re
-from subprocess import TimeoutExpired
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from jsonschema import Draft202012Validator, ValidationError
@@ -51,7 +50,7 @@ class ScheduledSlot:
 
 
 @dataclass(frozen=True, slots=True)
-class StandingDecision:
+class _GateAdmission:
     invocation_sha256: str
     exit_status: int
     output: bytes
@@ -108,7 +107,7 @@ class GateCommandResult:
         return self.status == "EVIDENCE_ONLY" and self.hold_reason == _GATE_CONFLICT
 
     @property
-    def admission(self) -> StandingDecision | None:
+    def admission(self) -> _GateAdmission | None:
         if (
             self.status != "ADMITTED" or self.gate_exit_status != 0 or self.decision is None
             or self.invocation_sha256 is None or self.audit_bytes is None
@@ -119,7 +118,14 @@ class GateCommandResult:
             or self.decision["reasons"] != [] or _encode(self.decision["auditRow"]) + b"\n" != self.audit_bytes
         ):
             return None
-        return StandingDecision(self.invocation_sha256, self.gate_exit_status, _encode(self.decision), self.audit_bytes)
+        return _GateAdmission(self.invocation_sha256, self.gate_exit_status, _encode(self.decision), self.audit_bytes)
+
+    @property
+    def known_nonrelease(self) -> bool:
+        return (
+            self.status == "EVIDENCE_ONLY" and self.hold_reason != _GATE_CONFLICT and self.gate_exit_status == 1
+            and self.decision is not None and self.decision["decision"] == "NEVER_POST"
+        )
 
     @property
     def settled_readback(self) -> bool:
@@ -129,9 +135,10 @@ class GateCommandResult:
             return True
         if self.status != "EVIDENCE_ONLY" or self.decision is None:
             return False
-        return (
-            self.gate_exit_status == 0 and self.decision["decision"] == "RELEASED" and self.audit_bytes is not None
-        ) or (self.gate_exit_status == 1 and self.decision["decision"] == "NEVER_POST")
+        return self.known_nonrelease or (
+            self.hold_reason is None and self.gate_exit_status == 0 and self.decision["decision"] == "RELEASED"
+            and self.audit_bytes is not None
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,8 +199,12 @@ def _verified_audit(value: dict) -> bytes | None:
 class CommandStandingGate:
     """Map the protected version 1 standing gate commands without replay."""
 
-    exchange: Callable[[bytes], CommandReply]
+    exchange: InitVar[Callable[[bytes], CommandReply]]
     schema: GateReplySchema
+    _transport: Callable[[bytes], CommandReply] = field(init=False, repr=False)
+
+    def __post_init__(self, exchange: Callable[[bytes], CommandReply]) -> None:
+        object.__setattr__(self, "_transport", exchange)
 
     def _invoke_reserved(
         self, request: GateRequest, account: LockedSlot, pending: PendingAction,
@@ -224,8 +235,8 @@ class CommandStandingGate:
 
     def _exchange(self, operation: str, request: bytes, expected_invocation: str) -> GateCommandResult:
         try:
-            reply = self.exchange(request)
-        except (OSError, TimeoutExpired, CustodyUncertain):
+            reply = self._transport(request)
+        except Exception:
             return GateCommandResult("UNCERTAIN", invocation_sha256=expected_invocation)
         statuses: dict[int, GateCommandStatus] = {
             0: "ADMITTED", 10: "EVIDENCE_ONLY", 2: "REFUSED", 3: "UNCERTAIN", 4: "ABSENT",
@@ -243,6 +254,8 @@ class CommandStandingGate:
                 raise ValueError("invalid gate command response shape")
             invocation, exit_status = value["invocation_sha256"], value["gate_exit_status"]
             decision, hold_reason = value["decision"], value["hold_reason"]
+            if decision is not None and any(type(reason) is not str for reason in decision["reasons"]):
+                raise ValueError("invalid standing gate decision reasons")
             if status == "EVIDENCE_ONLY" and hold_reason == _GATE_CONFLICT:
                 if not is_digest(invocation) or invocation == expected_invocation:
                     raise ValueError("invalid standing gate conflict binding")
@@ -272,7 +285,7 @@ class CommandStandingGate:
                 and decision["reasons"] == [] and raw is not None
                 or exit_status == 1 and decision is not None and decision["decision"] == "NEVER_POST"
                 and audit_receipt is not None and audit_receipt["pending_count"] == 0
-                and (raw is not None or audit_receipt["record_count"] == 0)
+                and (raw is not None or (audit_receipt["record_count"] == 0 and decision["auditRow"] == {}))
             ):
                 raise ValueError("gate readback has no verified terminal evidence")
             if status == "ABSENT" and (
@@ -428,7 +441,7 @@ def _live_matches(ports: PublishingPorts, intent: Intent) -> bool:
     )
 
 
-def _join_release(handoff: SlotHandoff, sealed: SealedSlot, decision: StandingDecision, now: str) -> bool:
+def _join_release(handoff: SlotHandoff, sealed: SealedSlot, decision: _GateAdmission, now: str) -> bool:
     audit_bytes = decision.committed_audit
     if (
         type(decision.exit_status) is not int or decision.exit_status != 0 or type(audit_bytes) is not bytes
@@ -531,10 +544,21 @@ def _refusal(
     )
 
 
+def _hold_cleared(ports: PublishingPorts, hold: DayHold) -> bool:
+    if hold.reason == "GATE_UNCERTAIN":
+        try:
+            with ports.state.lock(hold.sha256) as resolution:
+                if resolution.read("gate-hold-resolved") == {"hold_sha256": hold.sha256}:
+                    return True
+        except (OSError, ValueError, SlotBusy):
+            pass
+    return ports.owner_cleared(hold) is True
+
+
 def _retain_day_hold(account: LockedSlot, ports: PublishingPorts, hold: DayHold) -> DayHold:
     cleared = next((
         old for old in account.day_holds()
-        if old.utc_day == hold.utc_day and old.slot_utc < hold.slot_utc and ports.owner_cleared(old) is True
+        if old.utc_day == hold.utc_day and old.slot_utc < hold.slot_utc and _hold_cleared(ports, old)
     ), None)
     return account.hold_day(hold, cleared=cleared)
 
@@ -548,7 +572,7 @@ def _active_hold(account: LockedSlot, ports: PublishingPorts, schedule: Schedule
     for hold in account.day_holds():
         if hold.account_binding_sha256 != schedule.account_binding_sha256:
             raise ValueError("day hold account mismatch")
-        if ports.owner_cleared(hold) is not True:
+        if not _hold_cleared(ports, hold):
             return hold
     return None
 
@@ -625,6 +649,31 @@ def _original_gate_invocation(slot: LockedSlot, pending: PendingAction) -> str |
     return original
 
 
+def _settle_gate_nonrelease(
+    slot: LockedSlot, account: LockedSlot, ports: PublishingPorts, schedule: ScheduledSlot,
+    pending: PendingAction, result: GateCommandResult,
+) -> None:
+    if result.decision is None:
+        raise ValueError("gate non-release decision missing")
+    proof = {
+        "invocation_sha256": pending.gate_invocation_sha256,
+        "decision_sha256": sha256(_encode(result.decision)).hexdigest(),
+        "audit_sha256": sha256(result.audit_bytes).hexdigest() if result.audit_bytes is not None else None,
+    }
+    if slot.commit_once("gate-nonrelease", proof).value != proof:
+        raise OSError("gate non-release evidence readback mismatch")
+    refusal = _refusal(slot, ports, None, "GATE_REFUSED")
+    if not _hold(ports, schedule, refusal, "GATE_REFUSED").hold_notification_verified:
+        return
+    for hold in account.day_holds():
+        if hold.intent_id == pending.intent_id and hold.reason == "GATE_UNCERTAIN":
+            mark = {"hold_sha256": hold.sha256}
+            with ports.state.lock(hold.sha256) as resolution:
+                if resolution.commit_once("gate-hold-resolved", mark).value != mark:
+                    raise OSError("gate HOLD resolution readback mismatch")
+    account.set_pending_action(pending, None)
+
+
 def _settle_custody(account: LockedSlot, key: str, result: PublishResult) -> PublishResult:
     if result.custody_verified:
         pending = account.pending_action()
@@ -644,7 +693,7 @@ def _settle_without_native(slot: LockedSlot, account: LockedSlot, result: Publis
         account.set_pending_action(pending, None)
 
 
-def _gate_admission_record(admission: StandingDecision) -> dict:
+def _gate_admission_record(admission: _GateAdmission) -> dict:
     return {
         "invocation_sha256": admission.invocation_sha256,
         "audit_sha256": sha256(admission.committed_audit).hexdigest(),
@@ -702,21 +751,24 @@ def readback_slot_gate(
         if pending is None or pending.stage != "GATE" or pending.intent_id != slot.intent_id:
             raise ValueError("no standing gate action awaits readback")
         terminal = load_terminal(slot, None)
-        if terminal is not None and terminal.status == "NOT_POSTED" and slot.read("gate-admission") is not None:
+        known_refusal = terminal is not None and terminal.status == "NOT_POSTED" and slot.read("gate-admission") is not None
+        if known_refusal:
             _settle_without_native(slot, account, PublishResult(terminal))
-            outcome = None
-        else:
-            outcome = _hold_gate(slot, account, ports, pending)
         original = _original_gate_invocation(slot, pending)
         invocation = original or pending.gate_invocation_sha256
         try:
             result = gate.gate_readback(pending.intent_id, invocation)
         except (OSError, CustodyUncertain):
             result = GateCommandResult("UNCERTAIN", invocation)
-        if outcome is not None and original is None and result.invocation_conflict:
+        if known_refusal:
+            return result
+        if original is None and result.invocation_conflict:
             _record_gate_conflict(slot, pending, result.invocation_sha256)
-            outcome = _hold_gate(slot, account, ports, pending)
             original = result.invocation_sha256
+        if original is None and result.known_nonrelease and result.invocation_sha256 == invocation:
+            _settle_gate_nonrelease(slot, account, ports, schedule, pending, result)
+            return result
+        outcome = _hold_gate(slot, account, ports, pending)
         if original is not None:
             if result.invocation_sha256 != original:
                 result = GateCommandResult("UNCERTAIN", original)
@@ -1039,7 +1091,8 @@ def _publish_locked(
     if blocked is not None:
         return replace(blocked, terminal=terminal)
     if terminal is not None:
-        return PublishResult(terminal, hold_reason=terminal.reason)
+        reason = "GATE_REFUSED" if slot.read("gate-nonrelease") is not None else terminal.reason
+        return PublishResult(terminal, hold_reason=reason)
     if pending is not None and pending.stage == "NATIVE":
         return _refusal(slot, ports, None, "INTENT_VERIFIED_ABSENT")
     if isinstance(decision, GateCommandResult):
