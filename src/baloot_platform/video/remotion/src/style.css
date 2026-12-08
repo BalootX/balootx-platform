@@ -4,10 +4,33 @@
 }
 
 .canvas {
+  /* Older bundles omit the inset profile and use the original vertical margins. */
+  --safe-top: 180px;
+  --safe-right: 72px;
+  --safe-bottom: 300px;
+  --safe-left: 72px;
+  --notice-height: 116px;
+  --hud-top: calc(var(--safe-top) + 12px);
+  --north-fan-top: max(calc(var(--safe-top) + 200px), calc(var(--hud-top) + 144px));
+  --north-row-top: calc(var(--north-fan-top) + 94px);
+  --table-top: calc(var(--north-row-top) + 66px);
+  --side-row-width: min(208px, calc((100% - var(--safe-left) - var(--safe-right)) / 4));
+  --hand-depth: 324px;
+  --prompt-offset: 106px;
+  --viewer-reveal-offset: 86px;
+  --hand-top: calc(100% - var(--safe-bottom) - var(--hand-depth));
+  --prompt-top: calc(var(--hand-top) - var(--prompt-offset));
+  --viewer-reveal-bottom: calc(var(--hand-top) - var(--viewer-reveal-offset));
+  /* Allow for the widest card's rotated corners and translated center. */
+  --hand-fan-span: calc(var(--canvas-width) - 2 * max(var(--safe-left), var(--safe-right)) - 248px);
   overflow: hidden;
   color: var(--mj-sand);
   font-family: NotoSansArabic, Arial, sans-serif;
   background: radial-gradient(ellipse 80% 55% at 50% 46%, var(--mj-w1) 0%, var(--mj-w2) 48%, var(--mj-w3) 100%);
+}
+
+.canvas.has-research-notice {
+  --hud-top: calc(var(--safe-top) + var(--notice-height) + 28px);
 }
 
 .canvas b,
@@ -86,13 +109,13 @@
   left: 40px;
 }
 
-/* ---- Top bar (plaque default): x 72-1008, y 192-320, grid 1fr | 168 | 1fr ---- */
+/* ---- Top bar (plaque default), grid 1fr | 168 | 1fr ---- */
 .broadcast-hud {
   position: absolute;
   z-index: 50;
-  top: 192px;
-  left: 72px;
-  width: 936px;
+  top: var(--hud-top);
+  right: var(--safe-right);
+  left: var(--safe-left);
   height: 128px;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 168px minmax(0, 1fr);
@@ -380,7 +403,7 @@
 
 /* HUD: slim (96px tall, no bars, smaller medallion). */
 .hud-slim {
-  top: 200px;
+  top: calc(var(--hud-top) + 8px);
   height: 96px;
   grid-template-columns: minmax(0, 1fr) 128px minmax(0, 1fr);
 }
@@ -473,7 +496,7 @@
   z-index: 30;
   top: 0;
   left: 0;
-  width: 0;
+  width: 100%;
   height: 0;
 }
 
@@ -484,8 +507,8 @@
 }
 
 .backs-north {
-  top: 380px;
-  left: 430px;
+  top: var(--north-fan-top);
+  left: calc(50% - 110px);
   transform: rotate(180deg);
 }
 
@@ -515,26 +538,46 @@
 }
 
 .row-north {
-  top: 474px;
+  top: var(--north-row-top);
   left: 0;
   width: 1080px;
 }
 
 .row-west {
-  top: 900px;
-  left: 72px;
-  width: 208px;
+  left: var(--safe-left);
 }
 
 .row-east {
+  right: var(--safe-right);
+}
+
+.row-west,
+.row-east {
   top: 900px;
-  left: 800px;
-  width: 208px;
+  width: var(--side-row-width);
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.seat-dock :is(.row-west, .row-east) .seat {
+  max-width: 100%;
+  height: auto;
+  min-height: 64px;
+}
+
+.seat-dock :is(.row-west, .row-east) .name {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.seat-dock :is(.row-west, .row-east) .count {
+  flex: none;
 }
 
 .row-south {
   z-index: 45;
-  top: 1234px;
+  top: calc(var(--hand-top) - 72px);
   left: 0;
   width: 1080px;
 }
@@ -590,21 +633,27 @@
   gap: 8px;
 }
 
-.tags-west {
-  top: 976px;
-  left: 72px;
-  width: 208px;
+:is(.row-west, .row-east) .seat-tags {
+  max-width: 100%;
+  flex-direction: column;
+  align-items: center;
 }
 
-.tags-east {
-  top: 976px;
-  left: 800px;
-  width: 208px;
+:is(.row-west, .row-east) .tag {
+  max-width: 100%;
+  height: auto;
+  min-height: 40px;
+  padding: 0 12px;
+  white-space: normal;
 }
 
-/* The tilted purchase card extends 16px above the badge row. */
-.tags-east > .tag.buyer:has(.pcard) {
-  margin-top: 8px;
+:is(.row-west, .row-east) .tag.buyer:has(.pcard) {
+  padding-block: 4px;
+}
+
+:is(.row-west, .row-east) .pcard {
+  flex: none;
+  margin: 0;
 }
 
 /* North and south side items sit in a lane around an invisible copy of the name pill,
@@ -612,9 +661,9 @@
 .seat-lane {
   position: absolute;
   z-index: 60;
-  left: 0;
+  right: var(--safe-right);
+  left: var(--safe-left);
   display: grid;
-  width: 1080px;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   column-gap: 16px;
@@ -622,22 +671,22 @@
 }
 
 .lane-north {
-  top: 474px;
+  top: var(--north-row-top);
   grid-template-rows: 64px;
 }
 
 .lane-south {
   z-index: 31;
-  top: 1180px;
+  top: calc(var(--viewer-reveal-bottom) - 40px);
   grid-template-rows: 40px;
 }
 
-/* The play prompt starts at y 1200. Leave room above it for the tilted card. */
+/* Leave room above the play prompt for the tilted card. */
 .lane-south.is-play-prompt {
-  top: 1140px;
+  top: calc(var(--prompt-top) - 60px);
 }
 
-/* Answer-only reveal: tags, name pill and choice badge share the lane bottom (y 1220),
+/* Answer-only reveal: tags, name pill and choice badge share the lane bottom,
    badge beside the pill (column gap), all clear of the raised card below. */
 .lane-south.is-reveal {
   z-index: 55;
@@ -654,10 +703,10 @@
 }
 
 .row-south.is-reveal {
-  top: 1156px;
+  top: calc(var(--viewer-reveal-bottom) - 64px);
 }
 
-/* Tray bottom meets the pill-row bottom (y 538): top lands near the design's 420. */
+/* Tray bottom meets the pill-row bottom. */
 .lane-north .ptray {
   align-self: end;
 }
@@ -684,7 +733,8 @@
 .seat-lane .seat-tags,
 .seat-lane .call,
 .seat-lane .ptray,
-.seat-lane .project-badge {
+.seat-lane .project-badge,
+:is(.row-west, .row-east) :is(.seat-tags, .call, .ptray, .project-badge) {
   position: relative;
   inset: auto;
   transform: none;
@@ -722,14 +772,14 @@
   transform: rotate(-6deg);
 }
 
-/* ---- Rug table x 150-930, y 540-1230; centre (540, 885) ---- */
+/* ---- Rug table ---- */
 .play-table {
   position: absolute;
   z-index: 10;
-  top: 540px;
+  top: var(--table-top);
+  bottom: calc(100% - var(--prompt-top) - 30px);
   left: 150px;
   width: 780px;
-  height: 690px;
   overflow: hidden;
 }
 
@@ -737,13 +787,17 @@
   position: absolute;
   top: 0;
   left: 0;
+  width: 100%;
+  height: 100%;
   filter: drop-shadow(0 26px 30px rgba(0, 0, 0, 0.55));
 }
 
 .watermark {
   position: absolute;
-  top: 102px;
+  top: calc(100% * 102 / 690);
   left: 82px;
+  width: 616px;
+  height: calc(100% * 486 / 690);
 }
 
 .trick-zone {
@@ -1113,7 +1167,7 @@
 .decision-prompt {
   position: absolute;
   z-index: 55;
-  top: 1200px;
+  top: var(--prompt-top);
   left: 0;
   display: flex;
   width: 1080px;
@@ -1175,9 +1229,9 @@
 .decision-choices {
   position: absolute;
   bottom: calc(100% + 16px);
-  left: 72px;
+  right: var(--safe-right);
+  left: var(--safe-left);
   display: flex;
-  width: 936px;
   flex-wrap: wrap;
   justify-content: center;
   gap: 12px;
@@ -1374,7 +1428,7 @@
   color: var(--mj-team-them-text);
 }
 
-/* ---- South: social handles and the hand (212x297, y 1306-1604) ---- */
+/* ---- South: social handles and the hand ---- */
 .social {
   position: absolute;
   z-index: 9;
@@ -1408,7 +1462,7 @@
 .observer-hand {
   position: absolute;
   z-index: 40;
-  top: 1306px;
+  top: var(--hand-top);
   left: 0;
   width: 1080px;
   height: 300px;
@@ -1471,7 +1525,7 @@
   left: 40px;
   display: flex;
   width: 1000px;
-  height: 116px;
+  height: var(--notice-height);
   align-items: center;
   gap: 20px;
   padding: 0 30px;
@@ -1479,6 +1533,14 @@
   background: var(--mj-research-red);
   color: var(--mj-white);
   box-shadow: 0 0 0 4px var(--mj-white), 0 14px 30px rgba(0, 0, 0, 0.55);
+}
+
+.rhead.research-notice {
+  top: var(--safe-top);
+  right: var(--safe-right);
+  left: var(--safe-left);
+  width: auto;
+  box-shadow: inset 0 0 0 4px var(--mj-white), 0 14px 30px rgba(0, 0, 0, 0.55);
 }
 
 .rhead-icon {

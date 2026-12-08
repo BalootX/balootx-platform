@@ -264,9 +264,9 @@ const MajlisFloor: React.FC = () => (
   </>
 );
 
-// Rug x 150-930, y 540-1230: fringe, triangle band, stripes, lattice field, vignette.
+// Rug artwork fits the space between the north seat and viewer controls.
 const MajlisRug: React.FC = () => (
-  <svg className="rug" width="780" height="690" viewBox="0 0 780 690" aria-hidden="true">
+  <svg className="rug" viewBox="0 0 780 690" preserveAspectRatio="none" aria-hidden="true">
     <rect x="24" y="0" width="732" height="22" fill="url(#mj-fringe)" /><rect x="24" y="668" width="732" height="22" fill="url(#mj-fringe)" />
     <rect x="0" y="20" width="780" height="650" rx="6" style={fill("ink")} />
     <rect x="10" y="30" width="760" height="630" style={fill("cream")} />
@@ -311,7 +311,8 @@ const SeatDock: React.FC<{
   count: number;
   active: boolean;
   name: string;
-}> = ({actualSeat, seat, count, active, name}) => (
+  children?: React.ReactNode;
+}> = ({actualSeat, seat, count, active, name, children}) => (
   <section
     className={`seat-dock dock-${seat} ${active ? "is-active" : ""}`}
     data-seat={actualSeat}
@@ -319,7 +320,10 @@ const SeatDock: React.FC<{
     data-card-back-count={Math.min(6, Math.max(0, count))}
   >
     <BackStack count={count} seat={seat} />
-    <div className={`seat-row row-${seat}`}><SeatPill count={count} name={name} active={active} /></div>
+    <div className={`seat-row row-${seat}`}>
+      <SeatPill count={count} name={name} active={active} />
+      {children}
+    </div>
   </section>
 );
 
@@ -781,7 +785,14 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
 
   const majlis = asRecord(bundle.presentation.majlis);
   const palette = asRecord(majlis.palette);
-  const paletteStyle = majlisPaletteStyle(palette);
+  const safe = asRecord(bundle.presentation.safe_areas);
+  const compositionStyle: React.CSSProperties = {
+    ...majlisPaletteStyle(palette),
+    ...Object.fromEntries(Object.entries({top: safe.top_px, right: safe.right_px, bottom: safe.bottom_px, left: safe.left_px})
+      .filter(([, inset]) => typeof inset === "number")
+      .map(([edge, inset]) => [`--safe-${edge}`, `${inset}px`])),
+    ...({"--canvas-width": `${bundle.render.width}px`} as React.CSSProperties),
+  };
   const hudStyle = governedChoice(majlis.hud, ["plaque", "slim", "cushions"] as const, "hud");
   const idBox = governedChoice(majlis.id_box, ["qr", "number"] as const, "id_box");
   // Publishable research notice: the design's red header band and a red code box, without audit marks.
@@ -950,7 +961,7 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
   ) : null;
 
   return (
-    <AbsoluteFill className={`canvas majlis ${rewinding || activeTimelineSegment?.stage === "rewind" ? "is-rewinding" : ""}`} dir="rtl" style={paletteStyle}>
+    <AbsoluteFill className={`canvas majlis${researchNotice ? " has-research-notice" : ""}${rewinding || activeTimelineSegment?.stage === "rewind" ? " is-rewinding" : ""}`} dir="rtl" style={compositionStyle}>
       <style>{`
         @font-face{font-family:NotoSansArabic;src:url('${staticFile("fonts/NotoSansArabic-Regular.ttf")}')}
         @font-face{font-family:NotoSansArabic;src:url('${staticFile("fonts/NotoSansArabic-Bold.ttf")}');font-weight:700}
@@ -1007,14 +1018,16 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
 
       {(["north", "west", "east"] as const).map((visualSeat) => {
         const actualSeat = actualAtVisual(visualSeat);
-        return <SeatDock key={visualSeat} actualSeat={actualSeat} seat={visualSeat} count={counts[actualSeat]} active={!showOutcome && currentPlayer === actualSeat} name={playerNames[actualSeat]} />;
+        return <SeatDock key={visualSeat} actualSeat={actualSeat} seat={visualSeat} count={counts[actualSeat]} active={!showOutcome && currentPlayer === actualSeat} name={playerNames[actualSeat]}>
+          {visualSeat !== "north" ? tagsFor(visualSeat) : null}
+          {visualSeat !== "north" ? playCallouts.filter((item) => item.visual === visualSeat).map((item) => item.node) : null}
+        </SeatDock>;
       })}
-      {(["west", "east"] as const).map((visualSeat) => <React.Fragment key={visualSeat}>{tagsFor(visualSeat)}</React.Fragment>)}
 
       <main className="play-table">
         {capturePlaybackDom ? <PlaybackDomArtifact frame={frame} /> : null}
         <MajlisRug />
-        {auditMedia ? <svg className="watermark" width="616" height="486" aria-hidden="true"><rect width="616" height="486" fill="url(#mj-wm)" /></svg> : null}
+        {auditMedia ? <svg className="watermark" aria-hidden="true"><rect width="100%" height="100%" fill="url(#mj-wm)" /></svg> : null}
         {biddingOpen ? <div className="setup-deck" aria-hidden="true">
           {[0, 1, 2].map((index) => (
             <svg key={index} className="deck" width="140" height="196" viewBox="0 0 84 118" style={{left: 246 + index * 4, top: 256 - index * 4}}><use href="#mj-cb" /></svg>
@@ -1061,7 +1074,7 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
       {setupAction ? <section className="call-layer" data-setup-action-index={setupActionIndex} data-setup-action-kind={String(setupAction.kind)} data-setup-actor={String(setupAction.seat)}>
         {setupCalls.filter((item) => item.visual !== "north").map((item) => item.node)}
       </section> : null}
-      {playCallouts.filter((item) => item.visual !== "north").map((item) => item.node)}
+      {playCallouts.filter((item) => item.visual === "south").map((item) => item.node)}
 
       <div className="seat-lane lane-north" dir="ltr">
         <div className="lane-side lane-start" dir="rtl">{tagsFor("north")}</div>
@@ -1125,10 +1138,10 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
           if (!isFlagship && frame > 0 && index === 0) return null;
           const middle = (hand.length - 1) / 2;
           const offset = index - middle;
-          const spacing = Math.min(102, 720 / Math.max(1, hand.length - 1));
+          const spacing = `calc(${offset} * min(102px, var(--hand-fan-span) / ${Math.max(1, hand.length - 1)}))`;
           const isRecommended = isActorChallenge && recommended?.id === card.id && showReveal;
           return <Card key={card.id} card={card} className={isRecommended ? "is-recommended" : ""} style={{
-            transform: `translateX(${offset * spacing}px) rotate(${offset * 1.8}deg) translateY(${isRecommended ? -34 : Math.abs(offset) * 4}px)`,
+            transform: `translateX(${spacing}) rotate(${offset * 1.8}deg) translateY(${isRecommended ? -34 : Math.abs(offset) * 4}px)`,
             zIndex: index + 1,
           }} />;
         })}
