@@ -419,6 +419,9 @@ def test_commit_identity_policy_schema(root, commit_identity_policy):
     for invalid in ([], [0], [True], ["123"], [123, 123]):
         with pytest.raises(ValidationError):
             validator.validate({**policy, "pullRequestOpenerIds": invalid})
+    for invalid in (0, True, "123"):
+        with pytest.raises(ValidationError):
+            validator.validate({**policy, "scheduledDispatchActorId": invalid})
     _, domain = rows[0]["email"].split("@", 1)
     test_domain = "example.test"
     for field, invalid in (
@@ -916,7 +919,7 @@ def test_commit_screen_workflow_loads_only_trusted_evaluator(root, tmp_path, scr
 def test_hosted_ci_contract(root):
     workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
     triggers = workflow[True]  # PyYAML's YAML 1.1 spelling of on.
-    assert triggers["schedule"] == [{"cron": "7 2,8,14,20 * * *"}]
+    assert set(triggers["schedule"][0]) == {"cron"}
     assert triggers["push"] == {"branches": ["main"]}
     assert triggers["merge_group"] == {"types": ["checks_requested"], "branches": ["main"]}
     assert "pull_request_target" not in triggers
@@ -941,12 +944,14 @@ def test_hosted_ci_contract(root):
                     assert condition.startswith(main_push) and "||" not in condition, name
             assert not step.get("continue-on-error")
     assert " ".join(jobs["ci-gate"]["name"].split()) == (
-        "${{ github.event_name == 'schedule' && 'Nightly full suite result' || "
+        "${{ (github.event_name == 'schedule' || inputs.scheduled-slot) && 'Nightly full suite result' || "
         "github.event_name == 'workflow_dispatch' && 'CI diagnostic result' || 'ci-gate' }}"
     )
-    assert " ".join(jobs["plan"]["if"].split()) == (
-        "${{ !inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}"
-    )
+    assert jobs["plan"]["needs"] == jobs["preflight"]["needs"] == "scheduled-slot"
+    assert jobs["plan"]["if"] == jobs["preflight"]["if"]
+    eligible = "(needs.scheduled-slot.result == 'skipped' || needs.scheduled-slot.outputs.slot)"
+    full_inputs = "!inputs.viewer-seat-proof && " + NO_QA_JOURNEY
+    assert jobs["plan"]["if"] == "${{ !cancelled() && " + eligible + " && " + full_inputs + " }}"
     assert jobs["plan"]["steps"][0]["with"]["fetch-depth"] == 2
     assert jobs["plan"]["steps"][-1]["env"] == {
         "PR_BASE": "${{ github.event.pull_request.base.sha }}",
@@ -969,10 +974,13 @@ def test_hosted_ci_contract(root):
         assert jobs[job]["if"] == predicate
     gate_step, nightly_receipt = jobs["ci-gate"]["steps"][-2:]
     assert gate_step["id"] == "validate-results"
-    assert gate_step["env"] == {"CI_RESULTS": "${{ toJSON(needs) }}"}
+    assert gate_step["env"] == {
+        "CI_RESULTS": "${{ toJSON(needs) }}", "CI_SLOT": "${{ needs.scheduled-slot.outputs.slot }}",
+    }
     assert gate_step["run"] == "python3 -P scripts/ci_scope.py gate"
     assert nightly_receipt["if"] == (
-        "${{ !cancelled() && github.event_name == 'schedule' && steps.validate-results.outcome != 'skipped' }}"
+        "${{ !cancelled() && (github.event_name == 'schedule' || inputs.scheduled-slot) "
+        "&& steps.validate-results.outcome != 'skipped' }}"
     )
     assert nightly_receipt["uses"].startswith("actions/upload-artifact@")
     assert nightly_receipt["with"] == {
@@ -982,14 +990,14 @@ def test_hosted_ci_contract(root):
         "retention-days": 7,
     }
     expected_producers = ci_scope.FULL | ci_scope.SCOPED.keys() | {
-        "plan", "preflight", "commit-screen", "dependency-review", "python-version-smoke", "python-affected",
+        "scheduled-slot", "plan", "preflight", "commit-screen", "dependency-review", "python-version-smoke", "python-affected",
     }
     assert set(jobs["ci-gate"]["needs"]) == expected_producers
     # Dev publication starts after ci-gate passes.
     assert set(jobs) == expected_producers | {
         "ci-gate", "viewer-seat-proof", "qa-journey", "dev-runtime",
     }
-    assert jobs["ci-gate"]["if"] == "${{ always() && !inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}"
+    assert jobs["ci-gate"]["if"] == "${{ always() && " + eligible + " && " + full_inputs + " }}"
     assert jobs["ci-gate"]["permissions"] == {"contents": "read", "pull-requests": "read"}
     review_step = next(step for step in jobs["ci-gate"]["steps"] if "GH_TOKEN" in step.get("env", {}))
     assert review_step["if"] == (
@@ -1818,7 +1826,8 @@ def test_qa_journey_dispatch_rejects_unknown_and_conflicting_choices(root, monke
     assert option["options"] == ["none", *journeys]
     job = workflow["jobs"]["qa-journey"]
     assert job["if"] == (
-        "${{ github.event_name == 'workflow_dispatch' && inputs.qa-journey && inputs.qa-journey != 'none' }}"
+        "${{ github.event_name == 'workflow_dispatch' && !inputs.scheduled-slot && "
+        "inputs.qa-journey && inputs.qa-journey != 'none' }}"
     )
     steps = {step.get("name"): step for step in job["steps"]}
     assert "go test -count=1 -json ./..." in steps["Exercise Go SDK"]["run"]
@@ -1965,7 +1974,7 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
     assert runtime["needs"] == ["ci-gate"]
     assert " ".join(runtime["if"].split()) == (
         "!cancelled() && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' && "
-        "(github.event_name == 'push' || (github.event_name == 'schedule' && github.ref_protected))"
+        "(github.event_name == 'push' || ((github.event_name == 'schedule' || inputs.scheduled-slot) && github.ref_protected))"
     )
     assert runtime["permissions"] == {
         "contents": "read",
@@ -1981,7 +1990,7 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
     )
     assert foundry["if"] == (
         "success() && github.ref == 'refs/heads/main' && "
-        "(github.event_name == 'push' || (github.event_name == 'schedule' && github.ref_protected))"
+        "(github.event_name == 'push' || ((github.event_name == 'schedule' || inputs.scheduled-slot) && github.ref_protected))"
     )
     assert jobs["foundry"]["outputs"]["dev-artifact-id"] == (
         "${{ steps." + foundry["id"] + ".outputs.artifact-id }}"
@@ -2007,15 +2016,17 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
     assert all(path in smoke["run"] for path in ("/healthz", "/readyz", "/foundry", "/foundry-assets/assets/"))
     assert attest["with"]["subject-path"] == "${{ runner.temp }}/dev-runtime.tar.gz"
     assert bundle["env"]["BUNDLE_PATH"] == "${{ steps.dev-attestation.outputs.bundle-path }}"
-    assert full["if"] == codeql["if"] == verify["if"] == "github.event_name == 'schedule'"
+    tier3_condition = "github.event_name == 'schedule' || inputs.scheduled-slot"
+    assert full["if"] == codeql["if"] == verify["if"] == tier3_condition
     assert full["with"]["name"] == "nightly-full-result-${{ github.run_attempt }}"
     assert full["with"]["digest-mismatch"] == "error"
     assert codeql["run"] == "python -I ci/tier3.py security"
     inventory = next(step for step in jobs["preflight"]["steps"] if step.get("id") == "tier3-inventory")
-    assert inventory["if"] == "github.event_name == 'schedule'"
+    assert inventory["if"] == tier3_condition
     assert inventory["env"]["TIER3_GATE_NAME"] == jobs["ci-gate"]["name"]
     assert jobs["preflight"]["outputs"]["tier3-jobs"] == "${{ steps.tier3-inventory.outputs.jobs }}"
     assert jobs["ci-gate"]["outputs"]["tier3-jobs"] == "${{ needs.preflight.outputs.tier3-jobs }}"
+    assert runtime["env"]["CI_SLOT"] == "${{ needs.ci-gate.outputs.scheduled-slot }}"
     assert codeql["env"]["TIER3_JOBS"] == "${{ needs.ci-gate.outputs.tier3-jobs }}"
     assert codeql["env"]["FOUNDRY_ARTIFACT_ID"] == verify["env"]["FOUNDRY_ARTIFACT_ID"] == artifact_id
     assert codeql["env"]["FOUNDRY_ARTIFACT_NAME"] == verify["env"]["FOUNDRY_ARTIFACT_NAME"] == foundry["with"]["name"]
@@ -2024,13 +2035,13 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
     assert verify["shell"] == "bash"
     assert verify["run"].splitlines()[-1] == "python -I ci/tier3.py lkgr"
     assert publish["with"]["name"] == (
-        "${{ format('{0}-{1}-{2}', github.event_name == 'schedule' && 'tier3-lkgr-runtime' || "
+        "${{ format('{0}-{1}-{2}', (github.event_name == 'schedule' || inputs.scheduled-slot) && 'tier3-lkgr-runtime' || "
         "'dev-runtime', github.sha, github.run_attempt) }}"
     )
     assert publish["with"]["path"].splitlines() == [
         "${{ runner.temp }}/dev-runtime.tar.gz",
         "${{ runner.temp }}/dev-runtime.intoto.jsonl",
-        "${{ github.event_name == 'schedule' && format('{0}/tier3-lkgr.json', runner.temp) || '' }}",
+        "${{ (github.event_name == 'schedule' || inputs.scheduled-slot) && format('{0}/tier3-lkgr.json', runner.temp) || '' }}",
     ]
 
 
@@ -2554,6 +2565,7 @@ def test_tier3_requires_complete_ordered_analysis_pages(monkeypatch, case, messa
 def tier3_full_suite():
     source = {
         "event": "schedule",
+        "slot": "2026-12-08T02:07:00Z",
         "ref": "refs/heads/main",
         "head": "a" * 40,
         "tree": "b" * 40,
@@ -2590,6 +2602,23 @@ def test_tier3_requires_green_full_suite_from_the_scheduled_attempt(tier3_full_s
     del full["producers"]["python-coverage"]
     with pytest.raises(ValueError, match="CI producers differ"):
         tier3.verify_full_suite(source, full)
+
+
+def test_tier3_requires_fallback_run_title_to_match_the_sealed_slot(monkeypatch, tier3_full_suite):
+    source, full = tier3_full_suite
+    source = {**source, "event": "workflow_dispatch"}
+    tier3.verify_full_suite(source, {**full, "event": source["event"]})
+    run = {
+        "id": int(source["runId"]), "run_attempt": int(source["runAttempt"]),
+        "event": source["event"], "path": tier3.CI_WORKFLOW,
+        "head_branch": "main", "head_sha": source["head"],
+        "display_title": f"ci.yml @ {source['slot']}",
+    }
+    monkeypatch.setattr(tier3, "api", lambda path: run)
+    tier3.require_ci_attempt(source)
+    run["display_title"] = "ci"
+    with pytest.raises(ValueError, match="differs from the scheduled source"):
+        tier3.require_ci_attempt(source)
 
 
 @pytest.fixture
@@ -3513,14 +3542,14 @@ def test_viewer_seat_proof_dispatch_and_nightly_use_the_same_pinned_cohort(root)
     option = workflow[True]["workflow_dispatch"]["inputs"]["viewer-seat-proof"]
     assert option["type"] == "boolean" and option["default"] is False
     jobs = workflow["jobs"]
-    assert jobs["preflight"]["if"] == "${{ !inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}"
     workflow_call = {"uses": "./.github/workflows/viewer-seat-proof.yml"}
     assert jobs["viewer-seat-proof"] == {
         **workflow_call,
-        "if": "${{ github.event_name == 'workflow_dispatch' && inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}",
+        "if": "${{ github.event_name == 'workflow_dispatch' && !inputs.scheduled-slot && "
+        "inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}",
     }
     assert {name for name, job in jobs.items() if "needs" not in job} == {
-        "plan", "preflight", "commit-screen", "dependency-review", "viewer-seat-proof", "qa-journey",
+        "scheduled-slot", "commit-screen", "dependency-review", "viewer-seat-proof", "qa-journey",
     }
     nightly = yaml.safe_load((root / ".github/workflows/nightly-candidates.yml").read_bytes())
     assert nightly["jobs"]["viewer-seat-proof"] == workflow_call
@@ -3726,6 +3755,7 @@ def full_gate_results(event):
     results = {job: {"result": "success"} for job in ci_scope.FULL | ci_scope.SCOPED.keys()
                | {"plan", "preflight", "commit-screen", "dependency-review", "python-affected", "python-version-smoke"}}
     results["plan"]["outputs"] = plan
+    results["scheduled-slot"] = {"result": "success" if event == "schedule" else "skipped"}
     results["dependency-review"]["result"] = ("success" if event == "pull_request" else "skipped")
     results["python-affected"]["result"] = "skipped"
     results["python-version-smoke"]["result"] = results["dependency-review"]["result"]
@@ -3773,21 +3803,25 @@ def test_gate_rejects_unproven_full_producers(event):
 
 
 @pytest.mark.parametrize("coverage_result", ["success", "failure", "skipped", None])
-def test_nightly_rollup_retains_exact_source_and_available_producer_results(tmp_path, monkeypatch, coverage_result):
+@pytest.mark.parametrize("event", ["schedule", "workflow_dispatch"])
+def test_nightly_rollup_retains_exact_source_and_available_producer_results(tmp_path, monkeypatch, coverage_result, event):
     head, tree = "a" * 40, "b" * 40
+    slot = "2026-12-08T02:07:00Z"
     results = full_gate_results("schedule")
     if coverage_result is None:
         del results["python-coverage"]
     else:
         results["python-coverage"]["result"] = coverage_result
     for key, value in {
-        "GITHUB_EVENT_NAME": "schedule",
+        "GITHUB_EVENT_NAME": event,
         "GITHUB_REF": "refs/heads/main",
         "GITHUB_SHA": head,
         "GITHUB_RUN_ID": "123",
         "GITHUB_RUN_ATTEMPT": "1",
         "RUNNER_TEMP": str(tmp_path),
         "CI_RESULTS": json.dumps(results),
+        "CI_SLOT": slot,
+        "SCHEDULED_SLOT_INPUT": slot if event == "workflow_dispatch" else "",
     }.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setattr(ci_scope.sys, "argv", ["ci_scope.py", "gate"])
@@ -3799,7 +3833,7 @@ def test_nightly_rollup_retains_exact_source_and_available_producer_results(tmp_
             ci_scope.main()
     receipt = json.loads((tmp_path / "nightly-full-result.json").read_bytes())
     assert receipt == {
-        "event": "schedule", "ref": "refs/heads/main", "runId": "123", "runAttempt": "1",
+        "event": event, "slot": slot, "ref": "refs/heads/main", "runId": "123", "runAttempt": "1",
         "eventHead": head, "head": head, "tree": tree, "profile": "full",
         "result": "success" if coverage_result == "success" else "failure",
         "producers": {name: job["result"] for name, job in results.items()},

@@ -147,7 +147,7 @@ def current_plan(event: str = "", base: str = "", head: str = "") -> dict:
     return full
 
 
-def validate_results(event: str, results: dict) -> None:
+def validate_results(event: str, results: dict, *, scheduled_slot: bool = False) -> None:
     """Require success from selected producers and an explicit skip from every other producer."""
     plan = results.get("plan", {})
     selection = plan.get("outputs")
@@ -161,6 +161,7 @@ def validate_results(event: str, results: dict) -> None:
         raise ValueError("invalid CI plan test list")
     full = selection["full"] == "true"
     expected = {
+        "scheduled-slot": "success" if event == "schedule" or scheduled_slot else "skipped",
         "plan": "success",
         "preflight": "success",
         "commit-screen": "skipped" if event in ("workflow_dispatch", "schedule") else "success",
@@ -185,16 +186,19 @@ def validate_results(event: str, results: dict) -> None:
 def validate_nightly_results(results: dict) -> None:
     head = git("rev-parse", "HEAD").decode("ascii").strip()
     event_head = os.environ["GITHUB_SHA"]
+    event = os.environ["GITHUB_EVENT_NAME"]
+    slot = os.environ["CI_SLOT"]
     result = "failure"
     try:
-        if head != event_head:
-            raise ValueError("nightly rollup checkout does not match the event head")
-        validate_results("schedule", results)
+        if head != event_head or not slot:
+            raise ValueError("nightly rollup requires the admitted slot and event checkout")
+        validate_results(event, results, scheduled_slot=True)
         result = "success"
     finally:
         plan_outputs = results.get("plan", {}).get("outputs")
         receipt = {
-            "event": "schedule",
+            "event": event,
+            "slot": slot,
             "ref": os.environ["GITHUB_REF"],
             "runId": os.environ["GITHUB_RUN_ID"],
             "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"],
@@ -249,7 +253,7 @@ def main() -> None:
             if (group["head_ref"] != os.environ["GITHUB_REF"] or group["head_sha"] != os.environ["GITHUB_SHA"]
                     or group["head_sha"] != checked_out):
                 raise ValueError("checkout or workflow context does not match the merge group head")
-        elif event == "schedule":
+        elif event == "schedule" or (event == "workflow_dispatch" and os.getenv("SCHEDULED_SLOT_INPUT")):
             if os.environ["GITHUB_REF"] != "refs/heads/main" or os.environ["GITHUB_REF_PROTECTED"] != "true":
                 raise ValueError("nightly CI requires protected main")
             if git("rev-parse", "HEAD").decode("ascii").strip() != os.environ["GITHUB_SHA"]:
@@ -261,7 +265,7 @@ def main() -> None:
     elif mode == "gate":
         event = os.environ["GITHUB_EVENT_NAME"]
         results = json.loads(os.environ["CI_RESULTS"])
-        if event == "schedule":
+        if event == "schedule" or (event == "workflow_dispatch" and os.getenv("SCHEDULED_SLOT_INPUT")):
             validate_nightly_results(results)
         else:
             validate_results(event, results)

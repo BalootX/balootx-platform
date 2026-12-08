@@ -13,11 +13,12 @@ from urllib.parse import urlencode
 from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ci.scheduled_slot_fallback import WORKFLOW as CI_WORKFLOW
+from ci.scheduled_slot_fallback import parse_timestamp, slot_title
 from scripts import ci_scope
 
 
 MAIN = "refs/heads/main"
-CI_WORKFLOW = ".github/workflows/ci.yml"
 MANAGED_WORKFLOW = "dynamic/github-code-scanning/codeql"
 PYTHON_MATRIX = re.compile(
     r"\$\{\{\s*fromJSON\(github\.event_name == 'pull_request' && '[^']+' \|\| '([^']+)'\)\s*\}\}"
@@ -37,6 +38,7 @@ BUILD_MODES = {
 def identity() -> dict:
     context = {
         "event": os.environ["GITHUB_EVENT_NAME"],
+        "slot": os.environ["CI_SLOT"],
         "ref": os.environ["GITHUB_REF"],
         "runId": os.environ["GITHUB_RUN_ID"],
         "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"],
@@ -48,12 +50,14 @@ def identity() -> dict:
         timeout=10,
     ).splitlines()
     if (
-        context["event"] != "schedule"
+        context["event"] not in ("schedule", "workflow_dispatch")
+        or (context["event"] == "workflow_dispatch" and os.environ.get("SCHEDULED_SLOT_INPUT") != context["slot"])
         or context["ref"] != MAIN
         or os.environ["GITHUB_REF_PROTECTED"] != "true"
         or checkout != context["head"]
     ):
         raise ValueError("LKGR requires the exact scheduled checkout of protected main")
+    parse_timestamp(context["slot"])
     return {**context, "tree": tree}
 
 
@@ -218,7 +222,8 @@ def require_ci_attempt(source: dict) -> None:
             run["head_branch"],
             run["head_sha"],
         )
-        != (run_id, attempt, "schedule", CI_WORKFLOW, "main", source["head"])
+        != (run_id, attempt, source["event"], CI_WORKFLOW, "main", source["head"])
+        or (source["event"] == "workflow_dispatch" and run["display_title"] != slot_title(parse_timestamp(source["slot"])))
     ):
         raise ValueError(
             "current provider CI run or attempt differs from the scheduled source"
@@ -551,7 +556,7 @@ def verify_full_suite(source: dict, full: dict) -> None:
         key: json.dumps(value)
         for key, value in ci_scope.current_plan("schedule").items()
     }
-    ci_scope.validate_results("schedule", results)
+    ci_scope.validate_results(source["event"], results, scheduled_slot=True)
 
 
 def verify_runtime_provenance(source: dict, verified: list) -> None:

@@ -1,4 +1,4 @@
-Follows engineering standard r51.
+Follows engineering standard r52.
 
 # BalootX delivery
 
@@ -78,7 +78,7 @@ For visual review, download these two artifacts from the same successful `main` 
 
 The main ruleset's CodeQL rule evaluates each PR at admission and blocks new high or critical alerts on lines the PR changes. The main-push scan surfaces alerts that arise only in the combined commit.
 
-The concurrency key uses the PR number to keep same-named branches from different forks in separate groups. A new run supersedes only the same PR's older run. Every other CI run has its own group.
+The concurrency key uses the PR number to keep same-named branches from different forks in separate groups. A new run supersedes only the same PR's older run. App fallback dispatches for the same scheduled slot share a group. Other runs have individual groups.
 
 Fix failed checks at the source and link the reproduction, log, trace or measurement that identifies the cause in the issue or PR. Do not rerun failures, widen deadlines or skip tests to get CI green. Keep real defects out of quarantine lists and known-failure entries. Keep authorization, privacy, migration and concurrency tests. Removing a test that only detects change requires two weeks of evidence. Follow the [test data and service rules](AGENTS.md#data-safety). Pin actions by full commit SHA, keep workflow defaults read-only, and grant writes only to jobs that need them. Keep secrets off fork runs and untrusted code off privileged triggers. A new `tests/test_*.py` file needs both `seconds` and `shardSeconds` entries in [.github/python-test-durations.json](.github/python-test-durations.json).
 
@@ -88,7 +88,9 @@ Fix failed checks at the source and link the reproduction, log, trace or measure
 
 ### Nightly full suite
 
-The [CI workflow](.github/workflows/ci.yml) schedules the full profile every six hours on GitHub-hosted runners. The cron starts after the top of each scheduled hour to reduce exposure to peak scheduling load. The plan requires protected `main` and binds the checkout to the scheduled event SHA. It uses both Python versions, the existing platform-specific owners and the same expected skip manifest as main push CI. The `Nightly full suite result` check is outside the merge gate.
+The [CI workflow](.github/workflows/ci.yml) schedules the full profile on GitHub-hosted runners. GitHub supplies the cron expression but omits the intended occurrence timestamp. A native run owns a slot when it is the first run created from the slot time up to, but excluding, 30 minutes later. The slot admission job records the UTC slot in its summary and skips the suite for late or duplicate arrivals. The plan requires protected `main` and binds the checkout to the event SHA. It uses both Python versions, the existing platform-specific owners and the same expected skip manifest as main push CI. The `Nightly full suite result` check is outside the merge gate. [GitHub schedule behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+
+Run `python3 -I ci/scheduled_slot_fallback.py --dispatch` from a protected `main` checkout through the project App helper with `actions=write`, using a single external timer. The default dry-run mode can use `actions=read`. The checker reads the live cron from `ci.yml` and rechecks the latest slot whose 30-minute window has closed immediately before dispatching a missing run. The fallback appears as `ci.yml @ <UTC slot>` and runs the same full profile and promotion gates. Look for the slot and actual trigger in `nightly-full-result-<attempt>`.
 
 BalootX QA records the start time from Actions and verifies the attempt, commit and tree using the digest-verified `nightly-full-result-<attempt>` artifact. The artifact retains the rollup result and producer conclusions for seven days, including when required work failed or was incomplete. Use the same run's Python shard receipts and coverage result to reconcile node and phase totals, and the producer logs and artifacts to identify failures. Record absent runs and absent rollup artifacts as missing evidence. Mark incomplete producer evidence as partial and keep unverified totals `UNKNOWN`.
 
