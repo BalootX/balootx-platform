@@ -1,4 +1,4 @@
-(function installCutoffGuard({deadline_ms, deadline_sha256, uncertainty_ms}) {
+(function installCutoffGuard({deadline_ms, deadline_sha256, uncertainty_ms, admit_margin_ms, authorization_token}) {
   "use strict";
 
   if (Object.hasOwn(window, "__balootCutoffGuard")) return;
@@ -7,8 +7,8 @@
   const drift_limit_ms = 1000;
   const wallNow = Date.now.bind(Date);
   const monotonicNow = performance.now.bind(performance);
-  const wallAnchor = wallNow();
   const monotonicAnchor = monotonicNow();
+  const wallAnchor = wallNow();
   // The renderer's epoch estimate also travels across documents in the browsing context.
   const rendererAnchor = performance.timeOrigin + monotonicAnchor;
   const epochAnchor = Math.max(wallAnchor, rendererAnchor);
@@ -17,15 +17,19 @@
   const observations = [];
   const clone = structuredClone.bind(window);
   let previousWall = wallAnchor;
-  let previousMonotonic = monotonicAnchor;
+  let previousMonotonic = monotonicNow();
   let clockFault = null;
+  let authorizedControl = null;
 
   function observeClock() {
+    const before = monotonicNow();
     const wall_ms = wallNow();
     const monotonic_ms = monotonicNow();
     const elapsed = monotonic_ms - monotonicAnchor;
     const remaining_ms = deadline_ms - Math.max(wall_ms, epochAnchor + elapsed);
-    if (!Number.isFinite(remaining_ms) || wall_ms < previousWall || monotonic_ms < previousMonotonic) {
+    // Wall samples are integer milliseconds. Bracket each to detect an offset step between sparse reads.
+    if (!Number.isFinite(remaining_ms) || wall_ms < previousWall || before < previousMonotonic
+        || wall_ms - previousWall + 1 < before - previousMonotonic) {
       clockFault ??= "CLOCK_DISCONTINUITY";
     } else if (Math.abs(wall_ms - wallAnchor - elapsed) > drift_limit_ms
         || Math.abs(wall_ms - rendererAnchor - elapsed) > drift_limit_ms) {
@@ -33,7 +37,8 @@
     }
     previousWall = wall_ms;
     previousMonotonic = monotonic_ms;
-    return {wall_ms, monotonic_ms, remaining_ms, reason: clockFault ?? (remaining_ms <= 0 ? "EXPIRED" : null)};
+    const cutoff = remaining_ms <= 0 ? "EXPIRED" : remaining_ms <= admit_margin_ms ? "ADMISSION_MARGIN" : null;
+    return {wall_ms, monotonic_ms, remaining_ms, reason: clockFault ?? cutoff};
   }
 
   function record(type, event_ms, clock) {
@@ -47,9 +52,15 @@
 
   const stop = Function.call.bind(Event.prototype.stopImmediatePropagation);
   const prevent = Function.call.bind(Event.prototype.preventDefault);
+  function activationClock() {
+    const clock = observeClock();
+    clock.reason ??= authorizedControl?.isConnected ? null : "NOT_AUTHORIZED";
+    return clock;
+  }
+
   function checkEvent(event) {
     if (event.type.startsWith("key") && !["Enter", " ", "Spacebar"].includes(event.key)) return;
-    const clock = observeClock();
+    const clock = activationClock();
     if (clock.reason) {
       stop(event);
       prevent(event);
@@ -74,7 +85,7 @@
     const invoke = Function.call.bind(form[type]);
     Object.defineProperty(form, type, {
       value: function (...args) {
-        const clock = observeClock();
+        const clock = activationClock();
         record(`form.${type}`, null, clock);
         if (!clock.reason) return invoke(this, ...args);
       },
@@ -83,7 +94,17 @@
 
   Object.defineProperty(window, "__balootCutoffGuard", {
     value: Object.freeze({
-      read: () => ({version, deadline_sha256, document_id, armed: observeClock().reason === null}),
+      read: () => ({
+        version, deadline_sha256, deadline_ms, admit_margin_ms, document_id,
+        max_touch_points: navigator.maxTouchPoints, armed: observeClock().reason === null,
+      }),
+      authorize: (token, expectedDocument, control) => {
+        if (token !== authorization_token || document_id !== expectedDocument || authorizedControl !== null
+            || control?.ownerDocument !== document || !control.isConnected || navigator.maxTouchPoints !== 0
+            || observeClock().reason) return false;
+        authorizedControl = control;
+        return true;
+      },
       observations: () => clone(observations),
     }),
   });
