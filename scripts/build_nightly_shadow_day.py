@@ -456,7 +456,7 @@ def slot_decision(args, slot, deadline, gate, bound_inputs, observe_history):
         gate, live, ledger["records"], candidates, captions, stamp, deadline,
         primary, reserves, eligible,
     )
-    return {**clip, "evidence": evidence, "historyObservedAtUtc": utc_text(observed)}
+    return {**clip, "evidence": evidence, "historyObservedAtUtc": utc_text(observed)}, ledger_bytes
 
 
 def slot_occupied(chronology, slot, deadline):
@@ -696,17 +696,9 @@ def commit_binding(record, receipt_digest, ledger_digest, clock):
 @dataclass(frozen=True)
 class SlotCommit:
     record: dict
-    clock: dict
     sample: ClockSample
     receipt_digest: str
     frame_digest: str
-
-    def verification_binding(self):
-        return {
-            "schemaVersion": 1, "status": "NEVER_POST", "submissionAttempts": 0,
-            "slotUtc": self.record["slotUtc"], "outcome": self.record["outcome"],
-            "receiptSha256": self.receipt_digest, "frameSha256": self.frame_digest,
-        }
 
 
 def committed_slot_record(destination, journal_source, common, admission):
@@ -732,20 +724,33 @@ def committed_slot_record(destination, journal_source, common, admission):
         admission.verify_sample(sample, utc_stamp(record["recordedAtUtc"]))
     except (OSError, ValueError, TypeError, KeyError, RecursionError, PlanError) as error:
         raise PlanError(reason) from error
-    return SlotCommit(record, clock, sample, receipt_digest, sha256(completion).hexdigest())
+    return SlotCommit(record, sample, receipt_digest, sha256(header + completion).hexdigest())
+
+
+def verification_result(commit, admission, sample, ledger_snapshot, locations_identity):
+    """Recompute the verified receipt claim from the same checks used at the live boundary."""
+    admission.verify_sample(sample, commit.sample.utc, commit.sample)
+    check_slot_inputs(commit.record, locations_identity, sha256(ledger_snapshot.encode("utf-8")).hexdigest())
+    return {
+        "schemaVersion": 1, "status": "NEVER_POST", "submissionAttempts": 0,
+        "slotUtc": commit.record["slotUtc"], "scheduleSha256": admission.schedule_digest,
+        "outcome": commit.record["outcome"], "receiptSha256": commit.receipt_digest,
+        "frameSha256": commit.frame_digest, "verifierInputs": commit.record["evidence"],
+        "verifiedSample": sample.encoded(), "ledgerSnapshot": ledger_snapshot,
+    }
 
 
 def verified_slot_sample(path, commit, admission):
     reason = "SLOT_VERIFICATION_EVIDENCE_UNVERIFIED"
     try:
         evidence = read_slot_object(path, reason)
-        binding = commit.verification_binding()
-        require(evidence.keys() == binding.keys() | {"verifiedSample"}
-                and all(type(evidence.get(key)) is type(value) and evidence[key] == value
-                        for key, value in binding.items()), reason)
         sample = decoded_clock_sample(evidence["verifiedSample"], admission.bound_ns)
-        admission.verify_sample(sample, commit.sample.utc, commit.sample)
-    except (OSError, ValueError, TypeError, KeyError, RecursionError, PlanError) as error:
+        expected = verification_result(commit, admission, sample, evidence["ledgerSnapshot"],
+                                       evidence["verifierInputs"]["locationsSha256"])
+        require(evidence.keys() == expected.keys()
+                and all(type(evidence[key]) is type(value) and evidence[key] == value
+                        for key, value in expected.items()), reason)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError, PlanError) as error:
         raise PlanError(reason) from error
     return sample
 
@@ -788,19 +793,23 @@ def read_reuse_ledger(args, trusted_locations, trusted_locator, expected_ledger)
         return verify_snapshot(rehash_ledger=True)
 
 
+def check_slot_inputs(record, locations_identity, ledger_digest):
+    evidence = record["evidence"]
+    require(locations_identity == evidence["locationsSha256"], "SLOT_LOCATIONS_BINDING_MISMATCH")
+    require(ledger_digest == evidence["ledgerSha256"],
+            "CANONICAL_LEDGER_CHANGED_SINCE_PREPARATION")
+
+
 def verify_prepared(record, admission, *, locations_identity, read_ledger, previous_samples=()):
     recorded = utc_stamp(record["recordedAtUtc"])
     before = admission.sample(recorded, *previous_samples)
     evidence = record["evidence"]
-    trusted_locations = evidence["locationsSha256"]
-    require(locations_identity == trusted_locations, "SLOT_LOCATIONS_BINDING_MISMATCH")
-    ledger_digest = evidence["ledgerSha256"]
-    require(read_ledger(trusted_locations, evidence["ledgerLocatorSha256"], ledger_digest) == ledger_digest,
-            "CANONICAL_LEDGER_CHANGED_SINCE_PREPARATION")
+    actual_ledger = read_ledger(evidence["locationsSha256"], evidence["ledgerLocatorSha256"], evidence["ledgerSha256"])
+    check_slot_inputs(record, locations_identity, actual_ledger)
     return admission.sample(recorded, before)
 
 
-def write_slot_record(args, destination, directory, admission, run_id):
+def write_slot_record(args, destination, directory, custody_path, custody, admission, run_id):
     slot, deadline = utc_text(admission.slot), admission.deadline
     same_boot = boot_clock_identity() == admission.boot
     if args.reconcile_slot is not None:
@@ -821,16 +830,21 @@ def write_slot_record(args, destination, directory, admission, run_id):
         "scheduleSha256": admission.schedule_digest,
     }
     journal = destination.with_suffix(".commit")
-    verification = destination.with_suffix(".verified.json")
+    verification = custody_path / destination.with_suffix(".verified.json").name
     recovery = destination.with_suffix(".unknown.json")
-    if recovery.exists() or recovery.is_symlink():
+
+    def recover():
         prior, _ = existing_slot_record(recovery, record)
         require(prior["outcome"] == "UNKNOWN", "INVALID_EXISTING_SLOT_RECORD")
-        # A file fsynced before its link may have survived an interruption before directory sync.
         os.fsync(directory)
         return prior, True
 
+    if args.reconcile_slot is None and (recovery.exists() or recovery.is_symlink()):
+        return recover()
+
     def unknown(reason):
+        if recovery.exists() or recovery.is_symlink():
+            return recover()
         handoff = {**record, "runId": run_id, "outcome": "UNKNOWN", "reason": reason,
                    "recordedAtUtc": utc_text(datetime.now(UTC))}
         write_handoff(recovery, handoff, directory_fd=directory)
@@ -843,7 +857,9 @@ def write_slot_record(args, destination, directory, admission, run_id):
                 commit = committed_slot_record(destination, source, record, admission)
                 verified = verified_slot_sample(verification, commit, admission)
                 prior = commit.record
+                os.fsync(custody)
                 if args.reconcile_slot is not None:
+                    os.fsync(source.fileno())
                     os.fsync(directory)
                     return {**prior, "outcome": "HISTORICAL", "historicalOutcome": prior["outcome"],
                             "preparationAuthority": "EXPIRED"}, True
@@ -889,7 +905,7 @@ def write_slot_record(args, destination, directory, admission, run_id):
             previous = admission.sample(admission.slot, previous)
             return previous.utc
 
-        decision = slot_decision(args, slot, deadline, gate, bound_inputs, observe_history)
+        decision, ledger_snapshot = slot_decision(args, slot, deadline, gate, bound_inputs, observe_history)
         ledger_pin = {"canonicalLedgerSha256": decision["evidence"]["ledgerSha256"]}
         inputs, _, gate_binding = bound_inputs
 
@@ -926,8 +942,9 @@ def write_slot_record(args, destination, directory, admission, run_id):
             require((durable.record, durable.sample) == (handoff, sampled_commit),
                     "SLOT_COMMIT_UNVERIFIED")
             verified = check_commit_boundary()
-            write_handoff(verification, {**durable.verification_binding(), "verifiedSample": verified.encoded()},
-                          directory_fd=directory)
+            proof = verification_result(durable, admission, verified, ledger_snapshot.decode("utf-8"),
+                                        gate_binding["locationsSha256"])
+            write_handoff(verification, proof, directory_fd=custody)
             readback = verified_slot_sample(verification, durable, admission)
             require(readback == verified, "SLOT_VERIFICATION_EVIDENCE_UNVERIFIED")
             check_commit_boundary()
@@ -989,7 +1006,7 @@ def run_slot(args):
                 custody_path = Path(f"/proc/self/fd/{custody}")
                 admission = load_slot_admission(custody_path / destination.with_suffix(".admission.json").name,
                                                 custody, stamp, windows, schedule_digest, bound_ns)
-                record, reused = write_slot_record(args, destination, directory, admission, run_id)
+                record, reused = write_slot_record(args, destination, directory, custody_path, custody, admission, run_id)
             finally:
                 os.close(custody)
         finally:
