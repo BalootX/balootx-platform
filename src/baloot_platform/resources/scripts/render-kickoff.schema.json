@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "additionalProperties": false,
-  "required": ["publicRemote", "mainRef", "maxReceiptAgeSeconds", "gitTimeoutSeconds", "excludedPaths", "nightlyPoolPaths"],
+  "required": ["publicRemote", "mainRef", "maxReceiptAgeSeconds", "gitTimeoutSeconds", "excludedPaths"],
   "properties": {
     "publicRemote": {
       "type": "string",
@@ -40,18 +40,7 @@
         "fetch": {"type": "integer", "minimum": 1}
       }
     },
-    "excludedPaths": {"$ref": "#/$defs/repositoryPaths"},
-    "nightlyPoolPaths": {
-      "type": "array",
-      "uniqueItems": true,
-      "items": {
-        "anyOf": [
-          {"$ref": "#/$defs/repositoryPath"},
-          {"const": "**/.gitattributes"}
-        ]
-      },
-      "contains": {"const": "scripts/render-kickoff.json"}
-    }
+    "excludedPaths": {"$ref": "#/$defs/repositoryPaths"}
   },
   "$defs": {
     "repositoryPaths": {
@@ -61,7 +50,7 @@
     },
     "repositoryPath": {
       "type": "string",
-      "pattern": "^(?!.*(?:^|/)\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$"
+      "pattern": "^(?!.*\\*\\*)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.*-]+$"
     }
   }
 }

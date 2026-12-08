@@ -141,19 +141,15 @@ reserve check failed. Only recognized public mechanism labels appear by name.
 
 For a successful scheduled run or an approved dispatch, the pool's producing
 commit must equal the observed protected `main` head or be its ancestor. For
-different commits, pickup uses GitHub Compare on the two pinned SHAs. Every
-changed path, including both sides of a rename, is checked against
-`nightlyPoolPaths`. Each entry matches an exact file or the contents of a
-directory. The checkout-attributes entry matches `.gitattributes` at any depth
-because Git can change the bytes of pinned inputs during checkout. Hosted
-preflight checks that the policy covers the nightly workflow's repository
-inputs, including the native configure tree, the active bundle's analysis and
-belief profiles, and Remotion's complete public asset directory, which the
-bundler copies recursively. The check treats tracked paths found in reachable
-source as possible inputs. This includes literals in containers, aliases and
-paths that match an interpolated expression. Paths with ambiguous use remain
-covered, so changes to referenced test and documentation files can make an
-older pool ineligible.
+different commits, pickup uses GitHub Compare on the two pinned SHAs. Changed
+paths affect the pool by default. The reviewed `excludedPaths` entries match
+literal files, directory contents, or a single-directory filename pattern.
+Added, copied and renamed files hold
+the pool, and `.gitattributes` stays in scope at every depth. The nightly jobs
+omit reviewed exclusions from the working tree before the producer runs.
+The commit and tree still bind the seal. Hosted preflight checks that the
+producer entry points, their imports and the literal workflow test targets
+remain available.
 [Pickup policy](../scripts/render-kickoff.json)
 
 Pickup holds with `PUBLIC_POOL_NOT_CURRENT_MAIN` for a producing-path change,

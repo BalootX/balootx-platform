@@ -1,19 +1,16 @@
 from __future__ import annotations
 
 import ast
-from fnmatch import fnmatchcase
-from glob import escape as escape_glob
 from importlib.util import resolve_name
 import json
 import os
-import posixpath
 import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tomllib
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from zipfile import ZipFile
 
 import yaml
@@ -144,351 +141,169 @@ def test_runtime_and_build_directories_are_not_tracked(root: Path) -> None:
     assert not [path for path in tracked if path.startswith(forbidden)]
 
 
-def _python_path_pattern(node):
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return escape_glob(node.value)
-    if isinstance(node, ast.JoinedStr):
-        # The operands supply the names for a separator-only interpolation.
-        # Their literals are visited separately.
-        if any(isinstance(part, ast.Constant) and part.value.strip("/") for part in node.values):
-            pattern = "".join(_python_path_pattern(part) or "*" for part in node.values)
-            return re.sub(r"\*{2,}", "*", pattern)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-        left = _python_path_pattern(node.left)
-        right = _python_path_pattern(node.right)
-        return posixpath.join(left, right or "*") if left else right
-    return None
-
-
-def _python_checkout_references(path, source, modules):
-    module = path.removeprefix("src/").removesuffix(".py").replace("/", ".")
-    package = module.removesuffix(".__init__") if path.endswith("/__init__.py") else module.rpartition(".")[0]
-    imports = set()
-    references = set()
-    patterns = set()
-    for node in ast.walk(ast.parse(source, filename=path)):
-        if isinstance(node, ast.Import):
-            imports.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            imported = node.module or ""
-            if node.level:
-                imported = resolve_name("." * node.level + imported, package)
-            imports.add(imported)
-            imports.update(f"{imported}.{alias.name}" for alias in node.names)
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            # A literal can reach a read through a container, alias or call.
-            references.add(node.value)
-        elif isinstance(node, ast.Call) and node.args:
-            target = node.args[0]
-            if not isinstance(target, ast.Constant) or not isinstance(target.value, str):
-                continue
-            function = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
-            if function in {"__import__", "import_module"}:
-                imports.add(resolve_name(target.value, package))
-        elif isinstance(node, (ast.JoinedStr, ast.BinOp)):
-            pattern = _python_path_pattern(node)
-            if pattern is not None:
-                patterns.add(pattern)
-
-    imported_files = set()
-    for name in imports:
-        while name:
-            if name in modules:
-                imported_files.add(modules[name])
-            name = name.rpartition(".")[0]
-    return references, patterns, imported_files
-
-
-def _renderer_checkout_paths(source, working_directory):
-    # Resolve checkout-relative path expressions used in bundler or copy inputs.
-    roots = dict.fromkeys(re.findall(
-        r"\b(?:const|let)\s+(\w+)\s*=\s*process\.cwd\(\)", source
-    ), working_directory)
-    directory_operand = r"\b(?:publicDir\s*:\s*|(?:cp|cpSync|copyDir|copySync)\(\s*)"
-    directory_arguments = set(re.findall(
-        rf"{directory_operand}(\w+)", source
-    ))
-    for literal in re.findall(rf"{directory_operand}['\"]([\w./-]+)['\"]", source):
-        yield posixpath.normpath(posixpath.join(working_directory, literal))
-    expressions = re.finditer(
-        r"(?:(?:const|let)\s+(\w+)\s*=\s*(?:process\.env\.\w+\s*\?\?\s*)?)?"
-        r"\bpath\.(?:join|resolve)\(\s*(\w+)((?:\s*,\s*['\"][\w./-]+['\"])+)\s*\)",
-        source,
-    )
-    for binding, base, arguments in (match.groups() for match in expressions):
-        if base not in roots:
-            continue
-        parts = re.findall(r"['\"]([\w./-]+)['\"]", arguments)
-        path = posixpath.normpath(posixpath.join(roots[base], *parts))
-        if binding:
-            roots[binding] = path
-        if not binding or binding in directory_arguments:
-            yield path
-
-
-def _nightly_checkout_inputs(root, tracked):
-    """Walk repository inputs from workflow commands, build roots and source references."""
+def _checkout_imports(root, tracked, entries):
     modules = {
         path.removeprefix("src/").removesuffix(".py").removesuffix("/__init__").replace("/", "."): path
         for path in tracked if path.endswith(".py")
     }
-    directories = {
-        parent.as_posix() for file in tracked for parent in PurePosixPath(file).parents
-        if parent != PurePosixPath(".")
-    }
-    checkout_paths = tracked | directories
-    files_by_suffix = {}
-    for file in tracked:
-        parts = file.split("/")
-        for start in range(len(parts)):
-            files_by_suffix.setdefault("/".join(parts[start:]), set()).add(file)
-    renderer_workdirs = set()
-    expanded_patterns = set()
-    workflows = {".github/workflows/nightly-candidates.yml"}
-    pending = workflows.copy()
-    inputs = {path for path in tracked if posixpath.basename(path) == ".gitattributes"}
+    pending = set(entries)
+    visited = set()
     while pending:
         path = pending.pop()
-        if path in inputs:
+        if path in visited:
             continue
-        inputs.add(path)
-        if path in directories:
-            pending.update(file for file in tracked if file.startswith(f"{path}/"))
-            continue
-        parent, name = posixpath.split(path)
-        suffix = Path(name).suffix
-        # Follow source references and asset manifests. Other data files are leaves.
-        if not (
-            (path in workflows or path.startswith("assets/"))
-            and suffix in {".yml", ".yaml", ".json"}
-            or name in {"CMakeLists.txt", "pyproject.toml"}
-            or path == "configs/bundle.yaml"
-            or suffix in {".py", ".cmake", ".cpp", ".h", ".mjs", ".js", ".ts", ".tsx", ".css"}
-            or path.startswith("configs/video/") and suffix == ".yaml"
-        ):
-            continue
-        source = (root / path).read_text(encoding="utf-8")
-        references = set(re.findall(r"[\w./-]+", source))
-        bases = ("", parent)
-        if path in workflows:
-            jobs = yaml.safe_load(source)["jobs"]
-            for job in jobs.values():
-                if job.get("uses", "").startswith("./"):
-                    workflow = job["uses"].removeprefix("./")
-                    if workflow not in workflows:
-                        workflows.add(workflow)
-                        inputs.discard(workflow)
-                        pending.add(workflow)
-                for step in job.get("steps", ()):
-                    run = step.get("run", "")
-                    for directory in re.findall(r"\bcmake -S ([\w./-]+)", run):
-                        pending.add(posixpath.join(directory, "CMakeLists.txt"))
-                    if run.startswith("npm ci"):
-                        directory = step["working-directory"]
-                        renderer_workdirs.add(directory)
-                        pending.add(directory)
-                    if re.search(r"\bpython -m pip install \.(?:\s|$)", run):
-                        pending.add("pyproject.toml")
-                        pending.update(tracked & {"setup.py", "setup.cfg", "MANIFEST.in"})
-        elif name == "CMakeLists.txt":
-            # Configure visits the native project, including sources of targets the job does not build.
-            pending.add(parent)
-        elif path == "pyproject.toml":
-            project = tomllib.loads(source)
-            setuptools = project["tool"]["setuptools"]
-            license_files = setuptools.get("license-files", [])
-            license_spec = project["project"].get("license")
-            if isinstance(license_spec, dict) and "file" in license_spec:
-                license_files = [*license_files, license_spec["file"]]
-            for pattern in license_files:
-                pending.update(
-                    tracked.intersection(file.relative_to(root).as_posix() for file in root.glob(pattern))
-                )
-            # A recursive package-data glob consumes the whole input tree.
-            package_roots = setuptools["packages"]["find"]["where"]
-            for package, patterns in setuptools.get("package-data", {}).items():
-                for pattern in patterns:
-                    directory, separator, _ = pattern.partition("/**/")
-                    if separator:
-                        for package_root in package_roots:
-                            tree = posixpath.join(package_root, package.replace(".", "/"), directory)
-                            if tree in directories:
-                                pending.add(tree)
-            continue
-        elif path == "configs/bundle.yaml":
-            components = yaml.safe_load(source)["components"]
-            references = {components["analysis"], components["belief"]}
-            bases = (parent,)
-        elif suffix == ".py":
-            references, patterns, imports = _python_checkout_references(path, source, modules)
-            pending.update(imports)
-            # A literal filename may be joined to a directory supplied at runtime.
-            for reference in references:
-                pending.update(files_by_suffix.get(posixpath.normpath(reference.lstrip("/")), ()))
-            bases += ("src/baloot_platform",)
-            for pattern in patterns:
-                variants = (pattern, pattern[2:]) if pattern.startswith("*/") else (pattern,)
-                for base in bases:
-                    for variant in variants:
-                        candidate = posixpath.normpath(posixpath.join(base, variant.lstrip("/")))
-                        if (
-                            candidate in expanded_patterns or candidate in {".", ".."}
-                            or candidate.startswith("../") or "\0" in candidate
-                        ):
-                            continue
-                        expanded_patterns.add(candidate)
-                        filename = posixpath.basename(variant)
-                        if "*" in filename and "/" in variant and filename.strip("*"):
-                            # An interpolated component can itself contain directories.
-                            pending.update(file for file in tracked if fnmatchcase(file, candidate))
-                        else:
-                            pending.update(
-                                tracked.intersection(file.relative_to(root).as_posix() for file in root.glob(candidate))
-                            )
-        elif suffix in {".mjs", ".js", ".ts", ".tsx"}:
-            for working_directory in renderer_workdirs:
-                if path.startswith(f"{working_directory}/"):
-                    pending.update(checkout_paths.intersection(_renderer_checkout_paths(source, working_directory)))
-
-        for reference in references:
-            for base in bases:
-                candidate = posixpath.normpath(posixpath.join(base, reference.lstrip("/")))
-                if candidate in tracked:
-                    pending.add(candidate)
-                if name == "CMakeLists.txt":
-                    subproject = f"{candidate}/CMakeLists.txt"
-                    if subproject in tracked:
-                        pending.add(subproject)
-
-    return inputs
+        visited.add(path)
+        module = path.removeprefix("src/").removesuffix(".py").replace("/", ".")
+        package = module.removesuffix(".__init__") if path.endswith("/__init__.py") else module.rpartition(".")[0]
+        imports = set()
+        for node in ast.walk(ast.parse((root / path).read_bytes(), filename=path)):
+            if isinstance(node, ast.Import):
+                imports.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                name = node.module or ""
+                if node.level:
+                    name = resolve_name("." * node.level + name, package)
+                imports.add(name)
+                imports.update(f"{name}.{alias.name}" for alias in node.names)
+            elif isinstance(node, ast.Call) and node.args:
+                function = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+                argument = node.args[0]
+                if function in {"__import__", "import_module"} and isinstance(argument, ast.Constant):
+                    if isinstance(argument.value, str):
+                        imports.add(resolve_name(argument.value, package))
+        for name in imports:
+            while name:
+                if name in modules:
+                    pending.add(modules[name])
+                name = name.rpartition(".")[0]
+    return visited
 
 
-def _uncovered_nightly_inputs(inputs, paths):
-    return sorted(path for path in inputs if not render_kickoff.nightly_pool_path_matches(path, paths))
-
-
-def test_nightly_pickup_policy_covers_workflow_checkout_inputs(root):
-    inputs = _nightly_checkout_inputs(root, _tracked_files(root))
-    assert "assets" in inputs, "Trace the checkout directory passed to Remotion's publicDir"
-    paths = render_kickoff.load_policy()["nightlyPoolPaths"]
-    uncovered = _uncovered_nightly_inputs(inputs, paths)
-    assert not uncovered, f"nightlyPoolPaths misses checkout inputs: {', '.join(uncovered)}"
-
-
-def test_nightly_pickup_walk_keeps_renderer_input_trees(tmp_path):
-    files = {
-        ".github/workflows/nightly-candidates.yml": """
-jobs:
-  render:
-    steps:
-      - working-directory: renderer
-        run: npm ci
-""",
-        "renderer/render.mjs": """
-const cwd = process.cwd();
-const checkout = path.resolve(cwd, "..");
-const media = process.env.PUBLIC_ROOT ?? path.join(checkout, "inputs", "media");
-await bundle({publicDir: media});
-await fs.cp(path.join(checkout, "overlays"), output, {recursive: true});
-""",
-        "inputs/media/audio/track.txt": "synthetic audio metadata",
-        "overlays/overlay.txt": "synthetic overlay metadata",
+def test_nightly_pickup_retains_the_renderer_picker_and_gate_imports(root):
+    tracked = _tracked_files(root)
+    entries = {
+        "scripts/build_nightly_shadow_day.py",
+        "scripts/nightly_candidates.py",
+        "scripts/pick_nightly_candidates.py",
+        "scripts/render_kickoff.py",
+        "scripts/render_research_notice.py",
+        "scripts/viewer_seat_proof.py",
+        "src/baloot_platform/research/slot_sequencer.py",
     }
-    for path, content in files.items():
-        target = tmp_path / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+    imports = _checkout_imports(root, tracked, entries)
+    # The Remotion working tree, public assets, and the native configure tree
+    # participate independently of the Python import graph.
+    inputs = imports | {
+        path for path in tracked
+        if path.startswith(("assets/", "native/", "src/baloot_platform/video/remotion/"))
+    }
+    inputs.update({"scripts/render-kickoff.json", "scripts/render-kickoff.schema.json"})
+    exclusions = render_kickoff.load_policy()["excludedPaths"]
+    blocked = sorted(path for path in inputs if render_kickoff.source_path_is_excluded(path, exclusions))
+    assert not blocked, f"excludedPaths removes producing inputs: {blocked}"
 
-    inputs = _nightly_checkout_inputs(tmp_path, set(files))
-    assert {"inputs/media", "inputs/media/audio/track.txt", "overlays", "overlays/overlay.txt"} <= inputs
+
+def test_nightly_workflow_retains_executed_paths_and_projects_producers(root):
+    exclusions = render_kickoff.load_policy()["excludedPaths"]
+    pending = {".github/workflows/nightly-candidates.yml"}
+    workflows = set()
+    while pending:
+        workflow = pending.pop()
+        if workflow in workflows:
+            continue
+        workflows.add(workflow)
+        jobs = yaml.safe_load((root / workflow).read_bytes())["jobs"]
+        for name, job in jobs.items():
+            if "uses" in job:
+                pending.add(job["uses"].removeprefix("./"))
+                continue
+            steps = job["steps"]
+            projection = next(
+                index for index, step in enumerate(steps)
+                if "project_nightly_checkout()" in step.get("run", "")
+            )
+            for index, step in enumerate(steps):
+                run = step.get("run", "")
+                working_directory = step.get("working-directory", ".").removeprefix("./")
+                paths = re.findall(r"(?<![\w./-])(?:\./)?(?:native/)?tests/[\w./-]+", run)
+                modules = re.findall(r"(?<![\w-])-m\s+((?:tests|native\.tests)\.[\w.]+)", run)
+                paths.extend(module.replace(".", "/") + ".py" for module in modules)
+                if re.search(r"\b(?:pytest|unittest|tox)\b", run):
+                    assert paths, f"Declare test targets literally in {workflow}:{name}"
+                if paths or any(command in run for command in ("pip install .", "npm ci", "cmake ", "scripts/")):
+                    assert index >= projection, f"Project the checkout before {workflow}:{name} consumes it"
+                assert not [
+                    path for path in (working_directory, *(path.removeprefix("./") for path in paths))
+                    if render_kickoff.source_path_is_excluded(path, exclusions)
+                ], (workflow, name)
 
 
-@pytest.mark.parametrize(("read_source", "runtime_file"), [
-    pytest.param(
-        """runtime_receipt = {"tests": ["tests/test_runtime.py"]}
-filename = runtime_receipt["tests"][0]
-Path(filename).read_text()
-""",
-        "tests/test_runtime.py",
-        id="receipt-constructor",
-    ),
-    pytest.param(
-        """receipt = {}
-receipt["tests"] = ["tests/test_runtime.py"]
-Path(receipt["tests"][0]).read_text()
-""",
-        "tests/test_runtime.py",
-        id="indexed-assignment",
-    ),
-    pytest.param(
-        """receipt = {}
-alias = receipt
-receipt["tests"] = ["tests/test_runtime.py"]
-paths = alias["tests"]
-filename = paths[0]
-Path(filename).read_text()
-""",
-        "tests/test_runtime.py",
-        id="field-through-alias",
-    ),
-    pytest.param(
-        """stem = "runtime"
-receipt = {}
-receipt["tests"] = [f"tests/test_{stem}.py"]
-alias = receipt
-filename = alias["tests"][0]
-Path(filename).read_text()
-""",
-        "tests/test_runtime.py",
-        id="formatted-aliased-field",
-    ),
-    pytest.param(
-        """stem = "fixtures/nested"
-receipt = {"tests": [f"tests/{stem}.py"]}
-Path(receipt["tests"][0]).read_text()
-""",
-        "tests/fixtures/nested.py",
-        id="formatted-subdirectory",
-    ),
+@pytest.mark.parametrize(("change", "path", "excluded"), [
+    ("modified", "DESIGN.md", True),
+    ("modified", "src/baloot_platform/service/foundry_dashboard/e2e/foundry_ortools_operator.spec.ts", True),
+    ("modified", "tests/test_research_scenario_v4.py", True),
+    ("modified", "src/baloot_platform/service/foundry_dashboard/.gitattributes", False),
+    ("modified", "tests/fixtures/nightly-input.json", False),
+    ("added", "tests/test_new_input.py", False),
+    ("added", "new-producer-input.json", False),
 ])
-def test_nightly_pickup_walk_keeps_paths_when_reads_are_indirect(tmp_path, read_source, runtime_file):
+def test_nightly_pickup_exclusions_are_explicit(change, path, excluded):
+    paths = render_kickoff.load_policy()["excludedPaths"]
+    assert render_kickoff.nightly_change_is_excluded(change, [path], paths) is excluded
+
+
+def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypatch):
     files = {
-        ".github/workflows/nightly-candidates.yml": """
-jobs:
-  proof:
-    steps:
-      - run: python scripts/proof.py
-""",
-        "scripts/proof.py": """
-from pathlib import Path
-
-record_receipt({"tests": ["tests/test_cited.py"]})
-Path("tests/test_direct.py").read_text()
-(Path.cwd() / "tests" / "test_joined.py").read_text()
-""" + read_source,
-        "tests/test_cited.py": 'PROFILE = "configs/cited.yaml"\n',
-        "tests/test_direct.py": 'PROFILE = "configs/direct.yaml"\n',
-        "tests/test_joined.py": 'PROFILE = "configs/joined.yaml"\n',
-        runtime_file: 'PROFILE = "configs/runtime.yaml"\n',
-        "configs/cited.yaml": "enabled: true\n",
-        "configs/direct.yaml": "enabled: true\n",
-        "configs/joined.yaml": "enabled: true\n",
-        "configs/runtime.yaml": "enabled: true\n",
+        "DESIGN.md": "design documentation",
+        "docs/ENGINE_GUIDE_AR.md": "engine documentation",
+        "docs/nightly_defaults.json": "{}",
+        "tests/test_unit.py": "# repository test",
+        "tests/.gitattributes": "*.txt text",
+        "tests/fixtures/nightly-input.json": "{}",
+        "src/baloot_platform/service/foundry_dashboard/e2e/example.spec.ts": "// dashboard test",
+        "native/tests/example.cpp": "// configured by the native build",
+        "src/baloot_platform/resources/assets/audio/example/README.md": "packaged documentation",
     }
-    for path, content in files.items():
-        target = tmp_path / path
+    for relative, contents in files.items():
+        target = tmp_path / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        target.write_text(contents, encoding="utf-8")
 
-    inputs = _nightly_checkout_inputs(tmp_path, set(files))
-    assert {
-        "tests/test_direct.py", "tests/test_joined.py", "configs/direct.yaml", "configs/joined.yaml",
-    } <= inputs
-    assert {"tests/test_cited.py", "configs/cited.yaml"} <= inputs
-    assert "configs/runtime.yaml" in inputs
-    paths = sorted(set(files) - {runtime_file})
-    assert _uncovered_nightly_inputs(inputs, paths) == [runtime_file]
-    assert not _uncovered_nightly_inputs(inputs, [*paths, runtime_file])
+    def git(*args):
+        return render_kickoff.git(tmp_path, *args, timeout=10)
+
+    git("init", "--quiet", "--template=")
+    git("add", "--", ".")
+    git("-c", "user.name=Test Bot", "-c", "user.email=test@example.invalid", "commit", "-qm", "Synthetic checkout")
+    pinned = git("rev-parse", "HEAD", "HEAD^{tree}")
+    render_kickoff.project_nightly_checkout(tmp_path)
+    assert git("rev-parse", "HEAD", "HEAD^{tree}") == pinned
+    assert git("status", "--porcelain") == ""
+
+    # Exercise the actual read operations after applying the same projection
+    # used by the producing workflow.
+    monkeypatch.chdir(tmp_path)
+    exclusions = render_kickoff.load_policy()["excludedPaths"]
+    for stem, extension, readable in (("nightly", "_defaults.json", True), ("ENGINE", "_GUIDE_AR.md", False)):
+        targets = (
+            Path(os.path.join("docs", f"{stem}{extension}")),
+            Path("docs") / f"{stem}{extension}",
+            Path("docs", f"{stem}{extension}"),
+        )
+        for target in targets:
+            if readable:
+                assert target.read_text(encoding="utf-8") == "{}"
+                assert not render_kickoff.nightly_change_is_excluded("modified", [target.as_posix()], exclusions)
+            else:
+                with pytest.raises(FileNotFoundError):
+                    target.read_text(encoding="utf-8")
+    for name in ("DESIGN.md", "tests/test_unit.py", "src/baloot_platform/service/foundry_dashboard/e2e/example.spec.ts"):
+        assert not Path(name).exists()
+    for name in (
+        "tests/.gitattributes", "tests/fixtures/nightly-input.json",
+        "native/tests/example.cpp", "src/baloot_platform/resources/assets/audio/example/README.md",
+    ):
+        assert Path(name).read_text(encoding="utf-8") == files[name]
 
 
 def test_workspace_root_is_the_repository_root(root: Path) -> None:
