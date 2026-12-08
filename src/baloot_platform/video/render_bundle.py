@@ -21,6 +21,7 @@ from baloot_platform.audit.models import content_hash
 from .scene import SceneDocumentV1, SceneTimelineV1, build_scene_timeline
 from .media_validation import (
     REMOTION_RENDERER_VERSION,
+    HistoricalRendererSource,
     renderer_source_sha256,
     validate_renderer_identity,
 )
@@ -1320,7 +1321,8 @@ class RenderBundleV1:
         return self.value
 
     def verify(
-        self, *, raise_voice_errors: bool = False, allow_historical_renderer: bool = False,
+        self, *, raise_voice_errors: bool = False,
+        historical_renderer_pins: Mapping[str, HistoricalRendererSource] | None = None,
     ) -> bool:
         """Check the bundle and its renderer pin, with historical support for existing media."""
         value = self.to_dict()
@@ -1352,7 +1354,7 @@ class RenderBundleV1:
                 return False
         try:
             validate_renderer_identity(
-                value.get("renderer") or {}, allow_historical=allow_historical_renderer,
+                value.get("renderer") or {}, historical_pins=historical_renderer_pins,
             )
         except (OSError, RuntimeError, TypeError, ValueError):
             return False

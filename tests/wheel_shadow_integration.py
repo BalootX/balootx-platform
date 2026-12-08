@@ -12,6 +12,7 @@ import pytest
 
 from baloot_platform.video import media_validation
 from scripts import nightly_candidates as nightly, pick_nightly_candidates as picker
+from scripts.build_nightly_shadow_day import HISTORICAL_RENDERER_PINS
 from test_nightly_candidates import nightly_pick, pool_binding, write_pool_shard  # noqa: F401
 
 
@@ -105,6 +106,17 @@ def test_installed_wheel_builds_never_post_shadow_day(root, tmp_path, nightly_pi
     handoff = json.loads(pick.read_bytes())
     pool = pick.parent / handoff["pool"]
     selected_bundle = pool / handoff["days"][0][0]["id"] / "bundle.json"
+    version = json.loads(selected_bundle.read_bytes())["renderer"]["version"]
+    if version in HISTORICAL_RENDERER_PINS:
+        pin = HISTORICAL_RENDERER_PINS[version]
+        for name in pin.shared_files.keys() | pin.retained_files.keys():
+            blob = subprocess.check_output(
+                ["git", "show", f"{pin.source_commit}:{(package / name).relative_to(root).as_posix()}"],
+                cwd=root, timeout=10,
+            )
+            target = tmp_path / "historical-git-files" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(blob)
     media = [json.loads(path.read_bytes()) for path in pool.glob("*/media.json")]
     nightly.write_json(tmp_path / "measurements.json", {
         row["videoSha256"]: row["loudness"] for row in media
@@ -127,6 +139,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
+import pytest
 
 root, inputs, selected_bundle = map(Path, sys.argv[1:4])
 sys.argv = ["build_nightly_shadow_day", *sys.argv[4:]]
@@ -168,8 +181,14 @@ if status:
     raise SystemExit(status)
 
 value = json.loads(selected_bundle.read_bytes())
-is_current = value["renderer"]["version"] == media.REMOTION_RENDERER_VERSION
+version = value["renderer"]["version"]
+is_current = version == media.REMOTION_RENDERER_VERSION
 assert RenderBundleV1(value).verify() is is_current
+
+def assert_shadow_held(bundle):
+    with pytest.raises(shadow.PlanError, match="^INVALID_SHADOW_BUNDLE$"):
+        shadow.check_presentation(bundle)
+
 shared_source = package / "video/remotion/scripts/ffmpeg-runtime.json"
 read_bytes = Path.read_bytes
 
@@ -178,12 +197,69 @@ def changed_source(path):
     return raw + b"\n" if path == shared_source else raw
 
 with patch.object(Path, "read_bytes", changed_source):
-    assert not RenderBundleV1(value).verify(allow_historical_renderer=True)
+    assert_shadow_held(value)
+
+if not is_current:
+    pin = shadow.HISTORICAL_RENDERER_PINS[version]
+    installed = media.read_historical_renderer_sources(version, pin)
+    git_files = inputs / "historical-git-files"
+    assert installed == {
+        path.relative_to(git_files).as_posix(): path.read_bytes()
+        for path in git_files.rglob("*") if path.is_file()
+    }
+    archived = media._RENDERER_FINGERPRINTS / f"{version}.json"
+    retained = json.loads(archived.read_bytes())
+
+    # This synthetic variant preserves the v1 stream when the second entry is omitted.
+    first = min(retained)
+    names = sorted(installed)
+    second = names[names.index(first) + 1]
+    shifted = installed.copy()
+    separator = b"\0" + f"src/baloot_platform/{second}".encode() + b"\0"
+    shifted[first] += separator + shifted.pop(second)
+    assert media._renderer_source_sha256(shifted) == pin.source_sha256
+
+    probes = inputs / "historical-archive-probes"
+    probes.mkdir()
+    candidate = probes / archived.name
+    without_first = {name: payload for name, payload in retained.items() if name != first}
+    with patch.object(media, "_RENDERER_FINGERPRINTS", probes):
+        with patch.object(media, "_renderer_source_sha256", side_effect=AssertionError("unverified source bytes")):
+            for altered in (
+                {**retained, first: retained[first] + "\n"},
+                {**retained, first: shifted[first].decode("utf-8")},
+                {**retained, "extra.py": "synthetic"},
+                without_first,
+                {**without_first, f"renamed/{first}": retained[first]},
+            ):
+                candidate.write_text(json.dumps(altered), encoding="utf-8")
+                assert_shadow_held(value)
+            duplicate = json.dumps(retained)[:-1] + f", {json.dumps(first)}: {json.dumps(retained[first])}" + "}"
+            candidate.write_text(duplicate, encoding="utf-8")
+            assert_shadow_held(value)
+
+        candidate.write_bytes(archived.read_bytes())
+        shadow.check_presentation(value)
+        unsupported = json.loads(selected_bundle.read_bytes())
+        unknown_version = "99.0.0"
+        unsupported["renderer"]["version"] = unknown_version
+        del unsupported["bundleSha256"]
+        unsupported["bundleSha256"] = content_hash(unsupported)
+        assert_shadow_held(unsupported)
+
+        (probes / f"{unknown_version}.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "rendererVersion": unknown_version,
+            "sourceSha256": pin.source_sha256,
+            "files": {name: retained.get(name) for name in installed},
+        }), encoding="utf-8")
+        assert_shadow_held(unsupported)
+        assert_shadow_held(value)
 
 value["renderer"]["sourceSha256"] = "0" * 64
 del value["bundleSha256"]
 value["bundleSha256"] = content_hash(value)
-assert not RenderBundleV1(value).verify(allow_historical_renderer=True)
+assert_shadow_held(value)
 
 assert {
     path.relative_to(package).as_posix(): sha256(path.read_bytes()).hexdigest()

@@ -46,6 +46,14 @@ MINIMUM_SOURCE_COMPARISON_PSNR_DB = 28.0
 MAXIMUM_SOURCE_COMPARISON_MAE = 6.0
 
 
+@dataclass(frozen=True)
+class HistoricalRendererSource:
+    source_commit: str
+    source_sha256: str
+    shared_files: Mapping[str, str]
+    retained_files: Mapping[str, str]
+
+
 class EncodedLoudnessError(ValueError):
     """A safe reason to include in a candidate receipt or operational log."""
 
@@ -116,14 +124,14 @@ def renderer_source_files(root: Path | None = None) -> tuple[Path, ...]:
     return _renderer_source_files(_renderer_package_root(root))
 
 
-def _renderer_source_sha256(package_root: Path, sources: Mapping[str, str | None]) -> str:
+def _renderer_source_sha256(sources: Mapping[str, bytes]) -> str:
     digest = hashlib.sha256()
-    for path, archived in sorted(sources.items()):
+    for path, payload in sorted(sources.items()):
         # Keep repository-relative labels in the v1 fingerprint after installation.
         relative = (_RENDERER_SOURCE_PREFIX / path).as_posix()
         digest.update(relative.encode("utf-8"))
         digest.update(b"\0")
-        digest.update((package_root / path).read_bytes() if archived is None else archived.encode("utf-8"))
+        digest.update(payload)
         digest.update(b"\0")
     return digest.hexdigest()
 
@@ -131,47 +139,59 @@ def _renderer_source_sha256(package_root: Path, sources: Mapping[str, str | None
 def renderer_source_sha256(root: Path | None = None) -> str:
     package_root = _renderer_package_root(root)
     sources = {
-        path.relative_to(package_root).as_posix(): None
+        path.relative_to(package_root).as_posix(): path.read_bytes()
         for path in _renderer_source_files(package_root)
     }
-    return _renderer_source_sha256(package_root, sources)
+    return _renderer_source_sha256(sources)
 
 
-def _historical_renderer_source_sha256(version: object, root: Path | None) -> str:
-    # The bundle can select a packaged revision, never a path to a source inventory.
-    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-        raise ValueError("render bundle pins an unsupported renderer version")
-    snapshot = json.loads((_RENDERER_FINGERPRINTS / f"{version}.json").read_bytes())
-    sources = snapshot.get("files") if isinstance(snapshot, dict) else None
+def _unique_source_entries(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    entries = dict(pairs)
+    if len(entries) != len(pairs):
+        raise ValueError("duplicate historical renderer source path")
+    return entries
+
+
+def read_historical_renderer_sources(
+    version: str, pin: HistoricalRendererSource, *, root: Path | None = None,
+) -> dict[str, bytes]:
+    path = _RENDERER_FINGERPRINTS / f"{version}.json"
+    archived = json.loads(path.read_bytes(), object_pairs_hook=_unique_source_entries)
     if (
-        not isinstance(sources, dict)
-        or not sources
-        or snapshot.get("schemaVersion") != 1
-        or snapshot.get("rendererVersion") != version
-        or any(
-            not re.fullmatch(r"[a-zA-Z0-9_./-]+", path)
-            or any(part in {"", ".", ".."} for part in path.split("/"))
-            or (archived is not None and not isinstance(archived, str))
-            for path, archived in sources.items()
-        )
+        not isinstance(archived, dict)
+        or archived.keys() != pin.retained_files.keys()
+        or any(not isinstance(payload, str) for payload in archived.values())
     ):
         raise ValueError("invalid historical renderer source inventory")
-    source_sha256 = _renderer_source_sha256(_renderer_package_root(root), sources)
-    if source_sha256 != snapshot.get("sourceSha256"):
-        raise ValueError("historical renderer source does not match its recorded fingerprint")
-    return source_sha256
+    package_root = _renderer_package_root(root)
+    sources = {name: (package_root / name).read_bytes() for name in pin.shared_files}
+    sources.update({name: payload.encode("utf-8") for name, payload in archived.items()})
+    for name, expected in {**pin.shared_files, **pin.retained_files}.items():
+        if hashlib.sha256(sources[name]).hexdigest() != expected:
+            raise ValueError(f"historical renderer source SHA-256 mismatch: {name}")
+    return sources
 
 
 def validate_renderer_identity(
-    renderer: Mapping[str, Any], *, root: Path | None = None, allow_historical: bool = False,
+    renderer: Mapping[str, Any], *, root: Path | None = None,
+    historical_pins: Mapping[str, HistoricalRendererSource] | None = None,
 ) -> None:
     identity = dict(renderer)
-    version = identity.get("version") if allow_historical else REMOTION_RENDERER_VERSION
-    source_sha256 = (
-        renderer_source_sha256(root)
-        if version == REMOTION_RENDERER_VERSION
-        else _historical_renderer_source_sha256(version, root)
-    )
+    version = identity.get("version")
+    if historical_pins is not None:
+        expected_archives = {f"{revision}.json" for revision in historical_pins}
+        if {path.name for path in _RENDERER_FINGERPRINTS.iterdir()} != expected_archives:
+            raise ValueError("packaged historical renderer revisions do not match the shadow policy")
+    if version == REMOTION_RENDERER_VERSION:
+        source_sha256 = renderer_source_sha256(root)
+    elif historical_pins is not None and isinstance(version, str) and version in historical_pins:
+        pin = historical_pins[version]
+        sources = read_historical_renderer_sources(version, pin, root=root)
+        source_sha256 = _renderer_source_sha256(sources)
+        if source_sha256 != pin.source_sha256:
+            raise ValueError("historical renderer source does not match its pinned fingerprint")
+    else:
+        raise ValueError("render bundle does not pin the current renderer source")
     expected = {
         "plugin": "remotion_professional",
         "contractVersion": 1,
