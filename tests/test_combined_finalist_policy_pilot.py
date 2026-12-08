@@ -793,6 +793,7 @@ def test_hard_supervisor_preempts_a_real_noncooperative_worker_only(
 @pytest.mark.real_clock
 @pytest.mark.skipif(os.name != "nt", reason="Windows taskkill fallback")
 @pytest.mark.parametrize("taskkill_failure", ("timeout", "nonzero"))
+@pytest.mark.requires_windows
 def test_taskkill_failure_still_kills_and_waits_for_the_owned_root(
     monkeypatch,
     taskkill_failure,
@@ -950,6 +951,7 @@ def test_global_reserve_covers_termination_and_evidence_finalization() -> None:
 
 @pytest.mark.real_clock
 @pytest.mark.skipif(os.name != "nt", reason="Windows file sharing semantics")
+@pytest.mark.requires_windows
 def test_atomic_checkpoint_retries_while_a_real_reader_denies_delete(
     tmp_path,
 ) -> None:
@@ -1022,6 +1024,7 @@ def test_atomic_checkpoint_retries_while_a_real_reader_denies_delete(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows file sharing semantics")
+@pytest.mark.requires_windows
 def test_exhausted_checkpoint_retry_removes_the_owned_temporary_file(
     tmp_path,
     monkeypatch,

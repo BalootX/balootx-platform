@@ -694,7 +694,7 @@ def test_archive_file_requires_fresh_expected_node_phases(
     (clean_root / "tests").mkdir(parents=True)
     (clean_root / "scripts").mkdir()
     (clean_root / "ci").mkdir()
-    for name in ("run_archive_pytest_file", "run_heavy_pytest", "run_isolated_pytest", "ci_known_failures"):
+    for name in ("run_archive_pytest_file", "run_heavy_pytest", "run_isolated_pytest", "ci_known_failures", "windows_pytest"):
         relative = f"scripts/{name}.py"
         shutil.copyfile(root / relative, clean_root / relative)
     (clean_root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
@@ -732,6 +732,7 @@ def test_archive_file_requires_fresh_expected_node_phases(
 
 def test_archive_file_cannot_pass_without_a_new_execution_receipt(tmp_path, monkeypatch):
     monkeypatch.setattr(verify_archive, "_archive_skip_phases", lambda *_args: {})
+    monkeypatch.setattr(verify_archive, "_windows_archive_selectors", lambda *_args: set())
     monkeypatch.setattr(verify_archive, "_run_complete", lambda *_args, **_kwargs: {
         "status": "passed", "returnCode": 0,
     })

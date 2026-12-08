@@ -22,6 +22,7 @@ from ci import commit_screen, critical_review, source_literals
 from ci import review_verdict_poster, tier3
 from scripts import ci_scope
 from scripts import run_required_pytest
+from scripts.windows_pytest import windows_inventory
 from scripts import verify_qa_journey
 import asan_verifier_integration
 
@@ -3463,17 +3464,21 @@ def test_windows_job_requires_all_platform_nodes_and_the_capped_launcher(root, m
     assert windows["if"] == "needs.plan.outputs.full == 'true'"
     assert "python-windows" in jobs["ci-gate"]["needs"] and "python-windows" in ci_scope.FULL
     assert "python-windows" in jobs["python-backend-run"]["needs"]
-    configure, verify, capped = windows["steps"][-3:]
+    configure, verify, capped, native_receipt, capped_receipt = windows["steps"][-5:]
     assert configure["run"] == "Copy-Item -LiteralPath ci/windows-ci-local-cpu.json -Destination configs/runtime/local_cpu.json"
     assert json.loads((root / "ci/windows-ci-local-cpu.json").read_bytes()) == {"schemaVersion": 1, "cpuPercent": 25}
-    assert "python -m scripts.run_required_pytest @nodes" in verify["run"]
+    assert verify["run"] == "python -m scripts.run_required_pytest --platform windows"
     assert "./scripts/run_local_capped.ps1" in capped["run"]
-    assert "'scripts.run_required_pytest', $env:CAPPED_PYTEST_NODE" in capped["run"]
+    assert "'scripts.run_required_pytest', '--platform', 'capped-windows'" in capped["run"]
     assert capped["if"] == f"!cancelled() && steps.{configure['id']}.outcome == 'success'"
     assert all("continue-on-error" not in step for step in (configure, verify, capped))
-    nodes = verify["env"]["WINDOWS_PYTEST_NODES"].splitlines() + [capped["env"]["CAPPED_PYTEST_NODE"]]
-    assert len(nodes) == len(set(nodes)) == 12
-    assert nodes[-1] == "tests/test_local_cpu_launcher.py::test_current_capped_process_has_verified_inherited_limits"
+    assert native_receipt["with"]["name"] == "python-windows"
+    assert capped_receipt["with"]["name"] == "python-capped-windows"
+    profiles, dedicated = windows_inventory(root)
+    assert profiles["capped-windows"] == {
+        "tests/test_local_cpu_launcher.py::test_current_capped_process_has_verified_inherited_limits"
+    }
+    nodes = set.union(*profiles.values())
     paths = {node.split("::")[0] for node in nodes}
     platform_tests = {
         f"{path}::{test.name}"
@@ -3481,10 +3486,18 @@ def test_windows_job_requires_all_platform_nodes_and_the_capped_launcher(root, m
         if isinstance(test, ast.FunctionDef)
         and any(ast.unparse(mark).startswith("pytest.mark.skipif(os.name != 'nt',") for mark in test.decorator_list)
     }
-    assert {node.split("[")[0] for node in nodes} == platform_tests
+    assert platform_tests <= nodes
+    assert paths - dedicated <= ci_scope.CI_TESTS, "mixed Windows tests require an existing full-profile file"
     for path in paths:
         monkeypatch.setattr(ci_scope, "changed_paths", lambda *_, path=path: {path})
         assert ci_scope.current_plan("pull_request")["full"]
+
+
+def test_sdk_only_change_retains_scoped_producers_with_windows_declarations(monkeypatch):
+    monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {"sdk/go/client.go"})
+    selection = ci_scope.current_plan("pull_request")
+    assert selection["sdk"] and not selection["full"]
+    assert "tests/test_v18_hitl_governance.py" in selection["tests"]
 
 
 @pytest.mark.parametrize("outcome", ["passed", "skipped"])

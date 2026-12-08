@@ -704,30 +704,27 @@ jobs:
         run: Copy-Item -LiteralPath ci/windows-ci-local-cpu.json -Destination configs/runtime/local_cpu.json
       - name: Run Windows-only pytest nodes
         shell: powershell
-        env:
-          WINDOWS_PYTEST_NODES: |
-            tests/test_combined_finalist_policy_pilot.py::test_taskkill_failure_still_kills_and_waits_for_the_owned_root[timeout]
-            tests/test_combined_finalist_policy_pilot.py::test_taskkill_failure_still_kills_and_waits_for_the_owned_root[nonzero]
-            tests/test_combined_finalist_policy_pilot.py::test_atomic_checkpoint_retries_while_a_real_reader_denies_delete
-            tests/test_combined_finalist_policy_pilot.py::test_exhausted_checkpoint_retry_removes_the_owned_temporary_file
-            tests/test_local_cpu_launcher.py::test_launcher_restores_missing_add_type_temp_directory
-            tests/test_local_cpu_launcher.py::test_direct_python_runtime_enforces_cap_once_and_fails_closed[False]
-            tests/test_local_cpu_launcher.py::test_direct_python_runtime_enforces_cap_once_and_fails_closed[True]
-            tests/test_local_cpu_launcher.py::test_verified_inherited_cpu_ceiling_skips_nested_launcher
-            tests/test_local_cpu_launcher.py::test_local_cpu_cap_rejects_invalid_config_and_is_inherited
-            tests/test_v18_hitl_governance.py::test_media_command_uses_extended_executable_with_short_argv_zero
-            tests/test_verifier_preflight.py::test_archive_node_checks_use_a_bounded_runtime_path
-        run: |
-          $nodes = @(($env:WINDOWS_PYTEST_NODES -split '\r?\n').Where({ $_ }))
-          python -m scripts.run_required_pytest @nodes
+        run: python -m scripts.run_required_pytest --platform windows
       - name: Verify inherited Windows CPU limits through the capped launcher
         if: '!cancelled() && steps.cpu-fixture.outcome == ''success'''
         shell: powershell
-        env:
-          CAPPED_PYTEST_NODE: tests/test_local_cpu_launcher.py::test_current_capped_process_has_verified_inherited_limits
         run: |
           & ./scripts/run_local_capped.ps1 -Executable (Get-Command python).Source `
-            -CommandArguments @('-m', 'scripts.run_required_pytest', $env:CAPPED_PYTEST_NODE)
+            -CommandArguments @('-m', 'scripts.run_required_pytest', '--platform', 'capped-windows')
+      - name: Retain required Windows execution receipts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-windows
+          path: ${{ runner.temp }}/python-windows/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Retain capped Windows execution receipts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-capped-windows
+          path: ${{ runner.temp }}/python-capped-windows/
+          if-no-files-found: error
+          retention-days: 7
 
   python-fast-run:
     needs: [plan, python-wheelhouse, native-build, ffmpeg-packages]
@@ -975,7 +972,7 @@ jobs:
     steps: *python-shard
 
   python-coverage:
-    needs: [plan, python-fast-run, python-backend-run, python-heavy]
+    needs: [plan, python-fast-run, python-backend-run, python-heavy, python-windows]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
     concurrency:
@@ -988,7 +985,7 @@ jobs:
       - *py313
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: python-{fast-run,backend-run,heavy}-*
+          pattern: python-{fast-run-*,backend-run-*,heavy-*,windows,capped-windows}
           path: ${{ runner.temp }}/python-coverage
           digest-mismatch: error
       - run: python -P scripts/ci_scope.py coverage "$RUNNER_TEMP/python-coverage"

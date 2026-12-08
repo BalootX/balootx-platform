@@ -61,7 +61,11 @@ where = ["src"]
 addopts = "-q"
 testpaths = ["tests"]
 pythonpath = ["src"]
-markers = ["real_clock: test intentionally exercises wall-clock, timeout, CPU, or cancellation behavior"]
+markers = [
+  "real_clock: test intentionally exercises wall-clock, timeout, CPU, or cancellation behavior",
+  "requires_windows: test requires native Windows behavior",
+  "requires_capped_windows: test requires the Windows capped launcher",
+]
 
 [tool.setuptools.package-data]
 "baloot_platform.video" = [

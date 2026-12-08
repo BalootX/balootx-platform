@@ -12,6 +12,8 @@ import yaml
 from scripts import ci_scope
 from scripts import run_heavy_pytest as heavy
 from scripts import run_isolated_pytest as isolated
+from scripts import run_required_pytest as required
+from scripts.windows_pytest import windows_inventory
 
 
 FILE = "tests/test_ortools_scenario_model.py"
@@ -300,7 +302,7 @@ def test_full_workflow_requires_coverage_for_all_matrices(root):
     for name in ("python-backend-run", "python-fast-run", "python-heavy"):
         assert jobs[name]["strategy"]["fail-fast"] is False
         assert any("--workers 4" in step.get("run", "") for step in jobs[name]["steps"])
-    assert jobs["python-coverage"]["needs"] == ["plan", "python-fast-run", "python-backend-run", "python-heavy"]
+    assert jobs["python-coverage"]["needs"] == ["plan", "python-fast-run", "python-backend-run", "python-heavy", "python-windows"]
     base_step = jobs["python-fast-run"]["steps"][2]
     assert base_step["if"] == "github.event_name == 'merge_group'"
     assert base_step["env"] == {"MERGE_GROUP_BASE": "${{ github.event.merge_group.base_sha }}"}
@@ -331,6 +333,11 @@ def test_coverage_rejects_stale_version_missing_and_duplicate_receipts(tmp_path,
         return target
 
     versions = ("3.13",) if event == "pull_request" else ci_scope.VERSIONS
+    for profile, selectors in windows_inventory(ci_scope.ROOT)[0].items():
+        nodes = sorted(selectors)
+        write(f"python-{profile}", "windows-execution.json",
+              {"head": head_sha, "profile": profile, "selectors": nodes, "nodes": nodes,
+               "execution": execution(nodes)})
     for version in versions:
         for index, group in enumerate(isolated.split_files(files, history), 1):
             write(f"python-fast-run-{version}-{index}", "python-fast-status.json",
@@ -352,6 +359,7 @@ def test_coverage_rejects_stale_version_missing_and_duplicate_receipts(tmp_path,
     assert {key: value["executed"] for key, value in coverage.items()} == {
         **{f"backend-{version}": 15 for version in versions},
         **{f"heavy-{version}": 12 for version in versions},
+        "windows": sum(len(nodes) for nodes in windows_inventory(ci_scope.ROOT)[0].values()),
     }
     if event == "pull_request":
         with pytest.raises(ValueError):
@@ -382,3 +390,71 @@ def test_coverage_rejects_stale_version_missing_and_duplicate_receipts(tmp_path,
         with pytest.raises(ValueError):
             ci_scope.validate_coverage(tmp_path, head_sha, history, event)
         duplicate.unlink()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="exercises the hosted Linux file runner")
+def test_windows_only_file_is_routed_around_real_linux_shards_and_reconciled(root, tmp_path, monkeypatch):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / ".github").mkdir()
+    (tmp_path / "ci").mkdir()
+    (tmp_path / "ci/expected-pytest-skips.txt").touch()
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\nmarkers =\n    requires_windows\n    requires_capped_windows\n", encoding="utf-8",
+    )
+    linux = [f"tests/test_sample_{index}.py" for index in range(3)]
+    for file in [*linux, FILE, BACKEND]:
+        (tmp_path / file).write_text("def test_case(): pass\n", encoding="utf-8")
+    native = "tests/test_windows_only.py"
+    capped = "tests/test_capped_fixture.py"
+    for file, marker in ((native, "requires_windows"), (capped, "requires_capped_windows")):
+        (tmp_path / file).write_text(
+            f"import pytest\npytestmark = pytest.mark.{marker}\n"
+            "@pytest.mark.parametrize('case', [1, 2])\ndef test_platform(case): assert case > 0\n",
+            encoding="utf-8",
+        )
+    heavy_nodes = [f"{FILE}::test_case[{index}]" for index in range(4)]
+    backend_nodes = [f"{BACKEND}::test_case[{index}]" for index in range(4)]
+    history = {"seconds": {}, "shardSeconds": dict.fromkeys([*linux, native, capped], 1),
+               "incompleteFiles": [], "nodeShardedFiles": [FILE],
+               "versionedNodeShardedFiles": [BACKEND], "versionedNodeShards": 4,
+               "nodeSeconds": {"3.13": dict.fromkeys(backend_nodes, 1)},
+               "heavyNodeSeconds": dict.fromkeys(heavy_nodes, 1)}
+    (tmp_path / ".github/python-test-durations.json").write_text(json.dumps(history), encoding="utf-8")
+    monkeypatch.setattr(isolated, "ROOT", tmp_path)
+    monkeypatch.setattr(ci_scope, "ROOT", tmp_path)
+    monkeypatch.setattr(required, "ROOT", tmp_path)
+    monkeypatch.setattr(ci_scope, "has_repository_reference", lambda *_: False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(root))
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    head = "b" * 40
+    monkeypatch.setenv("GITHUB_SHA", head)
+    assert isolated.fast_files(history) == linux
+    assert ci_scope.scoped_plan({native}) is None
+    affinity = os.sched_getaffinity(0)
+    for shard, files in enumerate(isolated.split_files(linux, history), 1):
+        output = tmp_path / f"python-fast-run-3.13-{shard}"
+        try:
+            assert isolated.run(files, output, workers=1) == 0
+        finally:
+            os.sched_setaffinity(0, affinity)
+        results = json.loads((output / "results.json").read_bytes())
+        assert [item["file"] for item in results] == files
+        (output / "python-fast-status.json").write_text(json.dumps(
+            {"head": head, "python": "3.13", "shard": shard, "result": "success", "files": files},
+        ), encoding="utf-8")
+    for profile, file, nodes, shards, seconds in (
+        ("backend-run", BACKEND, backend_nodes, 4, history["nodeSeconds"]["3.13"]),
+        ("heavy", FILE, heavy_nodes, 2, history["heavyNodeSeconds"]),
+    ):
+        for row in receipts(nodes, file, seconds=seconds, shards=shards):
+            output = tmp_path / f"python-{profile}-3.13-{row['shard']}"
+            output.mkdir()
+            (output / "receipt.json").write_text(json.dumps({**row, "head": head}), encoding="utf-8")
+    for profile in ("windows", "capped-windows"):
+        monkeypatch.setattr(required.sys, "argv", ["run_required_pytest", "--platform", profile])
+        assert required.main() == 0
+    assert ci_scope.validate_coverage(tmp_path, head, history, "pull_request")["windows"]["executed"] == 4
+    (tmp_path / "python-windows/windows-execution.json").unlink()
+    with pytest.raises(FileNotFoundError, match="windows-execution.json"):
+        ci_scope.validate_coverage(tmp_path, head, history, "pull_request")

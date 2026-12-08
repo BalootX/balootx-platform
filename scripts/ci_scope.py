@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 from ci.critical_review import pull_request_merge
 from scripts.run_heavy_pytest import HEAVY_SHARDS, validate_union
 from scripts.run_isolated_pytest import fast_files, node_sharded_files, validate_shards
+from scripts.run_required_pytest import validate_windows_coverage
 
 HISTORY = Path(".github/python-test-durations.json")
 VERSIONS = ("3.12", "3.13")
@@ -256,6 +257,7 @@ def validate_coverage(receipts: Path, head: str, history: dict, event: str) -> d
             heavy, head, sorted(node_sharded_files(history)), python=version,
             seconds=history["heavyNodeSeconds"], shards=HEAVY_SHARDS,
         )
+    coverage["windows"] = validate_windows_coverage(receipts, head, ROOT)
     return coverage
 
 

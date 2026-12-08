@@ -189,6 +189,7 @@ def test_reproducible_wheel_help_exits_before_building() -> None:
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PATH limit regression")
+@pytest.mark.requires_windows
 def test_archive_node_checks_use_a_bounded_runtime_path() -> None:
     environment = verify_archive._node_environment()
     paths = environment["PATH"].split(os.pathsep)
