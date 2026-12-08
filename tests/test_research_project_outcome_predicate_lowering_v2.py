@@ -475,3 +475,56 @@ def test_category_has_no_engine_runtime_or_semantic_verifier_imports():
         "play_compiler",
     ):
         assert forbidden not in source
+
+
+def test_outcome_dispatch_distinguishes_the_registered_observations():
+    context = _outcome_context()
+    context = replace(
+        context,
+        match_winner=context.model.new_constant(2),
+        kabout=context.model.new_constant(1),
+    )
+    ns, we = {"team": "north_south"}, {"team": "west_east"}
+    cases = {
+        "outcome.buyer_contract": ({"status": "lost"}, "status", "lost"),
+        "outcome.team_round": ({**we, "status": "won"}, "status", "won"),
+        "outcome.team_match": ({**we, "status": "tied"}, "status", "tied"),
+        "outcome.raw_points": ({**ns, "minimum": 50, "maximum": 50}, "value", 50),
+        "outcome.game_points": ({**we, "minimum": 26, "maximum": 26}, "value", 26),
+        "outcome.project_points": ({**ns, "minimum": 20, "maximum": 20}, "value", 20),
+        "outcome.round_margin": ({**ns, "minimum": -26, "maximum": -26}, "value", -26),
+        "outcome.kabout": ({**we, "achieved": True}, "achieved", True),
+        "outcome.gahwa": ({**we, "achieved": False}, "achieved", False),
+        "outcome.match_target_crossing": ({**we, "achieved": False}, "achieved", False),
+    }
+    assert set(cases) == OUTCOME_PREDICATE_KINDS_V2
+    lowerer = ProjectOutcomePredicateLoweringV2()
+    lowerings = {
+        kind: lowerer.lower_predicate(_predicate(f"PRED-DISPATCH-{index}", kind, args), context)
+        for index, (kind, (args, _, _)) in enumerate(cases.items())
+    }
+    solver = _solve(context.model)
+
+    for kind, (_, field, expected) in cases.items():
+        lowering = lowerings[kind]
+        assert solver.boolean_value(lowering.literal), kind
+        assert lowering.extract(solver)["observed"][field] == expected, kind
+
+
+@pytest.mark.parametrize(("kind", "version"), [("outcome.unknown", 1), ("outcome.team_match", 2)])
+def test_outcome_dispatch_rejects_unknown_kind_or_version(kind, version):
+    context = _outcome_context()
+    predicate = ScenarioPredicateV1.build({
+        "predicateId": "PRED-UNSUPPORTED",
+        "kind": kind,
+        "version": version,
+        "hardness": "hard",
+        "arguments": {},
+    })
+    before = str(context.model.proto)
+
+    with pytest.raises(ValueError) as error:
+        ProjectOutcomePredicateLoweringV2().lower_predicate(predicate, context)
+
+    assert str(error.value) == f"predicate has no project/outcome CP-SAT lowering: {kind}@{version}"
+    assert str(context.model.proto) == before
