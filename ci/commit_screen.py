@@ -25,17 +25,6 @@ CONTENT_POLICY_PATH = "ci/commit-content.json"
 CONTENT_SCHEMA_PATH = "ci/commit-content.schema.json"
 PR_WORKFLOW = ".github/workflows/commit-privacy-pr.yml"
 CI_WORKFLOW = ".github/workflows/ci.yml"
-AUTO_MERGE = """
-mutation($input: EnablePullRequestAutoMergeInput!) {
-  enablePullRequestAutoMerge(input: $input) {
-    pullRequest {
-      id headRefOid merged
-      autoMergeRequest { commitHeadline commitBody mergeMethod }
-      mergeCommit { messageHeadline messageBody }
-    }
-  }
-}
-"""
 SHA = re.compile(r"[0-9a-f]{40}")
 ZERO = "0" * 40
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -333,8 +322,8 @@ def added_content(text, encoding, old_mode, old_blob, new_blob):
     yield text
 
 
-def github_bytes(endpoint):
-    return subprocess.run(["gh", "api", endpoint], check=True, capture_output=True, timeout=15).stdout
+def github_bytes(*args):
+    return subprocess.run(["gh", "api", *args], check=True, capture_output=True, timeout=15).stdout
 
 
 def github_pull_request(repo, number):
@@ -483,7 +472,7 @@ def screen(event_name, event, candidate, *, admission=False):
     print(f"Screened {len(commits)} commits using the policy at {base}.")
 
 
-def verify_binding(repo, number, reviewed_head, run_id, *, auto_merge=False):
+def verify_binding(repo, number, reviewed_head, run_id):
     """Verify the selected workflow and its receipt against the live PR before admission."""
     if not REPOSITORY.fullmatch(repo) or number < 1 or run_id < 1:
         raise ScreenError("Privacy verification needs a repository, PR number and trusted run ID.")
@@ -499,7 +488,7 @@ def verify_binding(repo, number, reviewed_head, run_id, *, auto_merge=False):
     if base_repo["full_name"].casefold() != repo.casefold() or base_repo["default_branch"] != base_ref:
         raise ScreenError("The live PR must target the repository's protected default branch.")
     event, workflow = "pull_request_target", PR_WORKFLOW
-    if auto_merge and workflow_tree(endpoint, base) == workflow_tree(endpoint, head):
+    if workflow_tree(endpoint, base) == workflow_tree(endpoint, head):
         event, workflow = "pull_request", CI_WORKFLOW
     paths = {workflow, f"{workflow}@{base_ref}", f"{workflow}@refs/heads/{base_ref}"}
     # The Runs API identifies the PR head. The receipt binds the base used by the runner.
@@ -556,61 +545,105 @@ def workflow_tree(endpoint, ref):
     return ref
 
 
-def arm_auto_merge(repo, number, reviewed_head, run_id):
-    pr, (title, body) = verify_binding(repo, number, reviewed_head, run_id, auto_merge=True)
-    if pr["draft"] is not False or not isinstance(pr["node_id"], str) or not pr["node_id"]:
-        raise ScreenError("Auto-merge requires a ready pull request with a GitHub node ID.")
-    body = body or ""
-    if pr["auto_merge"] is not None:
-        current = pr["auto_merge"]
-        if (current["merge_method"], current["commit_title"], current["commit_message"]) != ("squash", title, body):
-            raise ScreenError("The existing auto-merge request differs from the screened squash text.")
-        return
-    payload = {"query": AUTO_MERGE, "variables": {"input": {
-        "pullRequestId": pr["node_id"], "expectedHeadOid": reviewed_head, "mergeMethod": "SQUASH",
-        "commitHeadline": title, "commitBody": body,
-    }}}
+def require_live_review(repo, number, pr):
+    """Apply the protected verdict policy to the exact merge preview before squash."""
+    base, head = pr["base"]["sha"], pr["head"]["sha"]
+    merge_ref = f"refs/pull/{number}/merge"
+    with TemporaryDirectory(prefix="privacy-review-") as scratch:
+        def read_git(*args):
+            return subprocess.run(["git", "--no-replace-objects", "-C", scratch, *args],
+                                  check=True, capture_output=True, timeout=30).stdout
+
+        try:
+            read_git("init", "--quiet", "--bare", "--template=")
+            read_git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", f"https://github.com/{repo}.git", merge_ref)
+            merge, first, second = read_git("rev-list", "--parents", "-n", "1", "FETCH_HEAD").decode("ascii").split()
+            if (first, second) != (base, head):
+                raise ValueError
+            read_git("update-ref", "--no-deref", "HEAD", commit_sha(merge))
+            path = "ci/critical_review.py"
+            scope = {"__name__": "base_critical_review"}
+            exec(compile(read_git("show", f"{base}:{path}"), path, "exec"), scope)
+            scope["git"] = read_git
+            comments = None
+            if read_git("rev-parse", f"{base}:.github/workflows") != read_git("rev-parse", f"{head}:.github/workflows"):
+                pages = json.loads(github_bytes("--paginate", "--slurp", f"repos/{repo}/issues/{number}/comments?per_page=100"))
+                if not pages or any(not isinstance(page, list) for page in pages):
+                    raise ValueError
+                comments = [row for page in pages for row in page]
+                ids = [row["id"] for row in comments]
+                if ids != sorted(set(ids)):
+                    raise ValueError
+                reviewer_ids, _, _ = scope["policy"](base)
+                if scope["reviewed_sha"](reversed(comments), reviewer_ids, number, False) != head:
+                    raise ValueError
+            scope["evaluate"]("pull_request", {"pull_request": pr}, repo, merge_ref, merge, comments=comments)
+        except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            raise ScreenError("The protected verdict policy did not admit the current pull request.") from exc
+
+
+def require_green_checks(repo, number):
     try:
-        raw = subprocess.run(["gh", "api", "graphql", "--input", "-"], input=json.dumps(payload).encode("utf-8"),
+        raw = subprocess.run(["gh", "pr", "checks", str(number), "-R", repo, "--required", "--json", "name,bucket"],
                              check=True, capture_output=True, timeout=15).stdout
-        response = json.loads(raw)
-        if response.get("errors"):
-            raise ValueError
-        observed = response["data"]["enablePullRequestAutoMerge"]["pullRequest"]
-        if observed["id"] != pr["node_id"] or observed["headRefOid"] != reviewed_head:
-            raise ValueError
-        if observed["merged"] is True:
-            squash = observed["mergeCommit"]
-            verified = (squash["messageHeadline"], squash["messageBody"]) == (title, body)
-        else:
-            request = observed["autoMergeRequest"]
-            verified = (request["mergeMethod"], request["commitHeadline"], request["commitBody"]) == (
-                "SQUASH", title, body,
-            )
-        if not verified:
-            raise ValueError
+        checks = json.loads(raw)
+        gate = [check["bucket"] for check in checks if check["name"] == "ci-gate"]
+        if gate == ["pass"] and all(check["bucket"] in {"pass", "skipping"} for check in checks):
+            return
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-        raise ScreenError("Auto-merge could not be confirmed. Read back the pull request before another attempt.") from exc
+        raise ScreenError("Could not verify the required pull request checks.") from exc
+    raise ScreenError("The pull request needs green required checks, including ci-gate.")
+
+
+def merge_screened_pr(repo, number, reviewed_head, run_id):
+    pr, (title, body) = verify_binding(repo, number, reviewed_head, run_id)
+    require_green_checks(repo, number)
+    require_live_review(repo, number, pr)
+    live = read_live_pr({"number": number, "pull_request": pr}, repo=repo)
+    if (live["title"], live["body"]) != (title, body):
+        raise ScreenError("The pull request text changed before squash. Run privacy screening again.")
+    if live["draft"] is not False or live["mergeable"] is not True:
+        raise ScreenError("Squash requires a ready, mergeable pull request.")
+    if live["auto_merge"] is not None:
+        raise ScreenError("Disable the existing native auto-merge request before squash admission.")
+    payload = {"sha": reviewed_head, "commit_title": title, "commit_message": body or "", "merge_method": "squash"}
+    try:
+        raw = subprocess.run(["gh", "api", "--method", "PUT", f"repos/{repo}/pulls/{number}/merge", "--input", "-"],
+                             input=json.dumps(payload).encode("utf-8"), check=True, capture_output=True, timeout=15).stdout
+        result = json.loads(raw)
+        if result["merged"] is True:
+            return commit_sha(result["sha"])
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise ScreenError("GitHub did not confirm the expected-head squash. Read back the PR before another attempt.") from exc
+    raise ScreenError("GitHub refused the expected-head squash.")
+
+
+def list_armed_prs(repo):
+    if not REPOSITORY.fullmatch(repo):
+        raise ScreenError("Listing native auto-merge requests needs a repository.")
+    pages = json.loads(github_bytes("--paginate", "--slurp", f"repos/{repo}/pulls?state=open&per_page=100"))
+    if not pages or any(not isinstance(page, list) for page in pages):
+        raise ScreenError("GitHub did not provide the open pull request list.")
+    rows = [pr for page in pages for pr in page]
+    numbers = [pr["number"] for pr in rows]
+    if any(type(number) is not int or number < 1 for number in numbers) or len(numbers) != len(set(numbers)):
+        raise ScreenError("GitHub returned invalid open pull request numbers.")
+    return sorted(pr["number"] for pr in rows if pr["auto_merge"] is not None)
 
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) == 7 and sys.argv[1] == "--verify-pr":
-            _, _, repo, number, head, run, destination = sys.argv
-            _, (title, body) = verify_binding(repo, int(number), head, int(run))
-            payload = {"sha": head, "commit_title": title, "commit_message": body or "", "merge_method": "squash"}
-            with os.fdopen(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as output:
-                json.dump(payload, output)
-            print("Verified the trusted PR privacy receipt.")
-        elif len(sys.argv) == 6 and sys.argv[1] == "--arm-auto-merge":
+        if len(sys.argv) == 6 and sys.argv[1] == "--merge-pr":
             _, _, repo, number, head, run = sys.argv
-            arm_auto_merge(repo, int(number), head, int(run))
-            print("Confirmed auto-merge with the screened squash text.")
+            squash = merge_screened_pr(repo, int(number), head, int(run))
+            print(f"Confirmed squash commit {squash}.")
+        elif len(sys.argv) == 3 and sys.argv[1] == "--list-armed-prs":
+            print(json.dumps(list_armed_prs(sys.argv[2])))
         elif len(sys.argv) == 1:
             screen(os.environ["GITHUB_EVENT_NAME"], json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()),
                    os.environ["GITHUB_SHA"], admission=os.environ.get("PRIVACY_ADMISSION") == "1")
         else:
-            raise ScreenError("Use --arm-auto-merge or --verify-pr with a repository, PR number, reviewed head and run ID.")
+            raise ScreenError("Use --merge-pr or --list-armed-prs.")
     except ScreenError as exc:
         sys.exit(str(exc))
     except (BadZipFile, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):

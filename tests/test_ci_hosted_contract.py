@@ -1062,7 +1062,7 @@ def test_content_screen_reaches_added_lines_in_large_git_diffs(screen_history, t
 @pytest.mark.parametrize("changed", [
     None, "title", "body", "head", "base", "base-ref", "event", "workflow", "run-head", "attempt", "loose-rule",
 ])
-@pytest.mark.parametrize("route", ["manual", "gate", "workflow-edit"])
+@pytest.mark.parametrize("route", ["gate", "workflow-edit"])
 def test_privacy_receipt_binds_the_trusted_run_and_exact_squash_text(screen_history, monkeypatch, changed, route):
     history = screen_history
     head = history.commit("Clean change")
@@ -1078,7 +1078,7 @@ def test_privacy_receipt_binds_the_trusted_run_and_exact_squash_text(screen_hist
         "repository": {"full_name": repo}, "run_attempt": 3,
     }
     live = history.live_pr
-    live.update({"node_id": "SyntheticPrNode", "draft": False, "auto_merge": None, "body": "First line\nSecond line"})
+    live.update({"draft": False, "mergeable": True, "auto_merge": None, "body": "First line\nSecond line"})
     binding = commit_screen.privacy_binding(repo, 17, "main", history.base, head, live["title"], live["body"])
     archive = BytesIO()
     with ZipFile(archive, "w") as zipped:
@@ -1123,52 +1123,82 @@ def test_privacy_receipt_binds_the_trusted_run_and_exact_squash_text(screen_hist
     monkeypatch.setattr(commit_screen, "github_bytes", responses.__getitem__)
     posted = []
 
-    def mutate(args, *, input, **options):
-        assert args == ["gh", "api", "graphql", "--input", "-"]
+    def squash(args, *, input, **options):
+        assert args == ["gh", "api", "--method", "PUT", f"repos/{repo}/pulls/17/merge", "--input", "-"]
         assert options["capture_output"] is True
-        posted.append(json.loads(input)["variables"]["input"])
-        return SimpleNamespace(stdout=json.dumps({"data": {"enablePullRequestAutoMerge": {"pullRequest": {
-            "id": "SyntheticPrNode", "headRefOid": head, "merged": False, "autoMergeRequest": {
-                "commitHeadline": "Live title", "commitBody": "First line\nSecond line", "mergeMethod": "SQUASH",
-            },
-        }}}}).encode())
+        posted.append(json.loads(input))
+        return SimpleNamespace(stdout=json.dumps({"merged": True, "sha": "9" * 40}).encode())
 
-    if route == "manual":
-        admission = commit_screen.verify_binding
-    else:
-        admission = commit_screen.arm_auto_merge
-        monkeypatch.setattr(commit_screen.subprocess, "run", mutate)
+    checks = []
+    reviews = []
+    monkeypatch.setattr(commit_screen, "require_green_checks", lambda *args: checks.append(args))
+    monkeypatch.setattr(commit_screen, "require_live_review", lambda *args: reviews.append(args))
+    monkeypatch.setattr(commit_screen.subprocess, "run", squash)
     if changed:
         with pytest.raises(commit_screen.ScreenError,
                            match="(workflow and PR head|trusted privacy receipt|reviewed head|protected default branch"
                                  "|up-to-date branch)"):
-            admission(repo, 17, head, run_id)
-        assert not posted
-    elif route == "manual":
-        assert admission(repo, 17, head, run_id) == (live, ("Live title", "First line\nSecond line"))
+            commit_screen.merge_screened_pr(repo, 17, head, run_id)
+        assert not (posted or checks or reviews)
     else:
-        admission(repo, 17, head, run_id)
+        assert commit_screen.merge_screened_pr(repo, 17, head, run_id) == "9" * 40
+        assert checks == [(repo, 17)] and reviews == [(repo, 17, live)]
         assert posted == [{
-            "pullRequestId": "SyntheticPrNode", "expectedHeadOid": head, "mergeMethod": "SQUASH",
-            "commitHeadline": "Live title", "commitBody": "First line\nSecond line",
+            "sha": head, "merge_method": "squash", "commit_title": "Live title", "commit_message": "First line\nSecond line",
         }]
 
 
-def test_auto_merge_refuses_an_existing_custom_squash_request(monkeypatch):
-    def binding(repo, number, reviewed_head, run, *, auto_merge):
-        assert auto_merge is True
-        return {"draft": False, "node_id": "SyntheticPrNode", "auto_merge": {
-            "merge_method": "squash", "commit_title": "Screened title", "commit_message": "Custom body",
-        }}, ("Screened title", "Screened body")
+@pytest.mark.parametrize(("case", "diagnostic"), [
+    ("armed", "existing native auto-merge"), ("edited-title", "text changed before squash"),
+    ("edited-body", "text changed before squash"), ("new-head", "expected-head squash"),
+    ("no-go", "review denied"), ("red-check", "required check failed"),
+])
+def test_immediate_squash_refuses_changes_after_receipt_verification(monkeypatch, case, diagnostic):
+    head = "1" * 40
+    repo = "fixture-org/fixture-repo"
+    pr = {"title": "Screened title", "body": "Screened body", "draft": False, "mergeable": True, "auto_merge": None}
+    monkeypatch.setattr(commit_screen, "verify_binding", lambda *args: (pr, (pr["title"], pr["body"])))
+    live = dict(pr)
+    if case == "armed":
+        live["auto_merge"] = {"merge_method": "squash", "commit_message": "Custom body"}
+    elif case in {"edited-title", "edited-body"}:
+        live[case.removeprefix("edited-")] = "Changed after screening"
+    monkeypatch.setattr(commit_screen, "read_live_pr", lambda *args, **kwargs: live)
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("An existing custom squash request must be reconciled before a write")
+    def check(*args):
+        if case == "red-check":
+            raise commit_screen.ScreenError("A required check failed")
 
-    monkeypatch.setattr(commit_screen, "verify_binding", binding)
-    monkeypatch.setattr(commit_screen.subprocess, "run", unexpected)
-    with pytest.raises(commit_screen.ScreenError, match="existing auto-merge request differs") as error:
-        commit_screen.arm_auto_merge("fixture-org/fixture-repo", 17, "1" * 40, 19)
+    def review(*args):
+        if case == "no-go":
+            raise commit_screen.ScreenError("The independent review denied admission")
+
+    writes = []
+
+    def put(args, *, input, **kwargs):
+        assert args == ["gh", "api", "--method", "PUT", f"repos/{repo}/pulls/17/merge", "--input", "-"]
+        writes.append(json.loads(input))
+        raise subprocess.CalledProcessError(1, args, stderr=b"HTTP 409: Head branch was modified")
+
+    monkeypatch.setattr(commit_screen, "require_green_checks", check)
+    monkeypatch.setattr(commit_screen, "require_live_review", review)
+    monkeypatch.setattr(commit_screen.subprocess, "run", put)
+    with pytest.raises(commit_screen.ScreenError, match=diagnostic) as error:
+        commit_screen.merge_screened_pr(repo, 17, head, 19)
     assert "Custom body" not in str(error.value)
+    assert [write["sha"] for write in writes] == ([head] if case == "new-head" else [])
+
+
+def test_list_armed_prs_reads_every_open_page_and_reports_numbers_only(monkeypatch):
+    def listing(*args):
+        assert args == ("--paginate", "--slurp", "repos/fixture-org/fixture-repo/pulls?state=open&per_page=100")
+        return json.dumps([
+            [{"number": 21, "auto_merge": {"commit_title": "Synthetic title"}}],
+            [{"number": 18, "auto_merge": {"commit_message": "Synthetic message"}}, {"number": 17, "auto_merge": None}],
+        ]).encode()
+
+    monkeypatch.setattr(commit_screen, "github_bytes", listing)
+    assert commit_screen.list_armed_prs("fixture-org/fixture-repo") == [18, 21]
 
 
 def test_trusted_privacy_receipt_requires_a_stable_live_read(screen_history, monkeypatch, tmp_path):
