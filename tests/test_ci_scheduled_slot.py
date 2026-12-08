@@ -10,9 +10,11 @@ from ci import scheduled_slot_fallback as fallback
 
 
 SLOT = fallback.parse_timestamp("2026-12-08T02:07:00Z")
+LATER = SLOT + timedelta(hours=6)
 APP_ID = 123
 TIMES = ((2, 7), (8, 7))
 HEAD = "a" * 40
+OTHER_HEAD = "c" * 40
 DUE = SLOT + fallback.GRACE
 
 
@@ -43,9 +45,10 @@ class FakeGitHub(fallback.GitHub):
         super().__init__("example/project")
         self.lock = Lock()
         self.objects = {}
-        self.ref = None
+        self.refs = {}
         self.create_statuses = []
         self.posts = []
+        self.dispatch_slots = []
         self.attempts = {}
         self.jobs = {}
 
@@ -55,59 +58,79 @@ class FakeGitHub(fallback.GitHub):
         return sha
 
     def read(self, path, *options, **params):
-        if path == f"git/commits/{HEAD}":
+        if path in (f"git/commits/{HEAD}", f"git/commits/{OTHER_HEAD}"):
             return {"tree": {"sha": "b" * 40}}
         if path.startswith("git/commits/"):
             return {"message": self.objects[path.rsplit("/", 1)[-1]]}
+        if path == "git/matching-refs/ci-slots/":
+            assert options == ("--paginate", "--slurp")
+            with self.lock:
+                return [[self.ref_row(ref, sha) for ref, sha in self.refs.items()]]
         pytest.fail(f"unexpected GitHub request {path}")
 
+    @staticmethod
+    def ref_row(ref, sha):
+        return {"ref": ref, "object": {"type": "commit", "sha": sha}}
+
     def request(self, method, path, payload=None):
-        ref = fallback.slot_ref(SLOT)
         with self.lock:
-            if method == "GET" and path == f"git/ref/{ref.removeprefix('refs/')}":
-                if self.ref is None:
-                    return 404, {}
-                return 200, {"ref": ref, "object": {"type": "commit", "sha": self.ref}}
+            if method == "GET" and path.startswith("git/ref/ci-slots/"):
+                ref = path.replace("git/ref/", "refs/", 1)
+                sha = self.refs.get(ref)
+                return (404, {}) if sha is None else (200, self.ref_row(ref, sha))
             if method == "POST" and path == "git/commits":
-                assert payload["tree"] == "b" * 40 and payload["parents"] == [HEAD]
+                assert payload["tree"] == "b" * 40 and payload["parents"][0] in (HEAD, OTHER_HEAD)
                 return 201, {"sha": self.save(payload["message"])}
-            assert method == "POST" and path == "git/refs" and payload["ref"] == ref
-            if self.ref is not None:
+            assert method == "POST" and path == "git/refs"
+            ref = payload["ref"]
+            if ref in self.refs:
                 self.create_statuses.append(422)
                 return 422, {"message": "Reference already exists"}
-            self.ref = payload["sha"]
+            self.refs[ref] = payload["sha"]
             self.create_statuses.append(201)
-            return 201, {"object": {"sha": self.ref}}
+            return 201, self.ref_row(ref, self.refs[ref])
 
     def replace_claim(self, slot, expected, owner=None):
-        assert slot == SLOT
+        ref = fallback.slot_ref(slot)
         with self.lock:
-            if self.ref != expected:
+            if self.refs.get(ref) != expected:
                 return False
-            self.ref = self.save(owner.message()) if owner else None
-            return self.ref or True
+            if owner is None:
+                del self.refs[ref]
+                return True
+            self.refs[ref] = self.save(owner.message())
+            return self.refs[ref]
 
     def attempt(self, claim):
         return self.attempts.get(claim.run_id, run(claim.run_id, 31))
 
     def attempt_jobs(self, claim):
-        return self.jobs[claim.run_id]
+        return self.jobs.get(claim.run_id, [])
 
     def dispatch(self, slot, ticket):
-        assert slot == SLOT and self.ref == ticket
+        assert self.refs[fallback.slot_ref(slot)] == ticket
         self.posts.append(ticket)
+        self.dispatch_slots.append(slot)
         return 101
 
 
 def check(api, delay=30, *, dispatch=True):
-    return fallback.check_slot(api, SLOT, SLOT + timedelta(minutes=delay), HEAD, dispatch=dispatch)
+    rows = list(fallback.check_slots(api, TIMES, SLOT + timedelta(minutes=delay), HEAD,
+                                    lookback_hours=1, max_dispatches=1, dispatch=dispatch))
+    for row in reversed(rows):
+        if row["slot"] == fallback.slot_title(SLOT):
+            return row["outcome"], row["runId"]
+    return "waiting", None
 
 
 def native(api, run_id, delay=32):
     instant = SLOT + timedelta(minutes=delay)
     slot = fallback.resolve_slot(run(run_id, delay), TIMES, APP_ID)
     assert slot == SLOT
-    return fallback.admit_run(api, slot, HEAD, instant, run_id, 1)
+    claim = fallback.admit_run(api, slot, HEAD, instant, run_id, 1)
+    if claim:
+        api.jobs[run_id] = [job(fallback.ADMISSION_JOB, "success")]
+    return claim
 
 
 def test_schedule_is_parsed_from_ci_workflow():
@@ -152,6 +175,7 @@ def test_checker_reserves_once_and_late_native_yields_to_the_bound_fallback():
     assert claim.run_id is None and api.posts == [ticket]
     assert check(api, 31) == ("pending", None)
     assert fallback.admit_run(api, SLOT, HEAD, DUE, 101, 1, ticket)
+    api.jobs[101] = [job(fallback.ADMISSION_JOB, "success")]
     assert not native(api, 100, 35)
     assert check(api, 35) == ("exists", 101)
     assert api.posts == [ticket]
@@ -259,6 +283,71 @@ def test_failed_workflow_after_admission_reopens_only_with_prestart_evidence(sta
     assert check(api) == (("exists", 100) if started else ("dispatched", 101))
 
 
+def sweep(api, now, *, head=HEAD, lookback=24, cap=1, dispatch=True):
+    return list(fallback.check_slots(api, TIMES, now, head, lookback_hours=lookback,
+                                    max_dispatches=cap, dispatch=dispatch))
+
+
+@pytest.mark.parametrize("lookback", [1, 24])
+def test_checker_reconciles_an_expired_older_ticket_after_the_next_slot_is_due(lookback):
+    api = FakeGitHub()
+    crashed_at = LATER + timedelta(minutes=29)
+    older = api.create_claim(SLOT, fallback.new_claim(SLOT, HEAD, crashed_at))
+    assert sweep(api, crashed_at + timedelta(minutes=1), dispatch=False)[0]["outcome"] == "pending"
+    now = crashed_at + fallback.GRACE
+    rows = sweep(api, now, lookback=lookback)
+    assert rows[0] == fallback.decision(SLOT, "released")
+    if lookback == 24:
+        assert api.dispatch_slots == [SLOT]
+        assert api.claim(SLOT)[0] != older
+    else:
+        assert api.dispatch_slots == [LATER]
+        assert api.claim(SLOT) is None
+
+
+def test_checker_reopens_an_older_bound_owner_after_the_next_slot_is_due():
+    api = FakeGitHub()
+    original = native(api, 100)
+    assert sweep(api, LATER + fallback.GRACE, dispatch=False)[0] == fallback.decision(SLOT, "exists", 100)
+    api.attempts[100] = {**run(100, 32), "status": "completed", "conclusion": "cancelled"}
+    api.jobs[100] = [job(fallback.ADMISSION_JOB, "cancelled")]
+    rows = sweep(api, LATER + timedelta(minutes=40))
+    assert rows[0] == fallback.decision(SLOT, "released", 100)
+    assert api.dispatch_slots == [SLOT]
+    assert api.claim(SLOT)[0] != original
+
+
+@pytest.mark.parametrize("head,suite_finished", [(HEAD, True), (OTHER_HEAD, True), (HEAD, False)])
+def test_only_a_later_passing_suite_on_the_same_head_covers_an_older_slot(head, suite_finished):
+    api = FakeGitHub()
+    api.create_claim(LATER, fallback.new_claim(LATER, head, LATER, 105, 1))
+    api.attempts[105] = {**run(105, 360), "head_sha": head}
+    api.jobs[105] = [job(fallback.ADMISSION_JOB, "success")]
+    if suite_finished:
+        api.jobs[105].append(job(fallback.SUITE_JOB, "success"))
+    now = LATER + fallback.GRACE
+    rows = sweep(api, now)
+    if head == HEAD and suite_finished:
+        covered = fallback.decision(SLOT, "covered-by-later", 105, coveredBy=fallback.timestamp(LATER), head=HEAD)
+        assert rows[0] == covered
+        assert api.claim(SLOT)[1].covered_by == fallback.timestamp(LATER)
+        assert sweep(api, now, head=OTHER_HEAD)[0] == covered
+        assert api.dispatch_slots == []
+    else:
+        assert api.dispatch_slots == [SLOT]
+        assert api.claim(SLOT)[1].covered_by is None
+
+
+def test_checker_dispatches_oldest_first_and_stops_at_the_pass_cap():
+    api = FakeGitHub()
+    rows = list(fallback.check_slots(api, ((2, 7), (8, 7), (14, 7)),
+                                    SLOT + timedelta(hours=13), HEAD,
+                                    lookback_hours=24, max_dispatches=2, dispatch=True))
+    assert api.dispatch_slots == [SLOT, LATER]
+    assert [row["outcome"] for row in rows] == ["dispatched", "dispatched", "dispatch-cap"]
+    assert rows[-1]["slot"] == fallback.slot_title(SLOT + timedelta(hours=12))
+
+
 @pytest.mark.parametrize("bad_run", [run(100, 29, "workflow_dispatch"), run(100, 30, "workflow_dispatch", actor=999)])
 def test_rejects_a_premature_or_non_app_dispatch(bad_run):
     with pytest.raises(ValueError, match="due UTC slot and the project App"):
@@ -271,6 +360,7 @@ def test_workflow_binds_the_ticket_and_requires_successful_admission_before_plan
     assert inputs[fallback.SLOT_INPUT]["type"] == inputs[fallback.RESERVATION_INPUT]["type"] == "string"
     assert fallback.slot_title(SLOT).replace(fallback.timestamp(SLOT), "{0}") in workflow["run-name"]
     jobs = workflow["jobs"]
+    assert f"'{fallback.SUITE_JOB}'" in jobs["ci-gate"]["name"]
     resolve, admission = jobs["resolve-scheduled-slot"], jobs[fallback.ADMISSION_JOB]
     assert resolve["permissions"] == {"actions": "read", "contents": "read"}
     assert admission["permissions"] == {"actions": "read", "contents": "write"}

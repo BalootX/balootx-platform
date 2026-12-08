@@ -20,7 +20,10 @@ SLOT_INPUT = "scheduled-slot"
 RESERVATION_INPUT = "scheduled-reservation"
 SLOT_REFS = "refs/ci-slots"
 ADMISSION_JOB = "scheduled-slot"
+SUITE_JOB = "Nightly full suite result"
 GRACE = timedelta(minutes=30)
+DEFAULT_LOOKBACK_HOURS = 24
+DEFAULT_MAX_DISPATCHES = 1
 
 
 def timestamp(instant):
@@ -54,6 +57,7 @@ class Claim:
     nonce: str
     run_id: int | None = None
     attempt: int | None = None
+    covered_by: str | None = None
 
     def __post_init__(self):
         parse_timestamp(self.slot)
@@ -65,9 +69,16 @@ class Claim:
             type(value) is not int or value <= 0 for value in (self.run_id, self.attempt)
         ):
             raise ValueError("invalid scheduled slot owning run or attempt")
+        if self.covered_by is not None and (
+            self.run_id is None or parse_timestamp(self.covered_by) <= parse_timestamp(self.slot)
+        ):
+            raise ValueError("scheduled slot coverage requires a later owning run")
 
     def message(self):
-        return json.dumps({"version": 1, **asdict(self)}, sort_keys=True)
+        record = asdict(self)
+        if self.covered_by is None:
+            del record["covered_by"]
+        return json.dumps({"version": 1, **record}, sort_keys=True)
 
 
 def new_claim(slot, head, now, run_id=None, attempt=None):
@@ -130,24 +141,74 @@ def matches_slot(run, slot, times, app_id):
             and run["display_title"] == slot_title(slot) and run["actor"]["id"] == app_id)
 
 
-def check_slot(api, slot, now, head, *, dispatch=False):
-    """Reserve one due slot atomically before dispatching through the App."""
-    if now < slot + GRACE:
-        return "waiting", None
-    existing = api.claim(slot)
-    if existing is not None:
-        sha, claim = existing
-        if not can_release(api, claim, now):
-            return ("pending", None) if claim.run_id is None else ("exists", claim.run_id)
-        if dispatch and not api.replace_claim(slot, sha):
-            return "contended", None
-    if not dispatch:
-        return "missing", None
+def due_slots(times, now, lookback_hours):
+    first, last = now - timedelta(hours=lookback_hours), now - GRACE
+    day = first.replace(hour=0, minute=0, second=0, microsecond=0)
+    while day <= last:
+        for hour, minute in times:
+            slot = day.replace(hour=hour, minute=minute)
+            if first <= slot <= last:
+                yield slot
+        day += timedelta(days=1)
+
+
+def decision(slot, outcome, run_id=None, **details):
+    return {"slot": slot_title(slot), "outcome": outcome, "runId": run_id, **details}
+
+
+def check_slots(api, times, now, head, *, lookback_hours, max_dispatches, dispatch=False):
+    """Reconcile every reservation before filling due slots under the pass budget."""
+    occupied = {}
+    latest_test = None
+    for sha, claim in api.claims():
+        slot = parse_timestamp(claim.slot)
+        state = claim_state(api, claim, now)
+        if state == "releasable":
+            if not dispatch:
+                yield decision(slot, "would-release", claim.run_id)
+                continue
+            if api.replace_claim(slot, sha):
+                yield decision(slot, "released", claim.run_id)
+                continue
+            state = "contended"
+        occupied[slot] = state, claim
+        if state == "tested" and claim.head == head and (latest_test is None or slot > latest_test[0]):
+            latest_test = slot, claim
+
+    dispatches = 0
+    for slot in due_slots(times, now, lookback_hours):
+        if slot in occupied:
+            state, claim = occupied[slot]
+            if state == "covered-by-later":
+                yield decision(slot, state, claim.run_id, coveredBy=claim.covered_by, head=claim.head)
+            else:
+                yield decision(slot, "exists" if state in ("admitted", "tested") else state, claim.run_id)
+            continue
+        if latest_test is not None and latest_test[0] > slot:
+            yield record_coverage(api, slot, now, latest_test[1], dispatch)
+            continue
+        if dispatches >= max_dispatches:
+            yield decision(slot, "dispatch-cap")
+            continue
+        result = dispatch_slot(api, slot, head, now) if dispatch else decision(slot, "missing")
+        if result["outcome"] in ("missing", "dispatched"):
+            dispatches += 1
+        yield result
+
+
+def record_coverage(api, slot, now, later, dispatch):
+    claim = Claim(timestamp(slot), later.head, timestamp(now), uuid4().hex, later.run_id, later.attempt, later.slot)
+    if dispatch and api.create_claim(slot, claim) is None:
+        return decision(slot, "contended")
+    return decision(slot, "covered-by-later", later.run_id, coveredBy=later.slot, head=later.head)
+
+
+def dispatch_slot(api, slot, head, now):
     sha = api.create_claim(slot, new_claim(slot, head, now))
     if sha is None:
-        return "contended", None
+        return decision(slot, "contended")
     # A lost response leaves this one dispatch ticket live until it is claimed or expires.
-    return "dispatched", api.dispatch(slot, sha)
+    return decision(slot, "dispatched", api.dispatch(slot, sha))
 
 
 def resolve_slot(run, times, app_id, requested_slot=""):
@@ -166,7 +227,7 @@ def admit_run(api, slot, head, now, run_id, attempt, ticket=""):
     if existing is None or existing[0] != ticket or existing[1].run_id is not None:
         return None
     claim = existing[1]
-    if can_release(api, claim, now):
+    if ticket_expired(claim, now):
         return None
     owner = Claim(claim.slot, head, claim.created_at, claim.nonce, run_id, attempt)
     return api.replace_claim(slot, ticket, owner)
@@ -179,25 +240,44 @@ def complete_rows(pages, key):
     return rows
 
 
-def can_release(api, claim, now):
+def ticket_expired(claim, now):
+    return now >= parse_timestamp(claim.created_at) + GRACE
+
+
+def claim_state(api, claim, now):
+    if claim.covered_by is not None:
+        return "covered-by-later"
     if claim.run_id is None:
-        return now >= parse_timestamp(claim.created_at) + GRACE
+        return "releasable" if ticket_expired(claim, now) else "pending"
     run = api.attempt(claim)
     if (run["id"], run["run_attempt"], run["head_sha"], run["head_branch"], run["path"]) != (
         claim.run_id, claim.attempt, claim.head, BRANCH, WORKFLOW,
     ):
         raise RuntimeError("GitHub run differs from the scheduled slot owner")
-    if run["status"] != "completed" or run["conclusion"] not in ("failure", "cancelled", "timed_out", "startup_failure"):
-        return False
     jobs = {job["name"]: job for job in api.attempt_jobs(claim)}
     admission = jobs.get(ADMISSION_JOB, {})
-    if admission.get("status") != "completed":
+    if job_passed(admission):
+        if job_passed(jobs.get(SUITE_JOB, {})):
+            return "tested"
+        if can_release(run, admission, jobs):
+            return "releasable"
+        return "admitted"
+    return "releasable" if can_release(run, admission, jobs) else "pending"
+
+
+def job_passed(job):
+    return job.get("status") == "completed" and job.get("conclusion") == "success"
+
+
+def can_release(run, admission, jobs):
+    negative = ("failure", "cancelled", "timed_out", "startup_failure")
+    if run["status"] != "completed" or run["conclusion"] not in negative or admission.get("status") != "completed":
         return False
     entry_jobs = ("plan", "preflight")
     if any(name in jobs and (jobs[name]["steps"] or jobs[name]["conclusion"] not in ("skipped", "cancelled"))
            for name in entry_jobs):
         return False
-    if admission.get("conclusion") in ("failure", "cancelled", "timed_out", "startup_failure"):
+    if admission.get("conclusion") in negative:
         return True
     # A successful admission is reusable only with affirmative evidence that neither suite entry job started.
     return all(name in jobs and jobs[name]["status"] == "completed" for name in entry_jobs)
@@ -249,14 +329,28 @@ class GitHub:
         status, response = self.request("GET", f"git/ref/{ref.removeprefix('refs/')}")
         if status == 404:
             return None
-        if status != 200 or response["ref"] != ref or response["object"]["type"] != "commit":
+        if status != 200 or response["ref"] != ref:
             raise RuntimeError(f"GitHub did not return a commit reservation for {slot_title(slot)}")
-        sha = response["object"]["sha"]
-        if not is_sha(sha):
-            raise RuntimeError(f"GitHub returned an invalid reservation SHA for {slot_title(slot)}")
+        return self.read_claim(response)
+
+    def claims(self):
+        prefix = f"{SLOT_REFS.removeprefix('refs/')}/"
+        pages = self.read(f"git/matching-refs/{prefix}", "--paginate", "--slurp")
+        if not pages or any(not isinstance(page, list) for page in pages):
+            raise RuntimeError("GitHub did not return the scheduled slot namespace")
+        refs = [row for page in pages for row in page]
+        if len({row["ref"] for row in refs}) != len(refs):
+            raise RuntimeError("GitHub returned duplicate scheduled slot refs")
+        return (self.read_claim(row) for row in refs)
+
+    def read_claim(self, row):
+        ref, obj = row["ref"], row["object"]
+        sha = obj["sha"]
+        if obj["type"] != "commit" or not is_sha(sha) or not ref.startswith(f"{SLOT_REFS}/"):
+            raise RuntimeError("GitHub returned an invalid scheduled slot ref")
         record = json.loads(self.read(f"git/commits/{sha}")["message"])
-        if record.pop("version") != 1 or record["slot"] != timestamp(slot):
-            raise ValueError(f"unrecognized reservation for {slot_title(slot)}")
+        if record.pop("version") != 1 or ref != slot_ref(parse_timestamp(record["slot"])):
+            raise ValueError("scheduled slot reservation does not match its ref")
         return sha, Claim(**record)
 
     def create_claim(self, slot, claim):
@@ -395,16 +489,25 @@ def release(api):
     api.replace_claim(slot, expected)
 
 
-def report_slot(api, dispatch):
+def report_slots(api, args):
     branch = api.read(f"branches/{BRANCH}")
     if branch["protected"] is not True:
         raise ValueError("the fallback requires protected main")
     head = branch["commit"]["sha"]
     times = schedule_times(api.file(WORKFLOW, head))
     now = datetime.now(timezone.utc)
-    slot = latest_slot(now - GRACE, times)
-    outcome, run_id = check_slot(api, slot, now, head, dispatch=dispatch)
-    print(json.dumps({"slot": slot_title(slot), "outcome": outcome, "runId": run_id}))
+    for result in check_slots(
+        api, times, now, head, lookback_hours=args.lookback_hours,
+        max_dispatches=args.max_dispatches, dispatch=args.dispatch,
+    ):
+        print(json.dumps(result), flush=True)
+
+
+def positive_int(value):
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return number
 
 
 def main():
@@ -415,6 +518,10 @@ def main():
     mode.add_argument("--resolve", action="store_true", help="attribute the workflow run to a UTC slot")
     mode.add_argument("--guard", action="store_true", help="decide admission while holding the slot group")
     mode.add_argument("--release", action="store_true", help="release an admission that failed before the suite")
+    parser.add_argument("--lookback-hours", type=positive_int, default=DEFAULT_LOOKBACK_HOURS,
+                        help="age of the oldest slot eligible for fallback (default: %(default)s)")
+    parser.add_argument("--max-dispatches", type=positive_int, default=DEFAULT_MAX_DISPATCHES,
+                        help="maximum App dispatches in one checker pass (default: %(default)s)")
     args = parser.parse_args()
     if not os.environ.get("GH_TOKEN"):
         parser.error("run the checker through the project App helper to provide GH_TOKEN")
@@ -427,7 +534,7 @@ def main():
     elif args.release:
         release(api)
     else:
-        report_slot(api, dispatch=args.dispatch)
+        report_slots(api, args)
 
 
 if __name__ == "__main__":
