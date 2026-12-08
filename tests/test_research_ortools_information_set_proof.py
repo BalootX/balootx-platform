@@ -477,6 +477,53 @@ def test_root_qualification_rejects_partial_values_before_solving(monkeypatch):
                 deadline=time.monotonic() + 5, cancel_check=None)
 
 
+@pytest.mark.parametrize(
+    ("claim", "selected_action", "satisfied"),
+    [
+        ("outcome_reachable", None, True),
+        ("outcome_forced", None, False),
+        ("selected_action_is_unique_winner", None, True),
+        ("selected_action_is_unique_winner", "win", True),
+        ("selected_action_is_unique_winner", "lose", False),
+        ("target_team_has_no_salvage", None, False),
+        ("winning_root_action_count", None, True),
+    ],
+)
+def test_root_claim_dispatch_binds_each_supported_claim(claim, selected_action, satisfied):
+    problem = FiniteInformationSetProblemV1.build(
+        problem_id="claim-dispatch",
+        worlds=[FiniteInformationWorldV1.build("world", {
+            "win": FiniteInformationNodeV1.terminal(1),
+            "lose": FiniteInformationNodeV1.terminal(0),
+        })],
+        success_threshold=1,
+    )
+
+    receipt = OrToolsActorInformationSetProofV1().prove(
+        problem, claim=claim, selected_action=selected_action
+    )
+
+    assert receipt.completion_status == "exact_complete"
+    assert receipt.winning_root_action_count == 1
+    assert receipt.qualification_claim_satisfied is satisfied
+
+
+@pytest.mark.parametrize(
+    ("claim", "message"),
+    [
+        ("unknown", "actor-information-set proof claim is unsupported"),
+        ("winning_continuation_line_count", "actor-information-set continuation counts are unsupported"),
+    ],
+)
+def test_root_claim_dispatch_rejects_unsupported_claims(rules, claim, message):
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        OrToolsActorInformationSetProofV1().prove(None, claim=claim)
+    with pytest.raises(ValueError, match="^native root claim is unsupported$"):
+        OrToolsActorInformationSetCompilerV1(rules)._certify_observed_root_actions(
+            None, success_threshold=1, claim=claim, maximum_seconds=1
+        )
+
+
 def test_compact_forced_information_prefix_preserves_domains():
     leaf = FiniteInformationNodeV1.terminal(1)
     compact = leaf.with_forced_prefix((("target", "visible", "pass"),))

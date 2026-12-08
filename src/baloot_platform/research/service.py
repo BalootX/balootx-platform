@@ -1521,6 +1521,35 @@ class _OrganicResearchCandidateV1:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class _StagedCandidateEffect:
+    write: Callable[..., Any]
+    payload: Any
+    kwargs: dict[str, Any]
+
+    @classmethod
+    def write_or_stage(
+        cls,
+        pending: list[_StagedCandidateEffect] | None,
+        write: Callable[..., Any],
+        payload: Mapping[str, Any] | str,
+        /,
+        **kwargs: Any,
+    ) -> None:
+        if pending is None:
+            write(payload, **kwargs)
+            return
+        snapshot = (
+            copy.deepcopy(dict(payload)) if isinstance(payload, Mapping) else payload
+        )
+        pending.append(cls(write, snapshot, kwargs))
+
+    @staticmethod
+    def commit(effects: Iterable[_StagedCandidateEffect]) -> None:
+        for effect in effects:
+            effect.write(effect.payload, **effect.kwargs)
+
+
 class _ShardLeaseHeartbeat:
     """Renew a shard lease while native solver or analysis work is running."""
 
@@ -13172,9 +13201,10 @@ class ResearchFoundryServiceV1:
         )
         lease.start()
 
-        staged_candidate_effects: (
-            list[tuple[str, tuple[Any, ...], dict[str, Any]]] | None
-        ) = None
+        staged_candidate_effects: list[_StagedCandidateEffect] | None = None
+        write_disagreement = self.store.put_disagreement
+        write_result = self.store.put_result
+        write_trace_finalization = self.audit_traces.finalize
         retention_evaluations: dict[str, SequentialCandidateEvaluationV1] = {}
 
         def should_cancel() -> bool:
@@ -13207,37 +13237,14 @@ class ResearchFoundryServiceV1:
             disagreement: Mapping[str, Any],
             **kwargs: Any,
         ) -> None:
-            if staged_candidate_effects is not None:
-                staged_candidate_effects.append(
-                    (
-                        "put_disagreement",
-                        (copy.deepcopy(dict(disagreement)),),
-                        dict(kwargs),
-                    )
-                )
-                return
-            self.store.put_disagreement(disagreement, **kwargs)
+            _StagedCandidateEffect.write_or_stage(
+                staged_candidate_effects, write_disagreement, disagreement, **kwargs
+            )
 
         def put_candidate_result(result: Mapping[str, Any], **kwargs: Any) -> None:
-            if staged_candidate_effects is not None:
-                staged_candidate_effects.append(
-                    ("put_result", (copy.deepcopy(dict(result)),), dict(kwargs))
-                )
-                return
-            self.store.put_result(result, **kwargs)
-
-        def commit_candidate_effects(
-            effects: Iterable[tuple[str, tuple[Any, ...], dict[str, Any]]],
-        ) -> None:
-            for kind, args, kwargs in effects:
-                if kind == "put_disagreement":
-                    self.store.put_disagreement(*args, **kwargs)
-                elif kind == "put_result":
-                    self.store.put_result(*args, **kwargs)
-                elif kind == "finalize_audit_trace":
-                    self.audit_traces.finalize(*args, **kwargs)
-                else:  # pragma: no cover - internal staging invariant
-                    raise AssertionError(f"unknown staged candidate effect: {kind}")
+            _StagedCandidateEffect.write_or_stage(
+                staged_candidate_effects, write_result, result, **kwargs
+            )
 
         def candidate_metric_snapshot() -> dict[str, Any]:
             return {
@@ -13392,12 +13399,9 @@ class ResearchFoundryServiceV1:
                     disagreement_reference(item) for item in disagreements
                 ],
             }
-            if staged_candidate_effects is not None:
-                staged_candidate_effects.append(
-                    ("finalize_audit_trace", (record.record_hash,), kwargs)
-                )
-                return
-            self.audit_traces.finalize(record.record_hash, **kwargs)
+            _StagedCandidateEffect.write_or_stage(
+                staged_candidate_effects, write_trace_finalization, record.record_hash, **kwargs
+            )
 
         def retain_completed_trace(
             simulation: Any,
@@ -15457,9 +15461,7 @@ class ResearchFoundryServiceV1:
                     None,
                 )
 
-                committed_repeat_effects: list[
-                    tuple[str, tuple[Any, ...], dict[str, Any]]
-                ] = []
+                committed_repeat_effects: list[_StagedCandidateEffect] = []
                 for draft in evaluation_drafts:
                     evaluation = draft["evaluation"]
                     if not bool(draft["repeat"]):
@@ -15470,7 +15472,7 @@ class ResearchFoundryServiceV1:
                             != accepted_candidate_hash
                         ):
                             continue
-                        commit_candidate_effects(draft["effects"])
+                        _StagedCandidateEffect.commit(draft["effects"])
                         continue
                     if accepted_candidate_hash is not None:
                         continue
@@ -15482,9 +15484,9 @@ class ResearchFoundryServiceV1:
                         repeat_effects = [
                             effect
                             for effect in draft["effects"]
-                            if effect[0] != "put_result"
+                            if effect.write is not write_result
                         ]
-                        commit_candidate_effects(repeat_effects)
+                        _StagedCandidateEffect.commit(repeat_effects)
                         committed_repeat_effects.extend(repeat_effects)
                         if (
                             evaluation.outcome
@@ -15493,7 +15495,7 @@ class ResearchFoundryServiceV1:
                             quarantine_count += sum(
                                 1
                                 for effect in repeat_effects
-                                if effect[0] == "put_disagreement"
+                                if effect.write is write_disagreement
                             )
 
                 if (
@@ -15512,18 +15514,18 @@ class ResearchFoundryServiceV1:
                     if search_receipt["stopReason"] == "fatal_quarantine":
                         disagreement_references = [
                             {
-                                "disagreementId": str(effect[1][0]["disagreementId"]),
-                                "sha256": str(effect[1][0]["sha256"]),
-                                "category": str(effect[1][0]["category"]),
-                                "status": str(effect[1][0]["status"]),
+                                "disagreementId": str(effect.payload["disagreementId"]),
+                                "sha256": str(effect.payload["sha256"]),
+                                "category": str(effect.payload["category"]),
+                                "status": str(effect.payload["status"]),
                             }
                             for effect in committed_repeat_effects
-                            if effect[0] == "put_disagreement"
+                            if effect.write is write_disagreement
                         ]
                         finalized_record_hashes = {
-                            str(effect[1][0])
+                            str(effect.payload)
                             for effect in committed_repeat_effects
-                            if effect[0] == "finalize_audit_trace"
+                            if effect.write is write_trace_finalization
                         }
                         repeat_evaluation = (
                             repeat_draft["evaluation"]

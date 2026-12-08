@@ -12,6 +12,7 @@ import math
 import time
 from dataclasses import dataclass, replace
 from threading import Condition, Lock, Thread
+from types import MappingProxyType
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from baloot_platform.core.exact_state_view import (
@@ -23,6 +24,14 @@ from .scenario_contracts import canonical_sha256
 
 _ACTORS = frozenset({"target", "opponent"})
 _CLAIM = "winning_root_action_count"
+# Each entry gives the count constraints and whether to bind a selected action.
+_ROOT_CLAIMS = MappingProxyType({
+    "outcome_reachable": (lambda count, roots: (count >= 1, count == 0), False),
+    "outcome_forced": (lambda count, roots: (count == roots, count != roots), False),
+    "selected_action_is_unique_winner": (lambda count, roots: (count == 1, count != 1), True),
+    "target_team_has_no_salvage": (lambda count, roots: (count == 0, count != 0), False),
+    _CLAIM: (None, False),
+})
 _CANCELLATION_POLL_SECONDS = 0.005
 _CANCELLATION_CONDITION = Condition()
 _CANCELLATION_ENTRIES: dict[object, dict[str, Any]] = {}
@@ -631,13 +640,7 @@ class OrToolsActorInformationSetProofV1:
     ) -> ActorInformationSetProofReceiptV1:
         if claim == "winning_continuation_line_count":
             raise ValueError("actor-information-set continuation counts are unsupported")
-        if claim not in {
-            "outcome_reachable",
-            "outcome_forced",
-            "selected_action_is_unique_winner",
-            "target_team_has_no_salvage",
-            "winning_root_action_count",
-        }:
+        if claim not in _ROOT_CLAIMS:
             raise ValueError("actor-information-set proof claim is unsupported")
         limits = budget or InformationSetProofBudgetV1()
         runtime_seconds = limits.maximum_wall_seconds if runtime_maximum_seconds is None else runtime_maximum_seconds
@@ -820,18 +823,21 @@ class OrToolsActorInformationSetProofV1:
         count = model.new_int_var(0, len(roots), f"{variable_prefix}winning_root_action_count")
         model.add(count == sum(winning_variables))
         claim_literal = model.new_bool_var(f"{variable_prefix}proof_claim_satisfied")
-        if claim == "outcome_reachable":
-            model.add(count >= 1).only_enforce_if(claim_literal)
-            model.add(count == 0).only_enforce_if(claim_literal.Not())
-        elif claim == "outcome_forced":
-            model.add(count == len(roots)).only_enforce_if(claim_literal)
-            model.add(count != len(roots)).only_enforce_if(claim_literal.Not())
-        elif claim == "selected_action_is_unique_winner":
-            unique = model.new_bool_var(f"{variable_prefix}proof_unique_winner")
-            model.add(count == 1).only_enforce_if(unique)
-            model.add(count != 1).only_enforce_if(unique.Not())
+        count_constraints, bind_selected_action = _ROOT_CLAIMS[claim]
+        count_literal = (
+            model.new_bool_var(f"{variable_prefix}proof_unique_winner")
+            if bind_selected_action
+            else claim_literal
+        )
+        if count_constraints is None:
+            model.add(claim_literal == 1)
+        else:
+            satisfied, unsatisfied = count_constraints(count, len(roots))
+            model.add(satisfied).only_enforce_if(count_literal)
+            model.add(unsatisfied).only_enforce_if(count_literal.Not())
+        if bind_selected_action:
             if selected_action is None:
-                model.add(claim_literal == unique)
+                model.add(claim_literal == count_literal)
             else:
                 try:
                     selected_index = next(
@@ -844,15 +850,8 @@ class OrToolsActorInformationSetProofV1:
                         "selected actor-information root action is unavailable"
                     ) from exc
                 model.add_min_equality(
-                    claim_literal, [unique, winning_variables[selected_index]]
+                    claim_literal, [count_literal, winning_variables[selected_index]]
                 )
-        elif claim == "target_team_has_no_salvage":
-            model.add(count == 0).only_enforce_if(claim_literal)
-            model.add(count != 0).only_enforce_if(claim_literal.Not())
-        elif claim == "winning_root_action_count":
-            model.add(claim_literal == 1)
-        else:  # pragma: no cover - guarded by prove()
-            raise AssertionError("unsupported actor-information claim")
         model_core = {
             "schemaVersion": 1,
             "kind": "actor_information_set_root_qualification_v1",
