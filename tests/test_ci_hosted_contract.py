@@ -4181,53 +4181,99 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
         assert group == {"patterns": ["*"], "update-types": ["minor", "patch"]}
 
 
-def test_video_critical_review_covers_gate_and_publication_contracts(root):
-    video = "src/baloot_platform/video"
+VIDEO_REVIEW_DIRECTORY = "src/baloot_platform/video/"
+
+
+@pytest.fixture
+def video_review_patterns(root):
     config = json.loads((root / critical_review.POLICY_PATH).read_bytes())
     critical = [
         pattern
         for name, paths in config["classes"].items()
         for pattern in critical_review.path_patterns(paths, name, "working tree")
     ]
-    files = subprocess.check_output(
-        ["git", "ls-files", "-z", "--", video], cwd=root, timeout=10,
-    ).split(b"\0")
-    # Catch new users of the gate and publication contracts without flagging
-    # unrelated render code or matching type declarations of eligibility.
+    coverage = critical_review.path_patterns(config["testCoveragePaths"], "testCoveragePaths", "working tree")
+    return critical, coverage
+
+
+def _unreviewed_video_boundaries(root, files, critical):
+    # Follow the symbols used to admit exact media and enforce disclosure,
+    # including the notice and layout inputs those checks consume.
     boundary = re.compile(
-        rb"\b(?:NEVER_POST|postingAuthorized|checkLayoutGeometry|LayoutGeometryArtifact|"
-        rb"validate_audio_finishing|validate_render_voice|reduce_scene_document|"
-        rb"build_observer_safe_render_episode|observer_safe_episode_payload)\b"
-        rb"|(?:[\x22']publicationEligible[\x22']|\.publicationEligible\b)"
+        rb"""
+        \b(?:stable_mp4|encoded_audio_snapshot|validate_audio_finishing|validate_encoded_loudness
+            |verify_snapshot_loudness|verify_snapshot_audio_stream|validate_renderer_identity
+            |validate_media_probe|validate_render_voice|BALOOTX_QR_POLICY|NEVER_POST|postingAuthorized
+            |FONT_BODY_BOLD|assert_text_supported|checkLayoutGeometry|LayoutGeometryArtifact
+            |tableSha256|intersection_width_height_in_composition_pixels
+            |playbackEvidence|playbackCheckpoints|checkpointPhase|trickCollectionSampleFrameRange|derivePlaybackState
+            |observerIsolation|productionRecommendationIncluded|crowdConsensusIncluded
+            |build_observer_safe_render_episode|build_observer_safe_exact_state_v1
+            |actor_public_proof_outcome_v1|reduce_scene_document|observer_safe_episode_payload)\b
+        |\.notice-sentence\b
+        |["']publicationEligible["']|\.publicationEligible\b
+        |\btrim(?:Before|After)\s*=
+        |\bid\s*[:=]\s*["'](?:ProfessionalDecisionClip|ProfessionalFlagship|MultiAngleComposition)["']
+        |\bregisterRoot\(RemotionRoot\)
+        """,
+        re.VERBOSE,
     )
-    boundary_paths = {
+    boundaries = {
         path for path in files
-        if path.endswith((b".py", b".mjs", b".ts", b".tsx"))
+        if path.endswith((b".py", b".mjs", b".ts", b".tsx", b".css", b".json"))
         and b"/tests/" not in path
-        and not path.endswith(b".test.mjs")
-        and boundary.search((root / path.decode()).read_bytes())
+        and boundary.search((root / path.decode("utf-8")).read_bytes())
     }
-    boundary_paths.update(
-        f"{video}/{relative}".encode()
+    return boundaries - critical_review.matching_paths(boundaries, critical)
+
+
+def test_video_critical_review_covers_gate_and_publication_contracts(root, video_review_patterns):
+    critical, coverage = video_review_patterns
+    files = set(subprocess.check_output(
+        ["git", "ls-files", "-z", "--", VIDEO_REVIEW_DIRECTORY], cwd=root, timeout=10,
+    ).split(b"\0")) - {b""}
+    covered = critical_review.matching_paths(files, coverage)
+    assert not _unreviewed_video_boundaries(root, files - covered, critical)
+
+    regression_inputs = {
+        f"{VIDEO_REVIEW_DIRECTORY}{relative}".encode()
         for relative in (
-            "remotion/scripts/approved-layout-adjacencies.json",
-            "remotion/scripts/approved-layout-pin.json",
-            "remotion/scripts/verify-qr.mjs",
-            "remotion/src/playback-state.ts",
+            "remotion/scripts/test-playback-visibility.mjs",
+            "remotion/tests/hook-layout.integration.mjs",
+            "remotion/tests/transition-layout.fixture.tsx",
+            "remotion/tests/transition-layout.integration.mjs",
         )
-    )
-    assert boundary_paths <= set(files)
-    assert boundary_paths == critical_review.matching_paths(boundary_paths, critical)
+    }
+    assert not regression_inputs - covered
 
     ordinary_paths = {
-        f"{video}/{relative}".encode()
+        f"{VIDEO_REVIEW_DIRECTORY}{relative}".encode()
         for relative in (
-            "batch_executor.py",
             "captions.py",
             "card_assets.py",
-            "remotion/scripts/render-multi-angle.mjs",
-            "remotion/src/style.css",
+            "remotion/scripts/render-prototypes.mjs",
+            "remotion/src/types.ts",
         )
     }
-    assert ordinary_paths <= set(files)
+    assert ordinary_paths <= files
     assert not critical_review.matching_paths(ordinary_paths, critical)
+
+
+def test_video_critical_review_detects_new_boundary_users(tmp_path, video_review_patterns):
+    critical, _ = video_review_patterns
+    sources = {
+        b"new_admission.py": "from .media_validation import stable_mp4 as snapshot\n",
+        b"new_disclosure.ts": "export const eligible = (source) => source.publicationEligible === true;\n",
+        b"new_renderer.py": "from .media_validation import run_media_command\n",
+        b"new_types.ts": "export type Source = {publicationEligible: boolean};\n",
+    }
+    (tmp_path / VIDEO_REVIEW_DIRECTORY).mkdir(parents=True)
+    prefix = VIDEO_REVIEW_DIRECTORY.encode()
+    for name, source in sources.items():
+        path = tmp_path / (prefix + name).decode("utf-8")
+        path.write_text(source, encoding="utf-8")
+
+    assert _unreviewed_video_boundaries(tmp_path, {prefix + name for name in sources}, critical) == {
+        prefix + b"new_admission.py",
+        prefix + b"new_disclosure.ts",
+    }

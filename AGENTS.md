@@ -56,7 +56,7 @@ In hosted CI, run `python -m pytest -q tests/test_package_resources.py` from the
 
 ## Critical paths
 
-Use [independent review](DELIVERY.md#merge) for [critical paths](ci/critical-paths.json) covering production, credentials, personal or customer data, uncovered safety rules, publication, hosts with real data, outside access, repository protection, CI and release gates, including the r8 clip gate. Non-critical DEV, CI and test host changes need passing tests and a ready rollback. Safety rules need review until every rule has recorded end-to-end coverage. New rules need review until their tests land.
+Use [independent review](DELIVERY.md#merge) for [critical paths](ci/critical-paths.json) covering production, credentials, real data, publication, outside access, repository protection, CI and release gates, including the r8 clip gate. Non-critical DEV, CI and test host changes need passing tests and a ready rollback. Safety rules need review until every rule has recorded end-to-end coverage. New rules need review until their tests land.
 
 Owner approval governs spending, owner-granted access, production deployments, release dates, destructive operations on real data, public disclosure of private material and project closure. Merge non-critical changes on green [required CI](DELIVERY.md#merge).
 
@@ -65,7 +65,7 @@ Owner approval governs spending, owner-granted access, production deployments, r
 - Replay synthetic scenarios through legal actions and verify scores. [Fixture replay](tests/test_nightly_candidates.py)
 - Limit public evidence to visible hands and plays, and strip private proof. [Engine](tests/test_observer_information_projection.py), [research](tests/test_research_v4_observer_safety.py), [scenes](tests/test_scene_timeline.py)
 - Require trusted access before returning operator proof. [Audit route](tests/test_research_api_contract_closure.py)
-- Withhold governed challenge answers until the configured disclosure step. [Challenge publication](tests/test_foundry_challenge_publication.py)
+- Withhold challenge and blind-review answers until the governed disclosure step. [Challenge publication](tests/test_foundry_challenge_publication.py), [review clips](tests/test_v18_hitl_governance.py)
 - Keep sealed candidates and shadow-day outputs held for publication. [Pool seal, pickup and shadow day](tests/test_nightly_candidates.py)
 - Bind clip admission evidence to the exact media and approved inputs. [Layout](tests/test_research_notice.py), [media seal](tests/test_nightly_candidates.py), [gate handoff](tests/test_slot_sequencer.py)
 
