@@ -50,9 +50,9 @@ def decision_export_bundle(request, tmp_path_factory):
     return value
 
 
-@pytest.mark.parametrize("invalid", [None, "fps", "frames", "duration", "captions"])
+@pytest.mark.parametrize("invalid", [None, "fps", "frames", "duration", "captions", "loudness"])
 def test_decision_export_verifier_uses_its_frozen_bundle(
-    decision_export_bundle, tmp_path, monkeypatch, invalid,
+    decision_export_bundle, tmp_path, monkeypatch, invalid, audio_finishing_receipt,
 ):
     module = verify_professional_decision_clip
     bundle = decision_export_bundle
@@ -62,11 +62,13 @@ def test_decision_export_verifier_uses_its_frozen_bundle(
     monkeypatch.setattr(module, "OUTPUT", tmp_path)
     module.BUNDLE.write_text(json.dumps(bundle), encoding="utf-8")
     module.VIDEO.write_bytes(b"unit-test encoded-media stand-in")
-    module.AUDIO_EVIDENCE.write_text(json.dumps({
-        "status": "passed", "bundleSha256": bundle["bundleSha256"], "music": False,
-        "videoStreamPreserved": True,
-        "output": {"sha256": hashlib.sha256(module.VIDEO.read_bytes()).hexdigest()},
-    }), encoding="utf-8")
+    video_sha = hashlib.sha256(module.VIDEO.read_bytes()).hexdigest()
+    measurements = {"method": None} if invalid == "loudness" else {}
+    audio_finishing = audio_finishing_receipt(
+        video_sha, video_size=module.VIDEO.stat().st_size, bundle_sha256=bundle["bundleSha256"],
+        receipt_changes={"music": False}, **measurements,
+    )
+    module.AUDIO_EVIDENCE.write_text(json.dumps(audio_finishing), encoding="utf-8")
     fps = bundle["render"]["fps"]
     frames = bundle["timeline"]["totalFrames"]
     reveal = next(item for item in bundle["timeline"]["segments"] if item["stage"] == "reveal")
@@ -82,12 +84,13 @@ def test_decision_export_verifier_uses_its_frozen_bundle(
         "color_space": "bt709", "color_primaries": "bt709", "color_transfer": "bt709",
         "r_frame_rate": f"{fps + (1 if invalid == 'fps' else 0)}/1",
         "nb_read_frames": str(frames + (1 if invalid == "frames" else 0)),
-    }, {"codec_name": "aac", "sample_rate": "48000", "channels": 2}],
+    }, {"index": 1, "codec_name": "aac", "sample_rate": "48000", "channels": 2,
+        "channel_layout": "stereo"}],
         "format": {"duration": str(frames / fps + (1 if invalid == "duration" else 0))}}
     monkeypatch.setattr(module.shutil, "which", lambda _name: "ffprobe")
     monkeypatch.setattr(module, "run_media_command", lambda *_args, **_kwargs: SimpleNamespace(stdout=json.dumps(probe)))
     if invalid is not None:
-        with pytest.raises(ValueError, match="media validation|captions"):
+        with pytest.raises(ValueError, match="media validation|captions|stale method"):
             module.main()
     else:
         module.main()

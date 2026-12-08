@@ -9,10 +9,187 @@ from types import SimpleNamespace
 
 import pytest
 
+from baloot_platform.video import media_validation
 from scripts import build_nightly_shadow_day as shadow
 from scripts import nightly_candidates as nightly
 from scripts import pick_nightly_candidates as picker
 from scripts import render_kickoff
+
+
+@pytest.fixture
+def portable_gate(tmp_path, monkeypatch):
+    archive = tmp_path / "custody"
+    archive.mkdir()
+    policy = archive / "policy.md"
+    policy.write_bytes(b"approved policy")
+    ledger = archive / "ledger.json"
+    ledger.write_bytes(b"{}")
+    captions = archive / "captions.json"
+    captions.write_bytes(b"{}")
+    private = archive / "private.json"
+    private.write_bytes(b"{}")
+    script = tmp_path / "gate.py"
+    script.write_text(
+        """
+from hashlib import sha256
+import json
+from pathlib import Path
+
+class Reject(ValueError):
+    pass
+
+class Inputs:
+    def path(self, name):
+        root = Path(self.locations["archiveRoot"])
+        member = (root / name).resolve(strict=True)
+        if not member.is_relative_to(root):
+            raise Reject("outside archive")
+        return member
+
+def load_locations(args, inputs):
+    raw = args.locations.read_bytes()
+    if not args.locations.is_absolute() or sha256(raw).hexdigest() != args.locations_sha:
+        raise Reject("invalid locations")
+    locations = json.loads(raw)
+    if locations["schemaVersion"] != 2:
+        raise Reject("unsupported locations")
+    locations["archiveRoot"] = (args.locations.parent / locations["archiveRoot"]).resolve().as_posix()
+    inputs.locations = locations
+    return locations
+
+def ledger_location(args, locations):
+    if not args.ledger.is_absolute() or args.ledger.resolve() != (
+        Path(locations["archiveRoot"]) / locations["canonicalLedger"]
+    ):
+        raise Reject("wrong ledger")
+    return args.ledger.resolve()
+""",
+        encoding="utf-8",
+    )
+    locations = tmp_path / "locations.json"
+    locations.write_text(json.dumps({
+        "schemaVersion": 2,
+        "archiveRoot": archive.name,
+        "canonicalLedger": ledger.name,
+        "policy": policy.name,
+        "privateCaptionRules": private.name,
+        "captionPool": captions.name,
+    }), encoding="utf-8")
+    pins = {
+        "schemaVersion": 1,
+        "gateSha256": sha256(script.read_bytes()).hexdigest(),
+        "policySha256": sha256(policy.read_bytes()).hexdigest(),
+    }
+    monkeypatch.setattr(render_kickoff, "load_policy", lambda: {"offlineGate": pins})
+    args = SimpleNamespace(
+        gate=script,
+        policy=policy,
+        ledger=ledger,
+        caption_pool=captions,
+        locations=locations,
+        locations_sha=sha256(locations.read_bytes()).hexdigest(),
+    )
+    return args, private
+
+
+@pytest.mark.parametrize("command", ["pick", "shadow"])
+def test_offline_entry_points_bind_portable_gate(command, portable_gate, monkeypatch, tmp_path):
+    args, private = portable_gate
+    seen = []
+
+    def check(gate, bound_inputs):
+        inputs, private_path, binding = bound_inputs
+        assert inputs.path(inputs.locations["canonicalLedger"]) == args.ledger
+        assert private_path == private
+        assert binding["locationsSha256"] == args.locations_sha
+        assert not hasattr(gate, "PRIVATE")
+        seen.append(True)
+        return []
+
+    module = picker if command == "pick" else shadow
+    if command == "pick":
+        monkeypatch.setattr(
+            picker, "prepare", lambda args, gate, *, bound_inputs: check(gate, bound_inputs)
+        )
+        extra = [
+            "--artifact", str(tmp_path / "pool"),
+            "--public-source-record", str(tmp_path / "public-source.json"),
+        ]
+    else:
+        monkeypatch.setattr(
+            shadow,
+            "build_day",
+            lambda *args, gate, caption_pool, bound_inputs: check(gate, bound_inputs),
+        )
+        extra = [
+            "--pick", str(tmp_path / "pick.json"),
+            "--reference", str(tmp_path / "reference.json"),
+            "--reference-sha", "a" * 64,
+        ]
+    monkeypatch.setattr(sys, "argv", [
+        command,
+        "--gate", str(args.gate),
+        "--policy", str(args.policy),
+        "--ledger", str(args.ledger),
+        "--caption-pool", str(args.caption_pool),
+        "--locations", str(args.locations),
+        "--locations-sha", args.locations_sha,
+        "--output", str(tmp_path / "out"),
+        *extra,
+    ])
+    assert module.main() == 0
+    assert seen == [True]
+
+
+@pytest.mark.parametrize(("mutation", "reason"), [
+    ("gate", "GATE_SCRIPT_DIGEST_MISMATCH"),
+    ("policy", "GATE_POLICY_DIGEST_MISMATCH"),
+    ("locations", "INVALID_OFFLINE_GATE_LOCATIONS"),
+    ("windows-ledger", "INVALID_OFFLINE_GATE_LOCATIONS"),
+    ("policy-copy", "GATE_POLICY_PATH_MISMATCH"),
+    ("caption-copy", "GATE_CAPTION_POOL_PATH_MISMATCH"),
+])
+def test_portable_gate_rejects_wrong_pins_or_bindings(mutation, reason, portable_gate, tmp_path):
+    args, _ = portable_gate
+    if mutation == "gate":
+        args.gate.write_text("raise AssertionError('unapproved gate executed')", encoding="utf-8")
+    elif mutation == "policy":
+        args.policy.write_bytes(b"changed policy")
+    elif mutation == "locations":
+        args.locations_sha = "0" * 64
+    elif mutation == "windows-ledger":
+        args.ledger = Path("D:/custody/ledger.json")
+    elif mutation == "policy-copy":
+        args.policy = Path(shutil.copyfile(args.policy, tmp_path / "policy-copy.md"))
+    elif mutation == "caption-copy":
+        args.caption_pool = Path(shutil.copyfile(args.caption_pool, tmp_path / "caption-copy.json"))
+    with pytest.raises(picker.PlanError, match=f"^{reason}$"):
+        picker.load_nightly_gate(args)
+
+
+def test_shadow_rejects_a_pick_bound_to_different_gate_locations(tmp_path):
+    binding = {
+        "gateSha256": "1" * 64,
+        "policySha256": "2" * 64,
+        "locationsSha256": "3" * 64,
+    }
+    pick = {
+        "schemaVersion": 1,
+        "status": "NEVER_POST",
+        "postingAuthorized": False,
+        "ledgerSha256": "4" * 64,
+        "captionPoolSha256": "5" * 64,
+        "gateBinding": {**binding, "locationsSha256": "6" * 64},
+    }
+    with pytest.raises(picker.PlanError, match="^SHADOW_PICK_BINDING_MISMATCH$"):
+        picker.verify_handoff(
+            tmp_path / "candidate-pick.json",
+            pick,
+            pick["ledgerSha256"],
+            pick["captionPoolSha256"],
+            day_indices=(0,),
+            gate_binding=binding,
+        )
 
 
 @pytest.fixture(scope="module")
@@ -68,6 +245,108 @@ def sample(rules, tmp_path_factory):
     )
 
 
+@pytest.mark.parametrize(("override", "change", "error"), [
+    ({}, None, None),
+    ({"head_branch": "topic"}, None, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
+    ({"head_sha": "b" * 40}, None, "PUBLIC_POOL_NOT_CURRENT_MAIN"),
+    ({"triggering_actor": None}, None, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
+    ({"triggering_actor": {"id": 17, "type": "User"}}, None, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
+    ({"triggering_actor": {"id": 18, "type": "Bot"}}, None, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
+    ({"conclusion": "failure"}, None, "PUBLIC_POOL_DISPATCH_UNSUCCESSFUL"),
+    ({"status": "in_progress"}, None, "PUBLIC_POOL_DISPATCH_UNSUCCESSFUL"),
+    ({"event": "schedule"}, None, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
+    ({"path": ".github/workflows/ci.yml"}, None, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
+    ({"id": 41}, None, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
+    ({"run_attempt": None}, None, "PUBLIC_POOL_DISPATCH_ATTEMPT_INVALID"),
+    ({"run_attempt": 0}, None, "PUBLIC_POOL_DISPATCH_ATTEMPT_INVALID"),
+    ({}, "missing-actor-config", "PUBLIC_POOL_DISPATCH_ACTOR_UNCONFIGURED"),
+    ({}, "missing-attempt-on-readback", "PUBLIC_POOL_DISPATCH_ATTEMPT_INVALID"),
+    ({}, "new-attempt", "PUBLIC_POOL_DISPATCH_CHANGED"),
+    ({}, "main-moved", "PUBLIC_POOL_NOT_CURRENT_MAIN"),
+])
+def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override, change, error):
+    main = "a" * 40
+    tree = "b" * 40
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    policy = {**render_kickoff.load_policy(), "nightlyDispatchActorId": 17}
+    if change == "missing-actor-config":
+        del policy["nightlyDispatchActorId"]
+    after_download = change in {"missing-attempt-on-readback", "new-attempt", "main-moved"}
+    run = {
+        "id": 42,
+        "run_attempt": 1,
+        "event": "workflow_dispatch",
+        "path": f".github/workflows/{picker.WORKFLOW}",
+        "head_branch": "main",
+        "head_sha": main,
+        "status": "completed",
+        "conclusion": "success",
+        "triggering_actor": {"id": 17, "type": "Bot"},
+        "created_at": "2025-12-31T23:50:00Z",
+        **override,
+    }
+    output = tmp_path / "public-handover"
+    calls = []
+
+    def gh(*args, **kwargs):
+        calls.append(args)
+        if args[0] == "api":
+            assert args == ("api", "--hostname", "github.com", f"repos/{picker.PUBLIC_REPO}/actions/runs/42")
+            snapshot = dict(run)
+            if len(calls) == 3:
+                if change == "missing-attempt-on-readback":
+                    del snapshot["run_attempt"]
+                elif change == "new-attempt":
+                    snapshot["run_attempt"] += 1
+            return json.dumps(snapshot).encode()
+        assert error is None or after_download
+        assert args[:8] == (
+            "run", "download", "42", "--repo", f"github.com/{picker.PUBLIC_REPO}", "--name",
+            picker.ARTIFACT, "--dir",
+        )
+        directory = Path(args[8])
+        directory.mkdir()
+        (directory / picker.SEAL).write_bytes(b"synthetic seal")
+
+    monkeypatch.setattr(
+        picker, "datetime", SimpleNamespace(now=lambda tz: now, fromisoformat=datetime.fromisoformat),
+    )
+    monkeypatch.setattr(picker, "gh", gh)
+    monkeypatch.setattr(render_kickoff, "load_policy", lambda: policy)
+    monkeypatch.setattr(
+        render_kickoff, "public_main_head",
+        lambda _: "c" * 40 if change == "main-moved" and len(calls) == 3 else main,
+    )
+    monkeypatch.setattr(render_kickoff, "git", lambda *_args, **_kwargs: tree)
+    if error:
+        with pytest.raises(picker.PlanError, match=error):
+            picker.fetch_public_pool(output, dispatch_run_id=42)
+        assert not output.exists()
+    else:
+        monkeypatch.setattr(sys, "argv", [
+            "pick", "--fetch-public-pool", str(output), "--dispatch-run-id", "42",
+        ])
+        assert picker.main() == 0
+        assert (output / "pool" / picker.SEAL).is_file()
+        source = json.loads((output / picker.PUBLIC_SOURCE).read_bytes())
+        assert source["runId"] == 42 and source["mainHead"] == main and source["mainTree"] == tree
+    assert [call[0] for call in calls] == (
+        ["api", "run", "api"] if error is None or after_download else ["api"]
+    )
+
+
+@pytest.mark.parametrize("args", [
+    ["--dispatch-run-id", "42"],
+    ["--fetch-public-pool", "public-output", "--dispatch-run-id", "0"],
+])
+def test_dispatch_run_flag_requires_positive_id_and_public_pickup(monkeypatch, capsys, args):
+    monkeypatch.setattr(sys, "argv", ["pick", *args])
+    with pytest.raises(SystemExit) as error:
+        picker.main()
+    assert error.value.code == 2
+    assert "--dispatch-run-id requires --fetch-public-pool and a positive run ID" in capsys.readouterr().err
+
+
 def test_viewer_score_requires_exact_status_and_matching_rules(sample, rules):
     assert (
         nightly.exact_viewer_inputs(sample.receipt, rules_sha=rules.sha256)
@@ -82,9 +361,43 @@ def test_viewer_score_requires_exact_status_and_matching_rules(sample, rules):
 
 
 @pytest.mark.parametrize(
-    "failure", ["input", "hook_layout", "media_preflight", "time_budget", None]
+    ("failure", "decoded_samples", "meter_reason"),
+    [
+        ("input", None, None),
+        ("hook_layout", None, None),
+        ("media_preflight", None, "encoded_meter_decode_failed"),
+        ("media_preflight", 47_999, "encoded_meter_decode_short"),
+        ("media_preflight", 48_000, "encoded_meter_integrated_block_count_invalid"),
+        ("time_budget", None, None),
+        (None, 48_000, None),
+    ],
 )
-def test_only_passing_media_enters_the_artifact(tmp_path, monkeypatch, sample, failure):
+def test_only_passing_media_enters_the_artifact(
+    tmp_path,
+    monkeypatch,
+    sample,
+    encoded_aac_receipt,
+    encoded_meter_log,
+    failure,
+    decoded_samples,
+    meter_reason,
+):
+    raw_log_marker = "synthetic FFmpeg diagnostic that must stay out of the shard"
+    if decoded_samples is not None:
+        audio = encoded_aac_receipt("")["audioStream"]
+        blocks = 10 if meter_reason is None else 9
+        log = encoded_meter_log(decoded_samples, blocks=blocks) + raw_log_marker
+        monkeypatch.setattr(
+            media_validation,
+            "probe_first_audio_packets",
+            lambda *_args, **_kwargs: (audio, 48, 48_000),
+        )
+        monkeypatch.setattr(
+            media_validation,
+            "run_media_command",
+            lambda *_args, **_kwargs: SimpleNamespace(stderr=log),
+        )
+
     def prove(raw, **options):
         assert (raw, options["fixture_sha"], options["source_sha"]) == (
             sample.raw,
@@ -102,8 +415,14 @@ def test_only_passing_media_enters_the_artifact(tmp_path, monkeypatch, sample, f
     def media(bundle, renderer, scratch, ffmpeg):
         video = scratch / "candidate.mp4"
         video.write_bytes(b"synthetic media")
-        if failure == "media_preflight":
-            raise ValueError("synthetic failed decode")
+        if decoded_samples is not None:
+            media_validation.probe_encoded_loudness(
+                video, ffmpeg=Path("ffmpeg"), ffprobe=Path("ffprobe")
+            )
+        elif failure == "media_preflight":
+            raise nightly.EncodedLoudnessError(
+                "encoded_meter_decode_failed", raw_log_marker
+            )
         if failure == "time_budget":
             raise nightly.SearchBudgetExhausted
         return video, [], {"bundleSha256": bundle.bundle_sha256, "status": "passed"}
@@ -150,6 +469,10 @@ def test_only_passing_media_enters_the_artifact(tmp_path, monkeypatch, sample, f
     assert (tmp_path / "candidate.mp4").exists() is passed
     assert row["status"] == ("passed" if passed else "rejected")
     assert row["stage"] == (failure or "media_preflight")
+    if failure == "media_preflight":
+        assert row["id"] == sample.scenario_id
+        assert row["reasons"] == [meter_reason]
+        assert raw_log_marker not in json.dumps(row)
     if failure != "input":
         assert row["scorecard"]["score"] >= 60
         assert row["scorecard"]["postAllowed"] is False
@@ -263,6 +586,7 @@ def test_budget_stops_before_the_next_candidate(batch, monkeypatch, qualified):
         row["status"] = "passed" if qualified else "rejected"
         if qualified:
             row["scoreInputs"] = {"mechanism": "LEAD"}
+            row["scorecard"] = {"parts": {"D": 25, "S": 25, "R": 10, "V": 15}}
         return qualified
 
     monkeypatch.setattr(nightly, "qualify", qualify)
@@ -307,6 +631,7 @@ def test_search_prefers_missing_mechanisms_and_counts_only_qualified_plays(
         mechanism, passed = next(outcomes)
         attempts.append((len(prefix["playActions"]), mechanism, passed))
         row["scoreInputs"] = {"mechanism": mechanism}
+        row["scorecard"] = {"parts": {"D": 25, "S": 25, "R": 10, "V": 15}}
         return passed
 
     monkeypatch.setattr(nightly, "qualify", qualify)
@@ -336,6 +661,37 @@ def test_search_prefers_missing_mechanisms_and_counts_only_qualified_plays(
     assert len(
         {row["seed"] for row in index["candidates"] if row["id"] in index["qualified"]}
     ) == 4
+
+
+def test_search_keeps_preferring_undersupplied_mechanisms_after_three(tmp_path, monkeypatch):
+    lead, capture, discard, ruff = (
+        "LEAD", "FOLLOW_SUIT_CAPTURE", "VOID_OFF_SUIT_DISCARD", "TRUMP_RUFF"
+    )
+    deals = iter([(lead,), (lead, capture), (lead, discard), (lead, ruff), (lead, capture)])
+    qualified = []
+
+    def prefixes(*_):
+        for play_index, mechanism in enumerate(next(deals)):
+            yield {"playActions": [{}] * play_index, "mechanism": mechanism}, {mechanism}
+
+    def qualify(row, prefix, *_args, **_kwargs):
+        mechanism = prefix["mechanism"]
+        row["scoreInputs"] = {"mechanism": mechanism}
+        row["scorecard"] = {"parts": {"D": 25, "S": 15, "R": 10, "C": 10,
+                                      "K": 0 if mechanism == capture else 5, "B": -5, "V": 15}}
+        qualified.append(mechanism)
+        return True
+
+    monkeypatch.setattr(nightly, "synthetic_prefixes", prefixes)
+    monkeypatch.setattr(nightly, "qualify", qualify)
+    monkeypatch.setattr(nightly, "time", SimpleNamespace(monotonic=lambda: 0))
+    index = {"runId": 1, "shard": 0, "roundBudget": 5, "sourceCommit": "a" * 40,
+             "qualified": [], "candidates": [], "target": 5}
+    nightly.search(
+        tmp_path, index, 1, tmp_path / "index.json", None, None, None, None, None, None, None
+    )
+
+    assert qualified == [lead, capture, discard, ruff, capture]
 
 
 @pytest.mark.parametrize(
@@ -438,7 +794,10 @@ def test_complementary_search_reserves_room_and_fills_without_reproof(
         assert exact is states[name] and round_win is round_values[name]
         if outcome == "priority_deadline" and name == "score":
             clock = 1
-        return {"gateReasons": ["score_below_minimum"] if name == "score" else []}, {}
+        return {
+            "gateReasons": ["score_below_minimum"] if name == "score" else [],
+            "parts": {"D": 25, "S": 25, "R": 10, "V": 15},
+        }, {}
 
     def media(_bundle, _renderer, scratch, _ffmpeg):
         video = scratch / "candidate.mp4"
@@ -652,11 +1011,14 @@ def test_early_caption_selection_excludes_recent_unapproved_and_retired():
 
 
 def test_picker_applies_live_variety_before_filling_two_days():
+    stamp = datetime(2026, 1, 1, tzinfo=UTC)
     live_history = [{"mechanism": "lead", "scenarioFamily": "used-family"}]
+    live_chronology = [(stamp, stamp, live_history[0])]
 
     def check_history(known, captions, latest, forbidden, binding, chronology):
-        assert known is latest is chronology is live_history
-        assert captions == {"recent"} and forbidden == []
+        assert known[:1] == live_history
+        assert latest == [entry[2] for entry in chronology]
+        assert "recent" in captions and forbidden == []
         if binding["opener"]["family"] == latest[-1]["scenarioFamily"]:
             return ["CONSECUTIVE_FAMILY"], 0
         return (
@@ -666,7 +1028,11 @@ def test_picker_applies_live_variety_before_filling_two_days():
         )
 
     gate = SimpleNamespace(
-        variety_windows=lambda chronology: (chronology, chronology),
+        CONFIRMED="CONFIRMED",
+        variety_windows=lambda chronology: (
+            [entry[2] for entry in chronology],
+            chronology,
+        ),
         check_history=check_history,
         check_score=lambda base, variety, *args: ["SCORE_BELOW_60"]
         if base + variety < 60
@@ -680,6 +1046,10 @@ def test_picker_applies_live_variety_before_filling_two_days():
                 "mechanism": ("lead", "ruff", "discard")[i % 3],
                 "scenarioFamily": "used-family" if i == 1 else f"fresh-{i}",
                 "visibleOpenerSha256": str(i),
+                "dealHash": f"deal-{i}",
+                "exactStateId": str(i),
+                "contract": "sun",
+                "trickBand": "0-7",
             },
             "scorecard": {
                 "parts": {"D": 25, "S": 10, "R": 10, "C": 10, "V": 15},
@@ -694,7 +1064,7 @@ def test_picker_applies_live_variety_before_filling_two_days():
         gate,
         rows,
         [str(i) for i in range(8)],
-        (live_history, {"recent"}, [], [], live_history, []),
+        (live_history, {"recent"}, [], [], live_chronology, []),
     )
     picks = days[0] + days[1]
     assert list(map(len, days)) == [4, 4]
@@ -707,12 +1077,79 @@ def test_picker_applies_live_variety_before_filling_two_days():
     assert len({item["id"] for item in picks + fallbacks}) == len(picks + fallbacks)
 
 
+@pytest.mark.parametrize("score_losses", [False, True])
+def test_picker_hold_reports_only_aggregate_selection_counts(monkeypatch, capsys, score_losses):
+    lead, capture, discard, ruff = (
+        "LEAD", "FOLLOW_SUIT_CAPTURE", "VOID_OFF_SUIT_DISCARD", "TRUMP_RUFF"
+    )
+    untrusted = "sensitive-input-value"
+    mechanisms = [lead] * 10 + [capture] * 2 + [discard, ruff, untrusted]
+    rows = [
+        {
+            "id": f"private-candidate-{i}",
+            "video": {"sha256": f"media-{i}"},
+            "scoreInputs": {
+                "mechanism": mechanism, "scenarioFamily": f"family-{i}",
+                "visibleOpenerSha256": f"opener-{i}",
+                "dealHash": f"deal-{i}", "exactStateId": str(i),
+                "contract": "sun", "trickBand": "0-7",
+            },
+            "scorecard": {
+                "parts": {"D": 25, "S": 20, "C": 10 if score_losses and i in (0, 1, 10) else 15},
+                "difficultyPrior": 50, "mechanismFrequency": 0, "exactStateId": str(i),
+            },
+        }
+        for i, mechanism in enumerate(mechanisms)
+    ]
+    stamp = datetime(2026, 1, 1, tzinfo=UTC)
+    past = {"mechanism": capture}
+    live = ([past], set(), [], [], [(stamp, stamp, past)], [])
+
+    def check_history(_known, _recent, latest, _forbidden, binding, _chronology):
+        if binding["mechanism"] == untrusted:
+            return ["private-repeat-one", "private-repeat-two"], 0
+        return (
+            ["CONSECUTIVE_MECHANISM"]
+            if binding["mechanism"] == latest[-1]["mechanism"]
+            else []
+        ), 0
+
+    gate = SimpleNamespace(
+        CONFIRMED="CONFIRMED",
+        variety_windows=lambda chronology: ([entry[2] for entry in chronology], None),
+        check_history=check_history,
+        check_score=lambda base, *_: ["private-score-reason"] if base < 60 else [],
+    )
+    monkeypatch.setattr(picker, "load_nightly_gate", lambda args: (gate, None))
+    monkeypatch.setattr(picker, "prepare", lambda *_args, **_kwargs: picker.select(
+        gate, rows, [f"approved-caption-{i}" for i in range(picker.PICKS)], live,
+    ))
+    monkeypatch.setattr(sys, "argv", ["picker", "--ledger", "a", "--caption-pool", "b",
+                     "--gate", "c", "--policy", "d", "--output", "e"])
+
+    assert picker.main() == 1
+    receipt, status = capsys.readouterr().out.splitlines()
+    prefix, payload = receipt.split(" ", 1)
+    assert prefix == "NIGHTLY_PICK_HOLD_COUNTS"
+    assert json.loads(payload) == {
+        "rawMechanisms": {lead: 10, capture: 2, discard: 1, ruff: 1, "OTHER": 1},
+        "historyRejected": 1,
+        "scoreRejectedMechanisms": {lead: 2, capture: 1} if score_losses else {},
+        "eligibleMechanisms": {lead: 8, capture: 1, discard: 1, ruff: 1}
+        if score_losses else {lead: 10, capture: 2, discard: 1, ruff: 1},
+        "stopSlotIndex": 8 if score_losses else None,
+    }
+    assert status == "NIGHTLY_PICK_HELD " + (
+        "INSUFFICIENT_DIVERSE_CANDIDATES" if score_losses else "INSUFFICIENT_DISTINCT_FALLBACKS"
+    )
+
+
 @pytest.fixture
 def pool_binding():
     return {"source": "a" * 40, "tree": "b" * 40, "run_id": 123}
 
 
-def write_pool_shard(shard, indices, *, source, tree, run_id):
+def write_pool_shard(shard, indices, audio_finishing_receipt, *, source, tree, run_id):
     rows = []
     for i in indices:
         key = f"candidate-{i:016x}-24"
@@ -720,11 +1157,20 @@ def write_pool_shard(shard, indices, *, source, tree, run_id):
         folder.mkdir(parents=True)
         video = folder / "candidate.mp4"
         video.write_bytes(bytes([i]))
+        video_receipt = nightly.file_receipt(video)
+        finishing = audio_finishing_receipt(video_receipt["sha256"], video_size=video.stat().st_size)
+        loudness = finishing["loudness"]
+        media = nightly.write_json(folder / "media.json", {
+            "status": "passed", "fullDecode": "passed", "videoSha256": video_receipt["sha256"],
+            "bundleSha256": finishing["bundleSha256"],
+            "mediaProbe": {"audio": loudness["audioStream"]}, "loudness": loudness, "audioFinishing": finishing,
+        })
         rows.append(
             {
                 "id": key,
                 "status": "passed",
-                "video": nightly.file_receipt(video),
+                "video": video_receipt,
+                "mediaPreflight": media,
                 "scorecard": {
                     "score": 70.0,
                     "parts": {
@@ -736,6 +1182,8 @@ def write_pool_shard(shard, indices, *, source, tree, run_id):
                 },
                 "scoreInputs": {
                     "mechanism": f"mechanism-{i % 3}",
+                    "contract": "sun",
+                    "trickBand": "0-7",
                     **{
                         field: str(i)
                         for field in (
@@ -762,11 +1210,12 @@ def write_pool_shard(shard, indices, *, source, tree, run_id):
 
 
 @pytest.fixture
-def sealed_nightly_pool(tmp_path, pool_binding):
+def sealed_nightly_pool(tmp_path, pool_binding, audio_finishing_receipt, first_audio_probe_standin):
     shards = tmp_path / "shards"
     shard = write_pool_shard(
         shards / "nightly-candidate-shard-0",
         range(nightly.MINIMUM_POOL_SIZE),
+        audio_finishing_receipt,
         **pool_binding,
     )
     output = tmp_path / "pool"
@@ -787,6 +1236,83 @@ def test_sealed_pool_binds_media_and_exact_run(sealed_nightly_pool):
         picker.verified_pool(output)
 
 
+def test_pool_refuses_to_seal_bytes_replaced_during_copy(tmp_path, monkeypatch, sealed_nightly_pool, pool_binding):
+    _, _, first_id = sealed_nightly_pool
+    copytree = shutil.copytree
+
+    def tamper(source, destination, *args, **kwargs):
+        copied = copytree(source, destination, *args, **kwargs)
+        if Path(destination).name == first_id:
+            (Path(destination) / "candidate.mp4").write_bytes(b"replacement")
+        return copied
+
+    monkeypatch.setattr(nightly.shutil, "copytree", tamper)
+    output = tmp_path / "replaced-pool"
+    with pytest.raises(nightly.Rejected, match=f"qualified_media_binding_mismatch {first_id}"):
+        nightly.seal_pool(tmp_path / "shards", output, **pool_binding)
+    assert not (output / "SHA256SUMS.txt").exists()
+
+
+@pytest.mark.parametrize(("failure", "reason"), [
+    ("legacy-meter", "encoded_receipt_binding_invalid"),
+    ("second-track", "encoded_stream_binding_invalid"),
+    ("missing-finisher", "audio_finishing_failed"),
+    ("failed-finisher", "audio_finishing_failed"),
+    ("conflicting-measurement", "audio_finishing_measurement_conflict"),
+    ("agreeing-false-receipts", "encoded_measurement_mismatch"),
+])
+def test_pool_seal_and_picker_refuse_invalid_audio_with_recomputed_seals(
+    tmp_path, pool_binding, sealed_nightly_pool, audio_finishing_receipt, failure, reason,
+):
+    output, _, first_id = sealed_nightly_pool
+    shards = tmp_path / "shards"
+    shard = shards / "nightly-candidate-shard-0"
+
+    def stale_index(directory):
+        index_path = directory / "candidate-index.json"
+        index = json.loads(index_path.read_bytes())
+        row = next(row for row in index["candidates"] if row["id"] == first_id)
+        path = directory / first_id / "media.json"
+        media = json.loads(path.read_bytes())
+        if failure == "second-track":
+            media["mediaProbe"]["audio"]["index"] = 2
+            media["loudness"]["audioStream"]["index"] = 2
+        elif failure == "legacy-meter":
+            media["loudness"].pop("method")
+        elif failure == "missing-finisher":
+            media.pop("audioFinishing")
+        elif failure == "failed-finisher":
+            media["audioFinishing"] = audio_finishing_receipt(
+                media["videoSha256"], video_size=(path.parent / "candidate.mp4").stat().st_size,
+                receipt_changes={"videoStreamPreserved": False},
+            )
+        elif failure == "agreeing-false-receipts":
+            media["audioFinishing"] = audio_finishing_receipt(
+                media["videoSha256"], video_size=(path.parent / "candidate.mp4").stat().st_size,
+                audioPackets=1, decodedSamplesPerChannel=19_200, integratedLufs=-19.8,
+            )
+            media["loudness"] = dict(media["audioFinishing"]["loudness"])
+        else:
+            media["loudness"]["truePeakDbtp"] = -2.1
+        row["mediaPreflight"] = nightly.write_json(path, media)
+        nightly.write_json(index_path, index)
+
+    stale_index(shard)
+    refused = tmp_path / "refused-pool"
+    with pytest.raises(nightly.Rejected, match=f"qualified_media_evidence_invalid {first_id} {reason}"):
+        nightly.seal_pool(shards, refused, **pool_binding)
+    assert not refused.exists()
+
+    stale_index(output)
+    seal = output / "SHA256SUMS.txt"
+    paths = [line.split("  ", 1)[1] for line in seal.read_text(encoding="ascii").splitlines()]
+    seal.write_text("".join(
+        f"{nightly.file_receipt(output / path)['sha256']}  {path}\n" for path in paths
+    ), encoding="ascii")
+    with pytest.raises(picker.PlanError, match=f"POOL_CANDIDATE_MEDIA_INVALID {first_id} {reason}"):
+        picker.verified_pool(output)
+
+
 @pytest.mark.parametrize(
     ("field", "tied_score"),
     [
@@ -797,13 +1323,14 @@ def test_sealed_pool_binds_media_and_exact_run(sealed_nightly_pool):
         ("scenarioFamily", False),
     ],
 )
+@pytest.mark.usefixtures("first_audio_probe_standin")
 def test_sealed_pool_excludes_cross_shard_repeats(
-    tmp_path, pool_binding, capsys, field, tied_score
+    tmp_path, pool_binding, capsys, field, tied_score, audio_finishing_receipt,
 ):
     shards = tmp_path / "shards"
     first_shard, second_shard = shards / "shard-0", shards / "shard-1"
-    first = write_pool_shard(first_shard, range(14), **pool_binding)["candidates"][0]
-    second = write_pool_shard(second_shard, [14], **pool_binding)
+    first = write_pool_shard(first_shard, range(14), audio_finishing_receipt, **pool_binding)["candidates"][0]
+    second = write_pool_shard(second_shard, [14], audio_finishing_receipt, **pool_binding)
     (duplicate,) = second["candidates"]
     duplicate["scoreInputs"][field] = first["scoreInputs"][field]
     if field == "exactStateId":
@@ -840,12 +1367,13 @@ def test_sealed_pool_excludes_cross_shard_repeats(
 @pytest.mark.parametrize(
     ("count", "mechanisms", "shortfall"), [(14, 3, "size"), (15, 2, "mechanisms")]
 )
+@pytest.mark.usefixtures("first_audio_probe_standin")
 def test_sealed_pool_checks_minimums_after_exclusion(
-    tmp_path, pool_binding, capsys, count, mechanisms, shortfall
+    tmp_path, pool_binding, capsys, count, mechanisms, shortfall, audio_finishing_receipt,
 ):
     shards = tmp_path / "shards"
     shard = shards / "shard-0"
-    index = write_pool_shard(shard, range(count), **pool_binding)
+    index = write_pool_shard(shard, range(count), audio_finishing_receipt, **pool_binding)
     rows = index["candidates"]
     first, duplicate = rows[0], rows[-1]
     for i, row in enumerate(rows[:-1]):
@@ -865,6 +1393,35 @@ def test_sealed_pool_checks_minimums_after_exclusion(
     )
     assert f"repeat_visibleOpenerSha256 {duplicate['id']} repeats {first['id']}" in log
     assert not output.exists()
+
+
+@pytest.mark.parametrize(("lead_count", "duplicate"), [(10, False), (9, False), (9, True), (8, False)])
+@pytest.mark.usefixtures("first_audio_probe_standin")
+def test_seal_requires_six_clips_outside_the_largest_mechanism(
+    tmp_path, pool_binding, audio_finishing_receipt, lead_count, duplicate
+):
+    shards = tmp_path / "shards"
+    shard = shards / "one"
+    index = write_pool_shard(shard, range(14 + duplicate), audio_finishing_receipt, **pool_binding)
+    alternatives = ("FOLLOW_SUIT_CAPTURE", "VOID_OFF_SUIT_DISCARD", "TRUMP_RUFF")
+    for position, row in enumerate(index["candidates"]):
+        row["scoreInputs"]["mechanism"] = (
+            "LEAD" if position < lead_count else alternatives[(position - lead_count) % 3]
+        )
+    if duplicate:
+        index["candidates"][-1]["scoreInputs"]["dealHash"] = (
+            index["candidates"][lead_count]["scoreInputs"]["dealHash"]
+        )
+    nightly.write_json(shard / "candidate-index.json", index)
+    output = tmp_path / "pool"
+    if lead_count > 8:
+        with pytest.raises(nightly.Rejected, match="^pool_non_dominant_supply_below_minimum$"):
+            nightly.seal_pool(shards, output, **pool_binding)
+        assert not output.exists()
+    else:
+        nightly.seal_pool(shards, output, **pool_binding)
+        sealed, _ = picker.verified_pool(output)
+        assert len(sealed["qualified"]) == 14 and sealed["postingAuthorized"] is False
 
 
 @pytest.fixture
@@ -915,7 +1472,7 @@ def nightly_pick(tmp_path, monkeypatch, capsys, sealed_nightly_pool):
     def read_history(value, binding, at, inputs):
         assert at == now
         known = [row for row in value["records"] if row["status"] == "CONFIRMED"]
-        return known, set(), [], [], known, []
+        return known, set(), [], [], [(now, now, row) for row in known], []
 
     gate = SimpleNamespace(
         LEDGER=ledger,
@@ -930,7 +1487,7 @@ def nightly_pick(tmp_path, monkeypatch, capsys, sealed_nightly_pool):
         check_caption=lambda *args: [],
         check_history=lambda *args: ([], 15),
         check_score=lambda *args: [],
-        variety_windows=lambda chronology: (chronology, []),
+        variety_windows=lambda chronology: ([entry[2] for entry in chronology], []),
     )
     for module in (picker, shadow):
         monkeypatch.setattr(module, "datetime", clock)
@@ -1263,25 +1820,66 @@ def test_shadow_checks_approved_names_and_notice(monkeypatch):
         shadow.check_presentation(bundle)
 
 
-def test_shadow_rejects_missing_or_out_of_range_sound():
-    from baloot_platform.video.media_validation import RELEASE_TARGET_LUFS
+@pytest.mark.parametrize(("file", "key", "value", "error"), [
+    ("loudness", "truePeakDbtp", -0.5, "governed audio loudness"),
+    ("loudness", "method", None, "stale method"),
+    ("mediaProbe", "audio", None, "MP4's first audio stream"),
+    ("both", "index", 2, "MP4's first audio stream"),
+    ("document", "audioFinishing", None, "audio finishing must pass"),
+    ("audioFinishing", "status", "failed", "audio finishing must pass"),
+    ("loudness", "truePeakDbtp", -2.1, "disagrees with the audio finishing receipt"),
+])
+@pytest.mark.usefixtures("first_audio_probe_standin")
+def test_shadow_rejects_stale_missing_or_out_of_range_sound(
+    tmp_path, file, key, value, error, audio_finishing_receipt, pool_binding,
+):
+    index = write_pool_shard(tmp_path, [1], audio_finishing_receipt, **pool_binding)
+    row = index["candidates"][0]
+    directory = tmp_path / row["id"]
+    row["bundle"] = nightly.write_json(directory / "bundle.json", {})
+    path = directory / "media.json"
+    media = json.loads(path.read_bytes())
+    if file == "both":
+        media["mediaProbe"]["audio"][key] = value
+        media["loudness"]["audioStream"][key] = value
+    elif file == "document":
+        media.pop(key)
+    else:
+        media[file][key] = value
+    row["mediaPreflight"] = nightly.write_json(path, media)
+    with pytest.raises(ValueError, match=error):
+        shadow.verify_clip(directory, row, pool_binding["source"])
 
-    media = {
-        "fullDecode": "passed",
-        "mediaProbe": {"audio": {"channels": 2}},
-        "loudness": {
-            "integratedLufs": RELEASE_TARGET_LUFS,
-            "targetLufs": RELEASE_TARGET_LUFS,
-            "truePeakDbtp": -2.0,
-        },
-    }
-    shadow.check_audio(media)
-    media["loudness"]["truePeakDbtp"] = -0.5
-    with pytest.raises(ValueError, match="governed audio loudness"):
-        shadow.check_audio(media)
-    media["mediaProbe"]["audio"]["channels"] = 0
-    with pytest.raises(picker.PlanError, match="SHADOW_AUDIO_MISSING"):
-        shadow.check_audio(media)
+
+@pytest.mark.usefixtures("first_audio_probe_standin")
+@pytest.mark.parametrize("changes", [{}, {"status": "failed"}, {"videoStreamPreserved": False}])
+def test_nightly_renderer_binds_the_finisher_receipt(
+    tmp_path, monkeypatch, audio_finishing_receipt, changes,
+):
+    video = tmp_path / "candidate.mp4"
+    video.write_bytes(b"synthetic mp4 stand-in")
+    digest = nightly.file_receipt(video)["sha256"]
+    audio = audio_finishing_receipt(digest, video_size=video.stat().st_size, receipt_changes=changes)
+    manifest = tmp_path / "manifest.json"
+    nightly.write_json(manifest, {
+        "audioFinishing": audio, "mediaProbe": {"audio": audio["loudness"]["audioStream"]},
+        "qrValidation": {"passed": True}, "playbackEvidence": [],
+    })
+    bundle = SimpleNamespace(bundle_sha256="synthetic")
+    renderer = SimpleNamespace(execute=lambda *_args, **_kwargs: SimpleNamespace(video=video, manifest=manifest))
+    monkeypatch.setattr(nightly.notice, "_release_layout", lambda *_args: ({"videoSha256": digest}, []))
+    def decode(command, **_kwargs):
+        assert not changes
+        input_path = Path(command[command.index("-i") + 1])
+        assert input_path != video and input_path.read_bytes() == video.read_bytes()
+
+    monkeypatch.setattr(nightly, "run_media_command", decode)
+    if changes:
+        with pytest.raises(nightly.EncodedLoudnessError, match="audio finishing must pass"):
+            nightly.render_candidate(bundle, renderer, tmp_path, Path("ffmpeg"))
+    else:
+        _, _, media = nightly.render_candidate(bundle, renderer, tmp_path, Path("ffmpeg"))
+        assert media["audioFinishing"] == audio
 
 
 def test_shadow_slots_require_one_ordered_utc_day():
@@ -1390,3 +1988,1501 @@ def test_shadow_day_holds_with_unresolved_canonical_history():
     assert shadow.day_qa_blockers({"unresolvedCanonicalRows": 1}, policy) == [
         "LEDGER_HISTORY_UNRESOLVED"
     ]
+
+
+@pytest.mark.parametrize("interruption", [None, "subprocess", "entry"])
+def test_failed_shard_retains_only_a_sealed_finisher_rejection(tmp_path, monkeypatch, sample, interruption):
+    from baloot_platform.audit.models import content_hash
+    from baloot_platform.video import encoded_audio_diagnostics, remotion_renderer
+
+    tree = "b" * 40
+    marker = "synthetic diagnostic detail"
+    media_bytes = b"synthetic MP4 stand-in"
+    renders = []
+    diagnostic_timeouts = []
+
+    def render_stub(_renderer, *, script, environment, cancel_event):
+        work = Path(environment["BALOOTX_RENDER_OUTPUT"])
+        work.mkdir()
+        video = work / "render.mp4"
+        video.write_bytes(media_bytes)
+        renders.append(video)
+
+    def unavailable_command(arguments, **options):
+        diagnostic_timeouts.append(options["timeout"])
+        if interruption == "subprocess":
+            raise nightly.SearchBudgetExhausted
+        raise subprocess.TimeoutExpired(arguments, options["timeout"], stderr=marker)
+
+    def reject_finishing(video, bundle, *, repository_root, diagnose_encoded_audio):
+        assert diagnose_encoded_audio is True and video == renders[-1] and video.is_file()
+
+        def collect(snapshot, error):
+            if interruption == "entry":
+                raise nightly.SearchBudgetExhausted
+            encoded_audio_diagnostics.record_encoded_audio_rejection(
+                snapshot, error, ffmpeg=Path("ffmpeg"), ffprobe=Path("ffprobe"),
+                bundle_sha256=bundle.bundle_sha256, total_frames=bundle.value["timeline"]["totalFrames"],
+                fps=bundle.value["render"]["fps"], stage="initial_encode",
+            )
+
+        return media_validation.probe_encoded_loudness(
+            video, ffmpeg=Path("ffmpeg"), ffprobe=Path("ffprobe"), on_rejection=collect,
+        )
+
+    def reject_measurement(_snapshot, **_options):
+        error = media_validation.EncodedLoudnessError(
+            "encoded_meter_decode_short", marker, meter_samples_192k=191_996,
+        )
+        error.meter_packets = 48, 48_000
+        raise error
+
+    monkeypatch.setattr(remotion_renderer.RemotionProfessionalRenderer, "_run_renderer", render_stub)
+    monkeypatch.setattr(media_validation, "measure_encoded_loudness", reject_measurement)
+    monkeypatch.setattr(remotion_renderer, "_qualified_layout_evidence", lambda *_a, **_k: None)
+    monkeypatch.setattr(remotion_renderer, "finish_remotion_audio", reject_finishing)
+    monkeypatch.setattr(encoded_audio_diagnostics, "run_media_command", unavailable_command)
+    monkeypatch.setattr(nightly, "check_renderer_runtime", lambda _path: None)
+    monkeypatch.setattr(nightly, "check_hook", lambda *_args: None)
+    monkeypatch.setattr(nightly, "media_tool", lambda _root, name: Path(name))
+    monkeypatch.setattr(nightly, "synthetic_prefixes", lambda *_args: [(sample.prefix, ())])
+    monkeypatch.setattr(nightly.viewer, "prove_fixture", lambda *_args, **_kwargs: sample.receipt)
+    monkeypatch.setattr(
+        nightly.viewer, "DoubleDummySolver", lambda *_args: SimpleNamespace(
+            solve=lambda *_args, **_kwargs: {
+                "status": "exact",
+                "rootActions": [{"action": key, "value": value} for key, value in sample.margins.items()],
+            },
+            close=lambda: None,
+        ),
+    )
+
+    output = tmp_path / "shard"
+    assert nightly.generate(
+        output, run_id=1, source=sample.source, tree=tree, library=None, rounds=1, target=1,
+    ) == 1
+    raw = (output / "candidate-index.json").read_text(encoding="utf-8")
+    index = json.loads(raw)
+    assert index["reason"] == "no_qualified_candidates"
+    assert index.get("stopReason") == ("time_budget" if interruption else None)
+    assert index["sourceCommit"] == sample.source and index["sourceTree"] == tree
+    assert index["qualified"] == [] and index["postingAuthorized"] is False
+    assert len(renders) == 1 and not renders[0].exists()
+    assert not list(output.rglob("*.mp4"))
+    row, = index["candidates"]
+    assert row["status"] == "rejected" and row["stage"] == "media_preflight"
+    assert row["reasons"] == ["encoded_meter_decode_short"]
+    assert "video" not in row and "mediaPreflight" not in row
+    receipt = row["encodedAudioRejection"]
+    bundle = json.loads((output / row["id"] / "bundle.json").read_bytes())
+    assert receipt["bundleSha256"] == bundle["bundleSha256"]
+    assert receipt["videoSha256"] == sha256(media_bytes).hexdigest()
+    assert receipt["videoBytes"] == len(media_bytes)
+    assert receipt["meterSamples192k"] == 191_996
+    assert receipt["meterSamples48k"] == 47_999
+    assert receipt["meterDeltaFromPacketDuration48k"] == -1
+    assert receipt["evidenceSha256"] == content_hash({
+        key: value for key, value in receipt.items() if key != "evidenceSha256"
+    })
+    for field in ("ffmpegVersion", "ffprobeVersion", "audioStream", "firstPackets",
+                  "nativePcmSamples48k", "withoutEditList"):
+        assert receipt[field] is None
+    assert marker not in raw and str(renders[0]) not in raw
+    assert bool(diagnostic_timeouts) is (interruption != "entry")
+    assert all(0 < timeout <= 3 for timeout in diagnostic_timeouts)
+    assert diagnostic_timeouts == sorted(diagnostic_timeouts, reverse=True)
+
+
+def run_scored_search(
+    monkeypatch,
+    output,
+    deals,
+    binding,
+    audio_finishing_receipt,
+    *,
+    target,
+    shard=0,
+    deadline=60,
+    bundle_seconds=None,
+    hook_seconds=None,
+    render_seconds=None,
+    alarm=False,
+    audio_refusal=None,
+    cutoff_crossing_candidate=None,
+):
+    output.mkdir(parents=True)
+    clock = 0
+    events = []
+    planned = iter(enumerate(deals))
+    pending = ["V_history_unavailable", "publication_qa_unverified"]
+    alarm_at = None
+    timer_calls = []
+    handler = None
+    scratch_files = []
+    cross_cutoff_after_read = False
+
+    def set_handler(_signal, new):
+        nonlocal handler
+        previous, handler = handler, new
+        return previous
+
+    def set_timer(_timer, seconds):
+        nonlocal alarm_at
+        timer_calls.append(seconds)
+        alarm_at = clock + seconds if seconds else None
+
+    def advance(seconds):
+        nonlocal clock, alarm_at
+        end = clock + seconds
+        if alarm_at is not None and alarm_at <= end:
+            clock, alarm_at = alarm_at, None
+            handler(None, None)
+        clock = end
+
+    def monotonic():
+        nonlocal cross_cutoff_after_read
+        now = clock
+        if cross_cutoff_after_read:
+            cross_cutoff_after_read = False
+            advance(
+                deadline - deadline * nightly.PROVISIONAL_FILL_RESERVE_SHARE - now
+            )
+        return now
+
+    def prefixes(*_):
+        nonlocal cross_cutoff_after_read
+        deal, positions = next(planned)
+        for play, (mechanism, base, *options) in enumerate(positions):
+            name = f"{deal}.{play}"
+            if name == cutoff_crossing_candidate:
+                # fill_order() reads prioritizing_score_supply() before iterating
+                # prefixes, so the next monotonic() call is the dispatch-site read.
+                cross_cutoff_after_read = True
+            hints, seconds, refuses = options or ({mechanism}, 1, False)
+            yield (
+                {
+                    "playActions": [{}] * play,
+                    "name": name,
+                    "mechanism": mechanism,
+                    "base": base,
+                    "seconds": seconds,
+                    "refuses": refuses,
+                },
+                hints,
+            )
+
+    def winning_fixture(exact, prefix, *_):
+        assert exact.round_state is prefix
+        events.append(("round_proof", prefix["name"]))
+        return {**prefix, "expected": {"selectedAction": "HA"}}, {}
+
+    def viewer_proof(raw, **_):
+        prefix = json.loads(raw)
+        events.append(("viewer_proof", prefix["name"]))
+        return {
+            "status": "exact_complete",
+            "rulesSha256": "synthetic",
+            "scorerInputs": {},
+        }
+
+    def round_result(_, fixture):
+        events.append(("replay", json.loads(fixture.read_bytes())["name"]))
+        return {"roundScore": {"awardedPoints": [1, 0]}}
+
+    def score(exact, *_):
+        prefix = exact.round_state
+        events.append(("score", prefix["name"]))
+        advance(prefix["seconds"])
+        return {
+            "gateReasons": pending + (["G1_clarity"] if prefix["refuses"] else []),
+            "parts": {"D": 25, "S": 20, "R": 10, "C": prefix["base"] - 55, "V": 15},
+            "difficultyPrior": 50,
+            "mechanismFrequency": 0,
+            "exactStateId": prefix["name"],
+            "postAllowed": False,
+        }, {
+            field: f"{shard}-{prefix['name']}"
+            for field in (
+                "exactStateId",
+                "dealHash",
+                "scenarioFamily",
+                "visibleOpenerSha256",
+            )
+        }
+
+    def bundle(*_, fixture, **_kwargs):
+        name = json.loads(fixture.read_bytes())["name"]
+        events.append(("bundle", name))
+        advance((bundle_seconds or {}).get(name, 0))
+        bundle_sha = sha256(name.encode()).hexdigest()
+        return SimpleNamespace(
+            value={"identity": {}, "case": name},
+            to_dict=lambda: {"case": name, "bundleSha256": bundle_sha},
+            bundle_sha256=bundle_sha,
+        )
+
+    def hook(bundle_file, bundle_sha, output):
+        data = json.loads(bundle_file.read_bytes())
+        assert data["bundleSha256"] == bundle_sha
+        name = data["case"]
+        events.append(("hook", name))
+        advance((hook_seconds or {}).get(name, 0))
+        nightly.write_json(
+            output / "hook-layout-evidence.json", {"bundleSha256": bundle_sha}
+        )
+
+    def render(bundle, _renderer, scratch, _ffmpeg):
+        name = bundle.value["case"]
+        events.append(("render", name))
+        video = scratch / "candidate.mp4"
+        video.write_text(name)
+        scratch_files.append(video)
+        duration = (render_seconds or {}).get(name, 1)
+        if name == audio_refusal:
+            try:
+                raise nightly.EncodedLoudnessError(
+                    "encoded_meter_decode_short",
+                    "synthetic meter refusal",
+                    meter_samples_192k=191_996,
+                )
+            except nightly.EncodedLoudnessError:
+                advance(duration)
+                raise
+        advance(duration)
+        if clock >= deadline:
+            nightly.stop_search()
+        digest = nightly.notice._sha256(video)
+        finishing = audio_finishing_receipt(
+            digest,
+            video_size=video.stat().st_size,
+            bundle_sha256=bundle.bundle_sha256,
+        )
+        loudness = finishing["loudness"]
+        return (
+            video,
+            [],
+            {
+                "status": "passed",
+                "fullDecode": "passed",
+                "videoSha256": digest,
+                "bundleSha256": bundle.bundle_sha256,
+                "audioFinishing": finishing,
+                "mediaProbe": {"audio": loudness["audioStream"]},
+                "loudness": loudness,
+            },
+        )
+
+    engine = SimpleNamespace(
+        rules=SimpleNamespace(sha256="synthetic"),
+        legal_actions=lambda _: ("HA", "HK"),
+    )
+    monkeypatch.setattr(nightly, "synthetic_prefixes", prefixes)
+    monkeypatch.setattr(nightly, "time", SimpleNamespace(monotonic=monotonic))
+    monkeypatch.setattr(
+        nightly,
+        "signal",
+        SimpleNamespace(
+            setitimer=set_timer,
+            signal=set_handler,
+            SIGALRM=1,
+            ITIMER_REAL=0,
+        )
+        if alarm
+        else SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        nightly,
+        "ExactStateNormalizerV1",
+        lambda _: SimpleNamespace(
+            normalize=lambda prefix: SimpleNamespace(
+                exact_state_id=prefix["name"],
+                round_state=prefix,
+            )
+        ),
+    )
+    monkeypatch.setattr(nightly, "winning_fixture", winning_fixture)
+    monkeypatch.setattr(
+        nightly,
+        "variety_inputs",
+        lambda exact, *_: {"mechanism": exact.round_state["mechanism"]},
+    )
+    monkeypatch.setattr(nightly.viewer, "prove_fixture", viewer_proof)
+    monkeypatch.setattr(nightly, "candidate_score", score)
+    monkeypatch.setattr(nightly.notice, "engine_round_result", round_result)
+    monkeypatch.setattr(nightly.notice, "build_notice_bundle", bundle)
+    monkeypatch.setattr(nightly.notice, "validate_notice_bundle", lambda *_, **__: None)
+    monkeypatch.setattr(nightly, "check_names", lambda *_: None)
+    monkeypatch.setattr(nightly, "check_hook", hook)
+    monkeypatch.setattr(nightly, "render_candidate", render)
+    index = {
+        "runId": binding["run_id"],
+        "shard": shard,
+        "roundBudget": len(deals),
+        "sourceCommit": binding["source"],
+        "sourceTree": binding["tree"],
+        "postingAuthorized": False,
+        "qualified": [],
+        "candidates": [],
+        "target": target,
+    }
+    index_path = output / "candidate-index.json"
+    try:
+        with nightly.search_deadline(deadline) as cutoff:
+            nightly.search(
+                index_path.parent,
+                index,
+                cutoff,
+                index_path,
+                None,
+                engine,
+                None,
+                {},
+                None,
+                None,
+                None,
+            )
+    except nightly.SearchBudgetExhausted:
+        index["stopReason"] = "time_budget"
+    index["status"] = "passed" if index["qualified"] else "failed"
+    nightly.write_json(index_path, index)
+    if alarm:
+        assert timer_calls == [deadline, 0]
+    assert all(not path.exists() for path in scratch_files)
+    return index, events
+
+
+def test_score_crossing_fill_cutoff_harvests_cached_fallback_first(
+    tmp_path,
+    monkeypatch,
+    pool_binding,
+    audio_finishing_receipt,
+):
+    lead, capture = "LEAD", "FOLLOW_SUIT_CAPTURE"
+    deals = [[(lead, 59)], [(capture, 60, {capture}, 20, False)]] + [[(lead, 59)]] * 3
+    index, events = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard",
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=5,
+        deadline=30,
+        render_seconds={"1.0": 30},
+        alarm=True,
+    )
+    first, second = index["candidates"]
+    assert index["qualified"] == [first["id"]]
+    assert index["stopReason"] == "time_budget"
+    assert second["reasons"] == ["time_budget"]
+    assert events.index(("score", "1.0")) < events.index(("render", "0.0"))
+    assert events.index(("render", "0.0")) < events.index(("bundle", "1.0"))
+    for stage in ("round_proof", "viewer_proof", "replay", "score"):
+        assert events.count((stage, "0.0")) == events.count((stage, "1.0")) == 1
+
+
+def test_dispatch_crossing_fill_cutoff_keeps_the_priority_cutoff(
+    tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
+):
+    lead, capture = "LEAD", "FOLLOW_SUIT_CAPTURE"
+    # At deadline=30 and target=5, fill_start() is 30 * (1 - 0.72) = 8.4.
+    # Deal 0 finishes at t=7 (< 8.4), and Deal 1 scores in 0s so it can only
+    # defer if the dispatch-time crossing enforces priority_cutoff.
+    deals = [
+        [(lead, 59, {lead}, 7, False)],
+        [(capture, 60, {capture}, 0, False)],
+    ] + [[]] * 3
+    index, events = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard",
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=5,
+        deadline=30,
+        cutoff_crossing_candidate="1.0",
+        render_seconds={"1.0": 30},
+    )
+    first, preferred = index["candidates"]
+    assert index["qualified"] == [first["id"]]
+    assert preferred["reasons"] == ["time_budget"]
+    assert events.index(("score", "1.0")) < events.index(("render", "0.0"))
+    assert events.index(("render", "0.0")) < events.index(("bundle", "1.0"))
+
+
+def test_backfill_reaching_target_skips_provisional_extra_clip(
+    tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
+):
+    lead, capture = "LEAD", "FOLLOW_SUIT_CAPTURE"
+    deals = (
+        [[(lead, 59)]] * 3
+        + [[(lead, 59, {lead}, 34, False)]]
+        + [[(capture, 59)], [(capture, 60)]]
+    )
+    index, events = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard",
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=4,
+        deadline=45,
+    )
+    expected = ["0.0", "1.0", "2.0", "3.0", "5.0"]
+    assert [name for stage, name in events if stage == "render"] == expected
+    assert [
+        row["exactStateId"] for row in index["candidates"] if row["id"] in index["qualified"]
+    ] == expected
+
+
+@pytest.mark.parametrize(
+    ("slow_stage", "next_stage"), [("bundle", "hook"), ("hook", "render")]
+)
+def test_between_preflight_stages_cutoff_resumes_from_completed_evidence(
+    tmp_path,
+    monkeypatch,
+    pool_binding,
+    audio_finishing_receipt,
+    slow_stage,
+    next_stage,
+):
+    lead, capture = "LEAD", "FOLLOW_SUIT_CAPTURE"
+    deals = [[(lead, 59)], [(capture, 60)]] + [[(lead, 59)]] * 3
+    output = tmp_path / "shard"
+    index, events = run_scored_search(
+        monkeypatch,
+        output,
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=5,
+        deadline=30,
+        alarm=True,
+        **{f"{slow_stage}_seconds": {"1.0": 19}},
+    )
+    first, preferred, *_ = index["candidates"]
+    assert index["qualified"][:2] == [first["id"], preferred["id"]]
+    assert events.index((slow_stage, "1.0")) < events.index(("render", "0.0"))
+    assert events.index(("render", "0.0")) < events.index((next_stage, "1.0"))
+    for stage in (
+        "round_proof",
+        "viewer_proof",
+        "replay",
+        "score",
+        "bundle",
+        "hook",
+        "render",
+    ):
+        assert events.count((stage, "0.0")) == events.count((stage, "1.0")) == 1
+    directory = output / preferred["id"]
+    bundle = json.loads((directory / "bundle.json").read_bytes())
+    hook = json.loads((directory / "hook" / "hook-layout-evidence.json").read_bytes())
+    media = json.loads((directory / "media.json").read_bytes())
+    assert bundle["bundleSha256"] == hook["bundleSha256"] == media["bundleSha256"]
+    assert (directory / "candidate.mp4").read_text() == "1.0"
+
+
+@pytest.mark.parametrize("refusal", [False, True])
+def test_running_priority_render_finishes_after_soft_cutoff(
+    tmp_path,
+    monkeypatch,
+    pool_binding,
+    audio_finishing_receipt,
+    refusal,
+):
+    lead, capture = "LEAD", "FOLLOW_SUIT_CAPTURE"
+    deals = [[(lead, 59)], [(capture, 60)]] + [[(lead, 59)]] * 3
+    output = tmp_path / "shard"
+    index, events = run_scored_search(
+        monkeypatch,
+        output,
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=5,
+        deadline=30,
+        render_seconds={"1.0": 19, "4.0": 30},
+        alarm=True,
+        audio_refusal="1.0" if refusal else None,
+    )
+    first, preferred, next_fill, last_fill, global_timeout = index["candidates"]
+    expected = (
+        [first, next_fill, last_fill]
+        if refusal
+        else [preferred, first, next_fill, last_fill]
+    )
+    assert index["qualified"] == [row["id"] for row in expected]
+    assert index["stopReason"] == "time_budget"
+    assert global_timeout["reasons"] == ["time_budget"]
+    directory = output / preferred["id"]
+    bundle = json.loads((directory / "bundle.json").read_bytes())
+    assert preferred["stage"] == "media_preflight"
+    if refusal:
+        assert preferred["status"] == "rejected"
+        assert preferred["reasons"] == ["encoded_meter_decode_short"]
+        receipt = preferred["encodedAudioRejection"]
+        assert receipt["bundleSha256"] == bundle["bundleSha256"]
+        assert receipt["meterSamples192k"] == 191_996
+        assert not (directory / "candidate.mp4").exists()
+    else:
+        assert preferred["status"] == "passed"
+        assert "encodedAudioRejection" not in preferred
+        assert (directory / "candidate.mp4").read_text() == "1.0"
+    assert index["mechanismCounts"]["rejected"] == (
+        {capture: 1, lead: 1} if refusal else {lead: 1}
+    )
+    assert [name for stage, name in events if stage == "render"] == [
+        "1.0",
+        "0.0",
+        "2.0",
+        "3.0",
+        "4.0",
+    ]
+    for stage in ("round_proof", "viewer_proof", "replay", "score"):
+        assert events.count((stage, "0.0")) == events.count((stage, "1.0")) == 1
+
+
+def test_cached_preferred_clip_can_fill_the_extra_slot_after_backfill(
+    tmp_path,
+    monkeypatch,
+    pool_binding,
+    audio_finishing_receipt,
+):
+    lead, capture, underplay = "LEAD", "FOLLOW_SUIT_CAPTURE", "FOLLOW_SUIT_UNDERPLAY"
+    deals = [[(capture, 60)]] + [[(lead, 59)]] * 3 + [[(underplay, 60)]]
+    index, events = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard",
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=4,
+        deadline=30,
+        alarm=True,
+        hook_seconds={"4.0": 13},
+    )
+    assert len(index["qualified"]) == 5
+    assert events.index(("hook", "4.0")) < events.index(("render", "3.0"))
+    assert events.index(("render", "3.0")) < events.index(("render", "4.0"))
+    for stage in (
+        "round_proof",
+        "viewer_proof",
+        "replay",
+        "score",
+        "bundle",
+        "hook",
+        "render",
+    ):
+        assert events.count((stage, "4.0")) == 1
+
+
+def test_score_priority_composes_with_complementary_cache(
+    tmp_path,
+    monkeypatch,
+    pool_binding,
+    audio_finishing_receipt,
+):
+    lead, capture, underplay = "LEAD", "FOLLOW_SUIT_CAPTURE", "FOLLOW_SUIT_UNDERPLAY"
+    discard = nightly.COMPLEMENTARY_MECHANISM
+    deals = [
+        [(underplay, 59, {underplay, discard}, 1, False), (discard, 59), (capture, 60)],
+        [(discard, 60, {discard}, 1, True)],
+        [(lead, 60)],
+        [],
+        [],
+        [],
+        [],
+        [],
+    ]
+    index, events = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard",
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=2,
+        shard=nightly.COMPLEMENTARY_SHARD,
+    )
+    for stage in ("bundle", "hook", "render"):
+        assert [name for step, name in events if step == stage] == ["0.2", "2.0"]
+    for stage in ("round_proof", "viewer_proof", "replay", "score"):
+        assert sorted(name for step, name in events if step == stage) == [
+            "0.0",
+            "0.1",
+            "0.2",
+            "1.0",
+            "2.0",
+        ]
+    counts = index["mechanismCounts"]
+    assert counts["proved"] == {underplay: 1, discard: 2, capture: 1, lead: 1}
+    assert counts["rejected"] == {discard: 1}
+    assert counts["qualified"] == {capture: 1, lead: 1}
+    assert counts["qualifiedWithoutVariety"] == {capture: 1, lead: 1}
+    rows = {row["exactStateId"]: row for row in index["candidates"]}
+    assert rows["1.0"]["reasons"] == ["G1_clarity"]
+    assert all(rows[name]["status"] == "deferred" for name in ("0.0", "0.1"))
+    assert len({rows[name]["seed"] for name in ("0.0", "0.1", "0.2")}) == 1
+
+
+def test_score_priority_backfills_early_enough_for_the_existing_seal(
+    tmp_path,
+    monkeypatch,
+    pool_binding,
+    audio_finishing_receipt,
+    first_audio_probe_standin,
+):
+    lead, capture, underplay = "LEAD", "FOLLOW_SUIT_CAPTURE", "FOLLOW_SUIT_UNDERPLAY"
+    shards = tmp_path / "shards"
+    for shard, mechanisms in enumerate(
+        [
+            [lead, lead, capture, underplay],
+            [lead, lead, capture, underplay],
+            [lead, lead, capture],
+            [lead, lead, underplay],
+        ]
+    ):
+        deals = [[(mechanism, 59)] for mechanism in mechanisms] + [[]]
+        # The first scored clip is deferred, and the second score reaches the
+        # start of the fill window. There is time to render all the saved clips.
+        if shard == 0:
+            deals[1] = [(lead, 59, {lead}, 11, False)]
+        index, events = run_scored_search(
+            monkeypatch,
+            shards / str(shard),
+            deals,
+            pool_binding,
+            audio_finishing_receipt,
+            target=len(mechanisms),
+            shard=shard,
+            deadline=19,
+        )
+        assert len(index["qualified"]) == len(mechanisms)
+        assert not index["mechanismCounts"]["qualifiedWithoutVariety"]
+        for stage in ("round_proof", "viewer_proof", "replay", "score", "render"):
+            assert sorted(name for step, name in events if step == stage) == [
+                f"{deal}.0" for deal in range(len(mechanisms))
+            ]
+        if len(mechanisms) == 4:
+            assert events.index(("score", "1.0")) < events.index(("render", "0.0"))
+        if shard == 0:
+            assert events.index(("render", "1.0")) < events.index(("score", "2.0"))
+    pool = tmp_path / "pool"
+    nightly.seal_pool(shards, pool, **pool_binding)
+    sealed, _ = picker.verified_pool(pool)
+    assert len(sealed["qualified"]) == 14
+    assert {row["scoreInputs"]["mechanism"] for row in sealed["candidates"]} == {
+        lead,
+        capture,
+        underplay,
+    }
+    assert (
+        sum(row["scoreInputs"]["mechanism"] != lead for row in sealed["candidates"])
+        == 6
+    )
+    assert sealed["status"] == "NEVER_POST" and sealed["postingAuthorized"] is False
+
+
+@pytest.mark.parametrize("mode", ["extra", "deadline", "enough", "one_round"])
+def test_score_priority_uses_only_the_remaining_round_time_and_video_budget(
+    tmp_path,
+    monkeypatch,
+    pool_binding,
+    audio_finishing_receipt,
+    mode,
+):
+    lead, capture, discard, underplay = (
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "VOID_OFF_SUIT_DISCARD",
+        "FOLLOW_SUIT_UNDERPLAY",
+    )
+    target, deadline = 5, 50
+    deals = [[(lead, 60, {lead}, 36, False)]] + [[(lead, 60)]] * 4
+    if mode == "enough":
+        deals[:4] = [
+            [(lead, 60, {lead}, 10, False)],
+            [(capture, 60)],
+            [(discard, 60)],
+            [(underplay, 60)],
+        ]
+    if mode == "one_round":
+        target, deals = 1, [[(lead, 59)]]
+    else:
+        # This provisional passes its synthetic gates but cannot take the extra
+        # slot. Its score reaches the deadline in the deadline case.
+        deals += [
+            [(lead, 60)],
+            [(capture, 59, {capture}, 1 if mode != "deadline" else 5, False)],
+            [(capture, 60)],
+            [(discard, 60)],
+            [(capture, 60)],
+        ]
+    output = tmp_path / "shard"
+    index, events = run_scored_search(
+        monkeypatch,
+        output,
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=target,
+        deadline=deadline,
+    )
+    expected = [f"{i}.0" for i in range(target)] + (["7.0"] if mode == "extra" else [])
+    if mode == "enough":
+        expected = ["1.0", "2.0", "3.0", "0.0", "4.0"]
+    assert [name for stage, name in events if stage == "render"] == expected
+    assert (
+        len(index["qualified"])
+        == len(list(output.glob("*/candidate.mp4")))
+        == len(expected)
+    )
+    expected_scored = {
+        "extra": [f"{i}.0" for i in (0, 1, 2, 3, 4, 6, 7)],
+        "deadline": [f"{i}.0" for i in (0, 1, 2, 3, 4, 6)],
+        "enough": [f"{i}.0" for i in range(5)],
+        "one_round": ["0.0"],
+    }
+    assert [name for stage, name in events if stage == "score"] == expected_scored[mode]
+    assert index.get("stopReason") == ("time_budget" if mode == "deadline" else None)
+
+
+def test_search_holds_provisional_leads_so_late_score_qualified_nonlead_renders_in_budget(
+    tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
+):
+    lead, capture, discard, underplay = (
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "VOID_OFF_SUIT_DISCARD",
+        "FOLLOW_SUIT_UNDERPLAY",
+    )
+    deals = [
+        [(lead, 63.0)],
+        [(discard, 46.0)],
+        [(lead, 55.0)],
+        [(capture, 47.0)],
+        [(lead, 64.0)],
+        [(capture, 62.7)],
+        [(discard, 62.3)],
+        [(underplay, 61.5)],
+    ]
+    render_seconds = {f"{i}.0": 18 for i in range(len(deals))}
+    index, events = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard",
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=5,
+        deadline=100,
+        render_seconds=render_seconds,
+        alarm=True,
+    )
+    rows = {row["id"]: row for row in index["candidates"]}
+    admitted = [rows[key] for key in index["qualified"]]
+    assert index.get("stopReason") is None
+    assert len(admitted) == 5
+    # All three late score-qualified non-LEAD clips render before provisional fill.
+    rendered = [name for stage, name in events if stage == "render"]
+    assert rendered[:3] == ["5.0", "6.0", "7.0"]
+    assert rendered[3] == "4.0"
+    assert sum(
+        nightly.supplies_score_qualified_nonlead(
+            row["scoreInputs"]["mechanism"], row["scorecard"]
+        )
+        for row in admitted
+    ) == 3
+    assert {
+        row["scoreInputs"]["mechanism"]
+        for row in admitted
+        if row["scoreInputs"]["mechanism"] != lead
+    } == {capture, discard, underplay}
+    assert sum(row["scoreInputs"]["mechanism"] == lead for row in admitted) == 1
+
+
+def test_provisional_backfill_prefers_missing_nonlead_mechanisms_and_higher_base_over_fifo_leads(
+    tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
+):
+    lead, capture, discard, underplay, ruff = (
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "VOID_OFF_SUIT_DISCARD",
+        "FOLLOW_SUIT_UNDERPLAY",
+        "TRUMP_RUFF",
+    )
+    deals = [
+        [(lead, 48.0)],
+        [(capture, 50.2), (underplay, 54.6)],
+        [(lead, 64.0)],
+        [(ruff, 52.5)],
+        [(discard, 47.0)],
+    ]
+    index, events = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard",
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=4,
+        deadline=60,
+    )
+    rendered = [name for stage, name in events if stage == "render"]
+    # Unseen non-LEAD mechanisms fill in descending base order, followed by the
+    # highest base-score LEAD anchor rather than the earlier FIFO LEAD or lower-base capture.
+    assert rendered == ["1.1", "3.0", "4.0", "2.0"]
+    assert len(index["qualified"]) == 4
+    for stage in ("round_proof", "viewer_proof", "replay", "score"):
+        assert events.count((stage, "1.1")) == 1
+        assert events.count((stage, "2.0")) == 1
+
+
+def test_shard_complementary_priorities_and_lead_skip_expand_nonlead_mechanism_spread(
+    tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
+):
+    lead, capture, discard, underplay, ruff = (
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "VOID_OFF_SUIT_DISCARD",
+        "FOLLOW_SUIT_UNDERPLAY",
+        "TRUMP_RUFF",
+    )
+    assert nightly.COMPLEMENTARY_MECHANISMS == {
+        1: discard,
+        2: ruff,
+        3: underplay,
+    }
+    # Shard 2 prioritizes TRUMP_RUFF in its complementary window before falling back to LEAD.
+    ruff_deals = [
+        [(lead, 64.0), (ruff, 61.0)],
+        [(capture, 62.0)],
+        [(discard, 61.0)],
+        [(underplay, 60.5)],
+    ]
+    shard2, events2 = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard-2",
+        ruff_deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=3,
+        shard=2,
+        deadline=60,
+    )
+    assert [name for stage, name in events2 if stage == "render"][0] == "0.1"
+    assert ("round_proof", "0.0") not in events2
+    assert shard2["mechanismCounts"]["qualifiedWithoutVariety"][ruff] == 1
+
+    # Once a shard has buffered target provisional deals including a V=0-capable LEAD anchor,
+    # subsequent LEAD-only deals are skipped during non-LEAD score discovery.
+    skip_deals = [
+        [(lead, 64.0)],
+        [(lead, 55.0)],
+        [(lead, 54.0)],
+        [(lead, 53.0)],
+        [(lead, 52.0)],
+        [(lead, 65.0)],
+        [(capture, 62.0)],
+        [(discard, 61.5)],
+        [(underplay, 60.5)],
+    ]
+    shard0, events0 = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard-0",
+        skip_deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=5,
+        shard=0,
+        deadline=100,
+    )
+    assert ("round_proof", "5.0") not in events0
+    assert ("score", "5.0") not in events0
+    assert [name for stage, name in events0 if stage == "render"][:3] == [
+        "6.0",
+        "7.0",
+        "8.0",
+    ]
+    assert shard0["mechanismCounts"]["qualifiedWithoutVariety"] == {
+        capture: 1,
+        discard: 1,
+        underplay: 1,
+        lead: 1,
+    }
+
+
+def test_four_shard_pool_yields_score_qualified_nonlead_spread_and_preserves_seal_gates(
+    tmp_path,
+    monkeypatch,
+    pool_binding,
+    audio_finishing_receipt,
+    first_audio_probe_standin,
+    capsys,
+):
+    lead, capture, discard, underplay, ruff = (
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "VOID_OFF_SUIT_DISCARD",
+        "FOLLOW_SUIT_UNDERPLAY",
+        "TRUMP_RUFF",
+    )
+    shards = tmp_path / "shards"
+    shard_deals = {
+        0: [
+            [(lead, 64.0)],
+            [(discard, 46.0)],
+            [(lead, 56.0)],
+            [(capture, 47.0)],
+            [(lead, 63.0)],
+            # Gate-failing non-LEAD must stay rejected fail-closed.
+            [(capture, 66.0, {capture}, 1, True)],
+            [(capture, 62.7)],
+            [(discard, 61.5)],
+        ],
+        1: [
+            [(lead, 63.5)],
+            [(capture, 50.2), (underplay, 54.6)],
+            [(lead, 58.0)],
+            [(discard, 62.7)],
+            [(lead, 57.0)],
+            [(discard, 62.3)],
+        ],
+        2: [
+            [(lead, 63.8)],
+            [(lead, 48.3)],
+            [(discard, 48.0)],
+            [(lead, 62.0), (ruff, 61.2)],
+            [(capture, 66.0)],
+            [(ruff, 52.3)],
+        ],
+        3: [
+            [(lead, 64.7)],
+            [(lead, 55.7)],
+            [(lead, 54.0)],
+            [(underplay, 61.8)],
+            [(capture, 60.3)],
+            [(discard, 62.3)],
+        ],
+    }
+    for shard, deals in shard_deals.items():
+        render_seconds = {
+            f"{deal}.{play}": 14
+            for deal, positions in enumerate(deals)
+            for play in range(len(positions))
+        }
+        index, _ = run_scored_search(
+            monkeypatch,
+            shards / f"shard-{shard}",
+            deals,
+            pool_binding,
+            audio_finishing_receipt,
+            target=5,
+            shard=shard,
+            deadline=100,
+            render_seconds=render_seconds,
+            alarm=True,
+        )
+        assert index["status"] == "passed"
+    pool = tmp_path / "pool"
+    nightly.seal_pool(shards, pool, **pool_binding)
+    log = capsys.readouterr().out
+    sealed, _ = picker.verified_pool(pool)
+    assert sealed["status"] == "NEVER_POST" and sealed["postingAuthorized"] is False
+    assert len(sealed["qualified"]) >= nightly.MINIMUM_POOL_SIZE
+    score_qualified_nonlead = [
+        row
+        for row in sealed["candidates"]
+        if nightly.supplies_score_qualified_nonlead(
+            row["scoreInputs"]["mechanism"], row["scorecard"]
+        )
+    ]
+    nonlead_mechanisms = {
+        row["scoreInputs"]["mechanism"]
+        for row in sealed["candidates"]
+        if row["scoreInputs"]["mechanism"] != lead
+    }
+    assert len(score_qualified_nonlead) >= 6
+    assert len(nonlead_mechanisms) >= 3
+    assert sum(row["scoreInputs"]["mechanism"] == lead for row in sealed["candidates"]) <= 6
+    assert f"score_qualified_nonlead={len(score_qualified_nonlead)}" in log
+    assert f"nonlead_mechanisms={len(nonlead_mechanisms)}" in log
+
+    # Verify the sealed pool clears Policy C for 2 days + 2 distinct reserves even at V=0.
+    captions = [f"synthetic-caption-{i}" for i in range(picker.PICKS)]
+    gate = SimpleNamespace(
+        CONFIRMED="CONFIRMED",
+        variety_windows=lambda chronology: ([entry[2] for entry in chronology], ()),
+        check_history=lambda _known, _captions, latest, _forbidden, binding, _chronology: (
+            ["CONSECUTIVE_MECHANISM"]
+            if binding["opener"]["mechanism"] == latest[-1]["mechanism"]
+            else [],
+            0,
+        ),
+        check_score=lambda base, *_: ["SCORE_BELOW_60"] if base < 60 else [],
+    )
+    picker_rows = [
+        {
+            **row,
+            "scoreInputs": {
+                **row["scoreInputs"],
+                "contract": row.get("contract", "sun"),
+                "trickBand": "16-23",
+            },
+        }
+        for row in sealed["candidates"]
+    ]
+    stamp = datetime(2026, 1, 1, tzinfo=UTC)
+    for previous in nightly.PublicPlayMechanism:
+        live = ([], set(), [], [], [(stamp, stamp, {"mechanism": previous.value})], [])
+        days, reserves = picker.select(gate, picker_rows, captions, live)
+        assert [len(day) for day in days] == [4, 4]
+        assert len(reserves) >= 2 and len({row["mechanism"] for row in reserves}) >= 2
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        None,
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "FOLLOW_SUIT_UNDERPLAY",
+        "VOID_OFF_SUIT_DISCARD",
+    ],
+)
+def test_greedy_picker_replays_score_scarcity_across_tie_orders(extra):
+    from itertools import permutations
+
+    lead, capture, underplay, discard = (
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "FOLLOW_SUIT_UNDERPLAY",
+        "VOID_OFF_SUIT_DISCARD",
+    )
+    eligible = {lead: 5, capture: 3, underplay: 1, discard: 0}
+    if extra is not None:
+        eligible[extra] += 1
+    score_refused = {lead: 3, capture: 1, underplay: 3, discard: 1}
+    captions = [f"synthetic-caption-{i}" for i in range(8)]
+    gate = SimpleNamespace(
+        CONFIRMED="CONFIRMED",
+        variety_windows=lambda chronology: ([entry[2] for entry in chronology], ()),
+        check_history=lambda _known, _captions, latest, _forbidden, binding, _chronology: (
+            ["CONSECUTIVE_MECHANISM"]
+            if binding["opener"]["mechanism"] == latest[-1]["mechanism"]
+            else [],
+            0,
+        ),
+        check_score=lambda base, *_: ["SCORE_BELOW_60"] if base < 60 else [],
+    )
+    stamp = datetime(2026, 1, 1, tzinfo=UTC)
+    for tie_order in permutations(eligible):
+        rows = []
+        for mechanism in tie_order:
+            for rank in range(eligible[mechanism] + score_refused[mechanism]):
+                key = str(len(rows)).zfill(2)
+                rows.append(
+                    {
+                        "id": key,
+                        "video": {"sha256": key},
+                        "scoreInputs": {
+                            "mechanism": mechanism,
+                            "scenarioFamily": key,
+                            "visibleOpenerSha256": key,
+                            "dealHash": f"deal-{key}",
+                            "exactStateId": key,
+                            "contract": "sun",
+                            "trickBand": "0-7",
+                        },
+                        "scorecard": {
+                            "parts": {
+                                "D": 25,
+                                "S": 20,
+                                "R": 10,
+                                "C": 5 if rank < eligible[mechanism] else 4,
+                                "V": 15,
+                            },
+                            "difficultyPrior": 50,
+                            "mechanismFrequency": 0,
+                            "exactStateId": key,
+                        },
+                    }
+                )
+        for previous in nightly.PublicPlayMechanism:
+            past = {"mechanism": previous.value}
+            live = ([], set(), [], [], [(stamp, stamp, past)], [])
+            if extra in (None, lead):
+                with pytest.raises(
+                    picker.PlanError, match="^INSUFFICIENT_DISTINCT_FALLBACKS$"
+                ) as error:
+                    picker.select(gate, rows, captions, live)
+                counts = error.value.details["selection_counts"]
+                assert counts["historyRejected"] == 0
+                assert counts["scoreRejectedMechanisms"] == score_refused
+                assert counts["eligibleMechanisms"] == {
+                    mechanism: count for mechanism, count in eligible.items() if count
+                }
+            else:
+                days, reserves = picker.select(gate, rows, captions, live)
+                assert [len(day) for day in days] == [4, 4]
+                assert len(reserves) == len({row["mechanism"] for row in reserves}) == 2
+                picks = [row["mechanism"] for day in days for row in day]
+                assert all(
+                    left != right
+                    for left, right in zip([previous.value] + picks, picks)
+                )
+
+
+def _policy_c_shadow_gate():
+    def check_history(known, used, latest, _forbidden, binding, _chronology):
+        reasons = []
+        if binding["captionSha256"] in used:
+            reasons.append("RECENT_CAPTION_REPEAT")
+        for row in known:
+            if (
+                row.get("deal") == binding["deal"]
+                or row.get("exactStateId") == binding["exactStateId"]
+                or row.get("dealHash") == binding["dealHash"]
+                or row.get("artifactSha256") == binding["mediaSha256"]
+                or row.get("visibleOpenerSha256") == binding["visibleOpenerSha256"]
+            ):
+                reasons.append("LIFETIME_REPEAT")
+                break
+        mech = binding["opener"]["mechanism"]
+        fam = binding["opener"]["family"]
+        if latest and latest[-1].get("scenarioFamily") == fam:
+            reasons.append("CONSECUTIVE_FAMILY")
+        if latest and latest[-1]["mechanism"] == mech:
+            reasons.append("CONSECUTIVE_MECHANISM")
+            return reasons, 0.0
+        if any(row.get("scenarioFamily") == fam for row in latest[-14:]):
+            return reasons, 0.0
+        cell = (binding["contract"], binding["trickBand"])
+        if len(latest) >= 3 and all(
+            (row.get("contract"), row.get("trickBand")) == cell for row in latest[-3:]
+        ):
+            return reasons, 0.0
+        if len(latest) >= 2 and latest[-2]["mechanism"] == mech:
+            return reasons, 7.5
+        return reasons, 15.0
+
+    return SimpleNamespace(
+        CONFIRMED="CONFIRMED",
+        variety_windows=lambda chronology: ([entry[2] for entry in chronology], ()),
+        check_history=check_history,
+        check_score=lambda base, variety, d, s: (
+            ["SLOT_SCORE_BELOW_60"] if base + variety < 60 else []
+        ),
+    )
+
+
+def _policy_c_candidate(
+    index,
+    mechanism,
+    base,
+    *,
+    surprise=15.0,
+    contract=None,
+    trick_band=None,
+):
+    cid = f"cand-{index:02d}"
+    return {
+        "id": cid,
+        "video": {"sha256": f"media-{index:02d}"},
+        "scoreInputs": {
+            "mechanism": mechanism,
+            "scenarioFamily": f"fam-{index:02d}",
+            "visibleOpenerSha256": f"open-{index:02d}",
+            "dealHash": f"deal-{index:02d}",
+            "exactStateId": f"state-{index:02d}",
+            "contract": contract or ("sun" if index % 2 == 0 else "hokum"),
+            "trickBand": trick_band or ("0-7" if index % 2 == 0 else "8-15"),
+        },
+        "scorecard": {
+            "parts": {
+                "D": 25.0,
+                "S": surprise,
+                "R": base - 25.0 - surprise,
+                "V": 15.0,
+            },
+            "difficultyPrior": 50,
+            "mechanismFrequency": 0,
+            "exactStateId": f"state-{index:02d}",
+        },
+    }
+
+
+def _advance_shadow_live(gate, live, candidates, day_picks, day_slots):
+    known, used, _, forbidden, chronology, unresolved = live
+    simulated = []
+    extra_chronology = []
+    for offset, (pick, slot) in enumerate(zip(day_picks, day_slots, strict=True)):
+        binding = {
+            **picker.candidate_binding(candidates[pick["id"]], pick["captionSha256"]),
+            "account": "shadow",
+            "slotUtc": slot,
+        }
+        route = SimpleNamespace(binding=binding, mechanism=pick["mechanism"])
+        post = shadow.simulated_post(gate, route, str(8 * 10**18 + offset))
+        stamp = datetime.fromisoformat(slot)
+        simulated.append(post)
+        extra_chronology.append((stamp, stamp, post))
+    next_known = [*known, *simulated]
+    next_used = set(used) | {post["captionSha256"] for post in simulated}
+    next_chronology = [*chronology, *extra_chronology]
+    next_latest, _ = gate.variety_windows(next_chronology)
+    return next_known, next_used, next_latest, forbidden, next_chronology, unresolved
+
+
+def test_picker_projected_policy_c_avoids_same_day_variety_decay_and_passes_shadow_day():
+    gate = _policy_c_shadow_gate()
+    t0 = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    t1 = datetime(2026, 12, 6, 15, 0, tzinfo=UTC)
+    past = [
+        {
+            "id": "p0",
+            "deal": "past-0",
+            "exactStateId": "ps0",
+            "dealHash": "pd0",
+            "artifactSha256": "pm0",
+            "visibleOpenerSha256": "po0",
+            "mechanism": "FOLLOW_SUIT_CAPTURE",
+            "scenarioFamily": "pf0",
+            "contract": "sun",
+            "trickBand": "0-7",
+        },
+        {
+            "id": "p1",
+            "deal": "past-1",
+            "exactStateId": "ps1",
+            "dealHash": "pd1",
+            "artifactSha256": "pm1",
+            "visibleOpenerSha256": "po1",
+            "mechanism": "LEAD",
+            "scenarioFamily": "pf1",
+            "contract": "hokum",
+            "trickBand": "8-15",
+        },
+    ]
+    live = (past, set(), past, [], [(t0, t0, past[0]), (t1, t1, past[1])], [])
+    # Mirror the 18-candidate distribution where static greedy selection
+    # repeats VOID_OFF_SUIT_DISCARD (base 47.67) in Day-1 Slots 1 and 3.
+    specs = (
+        [("LEAD", 62.0, 15.0)] * 8
+        + [("FOLLOW_SUIT_CAPTURE", 48.0, 15.0)] * 3
+        + [("FOLLOW_SUIT_CAPTURE", 53.0, 15.0)] * 2
+        + [("VOID_OFF_SUIT_DISCARD", 47.67, 20.0)] * 3
+        + [("TRUMP_RUFF", 50.0, 15.0)]
+        + [("FOLLOW_SUIT_UNDERPLAY", 50.0, 15.0)]
+    )
+    rows = [
+        _policy_c_candidate(i, mech, base, surprise=surprise)
+        for i, (mech, base, surprise) in enumerate(specs)
+    ]
+    captions = [f"{i:064x}" for i in range(picker.PICKS)]
+
+    days, fallbacks = picker.select(gate, rows, captions, live)
+    assert [len(day) for day in days] == [4, 4]
+    assert len(fallbacks) >= 2 and len({row["mechanism"] for row in fallbacks}) >= 2
+
+    candidates = {row["id"]: row for row in rows}
+    day1_slots = [f"2026-12-07T{hour:02d}:00:00Z" for hour in (9, 12, 15, 18)]
+    combo1, policy1 = shadow.combination_checks(
+        gate, live, [], candidates, set(captions), day1_slots, days[0], fallbacks
+    )
+    assert shadow.day_qa_blockers(combo1, policy1) == []
+
+    day2_live = _advance_shadow_live(gate, live, candidates, days[0], day1_slots)
+    day2_slots = [f"2026-12-08T{hour:02d}:00:00Z" for hour in (9, 12, 15, 18)]
+    combo2, policy2 = shadow.combination_checks(
+        gate, day2_live, [], candidates, set(captions), day2_slots, days[1], fallbacks
+    )
+    assert shadow.day_qa_blockers(combo2, policy2) == []
+
+
+@pytest.mark.parametrize(
+    ("counts", "expected_reason", "expected_stop_slot"),
+    [
+        # All clips need V=15 (base 48), so no mechanism can repeat within 2 slots:
+        # max valid length is 3 LEAD + 2 CAPTURE + 2 DISCARD = 7 (stops at slot 8).
+        (
+            [("LEAD", 10), ("FOLLOW_SUIT_CAPTURE", 2), ("VOID_OFF_SUIT_DISCARD", 2)],
+            "INSUFFICIENT_DIVERSE_CANDIDATES",
+            8,
+        ),
+        # 8 slots can be filled (3 LEAD, 3 CAPTURE, 2 DISCARD), leaving only LEAD reserves.
+        (
+            [("LEAD", 6), ("FOLLOW_SUIT_CAPTURE", 3), ("VOID_OFF_SUIT_DISCARD", 2)],
+            "INSUFFICIENT_DISTINCT_FALLBACKS",
+            None,
+        ),
+    ],
+)
+def test_picker_holds_closed_when_projected_policy_c_leaves_no_valid_schedule(
+    tmp_path, monkeypatch, capsys, counts, expected_reason, expected_stop_slot
+):
+    gate = _policy_c_shadow_gate()
+    stamp = datetime(2026, 12, 6, 15, 0, tzinfo=UTC)
+    past = [
+        {
+            "id": "p0",
+            "deal": "past-0",
+            "exactStateId": "ps0",
+            "dealHash": "pd0",
+            "artifactSha256": "pm0",
+            "visibleOpenerSha256": "po0",
+            "mechanism": "TRUMP_RUFF",
+            "scenarioFamily": "pf0",
+            "contract": "sun",
+            "trickBand": "0-7",
+        }
+    ]
+    live = (past, set(), past, [], [(stamp, stamp, past[0])], [])
+    rows = []
+    for mech, count in counts:
+        for _ in range(count):
+            rows.append(_policy_c_candidate(len(rows), mech, 48.0))
+    captions = [f"{i:064x}" for i in range(picker.PICKS)]
+
+    output = tmp_path / "picks"
+    output.mkdir()
+    monkeypatch.setattr(picker, "load_nightly_gate", lambda _args: (gate, None))
+    monkeypatch.setattr(
+        picker,
+        "prepare",
+        lambda *_args, **_kwargs: picker.select(gate, rows, captions, live),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "picker",
+            "--ledger",
+            "a",
+            "--caption-pool",
+            "b",
+            "--gate",
+            "c",
+            "--policy",
+            "d",
+            "--output",
+            str(output),
+        ],
+    )
+    assert picker.main() == 1
+    receipt, status = capsys.readouterr().out.splitlines()
+    assert status == f"NIGHTLY_PICK_HELD {expected_reason}"
+    assert json.loads(receipt.split(" ", 1)[1])["stopSlotIndex"] == expected_stop_slot
+    assert list(output.iterdir()) == []
+
+
+def test_picker_backtracks_score_tiers_and_avoids_stale_cells_and_unviable_reserves():
+    gate = _policy_c_shadow_gate()
+    t0 = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    t1 = datetime(2026, 12, 6, 15, 0, tzinfo=UTC)
+    past = [
+        {
+            "id": "p0",
+            "deal": "past-0",
+            "exactStateId": "ps0",
+            "dealHash": "pd0",
+            "artifactSha256": "pm0",
+            "visibleOpenerSha256": "po0",
+            "mechanism": "TRUMP_RUFF",
+            "scenarioFamily": "pf0",
+            "contract": "sun",
+            "trickBand": "0-7",
+        },
+        {
+            "id": "p1",
+            "deal": "past-1",
+            "exactStateId": "ps1",
+            "dealHash": "pd1",
+            "artifactSha256": "pm1",
+            "visibleOpenerSha256": "po1",
+            "mechanism": "FOLLOW_SUIT_UNDERPLAY",
+            "scenarioFamily": "pf1",
+            "contract": "sun",
+            "trickBand": "0-7",
+        },
+    ]
+    live = (past, set(), past, [], [(t0, t0, past[0]), (t1, t1, past[1])], [])
+    # One low-base LEAD (needs V=15) and three higher-base LEADs (survive V=7.5),
+    # plus mixed cells so staleCellLookback=3 would drop V to 0 if 3 sun/0-7 posts run consecutively.
+    rows = [
+        _policy_c_candidate(0, "LEAD", 58.0, contract="sun", trick_band="0-7"),
+        _policy_c_candidate(1, "LEAD", 58.0, contract="hokum", trick_band="8-15"),
+        _policy_c_candidate(2, "LEAD", 58.0, contract="sun", trick_band="0-7"),
+        _policy_c_candidate(3, "LEAD", 48.0, contract="hokum", trick_band="8-15"),
+        _policy_c_candidate(4, "LEAD", 58.0, contract="hokum", trick_band="8-15"),
+        _policy_c_candidate(5, "FOLLOW_SUIT_CAPTURE", 58.0, contract="sun", trick_band="0-7"),
+        _policy_c_candidate(6, "FOLLOW_SUIT_CAPTURE", 58.0, contract="hokum", trick_band="8-15"),
+        _policy_c_candidate(7, "FOLLOW_SUIT_CAPTURE", 48.0, contract="sun", trick_band="0-7"),
+        _policy_c_candidate(8, "FOLLOW_SUIT_CAPTURE", 58.0, contract="hokum", trick_band="8-15"),
+        _policy_c_candidate(9, "VOID_OFF_SUIT_DISCARD", 48.0, contract="sun", trick_band="0-7"),
+        _policy_c_candidate(10, "TRUMP_RUFF", 48.0, contract="hokum", trick_band="8-15"),
+    ]
+    captions = [f"{i:064x}" for i in range(picker.PICKS)]
+
+    days, fallbacks = picker.select(gate, rows, captions, live)
+    assert [len(day) for day in days] == [4, 4]
+    assert len(fallbacks) >= 2 and len({row["mechanism"] for row in fallbacks}) >= 2
+
+    candidates = {row["id"]: row for row in rows}
+    day1_slots = [f"2026-12-07T{hour:02d}:00:00Z" for hour in (9, 12, 15, 18)]
+    combo1, policy1 = shadow.combination_checks(
+        gate, live, [], candidates, set(captions), day1_slots, days[0], fallbacks
+    )
+    assert shadow.day_qa_blockers(combo1, policy1) == []
+
+    day2_live = _advance_shadow_live(gate, live, candidates, days[0], day1_slots)
+    day2_slots = [f"2026-12-08T{hour:02d}:00:00Z" for hour in (9, 12, 15, 18)]
+    combo2, policy2 = shadow.combination_checks(
+        gate, day2_live, [], candidates, set(captions), day2_slots, days[1], fallbacks
+    )
+    assert shadow.day_qa_blockers(combo2, policy2) == []
+
+
+def test_picker_excludes_day2_unviable_reserve_and_preserves_two_viable_mechanisms():
+    gate = _policy_c_shadow_gate()
+    t0 = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    past = [
+        {
+            "id": "p0",
+            "deal": "past-0",
+            "exactStateId": "ps0",
+            "dealHash": "pd0",
+            "artifactSha256": "pm0",
+            "visibleOpenerSha256": "po0",
+            "mechanism": "TRUMP_RUFF",
+            "scenarioFamily": "pf0",
+            "contract": "sun",
+            "trickBand": "0-7",
+        }
+    ]
+    live = (past, set(), past, [], [(t0, t0, past[0])], [])
+    # 5 LEAD (base 58), 5 CAPTURE (4 at base 58, 1 at base 48), and 1 DISCARD (base 58).
+    # In [LEAD, CAPTURE, LEAD, CAPTURE] x2, the base-48 CAPTURE reserve fails every
+    # reachable Day-2 slot combination; the picker must either schedule it into a V=15
+    # primary slot or omit it from fallbacks so shadow day 2 has zero QA blockers.
+    rows = [
+        *(_policy_c_candidate(i, "LEAD", 58.0) for i in range(5)),
+        *(_policy_c_candidate(5 + i, "FOLLOW_SUIT_CAPTURE", 58.0) for i in range(4)),
+        _policy_c_candidate(9, "FOLLOW_SUIT_CAPTURE", 48.0),
+        _policy_c_candidate(10, "VOID_OFF_SUIT_DISCARD", 58.0),
+    ]
+    captions = [f"{i:064x}" for i in range(picker.PICKS)]
+
+    days, fallbacks = picker.select(gate, rows, captions, live)
+    assert [len(day) for day in days] == [4, 4]
+    assert len(fallbacks) >= 2 and len({row["mechanism"] for row in fallbacks}) >= 2
+
+    candidates = {row["id"]: row for row in rows}
+    day1_slots = [f"2026-12-07T{hour:02d}:00:00Z" for hour in (9, 12, 15, 18)]
+    combo1, policy1 = shadow.combination_checks(
+        gate, live, [], candidates, set(captions), day1_slots, days[0], fallbacks
+    )
+    assert shadow.day_qa_blockers(combo1, policy1) == []
+
+    day2_live = _advance_shadow_live(gate, live, candidates, days[0], day1_slots)
+    day2_slots = [f"2026-12-08T{hour:02d}:00:00Z" for hour in (9, 12, 15, 18)]
+    combo2, policy2 = shadow.combination_checks(
+        gate, day2_live, [], candidates, set(captions), day2_slots, days[1], fallbacks
+    )
+    assert shadow.day_qa_blockers(combo2, policy2) == []

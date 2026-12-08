@@ -74,6 +74,15 @@
       "rationale": "None delegates only to the canonical packaged-resource locator and does not select product behavior."
     },
     {
+      "key": "src/baloot_platform/video/media_validation.py:EncodedLoudnessError.meter_samples_192k",
+      "default": "None",
+      "classification": "protocol_or_mathematical_invariant",
+      "behaviorApplied": false,
+      "status": "compliant",
+      "owner": "baloot_platform.video.media_validation.EncodedLoudnessError",
+      "rationale": "None marks the meter sample count as unavailable in the diagnostic receipt."
+    },
+    {
       "key": "src/baloot_platform/video/multi_angle_composer.py:MultiAngleComposerV1.repository_root",
       "default": "None",
       "classification": "hashed_content_asset",

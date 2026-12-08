@@ -16,7 +16,7 @@ jobs:
   screen:
     runs-on: ubuntu-24.04
     concurrency:
-      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || '' }}1
+      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}1
       queue: max
     timeout-minutes: 5
     steps:

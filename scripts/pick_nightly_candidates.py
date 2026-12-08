@@ -1,6 +1,7 @@
 """Fetch the public nightly pool or select two days of NEVER_POST candidates."""
 
 import argparse
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from errno import EEXIST, ENOTEMPTY
 from hashlib import sha256
@@ -10,20 +11,30 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from urllib.parse import urlsplit, urlunsplit
 
 from baloot_platform.research.calibration.score import engine_interest_rank_key_v1
+from baloot_platform.research.lesson_tags import PublicPlayMechanism
 from baloot_platform.research.slot_sequencer import (
     PlanError,
     SLOT_COUNT,
     load_gate,
+    load_portable_gate,
     pinned_bytes,
     require,
+    simulated_post,
     write_handoff,
 )
+from baloot_platform.video.media_validation import EncodedLoudnessError
 
 from scripts import render_kickoff
-from scripts.nightly_candidates import CANDIDATE_ID, MINIMUM_POOL_SIZE, notice
+from scripts.nightly_candidates import (
+    CANDIDATE_ID,
+    MINIMUM_POOL_SIZE,
+    notice,
+    verified_candidate_media,
+)
 
 
 ARTIFACT = "nightly-synthetic-candidates"
@@ -78,10 +89,15 @@ def download_pool(repo, output, now):
         <= MAXIMUM_POOL_AGE,
         "SCHEDULED_POOL_STALE",
     )
+    download_run_artifact(repo, output, run["databaseId"])
+    return run
+
+
+def download_run_artifact(repo, output, run_id):
     gh(
         "run",
         "download",
-        str(run["databaseId"]),
+        str(run_id),
         "--repo",
         repo,
         "--name",
@@ -90,10 +106,59 @@ def download_pool(repo, output, now):
         str(output),
         timeout=180,
     )
-    return run
 
 
-def fetch_public_pool(output):
+def require_approved_dispatch(run, *, run_id, actor_id, main):
+    require(
+        isinstance(run, dict) and type(run.get("id")) is int and run["id"] == run_id,
+        "PUBLIC_POOL_DISPATCH_SOURCE_INVALID",
+    )
+    attempt = run.get("run_attempt")
+    require(type(attempt) is int and attempt > 0, "PUBLIC_POOL_DISPATCH_ATTEMPT_INVALID")
+    actor = run.get("triggering_actor")
+    require(
+        isinstance(actor, dict)
+        and actor.get("type") == "Bot"
+        and type(actor.get("id")) is int
+        and actor["id"] == actor_id,
+        "PUBLIC_POOL_DISPATCH_ACTOR_INVALID",
+    )
+    require(
+        run.get("event") == "workflow_dispatch"
+        and run.get("path") == f".github/workflows/{WORKFLOW}"
+        and run.get("head_branch") == "main",
+        "PUBLIC_POOL_DISPATCH_SOURCE_INVALID",
+    )
+    require(run.get("head_sha") == main, "PUBLIC_POOL_NOT_CURRENT_MAIN")
+    require(
+        run.get("status") == "completed" and run.get("conclusion") == "success",
+        "PUBLIC_POOL_DISPATCH_UNSUCCESSFUL",
+    )
+
+
+def download_dispatch_pool(repo, output, run_id, policy, now):
+    endpoint = f"repos/{PUBLIC_REPO}/actions/runs/{run_id}"
+    run = json.loads(gh("api", "--hostname", PUBLIC_HOST, endpoint))
+    main = render_kickoff.public_main_head(policy)
+    actor_id = policy.get("nightlyDispatchActorId")
+    require(type(actor_id) is int and actor_id > 0, "PUBLIC_POOL_DISPATCH_ACTOR_UNCONFIGURED")
+    require_approved_dispatch(run, run_id=run_id, actor_id=actor_id, main=main)
+    created = run["created_at"]
+    require(
+        timedelta() <= now - datetime.fromisoformat(created) <= MAXIMUM_POOL_AGE,
+        "PUBLIC_POOL_DISPATCH_STALE",
+    )
+    download_run_artifact(repo, output, run_id)
+    current = json.loads(gh("api", "--hostname", PUBLIC_HOST, endpoint))
+    require_approved_dispatch(current, run_id=run_id, actor_id=actor_id, main=main)
+    require(
+        (current["run_attempt"], current["created_at"]) == (run["run_attempt"], created),
+        "PUBLIC_POOL_DISPATCH_CHANGED",
+    )
+    return {"databaseId": run_id, "headSha": run["head_sha"], "createdAt": created}
+
+
+def fetch_public_pool(output, *, dispatch_run_id=None):
     output = output.resolve()
     checkout = render_kickoff.TRUSTED_ROOT
     require(not output.is_relative_to(checkout.resolve()), "PUBLIC_POOL_OUTPUT_OUTSIDE_CHECKOUT_REQUIRED")
@@ -108,7 +173,12 @@ def fetch_public_pool(output):
         bundle = Path(temporary) / "handoff"
         bundle.mkdir()
         pool = bundle / "pool"
-        run = download_pool(f"{PUBLIC_HOST}/{PUBLIC_REPO}", pool, datetime.now(UTC))
+        repo = f"{PUBLIC_HOST}/{PUBLIC_REPO}"
+        now = datetime.now(UTC)
+        if dispatch_run_id is None:
+            run = download_pool(repo, pool, now)
+        else:
+            run = download_dispatch_pool(repo, pool, dispatch_run_id, policy, now)
         main = render_kickoff.public_main_head(policy)
         checked_at = datetime.now(UTC)
         require(run["headSha"] == main, "PUBLIC_POOL_NOT_CURRENT_MAIN")
@@ -217,27 +287,31 @@ def verified_pool(directory, run=None):
         and all(
             CANDIDATE_ID.fullmatch(row["id"])
             and row["status"] == "passed"
-            and row["video"]
-            == {
-                "file": "candidate.mp4",
-                "sha256": notice._sha256(directory / row["id"] / "candidate.mp4"),
-            }
             for row in rows
         ),
         "POOL_CANDIDATE_BINDING_MISMATCH",
     )
+    for row in rows:
+        try:
+            verified_candidate_media(directory / row["id"], row)
+        except EncodedLoudnessError as exc:
+            raise PlanError(f"POOL_CANDIDATE_MEDIA_INVALID {row['id']} {exc.code}") from exc
+        except (OSError, ValueError) as exc:
+            raise PlanError(f"POOL_CANDIDATE_MEDIA_INVALID {row['id']}") from exc
     return index, sha256(seal).hexdigest()
 
 
 def verify_handoff(
-    path, pick, ledger_digest, caption_pool_digest, *, day_indices, expected=None
+    path, pick, ledger_digest, caption_pool_digest, *,
+    day_indices, expected=None, gate_binding=None,
 ):
     require(
         pick["schemaVersion"] == 1
         and pick["status"] == "NEVER_POST"
         and pick["postingAuthorized"] is False
         and pick["ledgerSha256"] == ledger_digest
-        and pick["captionPoolSha256"] == caption_pool_digest,
+        and pick["captionPoolSha256"] == caption_pool_digest
+        and pick.get("gateBinding") == gate_binding,
         "SHADOW_PICK_BINDING_MISMATCH",
     )
     pool = path.parent / pick["pool"]
@@ -316,13 +390,145 @@ def candidate_binding(row, caption_sha):
     }
 
 
+_DATETIME = datetime
+
+
+def _projection_slots(chronology):
+    stamps = [
+        stamp
+        for entry in chronology
+        if isinstance(entry, tuple) and len(entry) >= 2
+        for stamp in entry[:2]
+        if isinstance(stamp, _DATETIME)
+    ]
+    anchor = max(stamps, default=_DATETIME(2026, 1, 1, tzinfo=UTC))
+    if anchor.tzinfo is None:
+        anchor = anchor.replace(tzinfo=UTC)
+    anchor = anchor.astimezone(UTC)
+    first_day = (anchor + timedelta(days=1)).replace(
+        hour=9, minute=0, second=0, microsecond=0
+    )
+    slots = []
+    for index in range(PICKS):
+        day, offset = divmod(index, SLOT_COUNT)
+        stamp = first_day + timedelta(days=day, hours=3 * offset)
+        slots.append((stamp, stamp.isoformat().replace("+00:00", "Z")))
+    return slots
+
+
+def _simulated_ids(known):
+    known_ids = {row.get("id") for row in known if isinstance(row, dict)}
+    ids = []
+    next_id = 9 * 10**18
+    while len(ids) < PICKS:
+        post_id = str(next_id)
+        if post_id not in known_ids:
+            ids.append(post_id)
+        next_id += 1
+    return ids
+
+
+def _projected_post(gate, row, caption, slot_utc, post_id):
+    binding = {
+        **candidate_binding(row, caption),
+        "account": "shadow",
+        "slotUtc": slot_utc,
+    }
+    route = SimpleNamespace(binding=binding, mechanism=binding["opener"]["mechanism"])
+    return simulated_post(gate, route, post_id)
+
+
+def _projected_state(gate, known, recent_captions, chronology, prior):
+    simulated = [post for _, post in prior]
+    actual = [*known, *simulated]
+    projected = [*chronology, *((stamp, stamp, post) for stamp, post in prior)]
+    latest, _ = gate.variety_windows(projected)
+    used = set(recent_captions) | {post["captionSha256"] for post in simulated}
+    return actual, used, latest, projected
+
+
+def _evaluate_projected(gate, state, forbidden, row, caption):
+    actual, used, latest, projected = state
+    binding = candidate_binding(row, caption)
+    reasons, variety = gate.check_history(
+        actual, used, latest, forbidden, binding, projected
+    )
+    card = row["scorecard"]
+    parts = {**card["parts"], "V": float(variety)}
+    base = sum(value for key, value in parts.items() if key != "V")
+    if reasons or gate.check_score(base, variety, parts["D"], parts["S"]):
+        return None
+    return engine_interest_rank_key_v1({**card, "parts": parts})
+
+
+def _can_complete_mechanisms(rem_slots, mech_counts, last_mech, *, require_fallbacks):
+    total = sum(mech_counts.values())
+    extra = 2 if require_fallbacks else 0
+    if total < rem_slots + extra:
+        return False
+    margin = 1 if require_fallbacks else 0
+    for mech, count in mech_counts.items():
+        needed_other = (rem_slots + 1) // 2 if mech == last_mech else rem_slots // 2
+        if total - count < needed_other + margin:
+            return False
+    return True
+
+
+def _day_viable_reserves(
+    gate,
+    known,
+    recent_captions,
+    forbidden,
+    chronology,
+    base_prior,
+    day_prior,
+    candidates,
+    unused_indices,
+):
+    prefix_states = [
+        _projected_state(
+            gate, known, recent_captions, chronology, base_prior + day_prior[:k]
+        )
+        for k in range(SLOT_COUNT)
+    ]
+    day_mechs = [post["mechanism"] for _, post in day_prior]
+    day_captions = [post["captionSha256"] for _, post in day_prior]
+    viable = []
+    for idx in unused_indices:
+        row, mech = candidates[idx]
+        for k in range(SLOT_COUNT):
+            state = prefix_states[k]
+            if any(
+                day_mechs[i] != mech
+                and _evaluate_projected(gate, state, forbidden, row, day_captions[i])
+                is not None
+                for i in range(k, SLOT_COUNT)
+            ):
+                viable.append(idx)
+                break
+    return frozenset(viable)
+
+
 def select(gate, rows, captions, live):
+    require(len(captions) >= PICKS, "INSUFFICIENT_APPROVED_CAPTIONS")
     known, recent_captions, _, forbidden, chronology, _ = live
     latest, _ = gate.variety_windows(chronology)
     eligible = []
+    raw_mechanisms = Counter()
+    score_rejected = Counter()
+    eligible_mechanisms = Counter()
+    history_rejected = 0
+    observed_varieties = set()
     for row in rows:
         binding = candidate_binding(row, captions[0])
         opener = binding["opener"]
+        mechanism = opener["mechanism"]
+        # Artifact mechanism labels are inputs. Report only vocabulary owned by
+        # the classifier, even when an artifact contains some other value.
+        label = (
+            mechanism if type(mechanism) is str and mechanism in PublicPlayMechanism else "OTHER"
+        )
+        raw_mechanisms[label] += 1
         reasons, variety = gate.check_history(
             known,
             recent_captions,
@@ -331,58 +537,251 @@ def select(gate, rows, captions, live):
             binding,
             chronology,
         )
+        observed_varieties.add(float(variety))
         # Other positions may follow a different mechanism. The first pick
         # must differ from the latest observed post.
         if set(reasons) - {"CONSECUTIVE_MECHANISM"}:
+            history_rejected += 1
             continue
         card = row["scorecard"]
         parts = {**card["parts"], "V": float(variety)}
         base = sum(value for key, value in parts.items() if key != "V")
         if gate.check_score(base, variety, parts["D"], parts["S"]):
+            score_rejected[label] += 1
             continue
         rank = engine_interest_rank_key_v1({**card, "parts": parts})
         eligible.append((rank, row, opener))
+        eligible_mechanisms[label] += 1
     eligible.sort(key=lambda item: item[0])
 
-    previous = latest[-1]["mechanism"]
-    picks = []
-    for caption in captions[:PICKS]:
-        candidates = [item for item in eligible if item[2]["mechanism"] != previous]
-        if not candidates:
-            raise PlanError("INSUFFICIENT_DIVERSE_CANDIDATES")
-        # Prefer the most supplied eligible mechanism to leave alternatives
-        # for the remaining picks. Score breaks ties within equal supply.
-        _, row, opener = choice = min(
-            candidates,
-            key=lambda item: (
-                -sum(
-                    other[2]["mechanism"] == item[2]["mechanism"] for other in eligible
-                ),
-                item[0],
+    def hold(reason, stop_slot_index=None):
+        return PlanError(reason, selection_counts={
+            "rawMechanisms": raw_mechanisms,
+            "historyRejected": history_rejected,
+            "scoreRejectedMechanisms": score_rejected,
+            "eligibleMechanisms": eligible_mechanisms,
+            "stopSlotIndex": stop_slot_index,
+        })
+
+    slot_captions = tuple(captions[:PICKS])
+    slot_schedule = _projection_slots(chronology)
+    sim_ids = _simulated_ids(known)
+    candidates = [(row, opener["mechanism"]) for _, row, opener in eligible]
+    n = len(candidates)
+    all_indices = tuple(range(n))
+    initial_last_mech = latest[-1]["mechanism"] if latest else None
+
+    # Identify any shared conflict keys and Policy C score tiers so search
+    # deduplicates interchangeable candidates without skipping distinct tiers.
+    conflict_fields = ("exactStateId", "dealHash", "visibleOpenerSha256", "scenarioFamily")
+    field_counts = {
+        field: Counter(row["scoreInputs"].get(field) for row, _ in candidates)
+        for field in conflict_fields
+    }
+    media_counts = Counter(row["video"]["sha256"] for row, _ in candidates)
+    id_counts = Counter(row["id"] for row, _ in candidates)
+    variety_probes = tuple(sorted({0.0, 7.5, 15.0} | observed_varieties))
+
+    shared_conflicts = []
+    buckets = []
+    post_profiles = []
+    for row, mech in candidates:
+        inputs = row["scoreInputs"]
+        conflicts = (
+            *(
+                inputs.get(field) if field_counts[field][inputs.get(field)] > 1 else None
+                for field in conflict_fields
             ),
+            row["video"]["sha256"] if media_counts[row["video"]["sha256"]] > 1 else None,
+            row["id"] if id_counts[row["id"]] > 1 else None,
         )
-        eligible.remove(choice)
-        picks.append(
+        parts = row["scorecard"]["parts"]
+        base = sum(value for key, value in parts.items() if key != "V")
+        score_profile = tuple(
+            bool(gate.check_score(base, probe, parts["D"], parts["S"]))
+            for probe in variety_probes
+        )
+        cell = (inputs.get("contract"), inputs.get("trickBand"))
+        shared_conflicts.append(conflicts)
+        buckets.append((mech, cell, conflicts, score_profile))
+        post_profiles.append((mech, cell, conflicts))
+
+    def slot_representatives(slot_index, prior, remaining, day1_viable=None):
+        state = _projected_state(gate, known, recent_captions, chronology, prior)
+        caption = slot_captions[slot_index]
+        supply = Counter(candidates[idx][1] for idx in remaining)
+        passing = []
+        for idx in remaining:
+            rank = _evaluate_projected(gate, state, forbidden, candidates[idx][0], caption)
+            if rank is not None:
+                passing.append(((-supply[candidates[idx][1]], rank), idx))
+        passing.sort(key=lambda item: item[0])
+        seen_buckets = set()
+        reps = []
+        for _, idx in passing:
+            bucket = (
+                (buckets[idx], idx in day1_viable)
+                if day1_viable is not None and slot_index >= SLOT_COUNT
+                else buckets[idx]
+            )
+            if bucket not in seen_buckets:
+                seen_buckets.add(bucket)
+                reps.append(idx)
+        return reps
+
+    def make_prior_entry(slot_index, idx):
+        stamp, slot_utc = slot_schedule[slot_index]
+        post = _projected_post(
+            gate, candidates[idx][0], slot_captions[slot_index], slot_utc, sim_ids[slot_index]
+        )
+        return stamp, post
+
+    dead_states = set()
+
+    def search_schedule(slot_index, picked, prior, remaining, day1_viable):
+        rem_slots = PICKS - slot_index
+        last_mech = prior[-1][1]["mechanism"] if prior else initial_last_mech
+        mech_counts = Counter(candidates[idx][1] for idx in remaining)
+        if not _can_complete_mechanisms(
+            rem_slots, mech_counts, last_mech, require_fallbacks=True
+        ):
+            return None
+
+        if slot_index == SLOT_COUNT:
+            day1_viable = _day_viable_reserves(
+                gate,
+                known,
+                recent_captions,
+                forbidden,
+                chronology,
+                (),
+                prior,
+                candidates,
+                remaining,
+            )
+
+        if slot_index >= SLOT_COUNT:
+            viable_remaining = [idx for idx in remaining if idx in day1_viable]
+            if len({candidates[idx][1] for idx in viable_remaining}) < 2:
+                return None
+
+        if slot_index == PICKS:
+            day2_viable = _day_viable_reserves(
+                gate,
+                known,
+                recent_captions,
+                forbidden,
+                chronology,
+                prior[:SLOT_COUNT],
+                prior[SLOT_COUNT:],
+                candidates,
+                viable_remaining,
+            )
+            viable = [idx for idx in viable_remaining if idx in day2_viable]
+            if len(viable) >= 2 and len({candidates[idx][1] for idx in viable}) >= 2:
+                return picked, viable
+            return None
+
+        used_conflicts = frozenset(
+            shared_conflicts[idx] for idx in picked if any(shared_conflicts[idx])
+        )
+        if slot_index < SLOT_COUNT:
+            tail = tuple(post_profiles[idx] for idx in picked)
+            rem_key = frozenset(Counter(buckets[idx] for idx in remaining).items())
+        else:
+            tail_start = max(0, SLOT_COUNT - 3)
+            tail = tuple(post_profiles[idx] for idx in picked[tail_start:])
+            rem_key = frozenset(
+                Counter((buckets[idx], idx in day1_viable) for idx in remaining).items()
+            )
+        state_key = (slot_index, tail, used_conflicts, rem_key)
+        if state_key in dead_states:
+            return None
+
+        for idx in slot_representatives(slot_index, prior, remaining, day1_viable):
+            next_prior = (*prior, make_prior_entry(slot_index, idx))
+            next_remaining = tuple(other for other in remaining if other != idx)
+            result = search_schedule(
+                slot_index + 1,
+                (*picked, idx),
+                next_prior,
+                next_remaining,
+                day1_viable,
+            )
+            if result is not None:
+                return result
+
+        dead_states.add(state_key)
+        return None
+
+    solution = search_schedule(0, (), (), all_indices, frozenset())
+    if solution is not None:
+        picked_indices, fallback_indices = solution
+        picks = [
             {
-                "id": row["id"],
-                "mechanism": opener["mechanism"],
-                "captionSha256": caption,
+                "id": candidates[idx][0]["id"],
+                "mechanism": candidates[idx][1],
+                "captionSha256": slot_captions[slot_index],
             }
+            for slot_index, idx in enumerate(picked_indices)
+        ]
+        fallbacks = [
+            {"id": candidates[idx][0]["id"], "mechanism": candidates[idx][1]}
+            for idx in fallback_indices
+        ]
+        return [picks[:SLOT_COUNT], picks[SLOT_COUNT:]], fallbacks
+
+    depth_memo = {}
+
+    def max_fillable(slot_index, picked, prior, remaining):
+        if slot_index == PICKS:
+            return 0
+        used_conflicts = frozenset(
+            shared_conflicts[idx] for idx in picked if any(shared_conflicts[idx])
         )
-        previous = opener["mechanism"]
+        tail = tuple(post_profiles[idx] for idx in picked[-3:])
+        rem_key = frozenset(Counter(buckets[idx] for idx in remaining).items())
+        key = (slot_index, tail, used_conflicts, rem_key)
+        if key in depth_memo:
+            return depth_memo[key]
+        best = 0
+        for idx in slot_representatives(slot_index, prior, remaining):
+            next_prior = (*prior, make_prior_entry(slot_index, idx))
+            next_remaining = tuple(other for other in remaining if other != idx)
+            depth = 1 + max_fillable(
+                slot_index + 1, (*picked, idx), next_prior, next_remaining
+            )
+            if depth > best:
+                best = depth
+                if slot_index + best == PICKS:
+                    break
+        depth_memo[key] = best
+        return best
 
-    fallbacks = [
-        {"id": row["id"], "mechanism": opener["mechanism"]}
-        for _, row, opener in eligible
-    ]
+    best_depth = max_fillable(0, (), (), all_indices)
+    if best_depth == PICKS:
+        raise hold("INSUFFICIENT_DISTINCT_FALLBACKS")
+    raise hold("INSUFFICIENT_DIVERSE_CANDIDATES", best_depth + 1)
+
+
+def load_nightly_gate(args):
+    if args.locations is None:
+        return load_gate(args.gate, args.policy), None
+    pins = render_kickoff.load_policy().get("offlineGate")
+    require(pins is not None, "OFFLINE_GATE_UNCONFIGURED")
+    return load_portable_gate(args, pins)
+
+
+def nightly_gate_inputs(gate, ledger, bound_inputs):
+    if bound_inputs is not None:
+        return bound_inputs
     require(
-        len(fallbacks) >= 2 and len({item["mechanism"] for item in fallbacks}) >= 2,
-        "INSUFFICIENT_DISTINCT_FALLBACKS",
+        ledger.resolve() == gate.LEDGER.resolve(), "CANONICAL_LEDGER_PATH_REQUIRED"
     )
-    return [picks[:SLOT_COUNT], picks[SLOT_COUNT:]], fallbacks
+    return gate.Inputs(), gate.PRIVATE, None
 
 
-def prepare(args, gate):
+def prepare(args, gate, *, bound_inputs=None):
     output = args.output.resolve()
     require(
         output.is_dir()
@@ -390,16 +789,13 @@ def prepare(args, gate):
         and not output.is_relative_to(args.policy.parent.resolve()),
         "PRIVATE_OUTPUT_DIRECTORY_REQUIRED",
     )
-    require(
-        args.ledger.resolve() == gate.LEDGER.resolve(), "CANONICAL_LEDGER_PATH_REQUIRED"
-    )
     now = datetime.now(UTC)
-    inputs = gate.Inputs()
+    inputs, private_path, gate_binding = nightly_gate_inputs(gate, args.ledger, bound_inputs)
     ledger_raw = args.ledger.read_bytes()
     ledger_digest = sha256(ledger_raw).hexdigest()
     live = history(gate, gate.parse(ledger_raw), now, inputs)
     pool = gate.parse(inputs.read(args.caption_pool, gate.CAPTION_POOL_SHA))
-    private = gate.parse(inputs.read(gate.PRIVATE, gate.PRIVATE_SHA))
+    private = gate.parse(inputs.read(private_path, gate.PRIVATE_SHA))
     captions = caption_options(gate, pool, private, live[1])
     with TemporaryDirectory(prefix=".nightly-pick-", dir=output) as temporary:
         artifact = Path(temporary) / "pool"
@@ -442,6 +838,8 @@ def prepare(args, gate):
             "days": days,
             "fallbacks": fallbacks,
         }
+        if gate_binding is not None:
+            expected["gateBinding"] = gate_binding
         result = output / f"pick-{index['runId']}"
         pick_path = result / "candidate-pick.json"
         if not result.exists():
@@ -466,6 +864,7 @@ def prepare(args, gate):
             gate.CAPTION_POOL_SHA,
             day_indices=range(len(days)),
             expected=expected,
+            gate_binding=gate_binding,
         )
         pinned_bytes(args.ledger, ledger_digest, "LEDGER_CHANGED_DURING_PICK")
 
@@ -475,24 +874,42 @@ def main():
     inputs = ("ledger", "caption-pool", "gate", "policy", "output")
     for name in (*inputs, "artifact", "public-source-record", "fetch-public-pool"):
         parser.add_argument(f"--{name}", type=Path)
+    parser.add_argument("--locations", type=Path)
+    parser.add_argument("--locations-sha")
     parser.add_argument("--repo", default=PUBLIC_REPO)
+    parser.add_argument("--dispatch-run-id", type=int)
     args = parser.parse_args()
+    if args.dispatch_run_id is not None and (args.fetch_public_pool is None or args.dispatch_run_id < 1):
+        parser.error("--dispatch-run-id requires --fetch-public-pool and a positive run ID")
+    if (args.locations is None) != (args.locations_sha is None):
+        parser.error("--locations and --locations-sha must be used together")
     private_inputs = [getattr(args, name.replace("-", "_")) for name in inputs]
     if args.fetch_public_pool is not None:
         if args.repo != PUBLIC_REPO:
             parser.error(f"--fetch-public-pool requires {PUBLIC_REPO}")
-        if any(private_inputs) or args.artifact is not None or args.public_source_record is not None:
+        if (
+            any(private_inputs)
+            or args.artifact is not None
+            or args.public_source_record is not None
+            or args.locations is not None
+        ):
             parser.error("--fetch-public-pool cannot be combined with picker inputs")
     elif not all(private_inputs) or (args.public_source_record is not None and args.artifact is None):
         parser.error("picking requires --ledger, --caption-pool, --gate, --policy and --output; "
                      "--public-source-record also requires --artifact")
+    elif args.locations is not None and args.public_source_record is None:
+        parser.error("--locations requires --artifact and --public-source-record for offline picking")
     marker = "PUBLIC_POOL" if args.fetch_public_pool is not None else "NIGHTLY_PICK"
     try:
         if args.fetch_public_pool is not None:
-            fetch_public_pool(args.fetch_public_pool)
+            fetch_public_pool(args.fetch_public_pool, dispatch_run_id=args.dispatch_run_id)
         else:
-            prepare(args, load_gate(args.gate, args.policy))
+            gate, bound_inputs = load_nightly_gate(args)
+            prepare(args, gate, bound_inputs=bound_inputs)
     except PlanError as error:
+        if counts := error.details.get("selection_counts"):
+            receipt = json.dumps(counts, sort_keys=True, separators=(",", ":"))
+            print(f"NIGHTLY_PICK_HOLD_COUNTS {receipt}")
         print(f"{marker}_HELD {error.reason}")
         return 1
     except (

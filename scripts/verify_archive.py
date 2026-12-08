@@ -603,6 +603,16 @@ def main() -> None:
         )
         checks.append(_verify_packaged_security(clean_root, manifest))
         checks.append(_verify_packaged_wheel(clean_root, manifest))
+        from baloot_platform.video.media_validation import media_tool
+
+        for name in ("ffmpeg", "ffprobe"):
+            tool = media_tool(clean_root, name, system_only=True)
+            result = _run_complete(
+                f"archive-{name}", [str(tool), "-version"], cwd=clean_root, environment={}, timeout=15,
+            )
+            checks.append(result)
+            if result["status"] != "passed":
+                raise ArchiveVerificationError(f"archive {name} preflight failed")
         python_plan = archive_python_plan(manifest, (clean_root / TEST_INVENTORY).read_bytes())
         python_binding = archive_python_binding(manifest, manifest_sha, archive_sha)
         native_build_parent = (
