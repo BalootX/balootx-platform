@@ -1062,18 +1062,23 @@ def test_content_screen_reaches_added_lines_in_large_git_diffs(screen_history, t
 @pytest.mark.parametrize("changed", [
     None, "title", "body", "head", "base", "base-ref", "event", "workflow", "run-head", "attempt", "loose-rule",
 ])
-def test_privacy_receipt_binds_the_trusted_run_and_exact_squash_text(screen_history, monkeypatch, changed):
+@pytest.mark.parametrize("route", ["manual", "gate", "workflow-edit"])
+def test_privacy_receipt_binds_the_trusted_run_and_exact_squash_text(screen_history, monkeypatch, changed, route):
     history = screen_history
     head = history.commit("Clean change")
     screen_pull_request(history, head, {"id": SCREEN_OPENER_ID, "type": "Bot"})
     repo = "fixture-org/fixture-repo"
     run_id = 19
+    event_name, workflow = ("pull_request", commit_screen.CI_WORKFLOW) if route == "gate" else (
+        "pull_request_target", commit_screen.PR_WORKFLOW,
+    )
     run = {
-        "id": run_id, "event": "pull_request_target", "path": commit_screen.PR_WORKFLOW,
+        "id": run_id, "event": event_name, "path": workflow,
         "status": "completed", "conclusion": "success", "head_sha": head,
         "repository": {"full_name": repo}, "run_attempt": 3,
     }
     live = history.live_pr
+    live.update({"node_id": "SyntheticPrNode", "draft": False, "auto_merge": None, "body": "First line\nSecond line"})
     binding = commit_screen.privacy_binding(repo, 17, "main", history.base, head, live["title"], live["body"])
     archive = BytesIO()
     with ZipFile(archive, "w") as zipped:
@@ -1086,15 +1091,18 @@ def test_privacy_receipt_binds_the_trusted_run_and_exact_squash_text(screen_hist
     elif changed == "base-ref":
         live["base"] = {**live["base"], "ref": "other"}
     elif changed == "event":
-        run["event"] = "pull_request"
+        run["event"] = "push"
     elif changed == "workflow":
-        run["path"] = ".github/workflows/ci.yml"
+        run["path"] = ".github/workflows/other.yml"
     elif changed == "run-head":
         run["head_sha"] = history.base
     elif changed == "attempt":
         artifact["name"] = "privacy-binding-2"
     responses = {
         f"repos/{repo}/actions/runs/{run_id}": json.dumps(run).encode(),
+        f"repos/{repo}/actions/runs/{run_id}/attempts/3/jobs?per_page=100": json.dumps({
+            "total_count": 1, "jobs": [{"name": "ci-gate", "status": "completed", "conclusion": "success"}],
+        }).encode(),
         f"repos/{repo}/actions/runs/{run_id}/artifacts?name=privacy-binding-3": json.dumps({
             "total_count": 1, "artifacts": [artifact],
         }).encode(),
@@ -1106,16 +1114,61 @@ def test_privacy_receipt_binds_the_trusted_run_and_exact_squash_text(screen_hist
             }},
         ]).encode(),
     }
+    for ref, github_tree, workflows in ((history.base, "2", "4"), (head, "3", "5" if route == "workflow-edit" else "4")):
+        for parent, path, sha in ((ref, ".github", github_tree), (github_tree * 40, "workflows", workflows)):
+            responses[f"repos/{repo}/git/trees/{parent}"] = json.dumps({
+                "truncated": False, "tree": [{"path": path, "type": "tree", "sha": sha * 40}],
+            }).encode()
+    responses[f"repos/{repo}/git/trees/{'1' * 40}"] = responses[f"repos/{repo}/git/trees/{history.base}"]
     monkeypatch.setattr(commit_screen, "github_bytes", responses.__getitem__)
+    posted = []
+
+    def mutate(args, *, input, **options):
+        assert args == ["gh", "api", "graphql", "--input", "-"]
+        assert options["capture_output"] is True
+        posted.append(json.loads(input)["variables"]["input"])
+        return SimpleNamespace(stdout=json.dumps({"data": {"enablePullRequestAutoMerge": {"pullRequest": {
+            "id": "SyntheticPrNode", "headRefOid": head, "merged": False, "autoMergeRequest": {
+                "commitHeadline": "Live title", "commitBody": "First line\nSecond line", "mergeMethod": "SQUASH",
+            },
+        }}}}).encode())
+
+    if route == "manual":
+        admission = commit_screen.verify_binding
+    else:
+        admission = commit_screen.arm_auto_merge
+        monkeypatch.setattr(commit_screen.subprocess, "run", mutate)
     if changed:
         with pytest.raises(commit_screen.ScreenError,
                            match="(workflow and PR head|trusted privacy receipt|reviewed head|protected default branch"
                                  "|up-to-date branch)"):
-            commit_screen.verify_binding(repo, 17, head, run_id)
+            admission(repo, 17, head, run_id)
+        assert not posted
+    elif route == "manual":
+        assert admission(repo, 17, head, run_id) == (live, ("Live title", "First line\nSecond line"))
     else:
-        assert commit_screen.verify_binding(repo, 17, head, run_id) == {
-            "sha": head, "commit_title": "Live title", "commit_message": "", "merge_method": "squash",
-        }
+        admission(repo, 17, head, run_id)
+        assert posted == [{
+            "pullRequestId": "SyntheticPrNode", "expectedHeadOid": head, "mergeMethod": "SQUASH",
+            "commitHeadline": "Live title", "commitBody": "First line\nSecond line",
+        }]
+
+
+def test_auto_merge_refuses_an_existing_custom_squash_request(monkeypatch):
+    def binding(repo, number, reviewed_head, run, *, auto_merge):
+        assert auto_merge is True
+        return {"draft": False, "node_id": "SyntheticPrNode", "auto_merge": {
+            "merge_method": "squash", "commit_title": "Screened title", "commit_message": "Custom body",
+        }}, ("Screened title", "Screened body")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("An existing custom squash request must be reconciled before a write")
+
+    monkeypatch.setattr(commit_screen, "verify_binding", binding)
+    monkeypatch.setattr(commit_screen.subprocess, "run", unexpected)
+    with pytest.raises(commit_screen.ScreenError, match="existing auto-merge request differs") as error:
+        commit_screen.arm_auto_merge("fixture-org/fixture-repo", 17, "1" * 40, 19)
+    assert "Custom body" not in str(error.value)
 
 
 def test_trusted_privacy_receipt_requires_a_stable_live_read(screen_history, monkeypatch, tmp_path):
@@ -1333,7 +1386,7 @@ def test_pr_privacy_runner_keeps_synthetic_values_out_of_diagnostics(root, tmp_p
             "GITHUB_SHA": history.base if trusted else candidate,
             "PR_NUMBER": "17", "PR_BASE": history.base, "PR_HEAD": head,
             "GITHUB_SERVER_URL": server.as_uri(), "GITHUB_REPOSITORY": "owner/project",
-            "GITHUB_EVENT_PATH": str(event_path), "RUNNER_DEBUG": "1",
+            "GITHUB_EVENT_PATH": str(event_path), "GITHUB_OUTPUT": str(runner / "output"), "RUNNER_DEBUG": "1",
         },
     )
     diagnostics = result.stdout + result.stderr
@@ -1341,11 +1394,10 @@ def test_pr_privacy_runner_keeps_synthetic_values_out_of_diagnostics(root, tmp_p
     assert "Live title" not in diagnostics
     if scenario == "clean":
         assert result.returncode == 0, diagnostics
-        if trusted:
-            binding = commit_screen.privacy_binding("owner/project", 17, "main", history.base, head, "Live title", None)
-            assert json.loads((runner / "privacy-binding.json").read_bytes()) == {"binding": binding}
-        else:
-            assert "zero content matches" in diagnostics
+        binding = commit_screen.privacy_binding("owner/project", 17, "main", history.base, head, "Live title", None)
+        assert json.loads((runner / "privacy-binding.json").read_bytes()) == {"binding": binding}
+        if not trusted:
+            assert (runner / "output").read_text(encoding="utf-8") == "binding-ready=true\n"
     else:
         assert result.returncode != 0
         assert not (runner / "privacy-binding.json").exists()
@@ -1447,6 +1499,10 @@ def test_hosted_ci_contract(root):
     assert not privacy.get("continue-on-error")
     assert 'git show "$PR_BASE:ci/commit_screen.py"' in privacy["run"]
     assert 'PRIVACY_ADMISSION=1 python -I "$object_dir/evaluator.py"' in privacy["run"]
+    receipt = next(step for step in gate_steps if step.get("name") == "Retain the screened PR binding")
+    assert gate_steps.index(privacy) < gate_steps.index(receipt) < gate_steps.index(checkout)
+    assert receipt["with"]["if-no-files-found"] == "error"
+    assert receipt["with"]["name"] == "privacy-binding-${{ github.run_attempt }}"
     review_step = next(step for step in gate_steps if "REVIEW_BASE" in step.get("env", {}))
     assert review_step["if"] == (
         "github.event_name == 'pull_request' || github.event_name == 'merge_group'"
@@ -3549,6 +3605,7 @@ def test_workflow_only_cancels_superseded_runs_of_the_same_pr(root):
 
 def test_main_fast_guard_runs_every_push_without_blocking_pr_slots(root):
     workflow = yaml.load((root / ".github/workflows/main-fast.yml").read_bytes(), Loader=yaml.BaseLoader)
+    assert workflow["run-name"] == "Main fast guard"
     assert workflow["on"] == {"push": {"branches": ["main"]}}
     assert workflow["concurrency"] == {
         "group": "main-fast-guard",

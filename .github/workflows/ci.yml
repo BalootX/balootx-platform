@@ -1544,6 +1544,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: python -I -m pip install 'jsonschema>=4.23'
       - name: Enforce PR privacy from the verified base
+        id: privacy
         if: github.event_name == 'pull_request'
         shell: bash
         env:
@@ -1583,13 +1584,29 @@ jobs:
             echo '::error::Update the PR branch with the current base and run CI again.'
             exit 1
           fi
-          PRIVACY_ADMISSION=1 python -I "$object_dir/evaluator.py"
+          RUNNER_TEMP="$object_dir" PRIVACY_ADMISSION=1 python -I "$object_dir/evaluator.py"
           if ! live_commits=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
               --jq 'select(.state == "open") | [.base.sha, .head.sha] | join(" ")' 2>/dev/null) ||
               [[ "$live_commits" != "$PR_BASE $PR_HEAD" ]]; then
             echo '::error::The live PR head or base differs from the screened merge preview.'
             exit 1
           fi
+          if [[ -s "$object_dir/privacy-binding.json" ]]; then
+            mv "$object_dir/privacy-binding.json" "$RUNNER_TEMP/privacy-binding.json"
+            echo 'binding-ready=true' >> "$GITHUB_OUTPUT"
+          elif git cat-file -e "$PR_BASE:ci/commit-content.json" 2>/dev/null; then
+            echo '::error::PR privacy did not provide its required binding.'
+            exit 1
+          fi
+      - name: Retain the screened PR binding
+        # The first installation uses the old base evaluator, which has no binding producer.
+        if: github.event_name == 'pull_request' && steps.privacy.outputs.binding-ready == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: privacy-binding-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/privacy-binding.json
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2

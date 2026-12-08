@@ -24,6 +24,18 @@ SCHEMA_PATH = "schemas/contracts/commit-identities-v1.schema.json"
 CONTENT_POLICY_PATH = "ci/commit-content.json"
 CONTENT_SCHEMA_PATH = "ci/commit-content.schema.json"
 PR_WORKFLOW = ".github/workflows/commit-privacy-pr.yml"
+CI_WORKFLOW = ".github/workflows/ci.yml"
+AUTO_MERGE = """
+mutation($input: EnablePullRequestAutoMergeInput!) {
+  enablePullRequestAutoMerge(input: $input) {
+    pullRequest {
+      id headRefOid merged
+      autoMergeRequest { commitHeadline commitBody mergeMethod }
+      mergeCommit { messageHeadline messageBody }
+    }
+  }
+}
+"""
 SHA = re.compile(r"[0-9a-f]{40}")
 ZERO = "0" * 40
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -336,7 +348,7 @@ def privacy_binding(repo, number, base_ref, base, head, title, body):
     return sha256(payload.encode("utf-8")).hexdigest()
 
 
-def live_pr_fields(event, *, repo=None):
+def read_live_pr(event, *, repo=None):
     try:
         repository = repo if repo is not None else os.environ["GITHUB_REPOSITORY"]
         number = event["number"]
@@ -350,9 +362,14 @@ def live_pr_fields(event, *, repo=None):
                 or not isinstance(live["title"], str) or not live["title"].strip()
                 or (live["body"] is not None and not isinstance(live["body"], str))):
             raise ValueError
-        return live["title"], live["body"]
+        return live
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
         raise ScreenError("GitHub did not return live pull request text for the checked head and base.") from exc
+
+
+def live_pr_fields(event, *, repo=None):
+    live = read_live_pr(event, repo=repo)
+    return live["title"], live["body"]
 
 
 def screen_content(base, commits, event_name, candidate, pr_fields):
@@ -461,13 +478,13 @@ def screen(event_name, event, candidate, *, admission=False):
     screen_content(base, commits, event_name, candidate, fields)
     if (admission or trusted_pr) and live_pr_fields(event) != fields:
         raise ScreenError("The pull request text changed during privacy screening.")
-    if trusted_pr:
+    if admission or trusted_pr:
         write_binding(event, base, fields)
     print(f"Screened {len(commits)} commits using the policy at {base}.")
 
 
-def verify_binding(repo, number, reviewed_head, run_id):
-    """Verify a trusted run and its receipt against the live PR before manual admission."""
+def verify_binding(repo, number, reviewed_head, run_id, *, auto_merge=False):
+    """Verify the selected workflow and its receipt against the live PR before admission."""
     if not REPOSITORY.fullmatch(repo) or number < 1 or run_id < 1:
         raise ScreenError("Privacy verification needs a repository, PR number and trusted run ID.")
     endpoint = f"repos/{repo}"
@@ -481,13 +498,22 @@ def verify_binding(repo, number, reviewed_head, run_id):
     base_repo = pr["base"]["repo"]
     if base_repo["full_name"].casefold() != repo.casefold() or base_repo["default_branch"] != base_ref:
         raise ScreenError("The live PR must target the repository's protected default branch.")
-    paths = {PR_WORKFLOW, f"{PR_WORKFLOW}@{base_ref}", f"{PR_WORKFLOW}@refs/heads/{base_ref}"}
+    event, workflow = "pull_request_target", PR_WORKFLOW
+    if auto_merge and workflow_tree(endpoint, base) == workflow_tree(endpoint, head):
+        event, workflow = "pull_request", CI_WORKFLOW
+    paths = {workflow, f"{workflow}@{base_ref}", f"{workflow}@refs/heads/{base_ref}"}
     # The Runs API identifies the PR head. The receipt binds the base used by the runner.
-    if (run["id"] != run_id or run["event"] != "pull_request_target" or run["path"] not in paths
+    if (run["id"] != run_id or run["event"] != event or run["path"] not in paths
             or run["status"] != "completed" or run["conclusion"] != "success" or run["head_sha"] != head
             or run["repository"]["full_name"].casefold() != repo.casefold()
             or type(run["run_attempt"]) is not int or run["run_attempt"] < 1):
         raise ScreenError("The Actions run is unavailable or does not match the trusted privacy workflow and PR head.")
+    if event == "pull_request":
+        jobs = json.loads(github_bytes(f"{run_endpoint}/attempts/{run['run_attempt']}/jobs?per_page=100"))
+        gates = [job for job in jobs["jobs"] if job["name"] == "ci-gate"]
+        if (len(jobs["jobs"]) != jobs["total_count"] or len(gates) != 1
+                or gates[0]["status"] != "completed" or gates[0]["conclusion"] != "success"):
+            raise ScreenError("The screened PR needs a successful ci-gate from the selected run attempt.")
     artifact_name = f"privacy-binding-{run['run_attempt']}"
     listing = json.loads(github_bytes(f"{run_endpoint}/artifacts?name={artifact_name}"))
     artifact, = listing["artifacts"]
@@ -511,25 +537,80 @@ def verify_binding(repo, number, reviewed_head, run_id):
         for rule in rules
     ):
         raise ScreenError("A privacy-verified squash requires an up-to-date branch enforced by the ci-gate ruleset.")
-    if live_pr_fields({"number": number, "pull_request": pr}, repo=repo) != fields:
+    live = read_live_pr({"number": number, "pull_request": pr}, repo=repo)
+    if (live["title"], live["body"]) != fields:
         raise ScreenError("The pull request text changed during privacy verification.")
-    # The admission caller can pass this exact screened text to the squash API.
-    return {"sha": head, "commit_title": fields[0], "commit_message": fields[1] or "", "merge_method": "squash"}
+    return live, fields
+
+
+def workflow_tree(endpoint, ref):
+    """Look up the workflow tree through the exact commit's Git objects."""
+    for name in (".github", "workflows"):
+        tree = json.loads(github_bytes(f"{endpoint}/git/trees/{ref}"))
+        if tree["truncated"] is not False:
+            raise ScreenError("GitHub did not return a complete workflow tree.")
+        entries = [item for item in tree["tree"] if item["path"] == name and item["type"] == "tree"]
+        if len(entries) != 1:
+            raise ScreenError("GitHub could not identify a unique workflow tree.")
+        ref = commit_sha(entries[0]["sha"])
+    return ref
+
+
+def arm_auto_merge(repo, number, reviewed_head, run_id):
+    pr, (title, body) = verify_binding(repo, number, reviewed_head, run_id, auto_merge=True)
+    if pr["draft"] is not False or not isinstance(pr["node_id"], str) or not pr["node_id"]:
+        raise ScreenError("Auto-merge requires a ready pull request with a GitHub node ID.")
+    body = body or ""
+    if pr["auto_merge"] is not None:
+        current = pr["auto_merge"]
+        if (current["merge_method"], current["commit_title"], current["commit_message"]) != ("squash", title, body):
+            raise ScreenError("The existing auto-merge request differs from the screened squash text.")
+        return
+    payload = {"query": AUTO_MERGE, "variables": {"input": {
+        "pullRequestId": pr["node_id"], "expectedHeadOid": reviewed_head, "mergeMethod": "SQUASH",
+        "commitHeadline": title, "commitBody": body,
+    }}}
+    try:
+        raw = subprocess.run(["gh", "api", "graphql", "--input", "-"], input=json.dumps(payload).encode("utf-8"),
+                             check=True, capture_output=True, timeout=15).stdout
+        response = json.loads(raw)
+        if response.get("errors"):
+            raise ValueError
+        observed = response["data"]["enablePullRequestAutoMerge"]["pullRequest"]
+        if observed["id"] != pr["node_id"] or observed["headRefOid"] != reviewed_head:
+            raise ValueError
+        if observed["merged"] is True:
+            squash = observed["mergeCommit"]
+            verified = (squash["messageHeadline"], squash["messageBody"]) == (title, body)
+        else:
+            request = observed["autoMergeRequest"]
+            verified = (request["mergeMethod"], request["commitHeadline"], request["commitBody"]) == (
+                "SQUASH", title, body,
+            )
+        if not verified:
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise ScreenError("Auto-merge could not be confirmed. Read back the pull request before another attempt.") from exc
 
 
 if __name__ == "__main__":
     try:
         if len(sys.argv) == 7 and sys.argv[1] == "--verify-pr":
             _, _, repo, number, head, run, destination = sys.argv
-            payload = verify_binding(repo, int(number), head, int(run))
+            _, (title, body) = verify_binding(repo, int(number), head, int(run))
+            payload = {"sha": head, "commit_title": title, "commit_message": body or "", "merge_method": "squash"}
             with os.fdopen(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as output:
                 json.dump(payload, output)
             print("Verified the trusted PR privacy receipt.")
+        elif len(sys.argv) == 6 and sys.argv[1] == "--arm-auto-merge":
+            _, _, repo, number, head, run = sys.argv
+            arm_auto_merge(repo, int(number), head, int(run))
+            print("Confirmed auto-merge with the screened squash text.")
         elif len(sys.argv) == 1:
             screen(os.environ["GITHUB_EVENT_NAME"], json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()),
                    os.environ["GITHUB_SHA"], admission=os.environ.get("PRIVACY_ADMISSION") == "1")
         else:
-            raise ScreenError("Use --verify-pr with a repository, PR number, reviewed head, run ID and new output file.")
+            raise ScreenError("Use --arm-auto-merge or --verify-pr with a repository, PR number, reviewed head and run ID.")
     except ScreenError as exc:
         sys.exit(str(exc))
     except (BadZipFile, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
