@@ -9,24 +9,55 @@ by the release must have a resolved license/provenance declaration.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
+import io
 import json
 import os
 import re
+import tarfile
 import tomllib
 import uuid
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from importlib import metadata
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from textwrap import fill
 from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 UNRESOLVED = {"", "NOASSERTION", "UNKNOWN", "user_supplied_review_required"}
+FOUNDRY_LOCK = ROOT / "src/baloot_platform/service/foundry_dashboard/package-lock.json"
+FRONTEND_NOTICES = FOUNDRY_LOCK.parent / "public/THIRD-PARTY-NOTICES.txt"
+SERVED_FRONTEND_NOTICES = FOUNDRY_LOCK.parents[1] / "static/foundry/THIRD-PARTY-NOTICES.txt"
+FRONTEND_NOTICE_MANIFEST = FOUNDRY_LOCK.parent / "frontend-notices.json"
+OPENAPI_PROVENANCE = FOUNDRY_LOCK.parent / "openapi-ts.provenance.json"
+ATTRIBUTION_RULES = FOUNDRY_LOCK.parent / "frontend-attribution-rules.json"
+ATTRIBUTION_REPORT = FOUNDRY_LOCK.parent / "frontend-attribution.json"
+FRONTEND_HEADING = "FRONTEND THIRD-PARTY NOTICES\n"
+FRONTEND_INTRODUCTION = (
+    FRONTEND_HEADING
+    + "\nUpstream licences for the dependencies listed in the Foundry notice manifest.\n"
+    "The dashboard serves this notice with its compiled assets.\n"
+)
+FRONTEND_SECTION = "\n" + "=" * 72 + "\n"
 NPM_PROJECTS = (
     ROOT / "src/baloot_platform/video/remotion/package-lock.json",
-    ROOT / "src/baloot_platform/service/foundry_dashboard/package-lock.json",
+    FOUNDRY_LOCK,
 )
+
+
+LICENCE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "THIRD-PARTY", "THIRD_PARTY")
+SOURCE_SUFFIXES = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".mts", ".cjs", ".cts", ".css", ".html", ".vue", ".svelte"}
+SIGNAL = re.compile(
+    r"\b(?:inspired\s+by|credit(?:s|ed)?|(?:adapted|derived|ported|forked|taken|copied|vendored)\s+from"
+    r"|(?:port|fork|re-export)\s+of|based\s+on|borrowed|original(?:ly)?\s+(?:by|from)"
+    r"|courtesy\s+of|thanks?\s+to|licen[cs]ed\s+under|SPDX)\b|@(?:license|preserve)\b",
+    re.I,
+)
+COPYRIGHT = re.compile(r"^copyright\s+(?:\(c\)\s*|©\s*|\d{4}\b|(?-i:[A-Z]))|^©\s+", re.I)
 
 
 def dependency_name(spec: str) -> str:
@@ -160,9 +191,230 @@ def npm_components(*, one_per_lock_entry: bool = False) -> list[tuple[dict[str, 
     return values
 
 
-def render_npm_notices(notices: str) -> str:
+def locked_frontend_packages(names: Iterable[str]) -> dict[str, dict[str, str]]:
+    packages = json.loads(FOUNDRY_LOCK.read_bytes())["packages"]
+    locked = {}
+    for name in names:
+        suffix = f"node_modules/{name}"
+        entries = [row for path, row in packages.items() if path == suffix or path.endswith(f"/{suffix}")]
+        identities = {(row["version"], row["license"], row["integrity"]) for row in entries}
+        if len(identities) != 1:
+            raise ValueError(f"Foundry frontend notice for {name} needs one locked version, licence and integrity.")
+        locked[name] = entries[0]
+    return locked
+
+
+def verified_archive(name: str, package: dict[str, str]) -> bytes:
+    url = package["resolved"]
+    if urlsplit(url).scheme != "https":
+        raise ValueError(f"Foundry package {name} needs an HTTPS archive URL in its lock.")
+    with urlopen(url, timeout=30) as response:
+        archive = response.read()
+    algorithm, _, integrity = package["integrity"].partition("-")
+    actual = base64.b64encode(hashlib.new(algorithm, archive).digest()).decode("ascii")
+    if actual != integrity:
+        raise ValueError(f"Archive integrity differs from the Foundry lock for {name}.")
+
+    return archive
+
+
+def frontend_section_digest(section: str, package: dict[str, str]) -> str:
+    # Bind the exact section, including the licence bytes, to the tarball in the lock.
+    return hashlib.sha256(f"{package['integrity']}\n{section}".encode()).hexdigest()
+
+
+def check_frontend_notices(
+    sections: list[str], digests: dict[str, str], packages: dict[str, dict[str, str]],
+) -> None:
+    seen = set()
+    for section in sections:
+        heading = section.split("\n", 1)[0]
+        package_heading, _, licence = heading.partition(" — ")
+        name, _, version = package_heading.rpartition(" ")
+        if name not in packages or name in seen:
+            raise ValueError(f"Unexpected or duplicate Foundry frontend notice section: {heading}.")
+        seen.add(name)
+        package = packages[name]
+        if (version, licence) != (package["version"], package["license"]):
+            raise ValueError(
+                f"Foundry frontend notice for {name} has {version} ({licence}) "
+                f"but the lock has {package['version']} ({package['license']})."
+            )
+        if frontend_section_digest(section, package) != digests[name]:
+            raise ValueError(f"Foundry frontend notice for {name} differs from the locked tarball.")
+    if missing := packages.keys() - seen:
+        raise ValueError(f"Missing Foundry frontend notice sections for: {', '.join(sorted(missing))}.")
+
+
+def inspect_archive(upstream: tarfile.TarFile, *, scan: bool) -> tuple[dict[str, str], dict[str, list[str]]]:
+    licences: dict[str, str] = {}
+    hits: dict[str, list[str]] = {}
+    for member in sorted(upstream, key=lambda entry: entry.name):
+        if not member.isfile() or not member.name.startswith("package/"):
+            continue
+        path = member.name.removeprefix("package/")
+        basename = PurePosixPath(path).name
+        is_licence = basename.upper().startswith(LICENCE_PREFIXES)
+        suffix = PurePosixPath(path).suffix
+        if not is_licence and (not scan or suffix not in SOURCE_SUFFIXES | {".map"}):
+            continue
+        with upstream.extractfile(member) as stream:
+            source = stream.read().decode("utf-8")
+        if is_licence:
+            licences[path] = source
+        elif suffix == ".map":
+            scan_source_map(path, json.loads(source), hits)
+        else:
+            scan_source(path, source, hits)
+    return licences, hits
+
+
+def scan_source_map(path: str, source_map: dict, hits: dict[str, list[str]]) -> None:
+    for index, section in enumerate(source_map.get("sections", [])):
+        if "map" in section:
+            scan_source_map(f"{path}#{index}", section["map"], hits)
+    for name, content in zip(source_map.get("sources", []), source_map.get("sourcesContent") or []):
+        if content is not None:
+            scan_source(f"{path}::{name}", content, hits)
+
+
+def scan_source(path: str, source: str, hits: dict[str, list[str]]) -> None:
+    for lineno, line in enumerate(source.splitlines(), 1):
+        text = line.strip().lstrip("/*!").strip().removesuffix("*/").rstrip()
+        if SIGNAL.search(text) or COPYRIGHT.match(text):
+            hits.setdefault(text, []).append(f"{path}:{lineno}")
+
+
+def resolve_hits(
+    hits: dict[str, dict[str, list[str]]],
+    licences: dict[str, dict[str, str]],
+    rules: dict[str, dict[str, dict]],
+) -> dict[str, list[dict]]:
+    report = {}
+    unresolved = []
+    for name, markers in hits.items():
+        package_licences = licences[name]
+        rows = [
+            {"kind": "licence-file", "file": file, "disposition": "noticed", "notice": f"{name}:{file}"}
+            for file in package_licences
+        ]
+        for text, locations in markers.items():
+            rule = rules.get(name, {}).get(text)
+            if rule and locations == rule["locations"]:
+                resolution = {key: value for key, value in rule.items() if key != "locations"}
+                if resolution["disposition"] == "noticed":
+                    package, file = resolution["notice"].split(":", 1)
+                    if not all(anchor in licences[package][file] for anchor in resolution["anchors"]):
+                        raise ValueError(f"Missing licence evidence for {name}: {text}")
+                elif resolution["disposition"] not in {"not-third-party", "outside-served-output"}:
+                    raise ValueError(f"Invalid attribution disposition for {name}: {text}")
+                if not resolution["reason"].strip():
+                    raise ValueError(f"Missing attribution reason for {name}: {text}")
+            elif not rule and COPYRIGHT.match(text) and (
+                file := next((file for file, body in package_licences.items() if text in body), None)
+            ):
+                resolution = {"disposition": "noticed", "notice": f"{name}:{file}", "reason": "Exact copyright in notice."}
+            else:
+                unresolved.append(f"{name} {locations[0]}: {text}")
+                continue
+            rows.append({"kind": "source-marker", "text": text, "locations": locations, **resolution})
+        report[name] = rows
+    if unresolved:
+        raise ValueError("Unresolved frontend attributions:\n" + "\n".join(unresolved))
+    return report
+
+def rendered_frontend_notices(
+    packages: dict[str, dict[str, str]], supplemental: dict[str, dict[str, Any]], rules: dict,
+) -> tuple[dict[str, str], dict]:
+    licences = {}
+    hits = {}
+    sections = {}
+    archives = {}
+    for name, package in (packages | supplemental).items():
+        if embedded := package.get("embedded"):
+            origin = embedded["archive"]
+            path = embedded["path"]
+            if package["integrity"] != packages[origin]["integrity"]:
+                raise ValueError(f"Embedded licence for {name} needs the current archive integrity for {origin}.")
+            with tarfile.open(fileobj=io.BytesIO(archives[origin]), mode="r:gz") as upstream:
+                with upstream.extractfile(f"package/{path}") as stream:
+                    source = stream.read().decode("utf-8")
+            _, start, remaining = source.partition(embedded["start"])
+            licence, end, _ = remaining.partition(embedded["end"])
+            if not start or not end:
+                raise ValueError(f"Missing embedded licence for {name} in {origin}:{path}.")
+            licences[name] = {path: start + licence}
+        else:
+            archive = verified_archive(name, package)
+            with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as upstream:
+                licences[name], markers = inspect_archive(upstream, scan=name in packages)
+            if name in packages:
+                archives[name] = archive
+                hits[name] = markers
+        if not licences[name]:
+            raise ValueError(f"Foundry package {name} has no licence file.")
+        body = "\n".join(f"Upstream {path}:\n{text}" for path, text in licences[name].items())
+        sections[name] = f"{name} {package['version']} — {package['license']}\n\n{body}"
+    findings = resolve_hits(hits, licences, rules)
+    report = {
+        "schemaVersion": 1,
+        "packages": {
+            name: {"version": row["version"], "integrity": row["integrity"], "findings": findings[name]}
+            for name, row in packages.items()
+        },
+        "supplemental": {name: list(licences[name]) for name in supplemental},
+    }
+    return sections, report
+
+
+def frontend_notices(*, refresh: bool) -> tuple[str, dict[str, str], str]:
+    manifest = json.loads(FRONTEND_NOTICE_MANIFEST.read_bytes())
+    if not isinstance(manifest, dict) or not manifest:
+        raise ValueError("Foundry frontend notices need a package manifest.")
+    provenance = json.loads(OPENAPI_PROVENANCE.read_bytes())
+    if not isinstance(provenance, dict):
+        raise ValueError("Foundry OpenAPI provenance must be an object.")
+    generator_package, output = provenance.get("package"), provenance.get("output")
+    if not isinstance(generator_package, str) or not generator_package:
+        raise ValueError("Foundry OpenAPI provenance needs a generator package.")
+    if not isinstance(output, str) or not re.fullmatch(r"src/(?:[\w-]+/)*[\w-]+", output):
+        raise ValueError("Foundry OpenAPI provenance needs a relative output directory under src.")
+    if not refresh and generator_package not in manifest:
+        raise ValueError(f"Missing Foundry frontend notice manifest entry for generated code from {generator_package}.")
+    attribution = json.loads(ATTRIBUTION_RULES.read_bytes())
+    if (
+        not isinstance(attribution, dict)
+        or attribution.get("schemaVersion") != 1
+        or not isinstance(attribution.get("supplemental"), dict)
+        or not isinstance(attribution.get("rules"), dict)
+    ):
+        raise ValueError("Foundry attribution rules need schema version 1, supplemental archives and dispositions.")
+    supplemental = attribution["supplemental"]
+    packages = locked_frontend_packages(dict.fromkeys([*manifest, generator_package]))
+    if packages.keys() & supplemental.keys():
+        raise ValueError("Foundry attribution sources overlap with packages in the bundle.")
+    rendered, report = rendered_frontend_notices(packages, supplemental, attribution["rules"])
+    all_packages = packages | supplemental
+    digests = {name: frontend_section_digest(section, all_packages[name]) for name, section in rendered.items()}
+    packaged_digests = {name: digests[name] for name in packages}
+    expected = FRONTEND_SECTION.join([FRONTEND_INTRODUCTION, *rendered.values()])
+    audit = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    if not refresh:
+        notices = FRONTEND_NOTICES.read_bytes().decode("utf-8")
+        introduction, *sections = notices.split(FRONTEND_SECTION)
+        if introduction != FRONTEND_INTRODUCTION:
+            raise ValueError("Foundry frontend notices need the generated introduction.")
+        check_frontend_notices(sections, digests, all_packages)
+        if manifest != packaged_digests or notices != expected:
+            raise ValueError("Foundry frontend notices or their manifest differ from the locked tarballs.")
+        if ATTRIBUTION_REPORT.read_bytes() != audit.encode():
+            raise ValueError("Foundry attribution report differs from the integrity-verified archives.")
+    return expected, packaged_digests, audit
+
+
+def render_npm_notices(notices: str, frontend: str) -> str:
     heading = "\nNPM LOCKFILE LICENCE METADATA\n"
-    appendix = "\nFRONTEND THIRD-PARTY NOTICES\n"
+    appendix = "\n" + FRONTEND_HEADING
     before, start, remainder = notices.partition(heading)
     _, end, after = remainder.partition(appendix)
     if not start or not end:
@@ -193,7 +445,7 @@ def render_npm_notices(notices: str) -> str:
         ),
         "",
     ]
-    return before + start + "\n".join(lines) + "\n" + end + after
+    return before + start + "\n".join(lines) + "\n\n" + frontend
 
 
 def card_components() -> list[tuple[dict[str, Any], dict[str, Any]]]:
@@ -321,13 +573,25 @@ def main() -> None:
         "--notices", action="store_true", help="Regenerate the npm inventory in THIRD-PARTY-NOTICES"
     )
     parser.add_argument("--check", action="store_true", help="Check --notices without writing")
+    parser.add_argument(
+        "--refresh-frontend-notices", action="store_true",
+        help="Regenerate Foundry notices and section digests from integrity-verified locked tarballs",
+    )
     arguments = parser.parse_args()
     if arguments.check and not arguments.notices:
         parser.error("--check requires --notices")
+    if arguments.refresh_frontend_notices and (not arguments.notices or arguments.check):
+        parser.error("--refresh-frontend-notices requires --notices without --check")
     if arguments.notices:
         output = ROOT / "THIRD-PARTY-NOTICES"
-        current = output.read_text(encoding="utf-8")
-        rendered = render_npm_notices(current)
+        current = output.read_bytes().decode("utf-8")
+        try:
+            frontend, digests, audit = frontend_notices(refresh=arguments.refresh_frontend_notices)
+            rendered = render_npm_notices(current, frontend)
+            if arguments.check and SERVED_FRONTEND_NOTICES.read_bytes() != frontend.encode():
+                raise ValueError("The served Foundry frontend notice differs from the public notice.")
+        except (KeyError, OSError, ValueError, tarfile.TarError) as error:
+            raise SystemExit(str(error)) from error
         if arguments.check:
             if current != rendered:
                 raise SystemExit(
@@ -335,6 +599,13 @@ def main() -> None:
                     "Run python scripts/generate_supply_chain.py --notices."
                 )
         else:
+            if arguments.refresh_frontend_notices:
+                FRONTEND_NOTICE_MANIFEST.write_text(
+                    json.dumps(digests, indent=2) + "\n", encoding="utf-8", newline="\n"
+                )
+                ATTRIBUTION_REPORT.write_bytes(audit.encode())
+                FRONTEND_NOTICES.write_bytes(frontend.encode())
+                SERVED_FRONTEND_NOTICES.write_bytes(frontend.encode())
             output.write_text(rendered, encoding="utf-8", newline="\n")
         return
 

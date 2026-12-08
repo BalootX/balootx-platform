@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import base64
+import gzip
+import hashlib
+import io
 import json
 import os
+import re
 import shlex
-import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
 from pathlib import Path
 from zipfile import ZipFile
@@ -15,6 +20,7 @@ import pytest
 from packaging.version import Version
 
 from baloot_platform.version import __version__
+from scripts import generate_supply_chain as supply_chain
 
 
 FOUNDRY_NPM = "service/foundry_dashboard"
@@ -41,50 +47,262 @@ def test_configuration_revision_tables_are_owned_by_the_store(root):
     assert not offenders, f"Read configuration revisions and audit through the store: {offenders}"
 
 
-def test_npm_notices_match_lockfiles(root: Path) -> None:
-    subprocess.run(
-        [sys.executable, "scripts/generate_supply_chain.py", "--notices", "--check"],
-        cwd=root,
-        check=True,
-        timeout=10,
+@pytest.fixture
+def npm_notices_checkout(root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(supply_chain, "ROOT", tmp_path)
+    for field in (
+        "FOUNDRY_LOCK", "FRONTEND_NOTICE_MANIFEST", "FRONTEND_NOTICES", "SERVED_FRONTEND_NOTICES",
+        "OPENAPI_PROVENANCE", "ATTRIBUTION_RULES", "ATTRIBUTION_REPORT",
+    ):
+        target = tmp_path / getattr(supply_chain, field).relative_to(root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(supply_chain, field, target)
+    remotion_lock = tmp_path / "src/baloot_platform" / REMOTION_NPM / "package-lock.json"
+    remotion_lock.parent.mkdir(parents=True)
+    remotion_lock.write_text('{"packages":{"":{}}}', encoding="utf-8")
+    monkeypatch.setattr(supply_chain, "NPM_PROJECTS", (remotion_lock, supply_chain.FOUNDRY_LOCK))
+
+    packages = {"": {}}
+    archives = {}
+    for name, files in {
+        "@hey-api/openapi-ts": {"LICENSE.md": b"Synthetic template licence.\n"},
+        "vite": {"LICENSE.md": b"# Vite core license\nSynthetic Vite licence.\n"},
+        "rolldown": {
+            "LICENSE": b"Synthetic Rolldown licence.\n",
+            "THIRD-PARTY-LICENSE": b"Synthetic esbuild attribution.\n",
+            "legal/LICENCE.txt": b"Synthetic nested licence.\n",
+            "COPYING.RUNTIME": b"Synthetic runtime terms.\n",
+            "notice-bundled": b"Synthetic bundled notice.\n",
+            "dist/index.js": b"Non-licence file.\n",
+            "src/alien.ts": b"// Adapted from Synthetic Signals\n",
+        },
+    }.items():
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as archive:
+            for filename, payload in files.items():
+                member = tarfile.TarInfo(f"package/{filename}")
+                member.size = len(payload)
+                archive.addfile(member, io.BytesIO(payload))
+        data = gzip.compress(buffer.getvalue(), mtime=0)
+        url = f"https://registry.example/{name}.tgz"
+        archives[url] = data
+        integrity = base64.b64encode(hashlib.sha512(data).digest()).decode("ascii")
+        packages[f"node_modules/{name}"] = {
+            "version": "1.0.0",
+            "license": "MIT",
+            "resolved": url,
+            "integrity": f"sha512-{integrity}",
+        }
+    supply_chain.FOUNDRY_LOCK.write_text(json.dumps({"packages": packages}), encoding="utf-8")
+    supply_chain.OPENAPI_PROVENANCE.write_text(
+        json.dumps({"package": "@hey-api/openapi-ts", "output": "src/api/generated"}), encoding="utf-8",
+    )
+    supply_chain.FRONTEND_NOTICE_MANIFEST.write_text('{"vite":"","rolldown":""}', encoding="utf-8")
+    supply_chain.ATTRIBUTION_RULES.write_text(json.dumps({
+        "schemaVersion": 1,
+        "supplemental": {},
+        "rules": {
+            "rolldown": {
+                "Adapted from Synthetic Signals": {
+                    "locations": ["src/alien.ts:1"],
+                    "disposition": "noticed",
+                    "notice": "rolldown:THIRD-PARTY-LICENSE",
+                    "anchors": ["Synthetic esbuild attribution."],
+                    "reason": "Synthetic source attribution.",
+                },
+            },
+        },
+    }), encoding="utf-8")
+    (tmp_path / "THIRD-PARTY-NOTICES").write_text(
+        "THIRD-PARTY-NOTICES\n\nNPM LOCKFILE LICENCE METADATA\n\nFRONTEND THIRD-PARTY NOTICES\n",
+        encoding="utf-8",
+    )
+
+    def open_archive(url: str, *, timeout: int) -> io.BytesIO:
+        return io.BytesIO(archives[url])
+
+    monkeypatch.setattr(supply_chain, "urlopen", open_archive)
+    run_npm_notices(monkeypatch, "--refresh-frontend-notices")
+    return tmp_path
+
+
+def npm_notice_paths() -> tuple[Path, Path, Path]:
+    package = Path("src/baloot_platform")
+    return (
+        Path("THIRD-PARTY-NOTICES"),
+        package / FOUNDRY_NPM / "public/THIRD-PARTY-NOTICES.txt",
+        package / "service/static/foundry/THIRD-PARTY-NOTICES.txt",
     )
 
 
-def test_npm_notices_check_rejects_a_hand_edited_row(root: Path, tmp_path: Path) -> None:
-    generator = Path("scripts/generate_supply_chain.py")
-    package = Path("src/baloot_platform")
-    lockfiles = [package / name / "package-lock.json" for name in (FOUNDRY_NPM, REMOTION_NPM)]
-    for relative in (generator, *lockfiles):
-        target = tmp_path / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(root / relative, target)
+def run_npm_notices(monkeypatch: pytest.MonkeyPatch, *args: str) -> None:
+    with monkeypatch.context() as cli:
+        cli.setattr(sys, "argv", ["generate_supply_chain.py", "--notices", *args])
+        supply_chain.main()
 
+
+def test_npm_notices_match_lockfiles(npm_notices_checkout: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run_npm_notices(monkeypatch, "--check")
+    for relative in npm_notice_paths():
+        notice = (npm_notices_checkout / relative).read_bytes()
+        assert b"Upstream THIRD-PARTY-LICENSE:\nSynthetic esbuild attribution.\n" in notice
+        assert b"Upstream legal/LICENCE.txt:\nSynthetic nested licence.\n" in notice
+        assert b"Upstream COPYING.RUNTIME:\nSynthetic runtime terms.\n" in notice
+        assert b"Upstream notice-bundled:\nSynthetic bundled notice.\n" in notice
+        assert b"Upstream LICENSE.md:\nSynthetic template licence.\n" in notice
+        assert b"Non-licence file." not in notice
+
+
+def test_npm_notices_rejects_an_unresolved_attribution(
+    npm_notices_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checked = supply_chain.ATTRIBUTION_RULES
+    checked.write_text('{"schemaVersion":1,"supplemental":{},"rules":{}}', encoding="utf-8")
+    with pytest.raises(SystemExit, match=r"rolldown src/alien\.ts:1: Adapted from Synthetic Signals"):
+        run_npm_notices(monkeypatch, "--check")
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "Inspired by Synthetic Signals",
+        "Credit: Synthetic Signals",
+        "Credits Synthetic Signals",
+        "Credited to Synthetic Signals",
+        "Adapted from Synthetic Signals",
+        "Derived from Synthetic Signals",
+        "Port of Synthetic Signals",
+        "Ported from Synthetic Signals",
+        "Fork of Synthetic Signals",
+        "Forked from Synthetic Signals",
+        "Based on Synthetic Signals",
+        "Taken from Synthetic Signals",
+        "Borrowed Synthetic Signals code",
+        "Original by Synthetic Signals",
+        "Originally from Synthetic Signals",
+        "Copied from Synthetic Signals",
+        "Courtesy of Synthetic Signals",
+        "Thanks to Synthetic Signals",
+        "Licensed under MIT",
+        "Licenced under MIT",
+        "SPDX-License-Identifier: MIT",
+    ],
+)
+def test_source_map_rejects_unclassified_attribution_vocabulary(marker: str) -> None:
+    hits: dict[str, list[str]] = {}
+    supply_chain.scan_source_map(
+        "dist/index.js.map", {"sources": ["../src/index.ts"], "sourcesContent": [f"// {marker}"]}, hits,
+    )
+    assert hits == {marker: ["dist/index.js.map::../src/index.ts:1"]}
+    with pytest.raises(ValueError, match=re.escape(f"dist/index.js.map::../src/index.ts:1: {marker}")):
+        supply_chain.resolve_hits({"synthetic": hits}, {"synthetic": {}}, {})
+
+
+def test_npm_notices_rejects_missing_generated_output(
+    npm_notices_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    supply_chain.OPENAPI_PROVENANCE.write_text('{"package":"@hey-api/openapi-ts"}', encoding="utf-8")
+    with pytest.raises(SystemExit, match="needs a relative output directory under src"):
+        run_npm_notices(monkeypatch, "--check")
+
+
+def test_npm_notices_rejects_attribution_report_drift(
+    npm_notices_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    supply_chain.ATTRIBUTION_REPORT.write_text("{}", encoding="utf-8")
+    with pytest.raises(SystemExit, match="Foundry attribution report differs"):
+        run_npm_notices(monkeypatch, "--check")
+
+
+def test_npm_notices_check_rejects_a_hand_edited_row(
+    npm_notices_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     notices = Path("THIRD-PARTY-NOTICES")
     heading = "\nNPM LOCKFILE LICENCE METADATA\n"
     header = "Columns: component | version | declared licence | source\n"
-    before, generated = (root / notices).read_text(encoding="utf-8").split(heading, 1)
+    target = npm_notices_checkout / notices
+    before, generated = target.read_text(encoding="utf-8").split(heading, 1)
     preamble, rows = generated.split(header, 1)
     first, remaining = rows.split("\n", 1)
     edited = f"{before}{heading}{preamble}{header}{first} (hand edited)\n{remaining}".encode("utf-8")
-    target = tmp_path / notices
     target.write_bytes(edited)
 
-    result = subprocess.run(
-        [sys.executable, str(generator), "--notices", "--check"],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-
-    assert result.returncode == 1
-    assert "THIRD-PARTY-NOTICES differs from the npm locks." in result.stderr
+    with pytest.raises(SystemExit, match=r"THIRD-PARTY-NOTICES differs from the npm locks\."):
+        run_npm_notices(monkeypatch, "--check")
     assert target.read_bytes() == edited
+
+
+def test_npm_notices_check_rejects_an_outdated_frontend_version(
+    npm_notices_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    foundry = npm_notices_checkout / "src/baloot_platform" / FOUNDRY_NPM
+    version = json.loads((foundry / "package-lock.json").read_bytes())["packages"]["node_modules/vite"]["version"]
+
+    for relative in npm_notice_paths():
+        target = npm_notices_checkout / relative
+        original = target.read_bytes()
+        edited = original.replace(f"\nvite {version} —".encode(), "\nvite 8.2.0 —".encode(), 1)
+        assert edited != original
+        target.write_bytes(edited)
+
+    message = f"Foundry frontend notice for vite has 8.2.0 (MIT) but the lock has {version} (MIT)."
+    with pytest.raises(SystemExit, match=re.escape(message)):
+        run_npm_notices(monkeypatch, "--check")
+
+
+@pytest.mark.parametrize(
+    ("package", "change", "message"),
+    [
+        ("vite", "remove", "Missing Foundry frontend notice sections for: vite."),
+        ("rolldown", "remove", "Missing Foundry frontend notice sections for: rolldown."),
+        pytest.param(
+            "@hey-api/openapi-ts", "remove", "Missing Foundry frontend notice sections for: @hey-api/openapi-ts.",
+            id="openapi-section-removed",
+        ),
+        pytest.param(
+            "@hey-api/openapi-ts", "unlist",
+            "Missing Foundry frontend notice manifest entry for generated code from @hey-api/openapi-ts.",
+            id="openapi-manifest-entry-removed",
+        ),
+        ("vite", "edit", "Foundry frontend notice for vite differs from the locked tarball."),
+        ("vite", "forge", "Foundry frontend notice for vite differs from the locked tarball."),
+    ],
+)
+def test_npm_notices_check_rejects_missing_or_edited_licences(
+    npm_notices_checkout: Path, monkeypatch: pytest.MonkeyPatch, package: str, change: str, message: str,
+) -> None:
+    separator = b"\n" + b"=" * 72 + b"\n"
+    for relative in npm_notice_paths():
+        target = npm_notices_checkout / relative
+        sections = target.read_bytes().split(separator)
+        section = next(part for part in sections if part.startswith(f"{package} ".encode()))
+        if change in {"remove", "unlist"}:
+            sections.remove(section)
+        else:
+            edited = section.replace(b"# Vite core license", b"# Edited Vite core license", 1)
+            assert edited != section
+            sections[sections.index(section)] = edited
+        target.write_bytes(separator.join(sections))
+
+    if change == "unlist":
+        manifest = json.loads(supply_chain.FRONTEND_NOTICE_MANIFEST.read_bytes())
+        del manifest[package]
+        supply_chain.FRONTEND_NOTICE_MANIFEST.write_text(json.dumps(manifest), encoding="utf-8")
+    elif change == "forge":
+        manifest = json.loads(supply_chain.FRONTEND_NOTICE_MANIFEST.read_bytes())
+        lock = json.loads(supply_chain.FOUNDRY_LOCK.read_bytes())
+        integrity = lock["packages"][f"node_modules/{package}"]["integrity"]
+        manifest[package] = hashlib.sha256(f"{integrity}\n".encode() + edited).hexdigest()
+        supply_chain.FRONTEND_NOTICE_MANIFEST.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(SystemExit, match=re.escape(message)):
+        run_npm_notices(monkeypatch, "--check")
 
 
 @pytest.mark.parametrize(
     ("package_dir", "dependency", "first_patched"),
     [
+        (FOUNDRY_NPM, "cross-spawn", "7.1.1"),  # GHSA-w3gc-668g-rf8f
         (FOUNDRY_NPM, "js-yaml", "4.3.2"),  # GHSA-2883-xcg3-v3hh
         (FOUNDRY_NPM, "@vitest/mocker", "4.1.12"),  # GHSA-qxg6-89mg-rqv8
         (FOUNDRY_NPM, "playwright", "1.55.1"),  # GHSA-7mvr-c777-76hp

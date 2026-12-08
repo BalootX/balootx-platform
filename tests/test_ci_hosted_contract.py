@@ -1055,6 +1055,7 @@ def test_preflight_checks_committed_package_resources(root):
     workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
     jobs = workflow["jobs"]
     commands = "\n".join(step.get("run", "") for step in jobs["preflight"]["steps"])
+    assert "python -B scripts/generate_supply_chain.py --notices --check" in commands
     assert "tests/test_package_resources.py::test_generated_package_resources_match_authoritative_files" in commands
     assert "sync_package_resources.py" not in commands
     assert "preflight" in jobs["ci-gate"]["needs"]

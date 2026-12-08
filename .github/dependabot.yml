@@ -15,8 +15,14 @@ updates:
     ignore:
       - dependency-name: python-dateutil
         versions: [">=4,<5"] # Revisit with #131.
+      - dependency-name: grpcio-tools
+        # The 1.82.0 release was yanked for incorrect protobuf metadata.
+        # Starting at 1.82.1, grpcio-tools requires protobuf >=7.35.1.
+        # Revisit with the OR-Tools protobuf upgrade in #132.
+        versions: [">=1.82"]
       - dependency-name: protobuf
-        versions: [">=7,<8"] # Revisit with #132.
+        # The pinned OR-Tools release requires protobuf <6.34. Revisit with #132.
+        versions: [">=6.34"]
     groups:
       python:
         patterns: ["*"]
@@ -45,6 +51,10 @@ updates:
       - /ci
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: python
+        # The Docker CI contract uses Python 3.13, and pinned OR-Tools has no 3.15 wheel.
+        versions: [">=3.15,<3.16"]
     groups:
       docker:
         patterns: ["*"]

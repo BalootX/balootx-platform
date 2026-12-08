@@ -1,0 +1,4 @@
+{
+  "package": "@hey-api/openapi-ts",
+  "output": "src/api/generated"
+}

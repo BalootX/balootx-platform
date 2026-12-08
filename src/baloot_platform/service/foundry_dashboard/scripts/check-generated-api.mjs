@@ -6,13 +6,25 @@ import {dirname, isAbsolute, join, relative, resolve, sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createClient} from '@hey-api/openapi-ts';
 import configuredClient from '../openapi-ts.config.mjs';
+import {generatedProvenance, generatedSourcePackage} from './generated-source-provenance.mjs';
 
 const userConfig = await configuredClient;
-if (Array.isArray(userConfig) || typeof userConfig.output === 'string') {
+if (Array.isArray(userConfig) || typeof userConfig?.output?.path !== 'string' || !userConfig.output.path) {
   throw new Error('The BalootX OpenAPI generator requires one object output configuration.');
 }
 
+const dashboardRoot = fileURLToPath(new URL('../', import.meta.url));
 const trackedOutput = resolve(userConfig.output.path);
+if (trackedOutput !== resolve(dashboardRoot, generatedProvenance.output)) {
+  throw new Error('The Foundry OpenAPI output does not match the provenance directory.');
+}
+const sources = join(dashboardRoot, 'src');
+for (const source of await listFiles(sources)) {
+  if (/\.(?:[cm]?[jt]s|[jt]sx|vue|svelte|css|html)$/.test(source)) {
+    const path = join(sources, source);
+    generatedSourcePackage(dashboardRoot, path, await readFile(path, 'utf8'));
+  }
+}
 const temporaryRoot = await mkdtemp(join(tmpdir(), 'balootx-openapi-'));
 const temporaryOutput = join(temporaryRoot, 'generated');
 

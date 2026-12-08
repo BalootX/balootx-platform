@@ -1,0 +1,1404 @@
+{
+  "schemaVersion": 1,
+  "packages": {
+    "@tanstack/react-store": {
+      "version": "0.11.2",
+      "integrity": "sha512-oj5O5DmiMWE+ih+SioX2ayC1kbK7d3fpLx0B75fPJr9nY3zU+hoW010yr64qXsY/9fyiLVE2bn5mGNV3owm8RQ==",
+      "findings": [
+        {
+          "kind": "licence-file",
+          "file": "LICENSE",
+          "disposition": "noticed",
+          "notice": "@tanstack/react-store:LICENSE"
+        }
+      ]
+    },
+    "@tanstack/react-table": {
+      "version": "9.3.1",
+      "integrity": "sha512-E6Ya5TnY6EaGyZYIUqig/29Lr/gJSAubQkLJFqiWkUl5nRCr0Xr9hvJot+NiRTtG+TzGxHTiqUW3bnLtQxlHug==",
+      "findings": [
+        {
+          "kind": "licence-file",
+          "file": "LICENSE",
+          "disposition": "noticed",
+          "notice": "@tanstack/react-table:LICENSE"
+        }
+      ]
+    },
+    "@tanstack/store": {
+      "version": "0.11.2",
+      "integrity": "sha512-sJ4mjol8uQsHV0gOJzzjwXfh2Fwm+Sz0+8deqiTm4jGbMdjzNSW+xZCFm0kUa870uhd8yi+DpKnZb5Kc4apa0Q==",
+      "findings": [
+        {
+          "kind": "licence-file",
+          "file": "LICENSE",
+          "disposition": "noticed",
+          "notice": "@tanstack/store:LICENSE"
+        },
+        {
+          "kind": "source-marker",
+          "text": "Adapted from Alien Signals",
+          "locations": [
+            "dist/alien.cjs.map::../src/alien.ts:2",
+            "dist/alien.js.map::../src/alien.ts:2",
+            "src/alien.ts:2",
+            "src/signal.ts:2"
+          ],
+          "disposition": "noticed",
+          "reason": "Store source and source maps credit Alien Signals for the reactive system and signal wrappers.",
+          "notice": "alien-signals:LICENSE",
+          "anchors": [
+            "Copyright (c) 2024-present Johnson Chu"
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Based on RxJS types",
+          "locations": [
+            "src/types.ts:9"
+          ],
+          "disposition": "noticed",
+          "reason": "The package credits RxJS for the Observer type declaration.",
+          "notice": "rxjs:LICENSE.txt",
+          "anchors": [
+            "Apache License"
+          ]
+        }
+      ]
+    },
+    "@tanstack/table-core": {
+      "version": "9.3.1",
+      "integrity": "sha512-zQvlxSNi2qGM3L4jh85Z6hqMfdIR5qOfD9KHOU32nuKFJGN0RlJ7UvV1lsPb1fPVhpFYI0VP3jJGxLdLDpTKjQ==",
+      "findings": [
+        {
+          "kind": "licence-file",
+          "file": "LICENSE",
+          "disposition": "noticed",
+          "notice": "@tanstack/table-core:LICENSE"
+        },
+        {
+          "kind": "source-marker",
+          "text": "Stateless: spans are always derived from the rows that are currently",
+          "locations": [
+            "dist/features/cell-spanning/cellSpanningFeature.d.ts:7",
+            "dist/features/cell-spanning/cellSpanningFeature.js:9"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the table algorithm's inputs, generated API documentation or an internal inference."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Spans are always derived from scratch from the final row model, so sorting,",
+          "locations": [
+            "dist/features/cell-spanning/cellSpanningFeature.utils.d.ts:23",
+            "dist/features/cell-spanning/cellSpanningFeature.utils.js:88"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the table algorithm's inputs, generated API documentation or an internal inference."
+        },
+        {
+          "kind": "source-marker",
+          "text": "When omitted, grouping uses the value derived from this column's",
+          "locations": [
+            "dist/features/column-grouping/columnGroupingFeature.types.d.ts:21"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the table algorithm's inputs, generated API documentation or an internal inference."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Currently, this function returns the built-in `includesString` filter function. In future releases, it may return more dynamic filter functions based on the nature of the data provided.",
+          "locations": [
+            "dist/features/global-filtering/globalFilteringFeature.types.d.ts:50"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the table algorithm's inputs, generated API documentation or an internal inference."
+        },
+        {
+          "kind": "source-marker",
+          "text": "an empty map. Omitting the value toggles based on whether all rows are",
+          "locations": [
+            "dist/features/row-expanding/rowExpandingFeature.utils.d.ts:48",
+            "dist/features/row-expanding/rowExpandingFeature.utils.js:52"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the table algorithm's inputs, generated API documentation or an internal inference."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Omitting `value` toggles based on `table_getIsAllRowsSelected(table)`.",
+          "locations": [
+            "dist/features/row-selection/rowSelectionFeature.utils.d.ts:48",
+            "dist/features/row-selection/rowSelectionFeature.utils.js:51"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the table algorithm's inputs, generated API documentation or an internal inference."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Omitting `value` toggles based on `table_getIsAllPageRowsSelected(table)`.",
+          "locations": [
+            "dist/features/row-selection/rowSelectionFeature.utils.d.ts:65",
+            "dist/features/row-selection/rowSelectionFeature.utils.js:83"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the table algorithm's inputs, generated API documentation or an internal inference."
+        },
+        {
+          "kind": "source-marker",
+          "text": "The result is derived from the supplied row model, so selected ids absent from",
+          "locations": [
+            "dist/features/row-selection/rowSelectionFeature.utils.d.ts:320",
+            "dist/features/row-selection/rowSelectionFeature.utils.js:544"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the table algorithm's inputs, generated API documentation or an internal inference."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Returns a sort direction automatically inferred based on the columns values.",
+          "locations": [
+            "dist/features/row-sorting/rowSortingFeature.types.d.ts:110"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the table algorithm's inputs, generated API documentation or an internal inference."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Returns a sorting function automatically inferred based on the columns values.",
+          "locations": [
+            "dist/features/row-sorting/rowSortingFeature.types.d.ts:114"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the table algorithm's inputs, generated API documentation or an internal inference."
+        },
+        {
+          "kind": "source-marker",
+          "text": "`'desc'` based on the column's entry in `state.sorting`.",
+          "locations": [
+            "dist/features/row-sorting/rowSortingFeature.utils.d.ts:164",
+            "dist/features/row-sorting/rowSortingFeature.utils.js:270"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the table algorithm's inputs, generated API documentation or an internal inference."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Everything else in this module is derived from this list; adding a stage",
+          "locations": [
+            "dist/worker/tableWorkerProtocol.d.ts:5",
+            "dist/worker/tableWorkerProtocol.js:4"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the table algorithm's inputs, generated API documentation or an internal inference."
+        }
+      ]
+    },
+    "react": {
+      "version": "19.3.1",
+      "integrity": "sha512-QNhWdt7nrgVWWQG58QuGsAR3jv3Hbe4mb4vz7w2csnHavciZJgda1CPNaldF6eVxv90ud3jUXpKlHL69gO38yw==",
+      "findings": [
+        {
+          "kind": "licence-file",
+          "file": "LICENSE",
+          "disposition": "noticed",
+          "notice": "react:LICENSE"
+        },
+        {
+          "kind": "source-marker",
+          "text": "@license React",
+          "locations": [
+            "cjs/react-compiler-runtime.development.js:2",
+            "cjs/react-compiler-runtime.production.js:2",
+            "cjs/react-compiler-runtime.profiling.js:2",
+            "cjs/react-jsx-dev-runtime.development.js:2",
+            "cjs/react-jsx-dev-runtime.production.js:2",
+            "cjs/react-jsx-dev-runtime.profiling.js:2",
+            "cjs/react-jsx-dev-runtime.react-server.development.js:2",
+            "cjs/react-jsx-dev-runtime.react-server.production.js:2",
+            "cjs/react-jsx-runtime.development.js:2",
+            "cjs/react-jsx-runtime.production.js:2",
+            "cjs/react-jsx-runtime.profiling.js:2",
+            "cjs/react-jsx-runtime.react-server.development.js:2",
+            "cjs/react-jsx-runtime.react-server.production.js:2",
+            "cjs/react.development.js:2",
+            "cjs/react.production.js:2",
+            "cjs/react.react-server.development.js:2",
+            "cjs/react.react-server.production.js:2"
+          ],
+          "disposition": "noticed",
+          "reason": "The React monorepo banner identifies the package's own MIT licence.",
+          "notice": "react:LICENSE",
+          "anchors": [
+            "Copyright (c) Meta Platforms, Inc. and affiliates."
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Copyright (c) Meta Platforms, Inc. and affiliates.",
+          "locations": [
+            "cjs/react-compiler-runtime.development.js:5",
+            "cjs/react-compiler-runtime.production.js:5",
+            "cjs/react-compiler-runtime.profiling.js:5",
+            "cjs/react-jsx-dev-runtime.development.js:5",
+            "cjs/react-jsx-dev-runtime.production.js:5",
+            "cjs/react-jsx-dev-runtime.profiling.js:5",
+            "cjs/react-jsx-dev-runtime.react-server.development.js:5",
+            "cjs/react-jsx-dev-runtime.react-server.production.js:5",
+            "cjs/react-jsx-runtime.development.js:5",
+            "cjs/react-jsx-runtime.production.js:5",
+            "cjs/react-jsx-runtime.profiling.js:5",
+            "cjs/react-jsx-runtime.react-server.development.js:5",
+            "cjs/react-jsx-runtime.react-server.production.js:5",
+            "cjs/react.development.js:5",
+            "cjs/react.production.js:5",
+            "cjs/react.react-server.development.js:5",
+            "cjs/react.react-server.production.js:5",
+            "compiler-runtime.js:2"
+          ],
+          "disposition": "noticed",
+          "notice": "react:LICENSE",
+          "reason": "Exact copyright in notice."
+        },
+        {
+          "kind": "source-marker",
+          "text": "This source code is licensed under the MIT license found in the",
+          "locations": [
+            "cjs/react-compiler-runtime.development.js:7",
+            "cjs/react-compiler-runtime.production.js:7",
+            "cjs/react-compiler-runtime.profiling.js:7",
+            "cjs/react-jsx-dev-runtime.development.js:7",
+            "cjs/react-jsx-dev-runtime.production.js:7",
+            "cjs/react-jsx-dev-runtime.profiling.js:7",
+            "cjs/react-jsx-dev-runtime.react-server.development.js:7",
+            "cjs/react-jsx-dev-runtime.react-server.production.js:7",
+            "cjs/react-jsx-runtime.development.js:7",
+            "cjs/react-jsx-runtime.production.js:7",
+            "cjs/react-jsx-runtime.profiling.js:7",
+            "cjs/react-jsx-runtime.react-server.development.js:7",
+            "cjs/react-jsx-runtime.react-server.production.js:7",
+            "cjs/react.development.js:7",
+            "cjs/react.production.js:7",
+            "cjs/react.react-server.development.js:7",
+            "cjs/react.react-server.production.js:7",
+            "compiler-runtime.js:4"
+          ],
+          "disposition": "noticed",
+          "reason": "The header points to the package's own React monorepo MIT licence.",
+          "notice": "react:LICENSE",
+          "anchors": [
+            "Copyright (c) Meta Platforms, Inc. and affiliates."
+          ]
+        }
+      ]
+    },
+    "react-dom": {
+      "version": "19.3.1",
+      "integrity": "sha512-Y0bARz53lhEC1NMCASs0/j+faB/zqt3R8hpvg1e8+61ZVJ4UL0UdC4cBbXfZMcIuhrfgeILTLe+ZeBCavQPtKQ==",
+      "findings": [
+        {
+          "kind": "licence-file",
+          "file": "LICENSE",
+          "disposition": "noticed",
+          "notice": "react-dom:LICENSE"
+        },
+        {
+          "kind": "source-marker",
+          "text": "@license React",
+          "locations": [
+            "cjs/react-dom-client.development.js:2",
+            "cjs/react-dom-client.production.js:2",
+            "cjs/react-dom-profiling.development.js:2",
+            "cjs/react-dom-profiling.profiling.js:2",
+            "cjs/react-dom-server-legacy.browser.development.js:2",
+            "cjs/react-dom-server-legacy.browser.production.js:2",
+            "cjs/react-dom-server-legacy.node.development.js:2",
+            "cjs/react-dom-server-legacy.node.production.js:2",
+            "cjs/react-dom-server.browser.development.js:2",
+            "cjs/react-dom-server.browser.production.js:2",
+            "cjs/react-dom-server.bun.development.js:2",
+            "cjs/react-dom-server.bun.production.js:2",
+            "cjs/react-dom-server.edge.development.js:2",
+            "cjs/react-dom-server.edge.production.js:2",
+            "cjs/react-dom-server.node.development.js:2",
+            "cjs/react-dom-server.node.production.js:2",
+            "cjs/react-dom-test-utils.development.js:2",
+            "cjs/react-dom-test-utils.production.js:2",
+            "cjs/react-dom.development.js:2",
+            "cjs/react-dom.production.js:2",
+            "cjs/react-dom.react-server.development.js:2",
+            "cjs/react-dom.react-server.production.js:2"
+          ],
+          "disposition": "noticed",
+          "reason": "The React monorepo banner identifies the package's own MIT licence.",
+          "notice": "react-dom:LICENSE",
+          "anchors": [
+            "Copyright (c) Meta Platforms, Inc. and affiliates."
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Copyright (c) Meta Platforms, Inc. and affiliates.",
+          "locations": [
+            "cjs/react-dom-client.development.js:5",
+            "cjs/react-dom-client.production.js:5",
+            "cjs/react-dom-profiling.development.js:5",
+            "cjs/react-dom-profiling.profiling.js:5",
+            "cjs/react-dom-server-legacy.browser.development.js:5",
+            "cjs/react-dom-server-legacy.browser.production.js:5",
+            "cjs/react-dom-server-legacy.node.development.js:5",
+            "cjs/react-dom-server-legacy.node.production.js:5",
+            "cjs/react-dom-server.browser.development.js:5",
+            "cjs/react-dom-server.browser.production.js:5",
+            "cjs/react-dom-server.bun.development.js:5",
+            "cjs/react-dom-server.bun.production.js:5",
+            "cjs/react-dom-server.edge.development.js:5",
+            "cjs/react-dom-server.edge.production.js:5",
+            "cjs/react-dom-server.node.development.js:5",
+            "cjs/react-dom-server.node.production.js:5",
+            "cjs/react-dom-test-utils.development.js:5",
+            "cjs/react-dom-test-utils.production.js:5",
+            "cjs/react-dom.development.js:5",
+            "cjs/react-dom.production.js:5",
+            "cjs/react-dom.react-server.development.js:5",
+            "cjs/react-dom.react-server.production.js:5"
+          ],
+          "disposition": "noticed",
+          "notice": "react-dom:LICENSE",
+          "reason": "Exact copyright in notice."
+        },
+        {
+          "kind": "source-marker",
+          "text": "This source code is licensed under the MIT license found in the",
+          "locations": [
+            "cjs/react-dom-client.development.js:7",
+            "cjs/react-dom-client.production.js:7",
+            "cjs/react-dom-profiling.development.js:7",
+            "cjs/react-dom-profiling.profiling.js:7",
+            "cjs/react-dom-server-legacy.browser.development.js:7",
+            "cjs/react-dom-server-legacy.browser.production.js:7",
+            "cjs/react-dom-server-legacy.node.development.js:7",
+            "cjs/react-dom-server-legacy.node.production.js:7",
+            "cjs/react-dom-server.browser.development.js:7",
+            "cjs/react-dom-server.browser.production.js:7",
+            "cjs/react-dom-server.bun.development.js:7",
+            "cjs/react-dom-server.bun.production.js:7",
+            "cjs/react-dom-server.edge.development.js:7",
+            "cjs/react-dom-server.edge.production.js:7",
+            "cjs/react-dom-server.node.development.js:7",
+            "cjs/react-dom-server.node.production.js:7",
+            "cjs/react-dom-test-utils.development.js:7",
+            "cjs/react-dom-test-utils.production.js:7",
+            "cjs/react-dom.development.js:7",
+            "cjs/react-dom.production.js:7",
+            "cjs/react-dom.react-server.development.js:7",
+            "cjs/react-dom.react-server.production.js:7"
+          ],
+          "disposition": "noticed",
+          "reason": "The header points to the package's own React monorepo MIT licence.",
+          "notice": "react-dom:LICENSE",
+          "anchors": [
+            "Copyright (c) Meta Platforms, Inc. and affiliates."
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Copyright (c) 2011 Gary Court",
+          "locations": [
+            "cjs/react-dom-server-legacy.browser.development.js:16",
+            "cjs/react-dom-server-legacy.browser.production.js:16",
+            "cjs/react-dom-server-legacy.node.development.js:16",
+            "cjs/react-dom-server-legacy.node.production.js:16",
+            "cjs/react-dom-server.browser.development.js:16",
+            "cjs/react-dom-server.browser.production.js:16",
+            "cjs/react-dom-server.edge.development.js:16",
+            "cjs/react-dom-server.edge.production.js:16"
+          ],
+          "disposition": "noticed",
+          "reason": "The React DOM server renderer carries the original MurmurHash3 r136 MIT text.",
+          "notice": "murmurhash3-gc:cjs/react-dom-server.browser.development.js",
+          "anchors": [
+            "Copyright (c) 2011 Gary Court"
+          ]
+        }
+      ]
+    },
+    "scheduler": {
+      "version": "0.28.0",
+      "integrity": "sha512-juorfCmIkIw8tT+p5BXSm6PJjQF/ycEYmKyzURCIt/RaZIhL+PulbQ9Yu2z1HdOJDdqDTlxA1+xKBmHXJsczAw==",
+      "findings": [
+        {
+          "kind": "licence-file",
+          "file": "LICENSE",
+          "disposition": "noticed",
+          "notice": "scheduler:LICENSE"
+        },
+        {
+          "kind": "source-marker",
+          "text": "@license React",
+          "locations": [
+            "cjs/scheduler-unstable_mock.development.js:2",
+            "cjs/scheduler-unstable_mock.production.js:2",
+            "cjs/scheduler-unstable_post_task.development.js:2",
+            "cjs/scheduler-unstable_post_task.production.js:2",
+            "cjs/scheduler.development.js:2",
+            "cjs/scheduler.native.development.js:2",
+            "cjs/scheduler.native.production.js:2",
+            "cjs/scheduler.production.js:2"
+          ],
+          "disposition": "noticed",
+          "reason": "The React monorepo banner identifies the package's own MIT licence.",
+          "notice": "scheduler:LICENSE",
+          "anchors": [
+            "Copyright (c) Meta Platforms, Inc. and affiliates."
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Copyright (c) Meta Platforms, Inc. and affiliates.",
+          "locations": [
+            "cjs/scheduler-unstable_mock.development.js:5",
+            "cjs/scheduler-unstable_mock.production.js:5",
+            "cjs/scheduler-unstable_post_task.development.js:5",
+            "cjs/scheduler-unstable_post_task.production.js:5",
+            "cjs/scheduler.development.js:5",
+            "cjs/scheduler.native.development.js:5",
+            "cjs/scheduler.native.production.js:5",
+            "cjs/scheduler.production.js:5"
+          ],
+          "disposition": "noticed",
+          "notice": "scheduler:LICENSE",
+          "reason": "Exact copyright in notice."
+        },
+        {
+          "kind": "source-marker",
+          "text": "This source code is licensed under the MIT license found in the",
+          "locations": [
+            "cjs/scheduler-unstable_mock.development.js:7",
+            "cjs/scheduler-unstable_mock.production.js:7",
+            "cjs/scheduler-unstable_post_task.development.js:7",
+            "cjs/scheduler-unstable_post_task.production.js:7",
+            "cjs/scheduler.development.js:7",
+            "cjs/scheduler.native.development.js:7",
+            "cjs/scheduler.native.production.js:7",
+            "cjs/scheduler.production.js:7"
+          ],
+          "disposition": "noticed",
+          "reason": "The header points to the package's own React monorepo MIT licence.",
+          "notice": "scheduler:LICENSE",
+          "anchors": [
+            "Copyright (c) Meta Platforms, Inc. and affiliates."
+          ]
+        }
+      ]
+    },
+    "use-sync-external-store": {
+      "version": "1.7.0",
+      "integrity": "sha512-6L+EeigHMQhdaIPNIFUKwfWJSwWFQ8gJbJ2DLOs5sDIegTwR9fRxvnM3uciHKjIZhFz+KAv2emhWMRvDmMcY8A==",
+      "findings": [
+        {
+          "kind": "licence-file",
+          "file": "LICENSE",
+          "disposition": "noticed",
+          "notice": "use-sync-external-store:LICENSE"
+        },
+        {
+          "kind": "source-marker",
+          "text": "@license React",
+          "locations": [
+            "cjs/use-sync-external-store-shim.development.js:2",
+            "cjs/use-sync-external-store-shim.native.development.js:2",
+            "cjs/use-sync-external-store-shim.native.production.js:2",
+            "cjs/use-sync-external-store-shim.production.js:2",
+            "cjs/use-sync-external-store-shim/with-selector.development.js:2",
+            "cjs/use-sync-external-store-shim/with-selector.production.js:2",
+            "cjs/use-sync-external-store-with-selector.development.js:2",
+            "cjs/use-sync-external-store-with-selector.production.js:2",
+            "cjs/use-sync-external-store.development.js:2",
+            "cjs/use-sync-external-store.production.js:2"
+          ],
+          "disposition": "noticed",
+          "reason": "The React monorepo banner identifies the package's own MIT licence.",
+          "notice": "use-sync-external-store:LICENSE",
+          "anchors": [
+            "Copyright (c) Meta Platforms, Inc. and affiliates."
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Copyright (c) Meta Platforms, Inc. and affiliates.",
+          "locations": [
+            "cjs/use-sync-external-store-shim.development.js:5",
+            "cjs/use-sync-external-store-shim.native.development.js:5",
+            "cjs/use-sync-external-store-shim.native.production.js:5",
+            "cjs/use-sync-external-store-shim.production.js:5",
+            "cjs/use-sync-external-store-shim/with-selector.development.js:5",
+            "cjs/use-sync-external-store-shim/with-selector.production.js:5",
+            "cjs/use-sync-external-store-with-selector.development.js:5",
+            "cjs/use-sync-external-store-with-selector.production.js:5",
+            "cjs/use-sync-external-store.development.js:5",
+            "cjs/use-sync-external-store.production.js:5"
+          ],
+          "disposition": "noticed",
+          "notice": "use-sync-external-store:LICENSE",
+          "reason": "Exact copyright in notice."
+        },
+        {
+          "kind": "source-marker",
+          "text": "This source code is licensed under the MIT license found in the",
+          "locations": [
+            "cjs/use-sync-external-store-shim.development.js:7",
+            "cjs/use-sync-external-store-shim.native.development.js:7",
+            "cjs/use-sync-external-store-shim.native.production.js:7",
+            "cjs/use-sync-external-store-shim.production.js:7",
+            "cjs/use-sync-external-store-shim/with-selector.development.js:7",
+            "cjs/use-sync-external-store-shim/with-selector.production.js:7",
+            "cjs/use-sync-external-store-with-selector.development.js:7",
+            "cjs/use-sync-external-store-with-selector.production.js:7",
+            "cjs/use-sync-external-store.development.js:7",
+            "cjs/use-sync-external-store.production.js:7"
+          ],
+          "disposition": "noticed",
+          "reason": "The header points to the package's own React monorepo MIT licence.",
+          "notice": "use-sync-external-store:LICENSE",
+          "anchors": [
+            "Copyright (c) Meta Platforms, Inc. and affiliates."
+          ]
+        }
+      ]
+    },
+    "rolldown": {
+      "version": "1.3.4",
+      "integrity": "sha512-p2rq4bfBmF0M6yaR8+A89fbkBQynZI2fxUW4G07eq9kpctAkpo7q5BZ4X4Mo4XZ7HHROu33cX9PeopUFN6u+2Q==",
+      "findings": [
+        {
+          "kind": "licence-file",
+          "file": "LICENSE",
+          "disposition": "noticed",
+          "notice": "rolldown:LICENSE"
+        },
+        {
+          "kind": "licence-file",
+          "file": "THIRD-PARTY-LICENSE",
+          "disposition": "noticed",
+          "notice": "rolldown:THIRD-PARTY-LICENSE"
+        },
+        {
+          "kind": "source-marker",
+          "text": "This is a re-export of the {@link https://github.com/streamich/memfs | memfs} package used by the WASI runtime.",
+          "locations": [
+            "dist/experimental-index.d.mts:209",
+            "dist/experimental-index.mjs:281"
+          ],
+          "disposition": "noticed",
+          "reason": "Rolldown credits memfs in its WASI tooling notice.",
+          "notice": "rolldown:THIRD-PARTY-LICENSE",
+          "anchors": [
+            "- memfs"
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "How to handle legal comments (comments containing `@license`, `@preserve`, or starting with `//!`/`/*!`).",
+          "locations": [
+            "dist/shared/binding-Nx6bld_X.d.mts:30"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Options are directly ported from [enhanced-resolve](https://github.com/webpack/enhanced-resolve#resolver-options).",
+          "locations": [
+            "dist/shared/binding-Nx6bld_X.d.mts:553"
+          ],
+          "disposition": "noticed",
+          "reason": "Resolver option declarations credit enhanced-resolve.",
+          "notice": "enhanced-resolve:LICENSE",
+          "anchors": [
+            "Copyright JS Foundation and other contributors"
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Derived from [tsconfig-paths-webpack-plugin](https://github.com/dividab/tsconfig-paths-webpack-plugin#options)",
+          "locations": [
+            "dist/shared/binding-Nx6bld_X.d.mts:764"
+          ],
+          "disposition": "noticed",
+          "reason": "Tsconfig option declarations credit the webpack plugin.",
+          "notice": "tsconfig-paths-webpack-plugin:LICENSE",
+          "anchors": [
+            "Copyright (c) 2016 Jonas Kello"
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Global/sticky behavior is derived from the regex's own flags.",
+          "locations": [
+            "dist/shared/binding-Nx6bld_X.d.mts:1340"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "the most work — so the hook blocking the thread dilutes its own credit while cheap hooks",
+          "locations": [
+            "dist/shared/create-bundler-option-BsAwgu1u.mjs:2271"
+          ],
+          "disposition": "not-third-party",
+          "reason": "Credit here describes CPU attribution in Rolldown's plugin timing profiler."
+        },
+        {
+          "kind": "source-marker",
+          "text": "collect credit for waiting. Ranking from those numbers reliably puts the *cheapest* hook",
+          "locations": [
+            "dist/shared/create-bundler-option-BsAwgu1u.mjs:2272"
+          ],
+          "disposition": "not-third-party",
+          "reason": "Credit here describes CPU attribution in Rolldown's plugin timing profiler."
+        },
+        {
+          "kind": "source-marker",
+          "text": "The detected format of the module, based on both its syntax and module definition",
+          "locations": [
+            "dist/shared/define-config-8qWQAt7e.d.mts:78"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Comments that contain `@license`, `@preserve` or start with `//!` or `/*!`",
+          "locations": [
+            "dist/shared/define-config-8qWQAt7e.d.mts:333"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "- `[hash]`: A hash based on the content of the asset. You can also set a specific hash length via e.g. `[hash:10]`. By default, it will create a base-64 hash. If you need a reduced character set, see {@linkcode hashCharacters | output.hashCharacters}.",
+          "locations": [
+            "dist/shared/define-config-8qWQAt7e.d.mts:590"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "- `[name]`: The name of the chunk. This can be explicitly set via the {@linkcode codeSplitting | output.codeSplitting} option or when the chunk is created by a plugin via `this.emitFile`. Otherwise, it will be derived from the chunk contents.",
+          "locations": [
+            "dist/shared/define-config-8qWQAt7e.d.mts:621"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "- `inline`: preserve legal comments that contain `@license`, `@preserve` or starts with `//!` `/*!`",
+          "locations": [
+            "dist/shared/define-config-8qWQAt7e.d.mts:874"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "When enabled, Rolldown wraps ESM modules so their bodies run in source order regardless of chunk placement. Interop wrappers for CommonJS and require-of-ESM modules are unchanged, and external modules are not affected. `experimental.onDemandWrapping` replaces wrap-all with a conservative plan derived from predicted chunk execution hazards.",
+          "locations": [
+            "dist/shared/define-config-8qWQAt7e.d.mts:984"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Controls if a module should be captured based on how many entry chunks reference it.",
+          "locations": [
+            "dist/shared/define-config-8qWQAt7e.d.mts:1143"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "A filter based on the module `id`.",
+          "locations": [
+            "dist/shared/define-config-8qWQAt7e.d.mts:2116"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "A filter based on the module's `moduleType`.",
+          "locations": [
+            "dist/shared/define-config-8qWQAt7e.d.mts:2159"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "A filter based on the code passed to the hook.",
+          "locations": [
+            "dist/shared/define-config-8qWQAt7e.d.mts:2165"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "- If `true`, absolute ids will be converted to relative ids based on the user's choice for the {@linkcode InputOptions.makeAbsoluteExternalsRelative | makeAbsoluteExternalsRelative} option.",
+          "locations": [
+            "dist/shared/define-config-8qWQAt7e.d.mts:2911"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Defines entries and location(s) of entry modules for the bundle. Relative paths are resolved based on the {@linkcode cwd} option.",
+          "locations": [
+            "dist/shared/define-config-8qWQAt7e.d.mts:3733"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Defaults based on platform and import kind:",
+          "locations": [
+            "dist/shared/define-config-8qWQAt7e.d.mts:3803"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Defaults based on platform:",
+          "locations": [
+            "dist/shared/define-config-8qWQAt7e.d.mts:3838"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Parses an unknown input based on a schema.",
+          "locations": [
+            "dist/shared/validator-D_17ElVY.mjs:1198"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes bundler configuration, internal behavior, or marker syntax in declaration documentation."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Based on is-glob v4.0.3",
+          "locations": [
+            "dist/utils-index.mjs:2034"
+          ],
+          "disposition": "noticed",
+          "reason": "The Rolldown Node matcher names is-glob 4.0.3.",
+          "notice": "is-glob:LICENSE",
+          "anchors": [
+            "Copyright (c) 2014-2017, Jon Schlinkert."
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Based on glob-parent v5.1.2",
+          "locations": [
+            "dist/utils-index.mjs:2080"
+          ],
+          "disposition": "noticed",
+          "reason": "The Rolldown Node matcher names glob-parent 5.1.2.",
+          "notice": "glob-parent:LICENSE",
+          "anchors": [
+            "Copyright (c) 2015, 2019 Elan Shanker"
+          ]
+        }
+      ]
+    },
+    "vite": {
+      "version": "8.4.1",
+      "integrity": "sha512-2bl8n3+GkKBKQQR8CZC+t+3NvjWCBNh9S0Dbfu7hr7+Jjeg71jcZk7uKF6mo8GZXjIws+Nl6jhvAfHUO320VuQ==",
+      "findings": [
+        {
+          "kind": "licence-file",
+          "file": "LICENSE.md",
+          "disposition": "noticed",
+          "notice": "vite:LICENSE.md"
+        },
+        {
+          "kind": "source-marker",
+          "text": "Copyright (c) 2015-present, Facebook, Inc.",
+          "locations": [
+            "bin/openChrome.js:2",
+            "dist/node/chunks/node.js:14397",
+            "dist/node/chunks/node.js:15623"
+          ],
+          "disposition": "noticed",
+          "reason": "Vite's Chrome launcher, browser opener and launch-editor identify Create React App. The exact source copyright line is recorded with the hit.",
+          "notice": "create-react-app:LICENSE",
+          "anchors": [
+            "Facebook, Inc."
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "This source code is licensed under the MIT license found in the",
+          "locations": [
+            "bin/openChrome.js:4",
+            "dist/node/chunks/node.js:14399"
+          ],
+          "disposition": "noticed",
+          "reason": "Vite's Node browser launcher and bundled launch-editor identify Create React App's MIT licence on the following lines.",
+          "notice": "create-react-app:LICENSE",
+          "anchors": [
+            "Facebook, Inc."
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "The source location is based on the original parsed location, locations aren't",
+          "locations": [
+            "dist/node/chunks/build.js:2452"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the Node tool's inputs, behavior or configuration."
+        },
+        {
+          "kind": "source-marker",
+          "text": "* smart {boolean} - if true, will select a quote mark based on the value",
+          "locations": [
+            "dist/node/chunks/build.js:3196"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the Node tool's inputs, behavior or configuration."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Intelligently select a quoteMark value based on the value's contents. If",
+          "locations": [
+            "dist/node/chunks/build.js:3220"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the Node tool's inputs, behavior or configuration."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Selects the preferred quote mark based on the options and the current quote mark value.",
+          "locations": [
+            "dist/node/chunks/build.js:3251"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the Node tool's inputs, behavior or configuration."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Get cached `resolvePackageData` value based on `basedir`. When one is found,",
+          "locations": [
+            "dist/node/chunks/node.js:4977"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the Node tool's inputs, behavior or configuration."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Get cached `findNearestPackageData` value based on `basedir`. When one is found,",
+          "locations": [
+            "dist/node/chunks/node.js:5003"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the Node tool's inputs, behavior or configuration."
+        },
+        {
+          "kind": "source-marker",
+          "text": "\"spdx\": \"text/spdx\",",
+          "locations": [
+            "dist/node/chunks/node.js:5468"
+          ],
+          "disposition": "not-third-party",
+          "reason": "The entry is an SPDX file extension and MIME-type mapping."
+        },
+        {
+          "kind": "source-marker",
+          "text": "@license MIT",
+          "locations": [
+            "dist/node/chunks/node.js:6592",
+            "dist/node/chunks/node.js:13473"
+          ],
+          "disposition": "noticed",
+          "reason": "The two banners identify postcss-load-config and object-assign, both named in Vite's bundled licence.",
+          "notice": "vite:LICENSE.md",
+          "anchors": [
+            "## postcss-load-config",
+            "## object-assign"
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "This file is refactored into TypeScript based on",
+          "locations": [
+            "dist/node/chunks/node.js:8282"
+          ],
+          "disposition": "noticed",
+          "reason": "The next source line names WMR's plugin container, followed by the full WMR licence.",
+          "notice": "wmr:dist/node/chunks/node.js",
+          "anchors": [
+            "Copyright (c) 2020 The Preact Authors"
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Copyright (c) 2020 The Preact Authors",
+          "locations": [
+            "dist/node/chunks/node.js:8290"
+          ],
+          "disposition": "noticed",
+          "reason": "Vite ships WMR's MIT text verbatim inside its plugin container source.",
+          "notice": "wmr:dist/node/chunks/node.js",
+          "anchors": [
+            "Copyright (c) 2020 The Preact Authors"
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Copyright (c) 2014-2018, Jon Schlinkert.",
+          "locations": [
+            "dist/node/chunks/node.js:9294"
+          ],
+          "disposition": "noticed",
+          "reason": "The source banner names normalize-path, whose licence is bundled by Vite.",
+          "notice": "vite:LICENSE.md",
+          "anchors": [
+            "## normalize-path"
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Copyright (c) 2014-2016, Jon Schlinkert.",
+          "locations": [
+            "dist/node/chunks/node.js:9388"
+          ],
+          "disposition": "noticed",
+          "reason": "The source banner names is-extglob, whose licence is bundled by Vite.",
+          "notice": "vite:LICENSE.md",
+          "anchors": [
+            "## is-extglob"
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Licensed under the MIT License.",
+          "locations": [
+            "dist/node/chunks/node.js:9389",
+            "dist/node/chunks/node.js:9853"
+          ],
+          "disposition": "noticed",
+          "reason": "The source banners name is-extglob and fill-range, both covered by Vite's bundled licence.",
+          "notice": "vite:LICENSE.md",
+          "anchors": [
+            "## is-extglob",
+            "## braces, fill-range, is-number"
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Copyright (c) 2014-2017, Jon Schlinkert.",
+          "locations": [
+            "dist/node/chunks/node.js:9406"
+          ],
+          "disposition": "noticed",
+          "reason": "The source banner names is-glob, whose licence is bundled by Vite.",
+          "notice": "vite:LICENSE.md",
+          "anchors": [
+            "## is-glob"
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Copyright (c) 2014-present, Jon Schlinkert.",
+          "locations": [
+            "dist/node/chunks/node.js:9640",
+            "dist/node/chunks/node.js:9852"
+          ],
+          "disposition": "noticed",
+          "reason": "The source banners are for is-number and fill-range, covered together by Vite.",
+          "notice": "vite:LICENSE.md",
+          "anchors": [
+            "## braces, fill-range, is-number"
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Copyright (c) 2015-present, Jon Schlinkert.",
+          "locations": [
+            "dist/node/chunks/node.js:9654"
+          ],
+          "disposition": "noticed",
+          "reason": "The source banner names to-regex-range, whose licence is bundled by Vite.",
+          "notice": "vite:LICENSE.md",
+          "anchors": [
+            "## to-regex-range"
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Based on this answer on SO: https://stackoverflow.com/a/11781404/1358405",
+          "locations": [
+            "dist/node/chunks/node.js:12292"
+          ],
+          "disposition": "outside-served-output",
+          "reason": "This Chokidar filesystem permission check is packaged in Vite's Node watcher. Foundry serves the Vite browser helpers, and the Node watcher is absent from their module graph.",
+          "upstream": "Gabriel Llamas, https://stackoverflow.com/a/11781404/1358405 (CC BY-SA 3.0)."
+        },
+        {
+          "kind": "source-marker",
+          "text": "The following is modified based on source found in",
+          "locations": [
+            "dist/node/chunks/node.js:15619"
+          ],
+          "disposition": "noticed",
+          "reason": "The next source line identifies Create React App's browser opener.",
+          "notice": "create-react-app:LICENSE",
+          "anchors": [
+            "Facebook, Inc."
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "A very simple job queue with adjustable concurrency. Adapted from",
+          "locations": [
+            "dist/node/chunks/node.js:22028"
+          ],
+          "disposition": "noticed",
+          "reason": "The bundled ws limiter credits async-limiter on the next source line.",
+          "notice": "async-limiter:LICENSE",
+          "anchors": [
+            "Copyright (c) 2017 Samuel Reed"
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "Ported from https://www.cl.cam.ac.uk/%7Emgk25/ucs/utf8_check.c by",
+          "locations": [
+            "dist/node/chunks/node.js:22553"
+          ],
+          "disposition": "outside-served-output",
+          "reason": "The port is in Vite's Node WebSocket server validation module, outside the Foundry browser module graph.",
+          "upstream": "Markus Kuhn, https://www.cl.cam.ac.uk/~mgk25/ucs/utf8_check.c (https://www.cl.cam.ac.uk/~mgk25/short-license.html)."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Returns the bound address, the address family name, and port of the server",
+          "locations": [
+            "dist/node/chunks/node.js:25248"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the Node tool's inputs, behavior or configuration."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Credits \\@csr632 via #837",
+          "locations": [
+            "dist/node/chunks/node.js:28019"
+          ],
+          "disposition": "outside-served-output",
+          "reason": "The credit is on Vite's Node CommonJS import transform in its tooling bundle. The transform runs while preparing imports and its implementation is absent from Foundry's served modules.",
+          "upstream": "Vite contributor @csr632, credited in the upstream archive via https://github.com/vitejs/vite/pull/837."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Update the module graph based on a module's updated imports information",
+          "locations": [
+            "dist/node/chunks/node.js:37367",
+            "dist/node/index.d.ts:1190"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the Node tool's inputs, behavior or configuration."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Rewrites the location host/ port on (301 / 302 / 307 / 308) redirects based on requested host/ port.Default: false.",
+          "locations": [
+            "dist/node/index.d.ts:606"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the Node tool's inputs, behavior or configuration."
+        }
+      ]
+    },
+    "caniuse-lite": {
+      "version": "1.0.30001806",
+      "integrity": "sha512-72Cuvd95zbSYPKq6Fhg8eDJRlzgWDf7/mtoZv6Qe/DYNCEBdNxoA3+rZAU2ZhGCpZlns3EssFavaZomckT5Uuw==",
+      "findings": [
+        {
+          "kind": "licence-file",
+          "file": "LICENSE",
+          "disposition": "noticed",
+          "notice": "caniuse-lite:LICENSE"
+        }
+      ]
+    },
+    "@hey-api/openapi-ts": {
+      "version": "0.99.0",
+      "integrity": "sha512-SePU/5oEWWkvUBYmvzdYRctseoLuskyhs4ET0RvLIcmzc8yLQoA2R+KtBIQ8bPsoSUB0m4E5SmBnl6aGSA0szQ==",
+      "findings": [
+        {
+          "kind": "licence-file",
+          "file": "LICENSE.md",
+          "disposition": "noticed",
+          "notice": "@hey-api/openapi-ts:LICENSE.md"
+        },
+        {
+          "kind": "source-marker",
+          "text": "copied from Nuxt",
+          "locations": [
+            "dist/clients/nuxt/types.ts:33"
+          ],
+          "disposition": "noticed",
+          "reason": "The archive's Nuxt client template identifies its KeysOf type as Nuxt code.",
+          "notice": "nuxt:LICENSE",
+          "anchors": [
+            "Nuxt Team"
+          ]
+        },
+        {
+          "kind": "source-marker",
+          "text": "build ofetch options with stable retry logic based on body repeatability",
+          "locations": [
+            "dist/clients/ofetch/client.ts:132"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Computes whether output should be multiline based on layout setting and element count.",
+          "locations": [
+            "dist/index.d.mts:1550",
+            "dist/init-D6Y8JFUS.mjs.map::../src/ts-dsl/mixins/layout.ts:7"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Customize the faker method based on property names.",
+          "locations": [
+            "dist/index.d.mts:2596"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "maxCallDepth: number; /** Faker method customization based on property name",
+          "locations": [
+            "dist/index.d.mts:2668"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Controls generation of TypeScript types based on the generated Arktype schemas.",
+          "locations": [
+            "dist/index.d.mts:8053",
+            "dist/index.d.mts:8131",
+            "dist/index.d.mts:8201",
+            "dist/index.d.mts:8239",
+            "dist/index.d.mts:8301",
+            "dist/index.d.mts:8352",
+            "dist/index.d.mts:8379",
+            "dist/index.d.mts:8398",
+            "dist/index.d.mts:8410",
+            "dist/index.d.mts:8432"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Returns an empty/fallback schema for a layer based on its `whenEmpty` config.",
+          "locations": [
+            "dist/index.d.mts:9504",
+            "dist/index.d.mts:10340"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Returns an optional schema based on the layer's config.",
+          "locations": [
+            "dist/index.d.mts:9512",
+            "dist/index.d.mts:10348"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "// Extract based on custom extension",
+          "locations": [
+            "dist/index.d.mts:9784",
+            "dist/index.d.mts:11147"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Controls generation of TypeScript types based on the generated Zod schemas.",
+          "locations": [
+            "dist/index.d.mts:10473",
+            "dist/index.d.mts:10635",
+            "dist/index.d.mts:10774",
+            "dist/index.d.mts:10907",
+            "dist/index.d.mts:11034",
+            "dist/index.d.mts:11158",
+            "dist/index.d.mts:11288",
+            "dist/index.d.mts:11386",
+            "dist/index.d.mts:11493"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "conditionally included based on `options.includeOptional`:",
+          "locations": [
+            "dist/init-D6Y8JFUS.mjs:6023",
+            "dist/init-D6Y8JFUS.mjs.map::../src/plugins/@faker-js/faker/v10/toAst/object.ts:12"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "\"Provide a number between 0 and 1 to randomly include based on that probability.\",",
+          "locations": [
+            "dist/init-D6Y8JFUS.mjs:6858"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "\"Provide a number between 0 and 1 to randomly use defaults based on that probability.\",",
+          "locations": [
+            "dist/init-D6Y8JFUS.mjs:6862"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Returns paths to client bundle files based on execution context",
+          "locations": [
+            "dist/init-D6Y8JFUS.mjs:7036",
+            "dist/init-D6Y8JFUS.mjs.map::../src/generate/client.ts:17"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Inspired by:",
+          "locations": [
+            "dist/init-D6Y8JFUS.mjs:12044",
+            "dist/init-D6Y8JFUS.mjs.map::../src/plugins/msw/shared/sort.ts:20"
+          ],
+          "disposition": "outside-served-output",
+          "reason": "The MSW generator sorts mock route handlers. Foundry configures the fetch client, TypeScript and SDK plugins, so no MSW route sorter is copied into or served with the generated client.",
+          "upstream": "React Router route ranking (https://reactrouter.com/6.28.0/start/concepts#ranking-routes) and Luke Edwards's route-sort (https://github.com/lukeed/route-sort)."
+        },
+        {
+          "kind": "source-marker",
+          "text": "TODO: based on nodeBuiltins set",
+          "locations": [
+            "dist/init-D6Y8JFUS.mjs.map::../src/ts-dsl/utils/render-utils.ts:98"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Optional property: conditionally spread based on options.includeOptional",
+          "locations": [
+            "dist/init-D6Y8JFUS.mjs.map::../src/plugins/@faker-js/faker/v10/toAst/object.ts:57"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "'Provide a number between 0 and 1 to randomly include based on that probability.',",
+          "locations": [
+            "dist/init-D6Y8JFUS.mjs.map::../src/plugins/@faker-js/faker/v10/plugin.ts:20"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "'Provide a number between 0 and 1 to randomly use defaults based on that probability.',",
+          "locations": [
+            "dist/init-D6Y8JFUS.mjs.map::../src/plugins/@faker-js/faker/v10/plugin.ts:30"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        },
+        {
+          "kind": "source-marker",
+          "text": "Generate inline object type with sanitized param names derived from the",
+          "locations": [
+            "dist/init-D6Y8JFUS.mjs.map::../src/plugins/msw/shared/handler.ts:192"
+          ],
+          "disposition": "not-third-party",
+          "reason": "This sentence describes the generator's configuration, inferred values or generated types."
+        }
+      ]
+    }
+  },
+  "supplemental": {
+    "alien-signals": [
+      "LICENSE"
+    ],
+    "async-limiter": [
+      "LICENSE"
+    ],
+    "create-react-app": [
+      "LICENSE"
+    ],
+    "enhanced-resolve": [
+      "LICENSE"
+    ],
+    "glob-parent": [
+      "LICENSE"
+    ],
+    "is-glob": [
+      "LICENSE"
+    ],
+    "murmurhash3-gc": [
+      "cjs/react-dom-server.browser.development.js"
+    ],
+    "nuxt": [
+      "LICENSE"
+    ],
+    "rxjs": [
+      "LICENSE.txt"
+    ],
+    "tsconfig-paths-webpack-plugin": [
+      "LICENSE"
+    ],
+    "wmr": [
+      "dist/node/chunks/node.js"
+    ]
+  }
+}
