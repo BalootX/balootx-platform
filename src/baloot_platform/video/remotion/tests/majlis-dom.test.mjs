@@ -438,20 +438,24 @@ test("the calibration table qualifies exact red notice checkpoints and excludes 
     const rect = (left, top, width, height) => ({left, top, right: left + width, bottom: top + height});
     const name = rect(200, 400, 180, 40);
     const groups = {
-      promptPill: reveal ? [] : [rect(400, 280, 200, 100)],
-      namePills: [rect(40, 400, 100, 40), name, rect(900, 400, 100, 40), ...(reveal ? [rect(750, 400, 100, 40)] : [])],
+      promptPill: reveal ? [] : [rect(400, 550, 200, 100)],
+      namePills: [rect(80, 400, 100, 40), name, rect(900, 400, 100, 40), ...(reveal ? [rect(750, 400, 100, 40)] : [])],
       buyerBadge: [rect(200, 436.1748046875, 167.578125, 50)],
       dealerBadge: [rect(150, 500, 100, 40)],
       choiceBox: reveal ? [rect(400, 630, 200, 60)] : [],
-      researchNotice: [rect(40, 40, 1000, 116)],
-      broadcastHud: [rect(40, 175, 1000, 50)],
+      researchNotice: [rect(80, 260, 920, 116)],
+      broadcastHud: [rect(80, 190, 920, 50)],
+      answerBadge: reveal ? [rect(390, 610, 220, 100)] : [],
+      cards: [rect(220, 435, 40, 65), rect(660, 1350, 220, 300)],
+      callouts: [rect(250, 1150, 140, 90)],
     };
     const roles = Object.fromEntries(Object.entries(groups).map(([role, rectangles]) => [role, {
       matchedCount: rectangles.length,
       items: rectangles.map((bounds, index) => ({id: `${role}:${index}`, visible: true, ...bounds})),
     }]));
     const binding = {mode: "qualification", tableSha256: table.tableSha256};
-    const expected = {phase, frame: 30, width: 1080, height: 1920, binding, playDecision: true};
+    const presentation = {safe_areas: {profile: "synthetic", top_px: 180, right_px: 60, bottom_px: 240, left_px: 80}};
+    const expected = {phase, frame: 30, width: 1080, height: 1920, binding, playDecision: true, presentation};
     const row = {...expected, schemaVersion: 1, measurementMethod: "DOM.getBoundingClientRect",
       coordinateSpace: "composition_pixels", rootRect: {left: 0, top: 0, width: 1080, height: 1920}, roles};
     const result = checkLayoutGeometry(row, expected, table);
@@ -467,7 +471,7 @@ test("the calibration table qualifies exact red notice checkpoints and excludes 
       {...row, binding: measurementBinding}, {...expected, binding: measurementBinding}, measurementTable,
     ).status, "measured");
     for (const [role, bounds] of [
-      ["broadcastHud", rect(40, 155, 1000, 50)],
+      ["broadcastHud", rect(80, 250, 920, 50)],
       ["dealerBadge", name],
       ["buyerBadge", rect(200, 430, 167.578125, 50)],
       ["buyerBadge", rect(200, 436.1748046875, 170, 50)],
@@ -490,6 +494,73 @@ test("the calibration table qualifies exact red notice checkpoints and excludes 
     assert.equal(isolated.gate.checkLayoutGeometry(
       {...row, binding: repinnedBinding}, {...expected, binding: repinnedBinding}, repinnedTable,
     ).status, "passed");
+  }
+});
+
+test("the layout gate enforces the bundle safe area on every checkpoint", async () => {
+  const table = await loadLayoutTable();
+  const safeAreas = {profile: "vertical_social_v1", left_px: 80, top_px: 180, right_px: 60, bottom_px: 240};
+  const presentation = {safe_areas: safeAreas};
+  const binding = {mode: "qualification", tableSha256: table.tableSha256};
+  const rect = (left, top, right, bottom) => ({left, top, right, bottom});
+  const inside = rect(100, 900, 200, 1000);
+  for (const [phase, frame] of [["hook", 30], ["question", 100], ["reveal", 180]]) {
+    const reveal = phase === "reveal";
+    const expected = {phase, frame, width: 1080, height: 1920, binding, playDecision: true, presentation};
+    const groups = {
+      researchNotice: [rect(120, 200, 960, 316)],
+      broadcastHud: [rect(120, 330, 960, 380)],
+      promptPill: reveal ? [] : [rect(400, 500, 600, 580)],
+      namePills: [rect(90, 410, 190, 450), rect(200, 410, 300, 450), rect(700, 410, 800, 450),
+        ...(reveal ? [rect(850, 410, 950, 450)] : [])],
+      buyerBadge: [rect(100, 600, 220, 680)],
+      dealerBadge: [rect(850, 600, 950, 680)],
+      choiceBox: reveal ? [rect(400, 620, 500, 700)] : [],
+      answerBadge: reveal ? [rect(390, 610, 510, 710)] : [],
+      cards: [inside],
+      callouts: [rect(250, 1150, 390, 1240)],
+    };
+    const roles = Object.fromEntries(Object.entries(groups).map(([role, rectangles]) => [role, {
+      matchedCount: rectangles.length,
+      items: rectangles.map((bounds, index) => ({id: `${role}:${index}`, visible: true, ...bounds})),
+    }]));
+    const row = {...expected, schemaVersion: 1, measurementMethod: "DOM.getBoundingClientRect",
+      coordinateSpace: "composition_pixels", rootRect: {left: 0, top: 0, width: 1080, height: 1920}, roles};
+    const withBounds = (role, bounds) => {
+      const candidate = structuredClone(row);
+      Object.assign(candidate.roles[role].items[0], bounds);
+      return candidate;
+    };
+    assert.equal(checkLayoutGeometry(row, expected, table).status, "passed");
+    const touchesAllEdges = withBounds("cards", rect(80, 180, 1020, 1680));
+    assert.equal(checkLayoutGeometry(touchesAllEdges, expected, table).status, "passed");
+    for (const [role, bounds, overflow] of [
+      ["cards", rect(100, 179.5, 200, 260), {top: 0.5}],
+      ["dealerBadge", rect(960, 600, 1022, 680), {right: 2}],
+      ["cards", rect(100, 1650, 200, 1683), {bottom: 3}],
+      ["buyerBadge", rect(76, 600, 170, 680), {left: 4}],
+      ["cards", rect(75, 174, 170, 260), {top: 6, left: 5}],
+      ["callouts", rect(1000, 1150, 1081, 1240), {right: 61}],
+      ["researchNotice", rect(40, 40, 1040, 156), {top: 140, right: 20, left: 40}],
+      ...(reveal ? [["answerBadge", rect(950, 610, 1021, 710), {right: 1}]] : []),
+    ]) {
+      const candidate = withBounds(role, bounds);
+      assert.throws(() => checkLayoutGeometry(candidate, expected, table), error => {
+        assert.match(error.message, new RegExp(`layout gate ${phase} frame ${frame}: vertical_social_v1 safe area.*${role}:0`));
+        for (const [edge, px] of Object.entries(overflow)) assert.ok(error.message.includes(`${edge} ${px}px`));
+        assert.deepEqual(error.validation.safeAreaViolations, [{id: `${role}:0`, overflow}]);
+        return true;
+      });
+    }
+    const measure = {...binding, mode: "measurement"};
+    assert.throws(() => checkLayoutGeometry(
+      {...withBounds("researchNotice", rect(40, 40, 1040, 156)), binding: measure},
+      {...expected, binding: measure}, table,
+    ), /safe area.*researchNotice:0.*top 140px/);
+    for (const config of [undefined, {...safeAreas, left_px: -1}, {...safeAreas, bottom_px: 1920}]) {
+      assert.throws(() => checkLayoutGeometry(row, {...expected, presentation: {safe_areas: config}}, table),
+        /invalid presentation\.safe_areas/);
+    }
   }
 });
 

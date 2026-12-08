@@ -186,7 +186,8 @@ for (const [name, frame, phase, completedPlayCount] of checkpoints) {
     const row = {...geometry, source: `${name}.png`, pngSha256: pngHash(await readFile(stillPath), width, height)};
     layoutEvidence.items.push(row);
     try {
-      row.validation = checkLayoutGeometry(geometry, {...geometryFrame, width, height, playDecision, binding: layoutEvidence.binding}, table);
+      row.validation = checkLayoutGeometry(geometry, {...geometryFrame, width, height, playDecision,
+        binding: layoutEvidence.binding, presentation: bundleData.presentation}, table);
     } catch (error) {
       row.validation = error.validation ?? {status: "failed", error: String(error)};
       layoutEvidence.status = "failed";
