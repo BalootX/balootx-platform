@@ -64,12 +64,22 @@ def quarantine_config(root, tmp_path):
     for workflow in (root / ".github/workflows").glob("*.y*ml"):
         (workflows / workflow.name).write_bytes(workflow.read_bytes())
     (tmp_path / "tests").mkdir()
-    (tmp_path / "pytest.ini").write_text("[pytest]\nmarkers = quarantine_protected\n", encoding="utf-8")
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\nmarkers =\n    quarantine_protected\n    quarantine_eligible\n", encoding="utf-8",
+    )
 
     def write(rows):
         policy.write_text(json.dumps({"schemaVersion": 1, "tests": rows}), encoding="utf-8")
+        declarations = {}
         for row in rows:
-            (tmp_path / row["nodeid"].split("::")[0]).touch()
+            file, _, node = row["nodeid"].partition("::")
+            declarations.setdefault(file, set()).add(node.split("[", 1)[0].split("::")[-1])
+        for file, names in declarations.items():
+            (tmp_path / file).write_text(
+                "import pytest\n" + "".join(
+                    f"@pytest.mark.quarantine_eligible\ndef {name}(): pass\n" for name in sorted(names) if name
+                ), encoding="utf-8",
+            )
         return policy
 
     return write
@@ -135,6 +145,7 @@ def test_flaky_quarantine_refuses_protected_names_and_project_enforcement(tmp_pa
     "tests/test_research_ortools_nonplay_observation.py::test_project_disclosure_is_governed_and_path_dependent",
     "tests/test_observer_information_projection.py::test_runtime_rank_policy_is_optional_and_events_are_redacted",
     "tests/test_scene_timeline.py::test_scene_rejects_hidden_or_future_information",
+    "tests/test_research_information_set_evidence.py::test_missing_action_or_hidden_state_method_fails_closed",
 ])
 def test_existing_protected_contracts_are_ineligible(root, tmp_path, quarantine_config, node):
     path, name = node.split("::")
@@ -148,6 +159,7 @@ def test_all_critical_and_fixed_workflow_test_nodes_are_protected(root, tmp_path
     protected = flaky_quarantine.protected_paths(root)
     assert {
         "tests/test_observer_information_projection.py", "tests/test_research_v4_observer_safety.py",
+        "tests/test_research_information_set_evidence.py",
         "tests/test_scene_timeline.py", "tests/test_local_cpu_launcher.py", "tests/test_package_resources.py",
     } <= protected
 
@@ -165,6 +177,32 @@ def test_all_critical_and_fixed_workflow_test_nodes_are_protected(root, tmp_path
                 quarantine_config([quarantine_row(node)])
                 with pytest.raises(ValueError, match="protected test"):
                     flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
+
+
+def test_quarantine_refuses_unclassified_and_transitively_linked_tests(tmp_path, quarantine_config):
+    file = tmp_path / "tests/test_example.py"
+    quarantine_config([quarantine_row()])
+    file.write_text("def test_example(): pass\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="declare quarantine eligibility"):
+        flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
+    quarantine_config([quarantine_row()])
+    assert FLAKY_NODE in flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
+    (tmp_path / "docs").mkdir()
+    agents = tmp_path / "AGENTS.md"
+    agents.write_text(
+        agents.read_text(encoding="utf-8").replace(
+            "| [Projection](tests/test_observer_information_projection.py)",
+            "| [Indirect enforcement](docs/rules.md#enforcement) and [Projection](tests/test_observer_information_projection.py)",
+        ), encoding="utf-8",
+    )
+    (tmp_path / "docs/rules.md").write_text(
+        "# Rules\n\n## Enforcement\n[See proof](receipt.md)\n", encoding="utf-8",
+    )
+    (tmp_path / "docs/receipt.md").write_text(
+        "[Test](../tests/test_example.py#test_example) and [rules](rules.md#enforcement)\n", encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="protected test"):
+        flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
 
 
 def capture_signature(root, source, *, node=FLAKY_NODE, **globals_):
@@ -196,6 +234,8 @@ def capture_signature(root, source, *, node=FLAKY_NODE, **globals_):
     (15, "fail", 1, "failed", "call failed"),
     (14, "protected", 4, None, None),
     (14, "observer_protected", 4, None, None),
+    (14, "unclassified", 4, None, None),
+    (14, "runtime_unclassified", 4, None, None),
     (14, "missing", 4, None, None),
     (15, "deselected", 4, None, None),
     (14, "invalid", 4, None, None),
@@ -203,9 +243,12 @@ def capture_signature(root, source, *, node=FLAKY_NODE, **globals_):
 def test_flaky_quarantine_pytest_execution(
     root, tmp_path, quarantine_config, monkeypatch, day, mode, exit_code, outcome, summary_status,
 ):
-    node = ("tests/test_scene_timeline.py::test_scene_rejects_hidden_or_future_information"
+    node = ("tests/test_research_information_set_evidence.py::test_missing_action_or_hidden_state_method_fails_closed"
             if mode == "observer_protected" else FLAKY_NODE)
+    if mode == "missing":
+        node += "[absent]"
     test_file, test_name = node.split("::")
+    test_name = test_name.split("[", 1)[0]
     row = quarantine_row(node)
     if mode == "invalid":
         row.pop("bug")
@@ -213,7 +256,10 @@ def test_flaky_quarantine_pytest_execution(
         "from datetime import date\nfrom functools import partial\nfrom pathlib import Path\n"
         "from ci import flaky_quarantine\n"
         "flaky_quarantine.load = partial(flaky_quarantine.load, "
-        f"root=Path(__file__).parent, today=date(2026, 12, {day}))\n",
+        f"root=Path(__file__).parent, today=date(2026, 12, {day}))\n"
+        + ("def pytest_collection_modifyitems(items):\n"
+           "    for item in items:\n"
+           "        item.own_markers.clear()\n" if mode == "runtime_unclassified" else ""),
         encoding="utf-8",
     )
     source = "from pathlib import Path\nimport pytest\n"
@@ -234,9 +280,10 @@ def test_flaky_quarantine_pytest_execution(
     if mode == "collection_failure":
         source += "raise RuntimeError('collection failure')\n"
     if mode == "protected":
-        source += "@pytest.mark.quarantine_protected\n"
-    name = "test_other" if mode == "missing" else test_name
-    source += f"def {name}():\n    with Path('calls').open('a') as calls:\n        calls.write('call\\n')\n"
+        source += "pytestmark = pytest.mark.quarantine_protected\n"
+    if mode != "unclassified":
+        source += "@pytest.mark.quarantine_eligible\n"
+    source += f"def {test_name}():\n    with Path('calls').open('a') as calls:\n        calls.write('call\\n')\n"
     if mode == "call_skip":
         source += "    pytest.skip('call skip')\n"
     elif mode == "shared_helper":
@@ -264,6 +311,7 @@ def test_flaky_quarantine_pytest_execution(
     assert result.returncode == exit_code, result.stdout + result.stderr
     if summary_status is None:
         error = {"protected": "names a protected test", "observer_protected": f"protected test: {node}",
+                 "unclassified": "declare quarantine eligibility", "runtime_unclassified": "declare quarantine eligibility",
                  "missing": "were not collected",
                  "invalid": "entry 1", "deselected": "were deselected", "collection_failure": "collection failure",
                  "usage_failure": "unrecognized arguments: --quarantine-nonexistent"}
@@ -549,6 +597,7 @@ def test_flaky_signature_cannot_transfer_when_equal_condition_branches_are_reord
     (True, "oversized", "at most 10"), (True, "etag", "protected test"),
     (True, "enforcement", "protected test"), (True, "observer", "protected test"),
     (True, "expiry", "14 days"), (True, "schema", "schemaVersion"),
+    (True, "linked", "protected test"), (True, "unclassified", "declare quarantine eligibility"),
 ])
 def test_quarantine_run_check_uses_protected_git_bytes(root, tmp_path, base_checker, fault, diagnostic):
     ci = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
@@ -573,6 +622,14 @@ def test_quarantine_run_check_uses_protected_git_bytes(root, tmp_path, base_chec
         for path in helpers + authority:
             (workspace / path).parent.mkdir(parents=True, exist_ok=True)
             (workspace / path).write_bytes((root / path).read_bytes())
+        if fault == "linked":
+            agents = workspace / "AGENTS.md"
+            agents.write_text(agents.read_text(encoding="utf-8").replace(
+                "[Projection](tests/test_observer_information_projection.py)", "[Evidence](docs/enforcement.md)",
+            ), encoding="utf-8")
+            linked = workspace / "docs/enforcement.md"
+            linked.parent.mkdir()
+            linked.write_text("[Evidence test](../tests/test_example.py)\n", encoding="utf-8")
     git("add", ".")
     git("commit", "-qm", "protected main")
     base = git("rev-parse", "HEAD")
@@ -584,18 +641,21 @@ def test_quarantine_run_check_uses_protected_git_bytes(root, tmp_path, base_chec
     nodes = {
         "etag": "tests/test_configuration_draft_governance.py::test_sqlite_draft_patch_uses_etag_and_keeps_published_immutable",
         "enforcement": "tests/test_package_resources.py::test_example",
-        "observer": "tests/test_scene_timeline.py::test_scene_rejects_hidden_or_future_information",
+        "observer": "tests/test_research_information_set_evidence.py::test_missing_action_or_hidden_state_method_fails_closed",
     }
     if fault:
         node = nodes.get(fault, FLAKY_NODE)
         test_file = workspace / node.split("::", 1)[0]
         test_file.parent.mkdir()
-        test_file.touch()
+        marker = "" if fault == "unclassified" else "@pytest.mark.quarantine_eligible\n"
+        test_file.write_text(f"import pytest\n{marker}def {node.split('::')[-1]}(): pass\n", encoding="utf-8")
         row = quarantine_row(node)
         if fault == "expiry":
             row["expires"] = "2026-12-16"
         entries = [row] * (11 if fault == "oversized" else 1)
         policy.write_text(json.dumps({"schemaVersion": 2 if fault == "schema" else 1, "tests": entries}), encoding="utf-8")
+    if fault == "linked":
+        (workspace / "docs/enforcement.md").write_text("Candidate removes the link.\n", encoding="utf-8")
     git("add", ".")
     git("commit", "-qm", "candidate")
     env = dict(os.environ, RUNNER_TEMP=str(tmp_path), POLICY_BASE=base, GITHUB_SHA=git("rev-parse", "HEAD"),

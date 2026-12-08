@@ -1618,14 +1618,9 @@ jobs:
             # Bootstrap requires an empty list until the checker lands on main.
             printf '{\n  "schemaVersion": 1,\n  "tests": []\n}\n' | cmp - "$trusted/ci/flaky-quarantine.json"
           else
-            for file in "$checker" ci/flaky_quarantine.py ci/critical_review.py ci/critical-paths.json AGENTS.md; do
-              git cat-file blob "$POLICY_BASE:$file" > "$trusted/$file"
-            done
-            git ls-tree -r --name-only "$POLICY_BASE" -- .github/workflows |
-              while IFS= read -r file; do
-                [[ "$file" == .github/workflows/*.yml || "$file" == .github/workflows/*.yaml ]] || continue
-                git cat-file blob "$POLICY_BASE:$file" > "$trusted/$file"
-              done
+            git archive "$POLICY_BASE" -- '*.md' .github/workflows "$checker" \
+              ci/flaky_quarantine.py ci/critical_review.py ci/critical-paths.json |
+              tar -xf - -C "$trusted"
             git cat-file blob "$POLICY_BASE:ci/flaky-quarantine.json" > "$trusted/base-policy.json"
             python3 -I -S -B "$trusted/$checker" "$GITHUB_WORKSPACE" "$trusted/base-policy.json"
           fi

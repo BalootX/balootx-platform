@@ -556,7 +556,7 @@ def _assert_historical_golden_entry(root: Path, output: Path, entry: dict) -> No
     ], "video file digest differs"
 
 
-@pytest.mark.requires_private_inputs
+@pytest.mark.requires_private_inputs("BALOOTX_PRIVATE_GOLDENS_DIR")
 def test_historical_golden_media_is_intact_but_not_currently_admissible(root: Path) -> None:
     originals = os.environ.get("BALOOTX_PRIVATE_GOLDENS_DIR")
     assert originals, "needs private original artifacts"

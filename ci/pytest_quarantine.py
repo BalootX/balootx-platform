@@ -42,8 +42,12 @@ def pytest_collection_modifyitems(session, config, items):
     if missing := required - selected:
         raise pytest.UsageError(f"{flaky_quarantine.POLICY} nodes were not collected or were deselected: {', '.join(sorted(missing))}")
     for item in initial_items:
-        if item.nodeid in entries and item.get_closest_marker(flaky_quarantine.PROTECTED_MARKER):
+        if item.nodeid not in entries:
+            continue
+        if item.get_closest_marker(flaky_quarantine.PROTECTED_MARKER):
             raise pytest.UsageError(f"{flaky_quarantine.POLICY} names a protected test: {item.nodeid}")
+        if not any(mark.name == flaky_quarantine.ELIGIBLE_MARKER for mark in item.own_markers):
+            raise pytest.UsageError(f"{flaky_quarantine.POLICY} test does not declare quarantine eligibility: {item.nodeid}")
     config.stash[_SELECTED] = required
     return result
 

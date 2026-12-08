@@ -22,6 +22,7 @@ LANE_MARKERS = {
     "posix": {"requires_windows", "requires_capped_windows", "requires_private_inputs"},
     "nt": {"requires_posix", "requires_capped_windows", "requires_private_inputs"},
 }
+PRIVATE_MARKER = "requires_private_inputs"
 
 
 def reject_failure_lists(root: Path) -> None:
@@ -32,20 +33,63 @@ def reject_failure_lists(root: Path) -> None:
             raise ValueError(f"CI has only one failure list: remove {path.relative_to(root)}")
 
 
-def lane_deselections(root: Path, file: str, system: str) -> set[str]:
-    """Read platform and input prerequisites from the test declarations."""
-    markers = {f"pytest.mark.{name}" for name in LANE_MARKERS[system]}
+def test_declarations(root: Path, file: str) -> dict[str, tuple[str, str | None]]:
+    """Read the single routing prerequisite declared on each test."""
+    markers = set.union(*LANE_MARKERS.values())
 
     def in_scope(statements, prefix):
         for statement in statements:
             if isinstance(statement, ast.ClassDef):
                 yield from in_scope(statement.body, f"{prefix}{statement.name}::")
-            elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
-                ast.unparse(decorator) in markers for decorator in statement.decorator_list
-            ):
-                yield prefix + statement.name
+            elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name.startswith("test_"):
+                node = prefix + statement.name
+                routes = []
+                for decorator in statement.decorator_list:
+                    mark = decorator.func if isinstance(decorator, ast.Call) else decorator
+                    qualified = ast.unparse(mark)
+                    name = qualified.removeprefix("pytest.mark.")
+                    if qualified.startswith("pytest.mark.") and name in markers:
+                        routes.append((name, decorator))
+                if not routes:
+                    continue
+                if len(routes) != 1:
+                    raise ValueError(f"{node}: test routing declarations must name one prerequisite")
+                name, decorator = routes[0]
+                variable = None
+                if name == PRIVATE_MARKER:
+                    if (not isinstance(decorator, ast.Call) or decorator.keywords or len(decorator.args) != 1
+                            or not isinstance(decorator.args[0], ast.Constant)
+                            or not isinstance(decorator.args[0].value, str)
+                            or not re.fullmatch(r"BALOOT[A-Z0-9_]+", decorator.args[0].value)):
+                        raise ValueError(f"{node}: private history requires a named input")
+                    variable = decorator.args[0].value
+                elif isinstance(decorator, ast.Call):
+                    raise ValueError(f"{node}: platform declarations take no arguments")
+                yield node, (name, variable)
 
-    return set(in_scope(ast.parse((root / file).read_bytes(), filename=file).body, file + "::"))
+    source = (root / file).read_bytes()
+    if b"requires_" not in source:
+        return {}
+    return dict(in_scope(ast.parse(source, filename=file).body, file + "::"))
+
+
+def lane_deselections(root: Path, file: str, system: str) -> set[str]:
+    return {node for node, (mark, _) in test_declarations(root, file).items() if mark in LANE_MARKERS[system]}
+
+
+def release_prerequisites(root: Path, files: set[str], system: str) -> dict[str, str]:
+    skipped = {}
+    for file in sorted(files):
+        for node, (mark, variable) in test_declarations(root, file).items():
+            if mark not in LANE_MARKERS[system]:
+                continue
+            if variable:
+                supplied = os.environ.get(variable)
+                if not supplied or not Path(supplied).exists():
+                    skipped[node] = f"optional historical input {variable} is unavailable"
+            else:
+                skipped[node] = "requires the platform or capped launcher selected by hosted CI"
+    return skipped
 
 
 def planned_deselections(nodes, selectors: set[str]) -> set[str]:

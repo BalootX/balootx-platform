@@ -185,6 +185,36 @@ def test_release_verifier_has_a_measured_source_suite_budget_and_node_progress(
     assert 'timeout=PYTHON_SUITE_TIMEOUT_SECONDS' in source
 
 
+@pytest.mark.parametrize("available", [False, True])
+def test_source_and_container_hold_only_unavailable_historical_comparisons(tmp_path, monkeypatch, available):
+    from scripts import verifier_preflight, verify_release
+
+    (tmp_path / "tests").mkdir()
+    file = "tests/test_release_history_example.py"
+    node = f"{file}::test_historical"
+    (tmp_path / file).write_text(
+        "import pytest\n"
+        "@pytest.mark.requires_private_inputs('BALOOT_SYNTHETIC_HISTORY')\n"
+        "def test_historical(): pass\n"
+        "def test_ordinary(): pass\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(verify_release, "ROOT", tmp_path)
+    monkeypatch.setattr(verifier_preflight, "ROOT", tmp_path)
+    monkeypatch.delenv("BALOOT_SYNTHETIC_HISTORY", raising=False)
+    if available:
+        monkeypatch.setenv("BALOOT_SYNTHETIC_HISTORY", str(tmp_path))
+    source, source_holds = verify_release.source_python_suite()
+    container_holds = {}
+    container = next(command for command in verifier_preflight.container_suite_commands(container_holds) if file in command)
+    assert (f"--deselect={node}" in source) is not available
+    assert (f"--deselect={node}" in container) is not available
+    assert f"--deselect={file}::test_ordinary" not in source + container
+    assert source_holds == container_holds == (
+        {} if available else {node: "optional historical input BALOOT_SYNTHETIC_HISTORY is unavailable"}
+    )
+
+
 def test_release_verifier_preserves_structured_failure_tail(
     root: Path, tmp_path: Path
 ):
@@ -685,7 +715,7 @@ def test_archive_verifier_rebuilds_and_requires_native_backend(root: Path):
 
 @pytest.mark.parametrize(
     ("marker", "status"),
-    [("", "passed"), ("@pytest.mark.requires_private_inputs\n", "passed"),
+    [("", "passed"), ("@pytest.mark.requires_private_inputs('BALOOT_SYNTHETIC_HISTORY')\n", "passed"),
      ("@pytest.mark.skip(reason='unexpected skip')\n", "failed")],
 )
 def test_archive_file_requires_fresh_expected_node_phases(
@@ -721,7 +751,7 @@ def test_archive_file_requires_fresh_expected_node_phases(
     result, = check["results"]
     assert result["returnCode"] == 0
     expected_deselected = verify_archive.SOURCE_ONLY_NODES | (
-        {node} if marker == "@pytest.mark.requires_private_inputs\n" else set()
+        {node} if "requires_private_inputs" in marker else set()
     )
     assert set(result["execution"]["deselected"]) == expected_deselected
     if status == "passed":

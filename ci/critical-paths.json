@@ -97,6 +97,7 @@
     ],
     "project-safety-rules": [
       "tests/test_observer_information_projection.py",
+      "tests/test_research_information_set_evidence.py",
       "tests/test_research_v4_observer_safety.py",
       "tests/test_scene_timeline.py"
     ],

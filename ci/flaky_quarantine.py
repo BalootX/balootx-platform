@@ -3,12 +3,14 @@
 import ast
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
+from collections import deque
 from hashlib import sha256
 import inspect
 import json
 from pathlib import Path
 import re
 from types import TracebackType
+from urllib.parse import unquote, urlsplit
 
 from ci.critical_review import POLICY_PATH as CRITICAL_PATHS, PYTEST_MODULE, path_patterns
 
@@ -16,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 POLICY = "ci/flaky-quarantine.json"
 ENABLED = "BALOOT_CI_FLAKY_QUARANTINE"
 PROTECTED_MARKER = "quarantine_protected"
+ELIGIBLE_MARKER = "quarantine_eligible"
 MAX_TESTS = 10
 DURATION = timedelta(days=14)
 
@@ -36,6 +39,8 @@ _PROTECTED_NAME = re.compile(
     re.IGNORECASE,
 )
 _SUITE_FIELDS = {"body", "orelse", "finalbody", "handlers", "cases"}
+_MARKDOWN_LINK = re.compile(r"\]\(([^\s()]+)\)")
+_HEADING = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$", re.MULTILINE)
 
 
 def _unique_object(pairs):
@@ -53,15 +58,64 @@ def _utc_date(value: str) -> date:
     return date.fromisoformat(value)
 
 
+def _section(markdown: str, anchor: str) -> str:
+    if not anchor:
+        return markdown
+    headings = list(_HEADING.finditer(markdown))
+    for index, heading in enumerate(headings):
+        slug = re.sub(r"[^\w -]", "", heading[2].lower()).replace(" ", "-")
+        if slug == anchor:
+            end = next((later.start() for later in headings[index + 1:] if len(later[1]) <= len(heading[1])),
+                       len(markdown))
+            return markdown[heading.end():end]
+    return ""
+
+
 def _enforcement_tests(root: Path) -> set[str]:
-    limits = (root / "AGENTS.md").read_text(encoding="utf-8").split("## Project limits\n", 1)
-    if len(limits) != 2 or "| Limit | Reason and what to do | Enforcement |" not in limits[1]:
+    agents = root / "AGENTS.md"
+    table = _section(agents.read_text(encoding="utf-8"), "project-limits")
+    if "| Limit | Reason and what to do | Enforcement |" not in table:
         raise ValueError("cannot locate the AGENTS.md Project limits enforcement table")
-    table = limits[1].split("\n## ", 1)[0]
-    return set(re.findall(r"\]\((tests/[^)]+\.py)(?:#[^)]+)?\)", table))
+    cells = [line.split("|")[-2] for line in table.splitlines() if line.startswith("|") and line.endswith("|")]
+    links = deque((agents, link) for link in _MARKDOWN_LINK.findall("\n".join(cells)))
+    visited = set()
+    tests = set()
+    while links:
+        source, link = links.popleft()
+        url = urlsplit(link)
+        if url.scheme or url.netloc:
+            continue
+        target = (source.parent / unquote(url.path)).resolve() if url.path else source
+        if not target.is_relative_to(root) or (target, url.fragment) in visited:
+            continue
+        visited.add((target, url.fragment))
+        relative = target.relative_to(root).as_posix()
+        if PYTEST_MODULE.fullmatch(relative.encode()):
+            tests.add(relative)
+        elif target.suffix.lower() == ".md" and target.is_file():
+            content = _section(target.read_text(encoding="utf-8"), unquote(url.fragment))
+            links.extend((target, ref) for ref in _MARKDOWN_LINK.findall(content))
+    return tests
+
+
+def _declares_eligibility(file: Path, node: str) -> bool:
+    parts = node.split("[", 1)[0].split("::")[1:]
+    body = _source_tree(file.read_bytes()).body
+    for parent in parts[:-1]:
+        classes = [item for item in body if isinstance(item, ast.ClassDef) and item.name == parent]
+        if len(classes) != 1:
+            return False
+        body = classes[0].body
+    definitions = [item for item in body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   and item.name == parts[-1]]
+    if len(definitions) != 1:
+        return False
+    marks = {ast.unparse(mark) for mark in definitions[0].decorator_list}
+    return f"pytest.mark.{ELIGIBLE_MARKER}" in marks and f"pytest.mark.{PROTECTED_MARKER}" not in marks
 
 
 def protected_paths(root: Path, *, checkout: Path | None = None) -> set[str]:
+    root = root.resolve()
     checkout = root if checkout is None else checkout
     config = json.loads((root / CRITICAL_PATHS).read_bytes())
     critical = [
@@ -134,8 +188,10 @@ def load(root: Path = ROOT, *, checkout: Path | None = None, today: date | None 
             added, expires = _utc_date(row["added"]), _utc_date(row["expires"])
             if added > today or expires - added != DURATION:
                 raise ValueError(f"added must be on or before today and expires must be added plus {DURATION.days} days")
+            if not _declares_eligibility(checkout / match["path"], node):
+                raise ValueError(f"test does not declare quarantine eligibility: {node}")
             entries[node] = {**row, "active": today < expires}
-        except ValueError as exc:
+        except (OSError, SyntaxError, ValueError) as exc:
             raise ValueError(f"{POLICY} entry {index}: {exc}") from exc
     return entries
 
