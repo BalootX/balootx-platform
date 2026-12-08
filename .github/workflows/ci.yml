@@ -1270,7 +1270,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/media-stage-logs"
           exec >"$RUNNER_TEMP/media-stage-logs/transition-layout.log" 2>&1
           bundle="$RUNNER_TEMP/transition-layout-bundle.json"
-          PYTHONPATH="$PWD:$PWD/src" python -P - "$bundle" <<'PY'
+          fit="$RUNNER_TEMP/media-stage-logs/notice-fit.json"
+          PYTHONPATH="$PWD:$PWD/src" python -P - "$bundle" "$fit" <<'PY'
           import json
           from pathlib import Path
           import sys
@@ -1285,9 +1286,10 @@ jobs:
           bundle = notice.build_notice_bundle(rules, profile)
           notice.validate_notice_bundle(bundle, notice.engine_round_result(rules))
           Path(sys.argv[1]).write_text(json.dumps(bundle.to_dict(), ensure_ascii=False), encoding="utf-8")
+          Path(sys.argv[2]).write_text(json.dumps(notice.notice_sentence_fit(bundle.value)), encoding="utf-8")
           PY
           cd src/baloot_platform/video/remotion
-          node tests/transition-layout.integration.mjs "$bundle" "$RUNNER_TEMP/media-stage-logs/transition-layout"
+          node tests/transition-layout.integration.mjs "$bundle" "$RUNNER_TEMP/media-stage-logs/transition-layout" "$fit"
       - name: Record render stage status
         if: always()
         timeout-minutes: 1

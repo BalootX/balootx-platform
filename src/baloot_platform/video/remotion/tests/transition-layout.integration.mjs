@@ -9,10 +9,11 @@ import {parseValidatedRenderBundle} from "../scripts/render-options.mjs";
 import {createRenderOutput, writeRenderEvidence} from "../scripts/render-output.mjs";
 import {playbackMotionTiming} from "../src/playback-timing.mjs";
 
-const [inputPath, output] = process.argv.slice(2);
+const [inputPath, output, noticeFitPath] = process.argv.slice(2);
 const repository = fileURLToPath(new URL("../../../../../", import.meta.url));
 const bytes = await readFile(inputPath);
 const bundleData = parseValidatedRenderBundle(bytes);
+const noticeFit = JSON.parse(await readFile(noticeFitPath, "utf8"));
 const table = await loadLayoutTable();
 const {fps} = bundleData.render;
 const {decisionKind, selectedAction} = bundleData.scenes.find(({stage}) => stage === "reveal")
@@ -178,6 +179,7 @@ async function measure(name, frames, {motionFrame, fixture = bundleData, fixture
             if (filename === "layout-geometry.json") geometry = JSON.parse(String(content));
             if (filename === "countdown.txt") row.countdownText = String(content);
             if (filename === "safe-area-geometry.json") row.safeAreaGeometry = JSON.parse(String(content));
+            if (filename === "notice-text.json") row.noticeText = JSON.parse(String(content));
           },
         });
         Object.assign(row, {geometry, pngSha256: pngHash(await readFile(stillPath), width, height)});
@@ -260,6 +262,22 @@ function alignFlagshipFlightFrames(fixture) {
   fixture.timeline.timelineSha256 = sha256(JSON.stringify(canonical(timeline)));
 }
 
+function decisionSetupCheckpoints(fixture) {
+  const setup = fixture.timeline.segments.find(({stage}) => stage === "setup");
+  assert.ok(setup, "the qualified decision fixture includes recorded setup");
+  const {bidHistory, escalationHistory = []} = layer(fixture, "context", "public-lifecycle");
+  assert.ok(bidHistory.length, "the setup includes a recorded bid");
+  const roundCalls = new Set(bidHistory.map(({round = 1}) => round)).size;
+  const actionFrames = setup.durationFrames / (roundCalls + bidHistory.length + 1 + escalationHistory.length);
+  // The decision clip starts setup with a dealer round call, followed by the first bid.
+  return [
+    {phase: "setup", frame: setup.startFrame + Math.floor(1.5 * actionFrames),
+      samples: ["before-purchase"], buyerVisible: false, bidding: true},
+    {phase: "setup", frame: setup.startFrame + setup.durationFrames - 1,
+      samples: ["after-purchase"], buyerVisible: true},
+  ];
+}
+
 async function measureFourthToPlay(name, template, longName) {
   // Replay the synthetic opening trick up to the fourth play and make that
   // player the viewer so the reveal has a played card at all three other seats.
@@ -290,7 +308,8 @@ async function measureFourthToPlay(name, template, longName) {
 
 try {
   const decisionFrames = [...checkpoints.values()].sort((first, second) => first.frame - second.frame);
-  const decisionRows = await measure("decision-clip", [...decisionFrames, ...flightCheckpoints(bundleData)]);
+  const decisionRows = await measure("decision-clip",
+    [...decisionFrames, ...decisionSetupCheckpoints(bundleData), ...flightCheckpoints(bundleData)]);
   const oldFrames = steady.map(({frame}) => checkpoints.get(frame));
   const measured = await measure(
     "moving-overlap", [...oldFrames, checkpoints.get(overlapFrame)], {motionFrame: overlapFrame},
@@ -306,24 +325,27 @@ try {
 
   assert.deepEqual(decisionRows.filter(({validation}) => validation.status !== "passed"), [],
     "decision-clip geometry failed; see decision-clip-layout-evidence.json");
+  const noticeText = decisionRows.find(({phase, samples}) => phase === "hook" && samples.includes("steady")).noticeText;
+  assert.ok(noticeText, "the notice text column is measured in the composition");
+  assert.equal(noticeText.availablePx, noticeFit.availablePx, "notice validator budget matches the rendered text column");
+  assert.equal(noticeText.fontPx, noticeFit.fontPx, "notice validator uses the rendered font size");
+  assert.equal(noticeText.whiteSpace, "nowrap", "the composed notice stays on one line");
+  assert.ok(noticeText.widthPx > 0 && noticeText.widthPx <= noticeText.availablePx,
+    `the rendered notice must fit its text column: ${JSON.stringify(noticeText)}`);
+  console.log(`Notice fit: validator ${JSON.stringify(noticeFit)}, composition ${JSON.stringify(noticeText)}`);
 
   const prototype = await readFile(path.join(repository, "outputs/professional-video-prototypes/render-bundle-hooked_flagship.json"));
   const {bundleSha256: _, ...flagship} = parseValidatedRenderBundle(prototype);
+  assert.equal(flagship.exportPreset, "hooked_flagship");
+  assert.deepEqual(flagship.timeline.segments.map(({stage}) => stage),
+    ["hook", "rewind", "replay", "question", "reveal", "continuation", "outcome"]);
   flagship.presentation.majlis.research_notice = true;
   alignFlagshipFlightFrames(flagship);
   const serialized = JSON.stringify({...flagship, bundleSha256: sha256(JSON.stringify(canonical(flagship)))});
   await writeRenderEvidence(path.join(output, "flagship-bundle.json"), serialized);
   const flagshipFrames = layoutFrames(flagship).map(checkpoint => ({...checkpoint, samples: ["steady"]}));
-  flagshipFrames.find(({phase}) => phase === "hook").buyerVisible = false;
-  const setup = flagship.timeline.segments.find(({stage}) => stage === "setup");
-  assert.ok(setup, "flagship includes setup");
-  const {bidHistory, escalationHistory = []} = layer(flagship, "context", "public-lifecycle");
-  assert.ok(bidHistory.length, "flagship includes a bidding action");
-  const firstBidMidpoint = setup.startFrame + Math.floor(setup.durationFrames / (2 * (bidHistory.length + 1 + escalationHistory.length)));
-  flagshipFrames.push(
-    {phase: "setup", frame: firstBidMidpoint, samples: ["before-purchase"], buyerVisible: false, bidding: true},
-    {phase: "setup", frame: setup.startFrame + setup.durationFrames - 1, samples: ["after-purchase"], buyerVisible: true},
-  );
+  // The production-shaped input opens on the full deal after purchase.
+  flagshipFrames.find(({phase}) => phase === "hook").buyerVisible = true;
   const flagshipRows = await measure("hooked-flagship", [...flagshipFrames, ...flightCheckpoints(flagship)], {
     fixture: parseValidatedRenderBundle(Buffer.from(serialized)), fixtureBytes: serialized,
   });

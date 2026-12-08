@@ -1564,7 +1564,8 @@
   height: var(--notice-height);
   align-items: center;
   gap: 20px;
-  padding: 0 30px;
+  padding-block: 0;
+  padding-inline: 30px;
   border-radius: 22px;
   background: var(--mj-research-red);
   color: var(--mj-white);
