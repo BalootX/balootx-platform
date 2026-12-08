@@ -38,6 +38,13 @@ _CANCELLATION_ENTRIES: dict[object, dict[str, Any]] = {}
 _CANCELLATION_THREAD: Thread | None = None
 
 
+def _is_supported_root_claim(claim: object) -> bool:
+    try:
+        return isinstance(claim, str) and claim in _ROOT_CLAIMS
+    except TypeError:
+        return False
+
+
 def _canonical_policy_objectives_v1(
     keys: Sequence[tuple[str, str]],
     domains: Mapping[tuple[str, str], tuple[str, ...]],
@@ -638,9 +645,9 @@ class OrToolsActorInformationSetProofV1:
         cancel_check: Callable[[], bool] | None = None,
         runtime_maximum_seconds: float | None = None,
     ) -> ActorInformationSetProofReceiptV1:
-        if claim == "winning_continuation_line_count":
-            raise ValueError("actor-information-set continuation counts are unsupported")
-        if claim not in _ROOT_CLAIMS:
+        if not _is_supported_root_claim(claim):
+            if isinstance(claim, str) and claim == "winning_continuation_line_count":
+                raise ValueError("actor-information-set continuation counts are unsupported")
             raise ValueError("actor-information-set proof claim is unsupported")
         limits = budget or InformationSetProofBudgetV1()
         runtime_seconds = limits.maximum_wall_seconds if runtime_maximum_seconds is None else runtime_maximum_seconds

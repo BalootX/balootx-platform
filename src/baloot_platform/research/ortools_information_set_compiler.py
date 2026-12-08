@@ -53,7 +53,7 @@ from .ortools_information_set_proof import (
     _solve_cp_sat_with_cancel_v1,
     _Catalog, _CounterexampleCut,
     _FiniteProofBudgetExceeded,
-    _ROOT_CLAIMS,
+    _is_supported_root_claim,
     build_native_bid_dominance_model_v1,
     native_bid_branch_specs_v1,
 )
@@ -8333,7 +8333,7 @@ class OrToolsActorInformationSetCompilerV1:
             raise ValueError("native root threshold must be an integer")
         if type(action_quality) is not bool:
             raise ValueError("native action-quality selection must be Boolean")
-        if claim not in _ROOT_CLAIMS:
+        if not _is_supported_root_claim(claim):
             raise ValueError("native root claim is unsupported")
         if type(maximum_seconds) not in {int, float} or not math.isfinite(maximum_seconds) or maximum_seconds <= 0:
             raise ValueError("native root certification time must be finite and positive")

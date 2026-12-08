@@ -508,11 +508,21 @@ def test_root_claim_dispatch_binds_each_supported_claim(claim, selected_action, 
     assert receipt.qualification_claim_satisfied is satisfied
 
 
+class _UnhashableClaim(str):
+    __hash__ = None
+
+
 @pytest.mark.parametrize(
     ("claim", "message"),
     [
         ("unknown", "actor-information-set proof claim is unsupported"),
         ("winning_continuation_line_count", "actor-information-set continuation counts are unsupported"),
+        pytest.param(set(), "actor-information-set proof claim is unsupported", id="unhashable-set"),
+        pytest.param(
+            _UnhashableClaim("unknown"),
+            "actor-information-set proof claim is unsupported",
+            id="unhashable-string",
+        ),
     ],
 )
 def test_root_claim_dispatch_rejects_unsupported_claims(rules, claim, message):
