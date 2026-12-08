@@ -1557,18 +1557,22 @@ jobs:
             echo '::error::Live PR labels are unavailable or do not match the checked PR head and base.'
             exit 1
           fi
-          if [[ ! -e "$budget_base/ci/context_budget.py" && ! -e "$budget_base/ci/agent-context-budget.json" ]]; then
+          if [[ ! -e "$budget_base/ci/context_budget.py" &&
+                ! -e "$budget_base/ci/agent-context-budget.json" &&
+                ! -e "$budget_base/ci/pr_format_check.py" ]]; then
             # The PR introducing the gate can install it with its measured files unchanged.
             if ! git diff --quiet --no-ext-diff "$PR_BASE" HEAD -- AGENTS.md CLAUDE.md; then
               echo '::error::The agent context budget must be installed on the base before changing the measured files.'
               exit 1
             fi
           else
-            test -f "$budget_base/ci/context_budget.py"
-            test -f "$budget_base/ci/agent-context-budget.json"
+            if [[ ! -f "$budget_base/ci/context_budget.py" ||
+                  ! -f "$budget_base/ci/agent-context-budget.json" ||
+                  ! -f "$budget_base/ci/pr_format_check.py" ]]; then
+              echo '::error::The verified base has an incomplete PR admission check installation.'
+              exit 1
+            fi
             PYTHONPATH="$budget_base" python3 -s -P -B -m ci.context_budget "$live_pr"
-          fi
-          if [[ -f "$budget_base/ci/pr_format_check.py" ]]; then
             jq '{pull_request: .}' "$live_pr" > "$budget_base/pr-format-input.json"
             python3 -I -B "$budget_base/ci/pr_format_check.py" --event "$budget_base/pr-format-input.json"
           fi

@@ -130,8 +130,10 @@ def test_agent_context_budget_is_required_and_reruns_on_label_edits(root):
                for step in jobs["preflight"]["steps"])
 
 
-@pytest.mark.parametrize(("installed", "growth"), [(True, True), (False, True), (False, False)])
-def test_pr_gate_uses_base_code_and_live_metadata(root, tmp_path, installed, growth):
+@pytest.mark.parametrize(("base_state", "growth"), [
+    ("installed", True), ("uninstalled", True), ("uninstalled", False), ("partial", False),
+])
+def test_pr_gate_uses_base_code_and_live_metadata(root, tmp_path, base_state, growth):
     workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
     step = next(step for step in workflow["jobs"]["ci-gate"]["steps"]
                 if step.get("name") == "Check PR context budget and format from the verified base")
@@ -146,8 +148,10 @@ def test_pr_gate_uses_base_code_and_live_metadata(root, tmp_path, installed, gro
     git("config", "user.email", "ci-fixture@users.noreply.github.com")
     (checkout / "ci").mkdir()
     base_files = ["critical_review.py"]
-    if installed:
-        base_files.extend(("context_budget.py", "agent-context-budget.json", "pr_format_check.py"))
+    if base_state != "uninstalled":
+        base_files.extend(("context_budget.py", "agent-context-budget.json"))
+    if base_state == "installed":
+        base_files.append("pr_format_check.py")
     for filename in base_files:
         shutil.copyfile(root / "ci" / filename, checkout / "ci" / filename)
     (checkout / "AGENTS.md").write_text("a", encoding="utf-8")
@@ -202,12 +206,16 @@ def test_pr_gate_uses_base_code_and_live_metadata(root, tmp_path, installed, gro
 
     snapshot.write_text(json.dumps(live), encoding="utf-8")
     first = run_step()
-    if not installed and growth:
+    if base_state == "partial":
+        assert first.returncode == 1
+        assert "incomplete PR admission check installation" in first.stdout
+        return
+    if base_state == "uninstalled" and growth:
         assert first.returncode == 1
         assert "must be installed on the base before changing the measured files" in first.stdout
         return
     assert first.returncode == 0, first.stdout + first.stderr
-    if installed:
+    if base_state == "installed":
         live["labels"] = []
         snapshot.write_text(json.dumps(live), encoding="utf-8")
         removed = run_step()
