@@ -15,7 +15,7 @@ from baloot_platform.research.slot_sequencer import (
     require,
     simulated_post,
 )
-from baloot_platform.video.media_validation import additional_layout_checkpoints
+from baloot_platform.video.remotion_renderer import qualified_layout_checkpoints
 from baloot_platform.video.render_bundle import (
     APPROVED_V4_NOTICE_SENTENCE_SHA256,
     RenderBundleV1,
@@ -124,17 +124,13 @@ def verify_clip(directory, candidate, source):
                 "layoutTable": files["candidate-layout-table.json"],
                 "layoutGeometry": files["candidate-layout.json"],
                 **{
-                    f"layout:{phase}": files[f"candidate-layout-{phase}.png"]
-                    for phase in media["layoutGeometry"]["phases"]
-                },
-                **{
                     key: files[row["source"]]
-                    for key, row in additional_layout_checkpoints(evidence).items()
+                    for key, row in qualified_layout_checkpoints(evidence, bundle, playback_evidence=True).items()
                 },
             },
         },
         video,
-        bundle["bundleSha256"],
+        bundle,
     )
     frames = evidence["items"]
     require(

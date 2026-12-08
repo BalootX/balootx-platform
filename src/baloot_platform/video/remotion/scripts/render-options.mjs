@@ -26,14 +26,30 @@ const x264Presets = new Set([
   "placebo",
 ]);
 
-export const parseValidatedRenderBundle = input => {
-  execFileSync(process.env.BALOOTX_PYTHON ?? "python", [
-    "-B", "-c",
-    "import json, sys; sys.path.insert(0, sys.argv[1]); from baloot_platform.video.render_bundle import validate_render_voice; validate_render_voice(json.load(sys.stdin.buffer))",
+function validateBundle(input, checkpointMode = "") {
+  return execFileSync(process.env.BALOOTX_PYTHON ?? "python", [
+    "-B", "-c", `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from baloot_platform.video.render_bundle import validate_render_voice
+bundle = json.load(sys.stdin.buffer)
+validate_render_voice(bundle)
+mode = sys.argv[2]
+if mode:
+    from baloot_platform.video.remotion_renderer import decision_clip_checkpoints
+    print(json.dumps(decision_clip_checkpoints(bundle, layout_only=mode == "layout", playback_evidence=mode == "playback")))
+`,
     fileURLToPath(new URL("../../../../", import.meta.url)),
-  ], {input, timeout: 30000, windowsHide: true, stdio: ["pipe", "ignore", "inherit"]});
+    checkpointMode,
+  ], {input, timeout: 30000, windowsHide: true, stdio: ["pipe", checkpointMode ? "pipe" : "ignore", "inherit"]});
+}
+
+export const parseValidatedRenderBundle = input => {
+  validateBundle(input);
   return JSON.parse(input.toString("utf8"));
 };
+
+export const readDecisionClipCheckpoints = (input, mode) => JSON.parse(validateBundle(input, mode).toString("utf8"));
 
 export const readValidatedRenderBundle = inputPath => parseValidatedRenderBundle(readFileSync(inputPath));
 
