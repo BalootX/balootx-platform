@@ -59,6 +59,8 @@ def pytest_sessionfinish(session):
     target = os.environ.get("BALOOT_CI_NODE_RECEIPT")
     if target:
         receipt = {**_nodes, "exitstatus": int(session.exitstatus)}
+        if revision := os.environ.get("GITHUB_SHA"):
+            receipt["testedRevision"] = revision
         Path(target).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 

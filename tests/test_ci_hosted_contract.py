@@ -426,6 +426,8 @@ def test_quarantine_is_enabled_only_in_workflow_steps_that_schedule_listed_tests
 @pytest.mark.parametrize("fault", [
     None, "wrong_repo", "missing_run", "wrong_run", "unrelated_artifact", "wrong_node", "skipped_call", "bad_digest",
     "two_passes", "wrong_signature", "absent_signature", "xfail",
+    "different_provider_head", "different_tested_revision", "different_lane", "failed_passing_teardown",
+    "failed_failing_teardown", "missing_setup",
     "retention_one_second_inside", "retention_at_cutoff", "retention_one_second_past",
 ])
 def test_flaky_run_links_require_exact_node_execution(monkeypatch, fault):
@@ -444,7 +446,9 @@ def test_flaky_run_links_require_exact_node_execution(monkeypatch, fault):
         responses[run_path] = {
             "id": run_id, "repository": {"full_name": QUARANTINE_REPO},
             "path": ".github/workflows/ci.yml", "status": "completed",
+            "head_sha": "b" * 40 if label == "failed" and fault == "different_provider_head" else "a" * 40,
         }
+        head = responses[run_path]["head_sha"]
         if fault == "missing_run":
             responses.pop(run_path)
         if fault == "wrong_run" and label == "failed":
@@ -456,16 +460,31 @@ def test_flaky_run_links_require_exact_node_execution(monkeypatch, fault):
             signature = reason["signature"]
             call["failureSignature"] = signature | {"messageSha256": "0" * 64} if fault == "wrong_signature" else signature
         stream = BytesIO()
+        teardown = ("failed" if (label, fault) in {
+            ("passed", "failed_passing_teardown"), ("failed", "failed_failing_teardown"),
+        } else "passed")
+        phases = [
+            {"phase": "setup", "outcome": "passed", "xfail": False},
+            call,
+            {"phase": "teardown", "outcome": teardown, "xfail": False},
+        ]
+        if fault == "missing_setup":
+            phases.pop(0)
         with ZipFile(stream, "w") as archive:
-            archive.writestr("test_example.execution.json", json.dumps({"collected": [node], "reports": {node: [call]}}))
+            archive.writestr("test_example.execution.json", json.dumps({
+                "collected": [node], "deselected": [], "collectionIssues": [],
+                "reports": {node: phases}, "exitstatus": int(outcome == "failed" or teardown == "failed"),
+                "testedRevision": "d" * 40 if label == "failed" and fault == "different_tested_revision" else "c" * 40,
+            }))
         raw = stream.getvalue()
         artifact_id = reason[label + "Artifact"]
         path = f"{prefix}/actions/artifacts/{artifact_id}"
         responses[path] = {
-            "id": artifact_id, "name": "python-fast-run-3.13-1", "expired": False, "size_in_bytes": len(raw),
+            "id": artifact_id, "expired": False, "size_in_bytes": len(raw),
+            "name": "python-fast-run-3.12-1" if label == "failed" and fault == "different_lane" else "python-fast-run-3.13-1",
             "expires_at": (admitted_at + timedelta(seconds=seconds_left)).isoformat().replace("+00:00", "Z"),
             "digest": "sha256:" + ("0" * 64 if fault == "bad_digest" else sha256(raw).hexdigest()),
-            "workflow_run": {"id": 9 if fault == "unrelated_artifact" else run_id},
+            "workflow_run": {"id": 9 if fault == "unrelated_artifact" else run_id, "head_sha": head},
         }
         responses[f"{path}/zip"] = raw
 

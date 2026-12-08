@@ -17,8 +17,8 @@ if __name__ == "__main__":
 
 from ci import flaky_quarantine
 
-_FILE_ARTIFACT = re.compile(r"python-(?:fast-run-[0-9.]+-[1-9][0-9]*|affected-results-[0-9.]+)")
-_NODE_ARTIFACT = re.compile(r"python-(?:backend-run|heavy)-[0-9.]+-[1-9][0-9]*")
+_FILE_ARTIFACT = re.compile(r"python-(?:fast-run-3\.[0-9]+-[1-9][0-9]*|affected-results-3\.[0-9]+)")
+_NODE_ARTIFACT = re.compile(r"python-(?:backend-run|heavy)-3\.[0-9]+-[1-9][0-9]*")
 _NODE_RECEIPT = re.compile(r"execution(?:-[1-9][0-9]*)?\.json")
 _MAX_RECEIPT_BYTES = 64 * 1024 * 1024
 
@@ -31,7 +31,7 @@ def api(path: str, *, binary: bool = False):
     return response if binary else json.loads(response)
 
 
-def _require_execution(archive: bytes, name: str, node: str, outcome: str, signature: dict) -> None:
+def _require_execution(archive: bytes, name: str, node: str, outcome: str, signature: dict) -> tuple[str, str]:
     node_file = Path(node.split("::", 1)[0]).stem + ".execution.json"
     with ZipFile(BytesIO(archive)) as bundle:
         if _FILE_ARTIFACT.fullmatch(name):
@@ -42,21 +42,34 @@ def _require_execution(archive: bytes, name: str, node: str, outcome: str, signa
             raise ValueError("expected a Python CI receipt artifact")
         if not receipts or sum(info.file_size for info in receipts) > _MAX_RECEIPT_BYTES:
             raise ValueError("missing or oversized execution receipts")
-        calls = []
+        executions = []
         for info in receipts:
             receipt = json.loads(bundle.read(info))
-            if node not in receipt["collected"]:
-                continue
-            calls.extend(phase for phase in receipt["reports"].get(node, ()) if phase["phase"] == "call")
-        if len(calls) != 1 or calls[0]["outcome"] != outcome or calls[0].get("xfail"):
-            raise ValueError(f"expected one {outcome} pytest call for the named node")
-        if outcome == "failed" and calls[0].get("failureSignature") != signature:
+            if node in receipt["collected"]:
+                executions.append(receipt)
+        if len(executions) != 1:
+            raise ValueError("expected one pytest execution for the named node")
+        receipt, = executions
+        revision = receipt["testedRevision"]
+        if (not re.fullmatch(r"[0-9a-f]{40}", revision) or receipt["collected"].count(node) != 1
+                or node in receipt["deselected"] or receipt["collectionIssues"]
+                or receipt["exitstatus"] not in ({1} if outcome == "failed" else {0, 1})):
+            raise ValueError("pytest execution has no valid tested revision or complete collection")
+        phases = receipt["reports"].get(node, ())
+        if ([(event["phase"], event["outcome"]) for event in phases] !=
+                [("setup", "passed"), ("call", outcome), ("teardown", "passed")]
+                or any(event["xfail"] is not False for event in phases)):
+            raise ValueError(f"expected passing setup and teardown and one {outcome} pytest call")
+        if outcome == "failed" and phases[1].get("failureSignature") != signature:
             raise ValueError("failed pytest call does not match reason.signature")
+        # Artifact names include the Python version and may end in a shard number.
+        return revision, re.sub(r"-[1-9][0-9]*$", "", name)
 
 
 def verify(entries: dict, repo: str, *, admitted_at: datetime) -> None:
     for node, row in entries.items():
         try:
+            executions = []
             for outcome in ("passed", "failed"):
                 reason = row["reason"]
                 reference = flaky_quarantine.RUN.fullmatch(reason[outcome + "Run"])
@@ -66,13 +79,16 @@ def verify(entries: dict, repo: str, *, admitted_at: datetime) -> None:
                     raise ValueError("expected a run of this repository and a Python receipt artifact ID")
                 run_id = int(reference["id"])
                 run = api(f"repos/{repo}/actions/runs/{run_id}")
+                head = run["head_sha"]
                 if (run["id"] != run_id or run["repository"]["full_name"].casefold() != repo.casefold()
-                        or run["path"] != ".github/workflows/ci.yml" or run["status"] != "completed"):
+                        or run["path"] != ".github/workflows/ci.yml" or run["status"] != "completed"
+                        or not re.fullmatch(r"[0-9a-f]{40}", head)):
                     raise ValueError(f"run {run_id} is not a completed CI run of this repository")
                 path = f"repos/{repo}/actions/artifacts/{artifact_id}"
                 artifact = api(path)
                 size = artifact["size_in_bytes"]
                 if (artifact["id"] != artifact_id or artifact["workflow_run"]["id"] != run_id
+                        or artifact["workflow_run"]["head_sha"] != head
                         or artifact["expired"] is not False or type(size) is not int
                         or not 0 < size <= _MAX_RECEIPT_BYTES):
                     raise ValueError(f"artifact {artifact_id} is unavailable or does not belong to run {run_id}")
@@ -82,7 +98,10 @@ def verify(entries: dict, repo: str, *, admitted_at: datetime) -> None:
                 data = api(f"{path}/zip", binary=True)
                 if len(data) != size or artifact["digest"] != "sha256:" + sha256(data).hexdigest():
                     raise ValueError(f"artifact {artifact_id} has the wrong size or digest")
-                _require_execution(data, artifact["name"], node, outcome, reason["signature"])
+                tested_revision, lane = _require_execution(data, artifact["name"], node, outcome, reason["signature"])
+                executions.append((head, tested_revision, lane))
+            if executions[0] != executions[1]:
+                raise ValueError("passing and failing receipts must share one revision and Python lane")
         except (BadZipFile, KeyError, TypeError, AttributeError, ValueError) as exc:
             raise ValueError(f"{node}: {exc}") from exc
 
