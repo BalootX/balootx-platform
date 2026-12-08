@@ -2153,7 +2153,7 @@ def slot_commit_job(tmp_path, monkeypatch, capsys):
                          "locationsSha256": location_digest,
                          "ledgerLocatorSha256": shadow.ledger_locator_sha(SimpleNamespace(ledger_path=ledger))},
             "historyObservedAtUtc": shadow.utc_text(observe_history()),
-        }
+        }, ledger.read_bytes()
 
     monkeypatch.setattr(shadow, "load_nightly_gate", load_gate)
     monkeypatch.setattr(shadow, "slot_decision", decide)
@@ -2176,7 +2176,7 @@ def slot_commit_job(tmp_path, monkeypatch, capsys):
     return SimpleNamespace(execute=execute, expire=expire, clock=clock, start=start, deadline=deadline, receipt=receipt,
                            authority=authority, admission=authority / receipt.with_suffix(".admission.json").name,
                            ledger=ledger, locations=inputs["locations"], commit=receipt.with_suffix(".commit"),
-                           verification=receipt.with_suffix(".verified.json"),
+                           verification=authority / receipt.with_suffix(".verified.json").name,
                            recovery=receipt.with_suffix(".unknown.json"))
 
 
@@ -2221,8 +2221,8 @@ def test_scheduled_slot_commit_boundary(slot_commit_job, monkeypatch, artifact, 
 
     def track(path, *args, **kwargs):
         nonlocal active
-        active = {job.receipt: "receipt", job.commit: "commit", job.verification: "verification",
-                  job.recovery: "recovery"}.get(path)
+        active = {job.receipt.name: "receipt", job.commit.name: "commit", job.verification.name: "verification",
+                  job.recovery.name: "recovery"}.get(path.name)
         try:
             return write_handoff(path, *args, **kwargs)
         finally:
@@ -2645,10 +2645,13 @@ def test_scheduled_slot_reconciles_verified_history_after_receiving_restart(slot
     receipt = json.loads(job.receipt.read_bytes())
     evidence = json.loads(job.verification.read_bytes())
     assert evidence["receiptSha256"] == sha256(job.receipt.read_bytes()).hexdigest()
-    assert evidence["frameSha256"] == sha256(job.commit.read_bytes().splitlines(keepends=True)[1]).hexdigest()
+    assert evidence["frameSha256"] == sha256(job.commit.read_bytes()).hexdigest()
     assert evidence["outcome"] == result
+    assert evidence["ledgerSnapshot"].encode() == job.ledger.read_bytes()
+    assert evidence["verifierInputs"] == receipt["evidence"]
     assert evidence["verifiedSample"]["beforeNs"] <= evidence["verifiedSample"]["afterNs"]
     stored = {path: path.read_bytes() for path in (job.receipt, job.commit, job.verification)}
+    job.ledger.unlink()
     job.clock.now = job.deadline + timedelta(minutes=1)
     job.clock.tick = 0
     monkeypatch.setattr(shadow, "boot_clock_identity", lambda: "d" * 64)
@@ -2684,18 +2687,60 @@ def test_scheduled_slot_expired_restart_after_frame_sync_needs_verification_evid
     assert json.loads(job.recovery.read_bytes())["outcome"] == "UNKNOWN"
 
 
-@pytest.mark.parametrize("field", ["receiptSha256", "frameSha256", "outcome", "verifiedSample"])
+@pytest.mark.parametrize("field", [
+    "receiptSha256", "frameSha256", "outcome", "verifiedSample", "verifierInputs", "ledgerSnapshot", "newline",
+])
 def test_scheduled_slot_expired_reconciliation_checks_verification_binding(slot_commit_job, field):
     job = slot_commit_job
     assert job.execute()[0] == 0
     evidence = json.loads(job.verification.read_bytes())
-    evidence[field] = "SKIP" if field == "outcome" else None
-    damaged = json.dumps(evidence).encode()
+    if field == "newline":
+        damaged = job.verification.read_bytes()[:-1]
+    else:
+        evidence[field] = {"outcome": "SKIP", "ledgerSnapshot": "{}"}.get(field)
+        damaged = json.dumps(evidence).encode() + b"\n"
     job.verification.write_bytes(damaged)
     job.expire()
     code, outcome = job.execute("reconcile")
     assert (code, outcome["outcome"], outcome["reason"]) == (1, "UNKNOWN", "SLOT_VERIFICATION_EVIDENCE_UNVERIFIED")
     assert job.verification.read_bytes() == damaged
+
+
+def test_scheduled_slot_reconciliation_rejects_forged_evidence_outside_custody(slot_commit_job, monkeypatch):
+    job = slot_commit_job
+    append = shadow.append_commit_completion
+
+    def stop_after_sync(*args):
+        append(*args)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(shadow, "append_commit_completion", stop_after_sync)
+    with pytest.raises(KeyboardInterrupt):
+        job.execute()
+    receipt = json.loads(job.receipt.read_bytes())
+    frame = json.loads(job.commit.read_bytes().splitlines()[1])
+    forged = job.receipt.with_suffix(".verified.json")
+    nightly.write_json(forged, {
+        "schemaVersion": 1, "status": "NEVER_POST", "submissionAttempts": 0,
+        "slotUtc": receipt["slotUtc"], "scheduleSha256": receipt["scheduleSha256"],
+        "outcome": receipt["outcome"], "receiptSha256": sha256(job.receipt.read_bytes()).hexdigest(),
+        "frameSha256": sha256(job.commit.read_bytes()).hexdigest(), "verifierInputs": receipt["evidence"],
+        "verifiedSample": frame["commitSample"], "ledgerSnapshot": job.ledger.read_text(encoding="utf-8"),
+    })
+    original = forged.read_bytes()
+    job.expire()
+    code, outcome = job.execute("reconcile")
+    assert (code, outcome["outcome"], outcome["reason"], outcome["submissionAttempts"]) == (
+        1, "UNKNOWN", "SLOT_VERIFICATION_EVIDENCE_UNVERIFIED", 0,
+    )
+    assert forged.read_bytes() == original and not job.verification.exists()
+
+
+def test_scheduled_slot_rejects_writable_evidence_custody(slot_commit_job):
+    job = slot_commit_job
+    job.authority.chmod(0o770)
+    assert job.execute()[1]["reason"] == "PRIVATE_SLOT_AUTHORITY_DIRECTORY_REQUIRED"
+    assert not job.receipt.exists()
 
 
 def test_scheduled_slot_has_no_submission_entry_point():
