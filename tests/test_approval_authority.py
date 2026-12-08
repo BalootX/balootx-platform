@@ -134,6 +134,50 @@ def test_replaying_a_withdrawn_receipt_holds_even_with_the_new_pin(approved, wit
     ) is ApprovalHold.APPROVAL_WITHDRAWN
 
 
+@pytest.mark.parametrize(("gate_decision", "audit_row_id"), [
+    ("NEVER_POST", None),
+    ("NOT_RUN", None),
+    ("AUDIT_STATE_UNCERTAIN", "2" * 32),
+])
+def test_dispatch_requires_released_gate_even_with_current_approval(
+    approved, gate_decision, audit_row_id
+):
+    handoff = replace(
+        _handoff(approved.head_sha256),
+        gate_decision=gate_decision,
+        gate_audit_row_id=audit_row_id,
+        gate_audit_sha256=None,
+    )
+    source = SyntheticCustody(approved)
+    arguments = _arguments(approved, source)
+    assert isinstance(verify_current_approval(handoff, **arguments), ApprovalProof)
+
+    dispatched = []
+    assert dispatch_with_current_approval(
+        handoff, **arguments, dispatch=dispatched.append
+    ) is ApprovalHold.GATE_NOT_RELEASED
+    assert not dispatched
+
+
+def test_same_revision_withdrawal_invalidates_entire_authority():
+    other_packet = "2031-000000001-02"
+    revision = _revision(
+        _event(packet_id=other_packet),
+        _event(),
+        _event(decision="withdrawn", at_utc=_WITHDRAWN_AT),
+    )
+    authority = _seal(revision)
+    arguments = _arguments(authority, SyntheticCustody(authority))
+    dispatched = []
+    for packet_id in (other_packet, _SCOPE["packet_id"]):
+        handoff = _handoff(authority.head_sha256, packet_id=packet_id)
+        assert verify_current_approval(handoff, **arguments) is ApprovalHold.AUTHORITY_INVALID
+        assert dispatch_with_current_approval(
+            handoff, **arguments, dispatch=dispatched.append
+        ) is ApprovalHold.AUTHORITY_INVALID
+    assert not dispatched
+
+
 def test_replayed_revision_bytes_cannot_satisfy_the_current_pin(approved, withdrawn):
     replay = replace(withdrawn, revisions=approved.revisions)
     assert verify_current_approval(

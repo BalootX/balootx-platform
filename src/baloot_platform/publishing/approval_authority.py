@@ -4,8 +4,9 @@ Version 1 revisions are UTF-8 JSON objects with ``schema_version``,
 ``previous_sha256`` (null for the first revision), and ``entries``. Each
 revision adds events. Each event has a ``decision`` of ``approved`` or
 ``withdrawn``, an ``at_utc`` timestamp, an ``actor``, a ``reason``, and the six
-fields identifying the exact publishing scope. Withdrawal is terminal for
-that scope. The digest identifies the exact revision bytes.
+fields identifying the exact publishing scope. A withdrawal must extend a
+revision that already sealed the approval. Withdrawal is terminal for that
+scope. The digest identifies the exact revision bytes.
 """
 
 import json
@@ -34,6 +35,7 @@ _DispatchResult = TypeVar("_DispatchResult")
 
 
 class ApprovalHold(StrEnum):
+    GATE_NOT_RELEASED = "GATE_NOT_RELEASED"
     AUTHORITY_UNAVAILABLE = "AUTHORITY_UNAVAILABLE"
     AUTHORITY_PIN_MISSING = "AUTHORITY_PIN_MISSING"
     AUTHORITY_REVISION_MISMATCH = "AUTHORITY_REVISION_MISMATCH"
@@ -94,7 +96,7 @@ def _check_entries(
     as_of: datetime,
     wanted_scope: tuple[str, ...],
 ) -> ApprovalHold | None:
-    events: dict[tuple[str, ...], tuple[str, datetime]] = {}
+    sealed_events: dict[tuple[str, ...], tuple[str, datetime]] = {}
     previous_sha256 = None
     for raw in revisions:
         if type(raw) is not bytes:
@@ -108,6 +110,7 @@ def _check_entries(
             raise ValueError("broken revision chain")
         if type(revision["entries"]) is not list:
             raise ValueError("invalid revision entries")
+        revision_events: dict[tuple[str, ...], tuple[str, datetime]] = {}
         for entry in revision["entries"]:
             if type(entry) is not dict or entry.keys() != _ENTRY_FIELDS:
                 raise ValueError("invalid entry fields")
@@ -127,24 +130,27 @@ def _check_entries(
             ):
                 raise ValueError("missing attribution")
             scope = tuple(entry[field] for field in _SCOPE_FIELDS)
-            prior = events.get(scope)
+            if scope in revision_events:
+                raise ValueError("multiple decisions for one scope in a revision")
+            prior = sealed_events.get(scope)
             decision = entry["decision"]
             if decision == "approved" and prior is None:
-                events[scope] = (decision, event_at)
+                revision_events[scope] = (decision, event_at)
             elif (
                 decision == "withdrawn"
                 and prior is not None
                 and prior[0] == "approved"
                 and prior[1] < event_at
             ):
-                events[scope] = (decision, event_at)
+                revision_events[scope] = (decision, event_at)
             else:
                 raise ValueError("invalid approval history")
+        sealed_events.update(revision_events)
         previous_sha256 = sha256(raw).hexdigest()
 
     if previous_sha256 != expected_head:
         return ApprovalHold.AUTHORITY_REVISION_MISMATCH
-    event = events.get(wanted_scope)
+    event = sealed_events.get(wanted_scope)
     if event is None:
         return ApprovalHold.APPROVAL_MISSING
     if event[0] == "withdrawn":
@@ -212,13 +218,15 @@ def dispatch_with_current_approval(
     clock: Callable[[], datetime],
     dispatch: Callable[[ApprovalProof], _DispatchResult],
 ) -> _DispatchResult | ApprovalHold:
-    """Re-read at the native edge and pass its proof to the guarded operation.
+    """Require a released gate and re-read approval at the native edge.
 
     Invoke this after the caller's other guards, at the emitter that dispatches
     synchronously. Retain the edge proof for read-only reconciliation of any
     withdrawal committed after the edge read. Propagate a dispatch failure so
     the caller can reconcile a possible press.
     """
+    if handoff.gate_decision != "RELEASED":
+        return ApprovalHold.GATE_NOT_RELEASED
     proof = verify_current_approval(
         handoff,
         source=source,
