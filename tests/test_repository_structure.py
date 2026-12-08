@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
 
 import yaml
@@ -197,12 +197,45 @@ def _python_checkout_references(path, source, modules):
     return references, imported_files
 
 
+def _renderer_checkout_paths(source, working_directory):
+    # Resolve checkout-relative path expressions used in bundler or copy inputs.
+    roots = dict.fromkeys(re.findall(
+        r"\b(?:const|let)\s+(\w+)\s*=\s*process\.cwd\(\)", source
+    ), working_directory)
+    directory_operand = r"\b(?:publicDir\s*:\s*|(?:cp|cpSync|copyDir|copySync)\(\s*)"
+    directory_arguments = set(re.findall(
+        rf"{directory_operand}(\w+)", source
+    ))
+    for literal in re.findall(rf"{directory_operand}['\"]([\w./-]+)['\"]", source):
+        yield posixpath.normpath(posixpath.join(working_directory, literal))
+    expressions = re.finditer(
+        r"(?:(?:const|let)\s+(\w+)\s*=\s*(?:process\.env\.\w+\s*\?\?\s*)?)?"
+        r"\bpath\.(?:join|resolve)\(\s*(\w+)((?:\s*,\s*['\"][\w./-]+['\"])+)\s*\)",
+        source,
+    )
+    for binding, base, arguments in (match.groups() for match in expressions):
+        if base not in roots:
+            continue
+        parts = re.findall(r"['\"]([\w./-]+)['\"]", arguments)
+        path = posixpath.normpath(posixpath.join(roots[base], *parts))
+        if binding:
+            roots[binding] = path
+        if not binding or binding in directory_arguments:
+            yield path
+
+
 def _nightly_checkout_inputs(root, tracked):
     """Walk repository inputs from workflow commands, build roots and source references."""
     modules = {
         path.removeprefix("src/").removesuffix(".py").removesuffix("/__init__").replace("/", "."): path
         for path in tracked if path.endswith(".py")
     }
+    directories = {
+        parent.as_posix() for file in tracked for parent in PurePosixPath(file).parents
+        if parent != PurePosixPath(".")
+    }
+    checkout_paths = tracked | directories
+    renderer_workdirs = set()
     pending = {".github/workflows/nightly-candidates.yml"}
     inputs = {path for path in tracked if posixpath.basename(path) == ".gitattributes"}
     while pending:
@@ -210,6 +243,9 @@ def _nightly_checkout_inputs(root, tracked):
         if path in inputs:
             continue
         inputs.add(path)
+        if path in directories:
+            pending.update(file for file in tracked if file.startswith(f"{path}/"))
+            continue
         parent, name = posixpath.split(path)
         suffix = Path(name).suffix
         # Follow source references and asset manifests. Other data files are leaves.
@@ -218,7 +254,7 @@ def _nightly_checkout_inputs(root, tracked):
             and suffix in {".yml", ".yaml", ".json"}
             or name in {"CMakeLists.txt", "pyproject.toml"}
             or path == "configs/bundle.yaml"
-            or suffix in {".py", ".cmake", ".cpp", ".h", ".mjs", ".ts", ".tsx", ".css"}
+            or suffix in {".py", ".cmake", ".cpp", ".h", ".mjs", ".js", ".ts", ".tsx", ".css"}
             or path.startswith("configs/video/") and suffix == ".yaml"
         ):
             continue
@@ -236,16 +272,18 @@ def _nightly_checkout_inputs(root, tracked):
                         pending.add(posixpath.join(directory, "CMakeLists.txt"))
                     if run.startswith("npm ci"):
                         directory = step["working-directory"]
-                        pending.update(file for file in tracked if file.startswith(f"{directory}/"))
+                        renderer_workdirs.add(directory)
+                        pending.add(directory)
                     if re.search(r"\bpython -m pip install \.(?:\s|$)", run):
                         pending.add("pyproject.toml")
                         pending.update(tracked & {"setup.py", "setup.cfg", "MANIFEST.in"})
         elif name == "CMakeLists.txt":
             # Configure visits the native project, including sources of targets the job does not build.
-            pending.update(file for file in tracked if file.startswith(f"{parent}/"))
+            pending.add(parent)
         elif path == "pyproject.toml":
             project = tomllib.loads(source)
-            license_files = project["tool"]["setuptools"].get("license-files", [])
+            setuptools = project["tool"]["setuptools"]
+            license_files = setuptools.get("license-files", [])
             license_spec = project["project"].get("license")
             if isinstance(license_spec, dict) and "file" in license_spec:
                 license_files = [*license_files, license_spec["file"]]
@@ -253,6 +291,16 @@ def _nightly_checkout_inputs(root, tracked):
                 pending.update(
                     tracked.intersection(file.relative_to(root).as_posix() for file in root.glob(pattern))
                 )
+            # A recursive package-data glob consumes the whole input tree.
+            package_roots = setuptools["packages"]["find"]["where"]
+            for package, patterns in setuptools.get("package-data", {}).items():
+                for pattern in patterns:
+                    directory, separator, _ = pattern.partition("/**/")
+                    if separator:
+                        for package_root in package_roots:
+                            tree = posixpath.join(package_root, package.replace(".", "/"), directory)
+                            if tree in directories:
+                                pending.add(tree)
             continue
         elif path == "configs/bundle.yaml":
             components = yaml.safe_load(source)["components"]
@@ -262,6 +310,10 @@ def _nightly_checkout_inputs(root, tracked):
             references, imports = _python_checkout_references(path, source, modules)
             pending.update(imports)
             bases += ("src/baloot_platform",)
+        elif suffix in {".mjs", ".js", ".ts", ".tsx"}:
+            for working_directory in renderer_workdirs:
+                if path.startswith(f"{working_directory}/"):
+                    pending.update(checkout_paths.intersection(_renderer_checkout_paths(source, working_directory)))
 
         for reference in references:
             for base in bases:
@@ -270,7 +322,9 @@ def _nightly_checkout_inputs(root, tracked):
                     pending.add(candidate)
                 elif "*" in candidate and not candidate.startswith("../"):
                     pending.update(
-                        tracked.intersection(file.relative_to(root).as_posix() for file in root.glob(candidate))
+                        checkout_paths.intersection(
+                            file.relative_to(root).as_posix() for file in root.glob(candidate)
+                        )
                     )
                 if name == "CMakeLists.txt":
                     subproject = f"{candidate}/CMakeLists.txt"
@@ -282,9 +336,38 @@ def _nightly_checkout_inputs(root, tracked):
 
 def test_nightly_pickup_policy_covers_workflow_checkout_inputs(root):
     inputs = _nightly_checkout_inputs(root, _tracked_files(root))
+    assert "assets" in inputs, "Trace the checkout directory passed to Remotion's publicDir"
     paths = render_kickoff.load_policy()["nightlyPoolPaths"]
     uncovered = sorted(path for path in inputs if not render_kickoff.nightly_pool_path_matches(path, paths))
     assert not uncovered, f"nightlyPoolPaths misses checkout inputs: {', '.join(uncovered)}"
+
+
+def test_nightly_pickup_walk_keeps_renderer_input_trees(tmp_path):
+    files = {
+        ".github/workflows/nightly-candidates.yml": """
+jobs:
+  render:
+    steps:
+      - working-directory: renderer
+        run: npm ci
+""",
+        "renderer/render.mjs": """
+const cwd = process.cwd();
+const checkout = path.resolve(cwd, "..");
+const media = process.env.PUBLIC_ROOT ?? path.join(checkout, "inputs", "media");
+await bundle({publicDir: media});
+await fs.cp(path.join(checkout, "overlays"), output, {recursive: true});
+""",
+        "inputs/media/audio/track.txt": "synthetic audio metadata",
+        "overlays/overlay.txt": "synthetic overlay metadata",
+    }
+    for path, content in files.items():
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    inputs = _nightly_checkout_inputs(tmp_path, set(files))
+    assert {"inputs/media", "inputs/media/audio/track.txt", "overlays", "overlays/overlay.txt"} <= inputs
 
 
 def test_workspace_root_is_the_repository_root(root: Path) -> None:
