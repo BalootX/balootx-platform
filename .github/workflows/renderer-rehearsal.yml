@@ -1,15 +1,16 @@
 name: Renderer rehearsal cohort
-run-name: Renderer rehearsal ${{ inputs.source-sha }}
+run-name: Renderer rehearsal ${{ inputs.cohort }} ${{ inputs.source-sha }}
 
 on:
   workflow_dispatch:
     inputs:
-      source-ref:
-        description: Full renderer branch ref (refs/heads/…)
+      cohort:
+        description: Approved renderer source
         required: true
-        type: string
+        type: choice
+        options: [LEGACY, SUCCESSOR]
       source-sha:
-        description: Exact renderer commit on that branch
+        description: Exact main commit or reviewed successor PR head SHA
         required: true
         type: string
       layout-table-sha256:
@@ -20,64 +21,83 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
+env:
+  COHORT: ${{ inputs.cohort }}
+  SOURCE_SHA: ${{ inputs.source-sha }}
+  LAYOUT_SHA256: ${{ inputs.layout-table-sha256 }}
+  SUCCESSOR_PR: '390'
+  RETENTION_DAYS: '30'
+
 jobs:
-  rehearsal:
+  build:
     runs-on: ubuntu-24.04
-    concurrency:
+    concurrency: &hosted-slot
       group: balootx-hosted-4
       queue: max
-    timeout-minutes: 30
+    timeout-minutes: 20
     permissions:
       contents: read
-      id-token: write
-      attestations: write
-    defaults:
-      run:
-        shell: bash
-    env:
-      SOURCE_REF: ${{ inputs.source-ref }}
-      SOURCE_SHA: ${{ inputs.source-sha }}
-      LAYOUT_SHA256: ${{ inputs.layout-table-sha256 }}
-      RETENTION_DAYS: '30'
+      pull-requests: read
+    outputs:
+      source-tree: ${{ steps.source.outputs.tree }}
+      subjects-sha256: ${{ steps.image.outputs.subjects-sha256 }}
+      artifact-id: ${{ steps.transfer.outputs.artifact-id }}
     steps:
-      - name: Validate the dispatch and input pins
+      - name: Admit the exact renderer source
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [[ "$GITHUB_REF" != refs/heads/main || "$GITHUB_REF_PROTECTED" != true ]]; then
             echo 'Dispatch the rehearsal workflow on protected main.' >&2
             exit 1
           fi
-          if [[ "$SOURCE_REF" != refs/heads/* || ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ||
-                ! "$LAYOUT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-            echo 'Supply a full branch ref, commit SHA and layout table SHA-256.' >&2
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ || ! "$LAYOUT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo 'Supply full source commit and layout table digests.' >&2
             exit 1
           fi
-          git check-ref-format "$SOURCE_REF"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          repo="repos/$GITHUB_REPOSITORY"
+          case "$COHORT" in
+            LEGACY)
+              gh api "$repo/compare/$SOURCE_SHA...$GITHUB_SHA?per_page=1" | jq -e --arg sha "$SOURCE_SHA" '
+                (.status == "ahead" or .status == "identical") and .merge_base_commit.sha == $sha'
+              ;;
+            SUCCESSOR)
+              gh api "$repo/pulls/$SUCCESSOR_PR" | jq -e --arg sha "$SOURCE_SHA" --arg repo "$GITHUB_REPOSITORY" '
+                .state == "open" and .head.sha == $sha and .head.repo.full_name == $repo and
+                .base.repo.full_name == $repo and .base.ref == "main"'
+              ;;
+            *) echo 'Select LEGACY or SUCCESSOR.' >&2; exit 1 ;;
+          esac
+          tree=$(gh api "$repo/git/commits/$SOURCE_SHA" | jq -er --arg sha "$SOURCE_SHA" '
+            select(.sha == $sha) | .tree.sha | select(test("^[0-9a-f]{40}$"))')
+          printf 'tree=%s\n' "$tree" >> "$GITHUB_OUTPUT"
+      - &checkout-workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout-source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.source-sha }}
-          fetch-depth: 0
           path: renderer-source
           persist-credentials: false
-      - name: Bind the renderer checkout and layout pin
-        id: source
+      - name: Verify the checkout and layout pin
         working-directory: renderer-source
+        env:
+          SOURCE_TREE: ${{ steps.source.outputs.tree }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          remote_ref="refs/remotes/origin/${SOURCE_REF#refs/heads/}"
-          if [[ "$SOURCE_REF" == refs/heads/main ]]; then
-            git merge-base --is-ancestor "$SOURCE_SHA" "$remote_ref"
-          else
-            test "$(git rev-parse --verify "$remote_ref")" = "$SOURCE_SHA"
-          fi
+          test "$(git rev-parse 'HEAD^{tree}')" = "$SOURCE_TREE"
           table_dir=src/baloot_platform/video/remotion/scripts
           git show "HEAD:$table_dir/approved-layout-pin.json" | \
             jq -e --arg expected "$LAYOUT_SHA256" '.schemaVersion == 1 and .tableSha256 == $expected'
           git show "HEAD:$table_dir/approved-layout-adjacencies.json" | \
             sha256sum --check --strict <(printf '%s  -\n' "$LAYOUT_SHA256")
-          printf 'tree=%s\n' "$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
       - name: Build and bind the renderer image
         id: image
         env:
@@ -88,10 +108,10 @@ jobs:
           read -r instruction buildkit_image extra < ci/Dockerfile.buildkit
           [[ "$instruction" == FROM && -z "$extra" && "$buildkit_image" =~ ^moby/buildkit:[^@]+@sha256:[0-9a-f]{64}$ ]]
           docker buildx create --driver docker-container --driver-opt "image=$buildkit_image" --use
-          tag="balootx-rehearsal:$SOURCE_SHA"
+          # Retain the OCI manifest and the Docker loader metadata in the same archive.
           docker buildx build --platform linux/amd64 --target video-worker --provenance=false --sbom=false \
-            --label "org.opencontainers.image.revision=$SOURCE_SHA" --tag "$tag" \
-            --output "type=oci,dest=$evidence/renderer.oci.tar" --output type=docker renderer-source
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" --tag "balootx-rehearsal:$SOURCE_SHA" \
+            --output "type=docker,oci-mediatypes=true,dest=$evidence/renderer.oci.tar" renderer-source
           cd "$evidence"
           manifest_digest=$(tar -xOf renderer.oci.tar index.json | jq -er '
             .manifests | select(length == 1) | .[0] |
@@ -99,14 +119,66 @@ jobs:
             .digest | select(test("^sha256:[0-9a-f]{64}$"))')
           tar -xOf renderer.oci.tar "blobs/sha256/${manifest_digest#sha256:}" > renderer-manifest.json
           printf '%s  renderer-manifest.json\n' "${manifest_digest#sha256:}" | sha256sum --check --strict
-          image_id=$(docker image inspect --format '{{.Id}}' "$tag")
-          jq -e --arg id "$image_id" '.config.digest == $id' renderer-manifest.json
-          jq -n --arg ref "$SOURCE_REF" --arg sha "$SOURCE_SHA" --arg tree "$SOURCE_TREE" \
+          image_id=$(jq -er '.config.digest | select(test("^sha256:[0-9a-f]{64}$"))' renderer-manifest.json)
+          jq -n --arg cohort "$COHORT" --argjson pr "$SUCCESSOR_PR" --arg sha "$SOURCE_SHA" --arg tree "$SOURCE_TREE" \
             --arg table "$LAYOUT_SHA256" --arg digest "$manifest_digest" --arg id "$image_id" \
-            '{schemaVersion:1, sourceRef:$ref, sourceCommit:$sha, sourceTree:$tree, layoutTableSha256:$table,
-              imageDigest:$digest, imageId:$id}' > renderer-source.json
+            '{schemaVersion:1, cohort:$cohort, sourceCommit:$sha, sourceTree:$tree, layoutTableSha256:$table,
+              sourcePullRequest:(if $cohort == "SUCCESSOR" then $pr else null end), imageDigest:$digest, imageId:$id}' \
+            > renderer-source.json
           sha256sum renderer.oci.tar renderer-manifest.json renderer-source.json > subjects.sha256
-          printf 'id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
+          printf 'subjects-sha256=%s\n' "$(sha256sum subjects.sha256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Transfer the pinned image to the signer
+        id: transfer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: renderer-build-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/renderer-image/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    concurrency: *hosted-slot
+    timeout-minutes: 8
+    permissions:
+      id-token: write
+      attestations: write
+    outputs:
+      artifact-id: ${{ steps.publish.outputs.artifact-id }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: ${{ runner.temp }}/renderer-image
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Verify the transferred subjects and admitted source
+        working-directory: ${{ runner.temp }}/renderer-image
+        env:
+          SOURCE_TREE: ${{ needs.build.outputs.source-tree }}
+          SUBJECTS_SHA256: ${{ needs.build.outputs.subjects-sha256 }}
+        run: |
+          [[ "$SUBJECTS_SHA256" =~ ^[0-9a-f]{64}$ && "$SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]]
+          printf '%s  subjects.sha256\n' "$SUBJECTS_SHA256" | sha256sum --check --strict
+          sha256sum renderer.oci.tar renderer-manifest.json renderer-source.json | cmp - subjects.sha256
+          manifest_digest="sha256:$(sha256sum renderer-manifest.json | cut -d ' ' -f 1)"
+          tar -xOf renderer.oci.tar index.json | jq -e --arg digest "$manifest_digest" '
+            (.manifests | length == 1) and .manifests[0].mediaType == "application/vnd.oci.image.manifest.v1+json" and
+            .manifests[0].digest == $digest'
+          tar -xOf renderer.oci.tar "blobs/sha256/${manifest_digest#sha256:}" | cmp - renderer-manifest.json
+          image_id=$(jq -er '.config.digest | select(test("^sha256:[0-9a-f]{64}$"))' renderer-manifest.json)
+          config="$RUNNER_TEMP/renderer-config.json"
+          tar -xOf renderer.oci.tar "blobs/sha256/${image_id#sha256:}" > "$config"
+          printf '%s  %s\n' "${image_id#sha256:}" "$config" | sha256sum --check --strict
+          jq -e --arg sha "$SOURCE_SHA" '.config.Labels["org.opencontainers.image.revision"] == $sha' "$config"
+          jq -e --arg cohort "$COHORT" --argjson pr "$SUCCESSOR_PR" --arg sha "$SOURCE_SHA" --arg tree "$SOURCE_TREE" \
+            --arg table "$LAYOUT_SHA256" --arg digest "$manifest_digest" --arg id "$image_id" '
+            .schemaVersion == 1 and .cohort == $cohort and .sourceCommit == $sha and .sourceTree == $tree and
+            .layoutTableSha256 == $table and .imageDigest == $digest and .imageId == $id and
+            (has("sourcePullRequest") and .sourcePullRequest == (if $cohort == "SUCCESSOR" then $pr else null end))
+          ' renderer-source.json
       - name: Attest the OCI manifest, archive and source record together
         id: provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -117,6 +189,7 @@ jobs:
           BUNDLE_PATH: ${{ steps.provenance.outputs.bundle-path }}
         run: cp -- "$BUNDLE_PATH" "$RUNNER_TEMP/renderer-image/renderer.intoto.jsonl"
       - name: Publish the attested renderer image
+        id: publish
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: renderer-image-${{ github.run_attempt }}
@@ -124,9 +197,35 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: ${{ env.RETENTION_DAYS }}
+
+  render:
+    needs: sign
+    runs-on: ubuntu-24.04
+    concurrency: *hosted-slot
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - *checkout-workflow
+      - *checkout-source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact-id }}
+          path: ${{ runner.temp }}/renderer-image
+          merge-multiple: true
+          digest-mismatch: error
+      - name: Load the attested renderer and check its checkout
+        working-directory: ${{ runner.temp }}/renderer-image
+        run: |
+          sha256sum --check --strict subjects.sha256
+          source_tree=$(jq -er '.sourceTree' renderer-source.json)
+          test "$(git -C "$GITHUB_WORKSPACE/renderer-source" rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git -C "$GITHUB_WORKSPACE/renderer-source" rev-parse 'HEAD^{tree}')" = "$source_tree"
+          docker image load --input renderer.oci.tar
+          image_id=$(docker image inspect --format '{{.Id}}' "balootx-rehearsal:$SOURCE_SHA")
+          jq -e --arg id "$image_id" '.imageId == $id' renderer-source.json
+          printf 'IMAGE_ID=%s\n' "$image_id" >> "$GITHUB_ENV"
       - name: Render the fixed NEVER_POST cohort inside the attested image
-        env:
-          IMAGE_ID: ${{ steps.image.outputs.id }}
         run: |
           output="$RUNNER_TEMP/renderer-rehearsal"
           mkdir "$output"
@@ -141,21 +240,13 @@ jobs:
             --env PYTHONPATH=/source --env BALOOT_ROOT=/source --env BALOOT_ENV=development \
             --env SOURCE_DATE_EPOCH=315532800 --env BALOOT_RENDER_TIMEOUT_SECONDS=300 \
             --env GITHUB_RUN_ID --env GITHUB_RUN_ATTEMPT \
-            "$IMAGE_ID" python -B -P /rehearsal.py /renderer-source.json /output
+            "$IMAGE_ID" python -B -P /rehearsal.py render /renderer-source.json /output
           sudo chown "$(id -u)" "$output"
-      - name: Seal and verify the cohort
-        working-directory: ${{ runner.temp }}/renderer-rehearsal
+      - name: Require both pinned cases and seal their verified receipts
         run: |
-          invalid=$(find . \( ! -type f ! -type d -o -name '.*' ! -name . \) -print -quit)
-          test -z "$invalid"
-          test ! -e SHA256SUMS.txt
-          jq -e --slurpfile source "$RUNNER_TEMP/renderer-image/renderer-source.json" '
-            .status == "NEVER_POST" and .postingAuthorized == false and .synthetic == true and
-            .renderer == $source[0] and .runId == (env.GITHUB_RUN_ID | tonumber) and
-            .runAttempt == (env.GITHUB_RUN_ATTEMPT | tonumber)
-          ' rehearsal-index.json
-          find . -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum -- > "$RUNNER_TEMP/rehearsal-seal"
-          mv "$RUNNER_TEMP/rehearsal-seal" SHA256SUMS.txt
+          output="$RUNNER_TEMP/renderer-rehearsal"
+          python3 -I -B ci/render_rehearsal.py seal "$RUNNER_TEMP/renderer-image/renderer-source.json" "$output"
+          cd "$output"
           sha256sum --check --strict SHA256SUMS.txt
           sha256sum SHA256SUMS.txt
       - name: Publish the separately sealed rehearsal cohort
