@@ -969,7 +969,7 @@ def test_hosted_ci_contract(root):
     assert jobs["dependency-review"]["if"] == "github.event_name == 'pull_request'"
     smoke = jobs["python-version-smoke"]
     assert smoke["needs"] == "plan"
-    assert smoke["if"] == (
+    assert " ".join(smoke["if"].split()) == (
         "github.event_name == 'pull_request' && "
         "(needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]') && " + PLAN_ATTEMPT_GUARD
     )
