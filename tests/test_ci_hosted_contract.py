@@ -2968,3 +2968,14 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
         assert update["schedule"]["interval"] == "weekly"
         group, = update["groups"].values()
         assert group == {"patterns": ["*"], "update-types": ["minor", "patch"]}
+
+
+def test_preflight_parses_the_shipped_cutoff_guard(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    steps = jobs["preflight"]["steps"]
+    parser = next(index for index, step in enumerate(steps) if step.get("name") == "Check publication guard JavaScript syntax")
+    assert steps[parser - 1]["uses"].startswith("actions/setup-node@")
+    assert steps[parser]["run"] == "node --check src/baloot_platform/publishing/cutoff_guard.js"
+    assert "if" not in steps[parser]
+    assert "preflight" in jobs["ci-gate"]["needs"]
+

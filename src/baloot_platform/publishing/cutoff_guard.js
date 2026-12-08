@@ -1,6 +1,7 @@
-(function installCutoffGuard({deadline_ms, deadline_sha256, uncertainty_ms, admit_margin_ms, authorization_token}) {
+function installCutoffGuard(config) {
   "use strict";
 
+  const {deadline_ms, deadline_sha256, uncertainty_ms, admit_margin_ms, authorization_token} = config;
   if (Object.hasOwn(window, "__balootCutoffGuard")) return;
 
   const version = 1;
@@ -177,4 +178,4 @@
       observations: () => clone(observations),
     }),
   });
-})
+}
