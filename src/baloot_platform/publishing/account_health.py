@@ -778,6 +778,26 @@ def _new_hold(
     )
 
 
+def _unfinished_checkpoint(
+    state: HealthState, handoff: SlotHandoff, checkpoint: Checkpoint
+) -> bool:
+    pending = state.in_progress
+    if pending is None:
+        return False
+    admission = state.admission
+    # Only a verified acknowledgement of this same attempt can continue a
+    # witnessed ready checkpoint. A fresh admission must recover first.
+    return not (
+        checkpoint == Checkpoint.AFTER_ACK
+        and pending.checkpoint == Checkpoint.BEFORE_SUBMIT
+        and pending.handoff_sha256 == health_handoff_sha256(handoff)
+        and admission is not None
+        and admission.handoff_sha256 == pending.handoff_sha256
+        and admission.before_submit_at is not None
+        and admission.before_submit_at >= pending.started_at
+    )
+
+
 def check_account_health(
     handoff: SlotHandoff,
     checkpoint: Checkpoint,
@@ -791,7 +811,7 @@ def check_account_health(
     clock: Callable[[], datetime],
     acknowledgement: Acknowledgement | None = None,
 ) -> HealthDecision:
-    """Check one checkpoint. A post-ack hold applies to future slot admissions.
+    """Check one checkpoint. Call AFTER_ACK only after verified acknowledgement.
 
     A caller must treat a custody exception as a refusal. The guard has no write
     capability on the publishing surface and no launch or reload operation.
@@ -806,7 +826,7 @@ def check_account_health(
         recovered = (
             current is None
             or current.needs_recovery
-            or current.in_progress is not None
+            or _unfinished_checkpoint(current, handoff, checkpoint)
             or any(
                 grant.hold.account_sha256 != account
                 or not _acknowledged(
@@ -906,7 +926,12 @@ def check_account_health(
                 active_hold=None,
                 clearances=clearances,
                 admission=admission,
-                in_progress=None,
+                # Keep the ready checkpoint open through the final clock check
+                # and until its exact acknowledgement. An interrupted HOLD write
+                # then leaves a witnessed marker even before staging begins.
+                in_progress=current.in_progress
+                if checkpoint == Checkpoint.BEFORE_SUBMIT
+                else None,
             )
             if checkpoint != Checkpoint.BEFORE_SUBMIT:
                 return HealthDecision(checkpoint)

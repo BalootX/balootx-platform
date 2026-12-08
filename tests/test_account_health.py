@@ -319,6 +319,10 @@ def test_clean_baseline(tmp_path):
         Checkpoint.BEFORE_SUBMIT,
     ]
     assert not flow.alerts
+    assert flow.load().in_progress.checkpoint == Checkpoint.BEFORE_SUBMIT
+    assert flow.check(Checkpoint.AFTER_ACK).clear
+    assert flow.load().in_progress is None
+    assert flow.launches == [flow.handoff.intent_id]
 
 
 # 2–5. Warnings from each source stop the launcher and obtain a timed receipt.
@@ -904,6 +908,45 @@ def test_persisting_ready_state_cannot_extend_slot(tmp_path):
         flow.adjust = ready
 
     flow.assert_hold(flow.launch_if_clear(before_submit=stage), Reason.SLOW)
+
+
+def test_failed_late_ready_hold_requires_owner_recovery(tmp_path, monkeypatch):
+    flow = Scenario(tmp_path)
+
+    with monkeypatch.context() as crash:
+
+        def fail_before_staging(**_options):
+            raise OSError("fixture unavailable before staging the late hold")
+
+        def witness_slow_ready():
+            # Admission expires first and the submit slot is still open.
+            flow.now = SLOT + timedelta(seconds=90)
+            flow.witness.on_commit = lambda: None
+            crash.setattr(tempfile, "NamedTemporaryFile", fail_before_staging)
+
+        def stage():
+            def ready(snapshot):
+                flow.witness.on_commit = witness_slow_ready
+                return snapshot
+
+            flow.adjust = ready
+
+        with pytest.raises(DurabilityError):
+            flow.launch_if_clear(before_submit=stage)
+
+    witnessed = flow.load()
+    assert witnessed.admission.before_submit_at is not None
+    assert witnessed.in_progress.checkpoint == Checkpoint.BEFORE_SUBMIT
+    assert not flow.path.with_suffix(".pending").exists()
+    assert not flow.alerts and not flow.launches
+
+    flow.store = FileHealthStore(tmp_path, flow.witness)
+    flow.adjust = lambda snapshot: snapshot
+    flow.reads.clear()
+    result = flow.launch_if_clear()
+    flow.assert_hold(result, Reason.STATE_UNVERIFIED)
+    assert result.hold.required_role == Role.OWNER
+    assert not flow.reads and not flow.launches
 
 
 def test_post_ack_hold_leaves_confirmed_outcome_and_denies_future_work(tmp_path):
