@@ -59,9 +59,13 @@ class DayHold:
     account_binding_sha256: str
     slot_utc: str
     intent_id: str
+    reason: Literal["LATE_POSSIBLE", "GATE_UNCERTAIN"] = "LATE_POSSIBLE"
 
     def __post_init__(self) -> None:
-        if self.intent_id != derive_intent_id(self.account_binding_sha256, self.slot_utc):
+        if (
+            self.intent_id != derive_intent_id(self.account_binding_sha256, self.slot_utc)
+            or self.reason not in ("LATE_POSSIBLE", "GATE_UNCERTAIN")
+        ):
             raise ValueError("invalid publication day hold")
 
     @property
@@ -71,6 +75,22 @@ class DayHold:
     @property
     def sha256(self) -> str:
         return _digest(asdict(self))
+
+
+@dataclass(frozen=True, slots=True)
+class PendingAction:
+    account_binding_sha256: str
+    slot_utc: str
+    intent_id: str
+    gate_invocation_sha256: str
+    stage: Literal["GATE", "NATIVE"]
+
+    def __post_init__(self) -> None:
+        if (
+            self.intent_id != derive_intent_id(self.account_binding_sha256, self.slot_utc)
+            or not is_digest(self.gate_invocation_sha256) or self.stage not in ("GATE", "NATIVE")
+        ):
+            raise ValueError("invalid pending publication action")
 
 
 class LockedSlot(Protocol):
@@ -85,6 +105,10 @@ class LockedSlot(Protocol):
     def day_holds(self) -> Iterator[DayHold]: ...
 
     def hold_day(self, hold: DayHold, *, cleared: DayHold | None = None) -> DayHold: ...
+
+    def pending_action(self) -> PendingAction | None: ...
+
+    def set_pending_action(self, expected: PendingAction | None, action: PendingAction | None) -> None: ...
 
 
 class SlotState(Protocol):
@@ -191,6 +215,21 @@ class _FileSlot:
         if (winner.account_binding_sha256, winner.utc_day) != (hold.account_binding_sha256, hold.utc_day):
             raise ValueError("day hold binding mismatch")
         return winner
+
+    def pending_action(self) -> PendingAction | None:
+        record = self.read("pending-action")
+        if record is None or record == {"action": None}:
+            return None
+        if record.keys() != {"action"}:
+            raise ValueError("invalid account pending action")
+        return PendingAction(**record["action"])
+
+    def set_pending_action(self, expected: PendingAction | None, action: PendingAction | None) -> None:
+        if self.pending_action() != expected:
+            raise ValueError("account pending action changed")
+        record = {"action": None if action is None else asdict(action)}
+        if self._commit("pending-action", record, replace_existing=True).value != record:
+            raise OSError("account pending action readback mismatch")
 
 
 @dataclass(frozen=True, slots=True)
