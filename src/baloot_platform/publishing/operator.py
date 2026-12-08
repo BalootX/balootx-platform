@@ -10,7 +10,7 @@ from hashlib import sha256
 import json
 import re
 from subprocess import TimeoutExpired
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from jsonschema import Draft202012Validator, ValidationError
 from referencing import Registry
@@ -33,6 +33,7 @@ Checkpoint = Literal["admission", "before_submit", "after_ack"]
 Emit = Callable[[str], bool]
 AuthorizeEvent = Callable[[Event, Emit], bool]
 _APPROVAL_MAX_AGE = timedelta(seconds=60)
+_GATE_CONFLICT: Final = "GATE_INVOCATION_CONFLICT"
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +104,10 @@ class GateCommandResult:
     hold_reason: str | None = None
 
     @property
+    def invocation_conflict(self) -> bool:
+        return self.status == "EVIDENCE_ONLY" and self.hold_reason == _GATE_CONFLICT
+
+    @property
     def admission(self) -> StandingDecision | None:
         if (
             self.status != "ADMITTED" or self.gate_exit_status != 0 or self.decision is None
@@ -118,6 +123,8 @@ class GateCommandResult:
 
     @property
     def settled_readback(self) -> bool:
+        if self.hold_reason == _GATE_CONFLICT:
+            return False
         if self.status == "ABSENT":
             return True
         if self.status != "EVIDENCE_ONLY" or self.decision is None:
@@ -236,6 +243,10 @@ class CommandStandingGate:
                 raise ValueError("invalid gate command response shape")
             invocation, exit_status = value["invocation_sha256"], value["gate_exit_status"]
             decision, hold_reason = value["decision"], value["hold_reason"]
+            if status == "EVIDENCE_ONLY" and hold_reason == _GATE_CONFLICT:
+                if not is_digest(invocation) or invocation == expected_invocation:
+                    raise ValueError("invalid standing gate conflict binding")
+                return GateCommandResult(status, invocation, hold_reason=_GATE_CONFLICT)
             if (
                 (invocation is not None and not is_digest(invocation))
                 or (status in ("ADMITTED", "EVIDENCE_ONLY") and invocation != expected_invocation)
@@ -581,10 +592,37 @@ def _hold_gate(
         account.set_pending_action(None, pending)
     elif current != pending:
         raise ValueError("standing gate pending identity mismatch")
-    hold = DayHold(pending.account_binding_sha256, pending.slot_utc, pending.intent_id, "GATE_UNCERTAIN")
+    reason = _GATE_CONFLICT if _original_gate_invocation(slot, pending) is not None else "GATE_UNCERTAIN"
+    hold = DayHold(pending.account_binding_sha256, pending.slot_utc, pending.intent_id, reason)
     day_hold = _retain_day_hold(account, ports, hold)
-    result = _refusal(slot, ports, None, "GATE_UNCERTAIN", uncertain=True)
+    result = _refusal(slot, ports, None, reason, uncertain=True)
     return replace(result, day_hold=day_hold)
+
+
+def _record_gate_conflict(slot: LockedSlot, pending: PendingAction, original: str | None) -> None:
+    if not is_digest(original) or original == pending.gate_invocation_sha256:
+        raise ValueError("invalid standing gate conflict identity")
+    record = {
+        "attempted_invocation_sha256": pending.gate_invocation_sha256,
+        "original_invocation_sha256": original,
+        "hold_reason": _GATE_CONFLICT,
+    }
+    if slot.commit_once("gate-conflict", record).value != record:
+        raise OSError("standing gate conflict readback mismatch")
+
+
+def _original_gate_invocation(slot: LockedSlot, pending: PendingAction) -> str | None:
+    record = slot.read("gate-conflict")
+    if record is None:
+        return None
+    original = record.get("original_invocation_sha256")
+    if (
+        record != {"attempted_invocation_sha256": pending.gate_invocation_sha256,
+                   "original_invocation_sha256": original, "hold_reason": _GATE_CONFLICT}
+        or not is_digest(original) or original == pending.gate_invocation_sha256
+    ):
+        raise ValueError("standing gate conflict receipt mismatch")
+    return original
 
 
 def _settle_custody(account: LockedSlot, key: str, result: PublishResult) -> PublishResult:
@@ -647,6 +685,8 @@ def invoke_slot_gate(request: GateRequest, *, gate: CommandStandingGate, ports: 
                     outcome = _hold_gate(slot, account, ports, pending)
                     result = GateCommandResult("UNCERTAIN", pending.gate_invocation_sha256)
             else:
+                if result.invocation_conflict:
+                    _record_gate_conflict(slot, pending, result.invocation_sha256)
                 outcome = _hold_gate(slot, account, ports, pending)
     if outcome is not None:
         _hold(ports, schedule, outcome, outcome.hold_reason)
@@ -667,11 +707,21 @@ def readback_slot_gate(
             outcome = None
         else:
             outcome = _hold_gate(slot, account, ports, pending)
+        original = _original_gate_invocation(slot, pending)
+        invocation = original or pending.gate_invocation_sha256
         try:
-            result = gate.gate_readback(pending.intent_id, pending.gate_invocation_sha256)
+            result = gate.gate_readback(pending.intent_id, invocation)
         except (OSError, CustodyUncertain):
-            result = GateCommandResult("UNCERTAIN", pending.gate_invocation_sha256)
-        if outcome is not None and result.settled_readback:
+            result = GateCommandResult("UNCERTAIN", invocation)
+        if outcome is not None and original is None and result.invocation_conflict:
+            _record_gate_conflict(slot, pending, result.invocation_sha256)
+            outcome = _hold_gate(slot, account, ports, pending)
+            original = result.invocation_sha256
+        if original is not None:
+            if result.invocation_sha256 != original:
+                result = GateCommandResult("UNCERTAIN", original)
+            result = replace(result, hold_reason=_GATE_CONFLICT)
+        elif outcome is not None and result.settled_readback:
             account.set_pending_action(pending, None)
     if outcome is not None:
         _hold(ports, schedule, outcome, outcome.hold_reason)

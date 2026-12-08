@@ -20,7 +20,7 @@ from .contracts import SlotHandoff, _SHA256, _unique_members, derive_intent_id, 
 Status = Literal["CONFIRMED", "NOT_POSTED", "UNKNOWN"]
 CustodyStatus = Literal["VERIFIED", "REFUSED", "UNKNOWN"]
 Record = Literal[
-    "gate-admission", "intent", "terminal", "reconciliation", "withdrawal", "post-ack-health",
+    "gate-admission", "gate-conflict", "intent", "terminal", "reconciliation", "withdrawal", "post-ack-health",
     "custody-attempt", "custody-check", "custody-staged", "custody-refusal", "custody-unknown-intake", "master-notice",
 ]
 _POST_ID = re.compile(r"[0-9]{19}")
@@ -62,12 +62,12 @@ class DayHold:
     account_binding_sha256: str
     slot_utc: str
     intent_id: str
-    reason: Literal["LATE_POSSIBLE", "GATE_UNCERTAIN"] = "LATE_POSSIBLE"
+    reason: Literal["LATE_POSSIBLE", "GATE_UNCERTAIN", "GATE_INVOCATION_CONFLICT"] = "LATE_POSSIBLE"
 
     def __post_init__(self) -> None:
         if (
             self.intent_id != derive_intent_id(self.account_binding_sha256, self.slot_utc)
-            or self.reason not in ("LATE_POSSIBLE", "GATE_UNCERTAIN")
+            or self.reason not in ("LATE_POSSIBLE", "GATE_UNCERTAIN", "GATE_INVOCATION_CONFLICT")
         ):
             raise ValueError("invalid publication day hold")
 

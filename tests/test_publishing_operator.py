@@ -987,6 +987,58 @@ def test_standing_gate_uses_writer_golden_stdout(tmp_path, case_name, expected, 
     assert (result.admission is not None) == (expected == "ADMITTED")
 
 
+@pytest.mark.parametrize("counts_only", [False, True])
+def test_gate_invocation_conflict_reopens_original_read_only_and_keeps_hold(tmp_path, counts_only):
+    cases = writer_golden_cases()
+    duplicate = cases["gate_duplicate"]
+    original = GateRequest(**{
+        key: value for key, value in json.loads(duplicate["stdin"]).items() if key not in ("operation", "schema_version")
+    })
+    attempted = replace(original, studio_post_id="9" * 19)
+    schedule = ScheduledSlot(original.account_binding_sha256, original.slot_utc)
+    response = json.loads(duplicate["stdout"])
+    assert response["invocation_sha256"] == original.invocation_sha256 != attempted.invocation_sha256
+    response["hold_reason"] = "GATE_INVOCATION_CONFLICT"
+    if counts_only:
+        response["decision"] = None
+        response["audit"].update(attempt_id=None, record_name=None, sha256=None, bytes_b64=None)
+    readback = cases["gate_completed_readback"]
+    calls = []
+
+    def exchange(raw):
+        calls.append(raw)
+        if len(calls) == 1:
+            assert raw == attempted.encode()
+            return CommandReply(duplicate["exit"], gate_wire(response))
+        assert raw == readback["stdin"].encode("ascii")
+        return CommandReply(readback["exit"], readback["stdout"].encode("ascii"))
+
+    gate = gate_client(exchange)
+    initial = Harness(tmp_path, original.slot_utc)
+    result = invoke_slot_gate(attempted, gate=gate, ports=initial.ports())
+    assert result.invocation_conflict and result.invocation_sha256 == original.invocation_sha256
+    assert result.admission is None and not result.settled_readback
+
+    restarted = Harness(tmp_path, original.slot_utc)
+    terminal = publish_slot(schedule, restarted.handoff.to_json(), result, ports=restarted.ports())
+    assert terminal.terminal.status == "UNKNOWN" and terminal.terminal.reason == "GATE_INVOCATION_CONFLICT"
+    assert terminal.day_hold.reason == "GATE_INVOCATION_CONFLICT"
+    with restarted.state.lock(original.intent_id) as slot:
+        assert slot.read("gate-conflict") == {
+            "attempted_invocation_sha256": attempted.invocation_sha256,
+            "original_invocation_sha256": original.invocation_sha256,
+            "hold_reason": "GATE_INVOCATION_CONFLICT",
+        }
+
+    evidence = readback_slot_gate(schedule, gate=gate, ports=restarted.ports())
+    assert evidence.status == "EVIDENCE_ONLY" and evidence.invocation_sha256 == original.invocation_sha256
+    assert evidence.hold_reason == "GATE_INVOCATION_CONFLICT" and not evidence.settled_readback
+    with restarted.state.lock(schedule.account_hold_key) as account:
+        assert account.pending_action().gate_invocation_sha256 == attempted.invocation_sha256
+    assert invoke_slot_gate(attempted, gate=gate, ports=restarted.ports()).status == "REFUSED"
+    assert len(calls) == 2 and restarted.native_calls == restarted.writer.calls == 0
+
+
 @pytest.mark.parametrize("observation", [
     "2030-01-01T12:00:00Z", "2030-01-01T12:00:00.12345Z", "2030-01-01T12:00:00.1234567Z",
     "2030-01-01T12:00:00.123456+00:00",
