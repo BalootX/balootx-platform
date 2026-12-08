@@ -2,8 +2,23 @@
   "schemaVersion": 1,
   "reviewerAccountIds": [357558349],
   "videoPresentationExclusions": {
-    "src/baloot_platform/video/cards.py": "Draws card faces, backs and shadows in memory from caller-provided card IDs and display settings.",
-    "src/baloot_platform/video/remotion/src/types.ts": "Declares Remotion props and data shapes at compile time."
+    "src/baloot_platform/video/cards.py": {
+      "reason": "Draws card faces, backs and shadows in memory from caller-provided card IDs and display settings.",
+      "sha256": "27362c718a4fe26cd23c8eade710ca212b252dc19a9205b3dcf49e22030e44b2",
+      "imports": [
+        "PIL",
+        "__future__",
+        "baloot_platform.core.cards",
+        "baloot_platform.core.enums",
+        "functools",
+        "pathlib"
+      ]
+    },
+    "src/baloot_platform/video/remotion/src/types.ts": {
+      "reason": "Declares Remotion props and data shapes at compile time.",
+      "sha256": "3bc8f0c3e6fce438787a00644bad9a323035d8590459b7bed0cae4697e82471a",
+      "imports": []
+    }
   },
   "testCoveragePaths": [
     "tests/**",

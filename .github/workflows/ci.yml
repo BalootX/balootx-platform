@@ -1017,6 +1017,9 @@ jobs:
       - *node
       - *remotion-restore
       - *remotion-install
+      - name: Check excluded video source imports
+        working-directory: .
+        run: node --test ci/video_presentation_imports.test.mjs
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.remotion-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: *remotion-cache

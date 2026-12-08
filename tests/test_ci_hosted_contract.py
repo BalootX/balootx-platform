@@ -2,19 +2,16 @@
 import ast
 from hashlib import sha256
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
-from importlib.util import resolve_name
 from ipaddress import IPv4Address, IPv6Address
 import json
 import os
 from pathlib import Path
-import posixpath
 import re
 import shlex
 import subprocess
 import sys
 import tomllib
 from types import SimpleNamespace
-from urllib.parse import unquote
 from xml.etree import ElementTree
 
 import pytest
@@ -4185,156 +4182,6 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
         assert group == {"patterns": ["*"], "update-types": ["minor", "patch"]}
 
 
-VIDEO_BOUNDARY_SOURCE = re.compile(
-    r"""
-    \b(?:publicationEligible|publicationPolicy|stable_mp4|encoded_audio_snapshot
-        |validate_audio_finishing|validate_encoded_loudness|retain_meter_refusal
-        |record_encoded_audio_rejection|encodedAudioRejection
-        |verify_snapshot_loudness|verify_snapshot_audio_stream|validate_renderer_identity
-        |validate_media_probe|validate_render_voice|BALOOTX_QR_POLICY|NEVER_POST|postingAuthorized
-        |createRenderOutput|writeRenderEvidence|build_render_bundle|build_golden_bundle
-        |write_render_bundle|write_bundle|write_sidecar|write_candidate_index
-        |uploadArtifact|upload_artifact|upload_file|upload_fileobj|put_object
-        |FONT_BODY_BOLD|assert_text_supported|checkLayoutGeometry|LayoutGeometryArtifact
-        |tableSha256|intersection_width_height_in_composition_pixels
-        |playbackEvidence|playbackCheckpoints|checkpointPhase|trickCollectionSampleFrameRange|derivePlaybackState
-        |observerIsolation|productionRecommendationIncluded|crowdConsensusIncluded
-        |build_observer_safe_render_episode|build_observer_safe_exact_state_v1
-        |public_proof_outcome_v1|actor_public_proof_outcome_v1|reduce_scene_document
-        |observer_safe_episode_payload|exact_state_view|scenario_result|render_service
-        |candidate-index\.json|render-bundle\.json|bundle\.json|manifest\.json|sidecar\.json)\b
-    |\.notice-sentence\b
-    |\btrim(?:Before|After)\s*=
-    |\bid\s*[:=]\s*["'](?:ProfessionalDecisionClip|ProfessionalFlagship|MultiAngleComposition)["']
-    |\bregisterRoot\(RemotionRoot\)
-    """,
-    re.VERBOSE,
-)
-VIDEO_JS_TARGET_SUFFIXES = (*critical_review.VIDEO_JS_SUFFIXES, ".jsx", ".mts", ".cts", ".d.ts", ".json")
-# TypeScript can resolve an emitted JavaScript extension to its source or declaration.
-VIDEO_TS_SOURCE_SUFFIXES = {
-    ".js": (".ts", ".tsx", ".d.ts", ".jsx"),
-    ".jsx": (".tsx", ".d.ts"),
-    ".mjs": (".mts", ".d.mts"),
-    ".cjs": (".cts", ".d.cts"),
-}
-VIDEO_JS_DYNAMIC = re.compile(
-    r"\b(?:require|eval|Function|createRequire)\b|\bimport\s*(?:\(|\.\s*meta\b)"
-)
-VIDEO_JS_SPECIFIER = re.compile(
-    rf"\b(?:import|from)\s*(?P<specifier>{source_literals.QUOTED})|{source_literals.QUOTED}"
-)
-VIDEO_POLICY_TYPE = re.compile(
-    r"(?m)^[ \t]*(?:(?:export\s+)?type\s+\w+\s*=\s*\{\s*)?"
-    r"(?:publicationEligible\s*\??:\s*boolean"
-    r"|publicationPolicy\s*\??:\s*Record<\s*string\s*,\s*unknown\s*>)"
-    r"(?=\s*(?:;|\}\s*;))"
-)
-VIDEO_PYTHON_DYNAMIC = frozenset(("importlib", "__import__", "exec", "eval", "compile", "runpy", "pkgutil"))
-
-
-def _reject_python_dynamic_loading(path, nodes):
-    sys_names = {"sys", *(
-        node.asname for node in nodes if isinstance(node, ast.alias) and node.name == "sys" and node.asname
-    )}
-    for node in nodes:
-        mechanism = None
-        match node:
-            case ast.alias(name=name) | ast.ImportFrom(module=name):
-                if name:
-                    mechanism = name.split(".", 1)[0]
-            case ast.Name(id=name) | ast.Attribute(attr=name) | ast.Constant(value=str() as name):
-                mechanism = name
-        if mechanism in VIDEO_PYTHON_DYNAMIC:
-            raise ValueError(f"{path}:{node.lineno} uses dynamic loading: {mechanism}")
-
-        # The registry supports dynamic lookup and can be mutated through an alias.
-        match node:
-            case ast.ImportFrom(module="sys", names=names):
-                uses_registry = any(alias.name in {"modules", "*"} for alias in names)
-            case ast.Attribute(value=ast.Name(id=name), attr="modules"):
-                uses_registry = name in sys_names
-            case ast.Call(func=ast.Name(id=accessor), args=[ast.Name(id=name), ast.Constant(value="modules"), *_]):
-                uses_registry = name in sys_names and accessor in {"getattr", "setattr", "delattr"}
-            case _:
-                uses_registry = False
-        if uses_registry:
-            raise ValueError(f"{path}:{node.lineno} uses dynamic loading: sys.modules")
-
-
-def _python_import_modules(path, source):
-    package = ".".join(path.relative_to("src").parts[:-1])
-    nodes = tuple(ast.walk(ast.parse(source, filename=path.as_posix())))
-    _reject_python_dynamic_loading(path, nodes)
-    for node in nodes:
-        if isinstance(node, ast.Import):
-            yield from (alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            module = resolve_name("." * node.level + (node.module or ""), package)
-            yield module
-            yield from (f"{module}.{alias.name}" for alias in node.names)
-
-
-def _video_import_paths(path, source):
-    if path.suffix == ".py":
-        for module in _python_import_modules(path, source):
-            stem = Path("src", *module.removeprefix("src.").split("."))
-            yield stem.with_suffix(".py")
-            yield stem / "__init__.py"
-        return
-
-    # Inspect template expressions and property references as well as direct calls.
-    if match := VIDEO_JS_DYNAMIC.search(source):
-        raise ValueError(f"{path} uses dynamic loading: {match[0]}")
-    for match in VIDEO_JS_SPECIFIER.finditer(source):
-        literal = match["specifier"]
-        if literal is None:
-            continue
-        if literal.startswith("\x60") or "\\" in literal:
-            raise ValueError(f"{path} needs a literal module path without escapes")
-        specifier = literal[1:-1]
-        if specifier.startswith("#"):
-            raise ValueError(f"{path} needs a literal module path without package aliases")
-        # Node treats queries and fragments as URL metadata, including for local files.
-        specifier = unquote(re.split(r"[?#]", specifier, maxsplit=1)[0])
-        if specifier in {".", ".."} or specifier.startswith(("./", "../")):
-            specifier = posixpath.join(path.parent.as_posix(), specifier)
-        elif specifier.startswith(("/src/", "src/")):
-            specifier = specifier.lstrip("/")
-        elif specifier.startswith(("/", "file:")):
-            raise ValueError(f"{path} needs a repository-relative module path")
-        else:
-            continue
-        target = Path(posixpath.normpath(specifier))
-        yield target
-        yield from (target.with_suffix(suffix) for suffix in VIDEO_TS_SOURCE_SUFFIXES.get(target.suffix, ()))
-        if not target.suffix:
-            yield target / "package.json"
-            for suffix in VIDEO_JS_TARGET_SUFFIXES:
-                yield target.with_suffix(suffix)
-                yield target / f"index{suffix}"
-
-
-def _video_boundary_reference(root, excluded, critical):
-    path = Path(excluded)
-    if path.suffix not in critical_review.VIDEO_PRESENTATION_SUFFIXES:
-        raise ValueError(f"Unsupported video presentation source {path}")
-    source = source_literals.without_comments(path.name, (root / path).read_text(encoding="utf-8"))
-    dependencies = {
-        target.as_posix().encode() for target in _video_import_paths(path, source)
-        if target.as_posix().startswith(critical_review.VIDEO_DIRECTORY) and (root / target).is_file()
-    }
-    protected = critical_review.matching_paths(dependencies, critical)
-    if protected:
-        return f"{excluded} imports critical video path {min(protected).decode()}"
-
-    if path.suffix in critical_review.VIDEO_JS_SUFFIXES:
-        source = VIDEO_POLICY_TYPE.sub("", source)
-    if match := VIDEO_BOUNDARY_SOURCE.search(source):
-        return f"{excluded} uses {match[0]}"
-    return None
-
-
 @pytest.fixture
 def video_review_patterns(root, monkeypatch):
     policy_source = (root / critical_review.POLICY_PATH).read_bytes()
@@ -4359,10 +4206,63 @@ def test_video_critical_review_defaults_to_all_paths_except_presentation_files(r
     }
     assert critical_review.matching_paths(new_paths, critical) == new_paths
 
-    for excluded in exclusions:
-        path = root / excluded
-        assert path.is_file() and not path.is_symlink(), excluded
-        assert (reference := _video_boundary_reference(root, excluded, critical)) is None, reference
+    assert critical_review.matching_paths({critical_review.POLICY_PATH.encode()}, critical)
+
+
+def test_video_presentation_files_match_reviewed_pins_and_python_imports(root):
+    config = json.loads((root / critical_review.POLICY_PATH).read_bytes())
+    for path, record in critical_review.video_presentation_exclusions(config, "working tree").items():
+        source = critical_review.read_pinned_video_source(root, path, record["sha256"])
+        if path.endswith(".py"):
+            critical_review.check_pinned_python_imports(path, source, record["imports"])
+
+
+def test_video_presentation_edit_requires_updating_critical_policy(tmp_path, video_review_patterns):
+    critical, _ = video_review_patterns
+    path = critical_review.VIDEO_DIRECTORY + "art.py"
+    original, edited = b"shade = 1\n", b"shade = 2\n"
+    record = {"reason": "Selects a presentation shade.", "sha256": sha256(original).hexdigest(), "imports": []}
+    config = {"videoPresentationExclusions": {path: record}}
+    reviewed = critical_review.video_presentation_exclusions(config, "fixture")[path]
+    local = tmp_path / path
+    local.parent.mkdir(parents=True)
+    local.write_bytes(original.replace(b"\n", b"\r\n"))
+    assert critical_review.read_pinned_video_source(tmp_path, path, reviewed["sha256"]) == original
+
+    local.write_bytes(edited)
+    with pytest.raises(ValueError, match="SHA-256 differs"):
+        critical_review.read_pinned_video_source(tmp_path, path, reviewed["sha256"])
+    reviewed["sha256"] = sha256(edited).hexdigest()
+    assert critical_review.read_pinned_video_source(tmp_path, path, reviewed["sha256"]) == edited
+    policy_path = critical_review.POLICY_PATH.encode()
+    assert critical_review.matching_paths({policy_path}, critical) == {policy_path}
+
+
+@pytest.mark.parametrize(("source", "specifier"), [
+    (b"from .render_plan import MultiAngleRenderPlanV1 as Plan", ".render_plan"),
+    (b"from .scenario_adapter import build_scenario_decision_scene_package as make_scene", ".scenario_adapter"),
+    (b"from . import render_plan", ".render_plan"),
+    (b"import pydoc as docs\ndocs.locate('example.module')", "pydoc"),
+    (b"import sys\nregistry = sys\nregistry.modules['example'] = None", "sys"),
+    (b"from importlib import __import__ as load", "importlib"),
+])
+def test_video_presentation_python_imports_must_be_listed(source, specifier):
+    path = critical_review.VIDEO_DIRECTORY + "art.py"
+    with pytest.raises(ValueError, match=f"imports unlisted modules: {re.escape(specifier)}"):
+        critical_review.check_pinned_python_imports(path, source, ["pathlib"])
+    critical_review.check_pinned_python_imports(path, source, [specifier])
+
+
+def test_video_presentation_parser_runs_in_required_hosted_lane(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    assert "remotion-checks" in jobs["ci-gate"]["needs"]
+    assert any(
+        step.get("run") == "node --test ci/video_presentation_imports.test.mjs"
+        and step["working-directory"] == "." for step in jobs["remotion-checks"]["steps"]
+    )
+    video = critical_review.VIDEO_DIRECTORY
+    for path in (critical_review.POLICY_PATH, "ci/video_presentation_imports.test.mjs", video + "remotion/src/types.ts"):
+        assert ci_scope.scoped_plan({path}) is None
 
 
 @pytest.mark.parametrize(("path", "reason"), [
@@ -4374,9 +4274,22 @@ def test_video_critical_review_defaults_to_all_paths_except_presentation_files(r
     ("src/baloot_platform/video/cards.py", "Two\nlines"),
 ])
 def test_video_critical_review_rejects_invalid_presentation_exclusions(path, reason):
-    config = {"videoPresentationExclusions": {path: reason}}
+    config = {"videoPresentationExclusions": {path: {"reason": reason, "sha256": "a" * 64, "imports": []}}}
     with pytest.raises(ValueError, match="Invalid video presentation exclusion"):
         critical_review.video_presentation_exclusions(config, "fixture")
+
+
+@pytest.mark.parametrize("fields", [
+    {"sha256": "invalid"},
+    {"imports": "pathlib"},
+    {"imports": ["*"]},
+    {"imports": ["pathlib", "pathlib"]},
+])
+def test_video_critical_review_rejects_invalid_pins_and_import_lists(fields):
+    path = critical_review.VIDEO_DIRECTORY + "art.py"
+    record = {"reason": "Selects a presentation shade.", "sha256": "a" * 64, "imports": [], **fields}
+    with pytest.raises(ValueError, match="Invalid video presentation exclusion"):
+        critical_review.video_presentation_exclusions({"videoPresentationExclusions": {path: record}}, "fixture")
 
 
 def test_video_critical_review_exclusions_are_exact_and_scoped():
@@ -4427,159 +4340,3 @@ def test_public_media_boundary_and_test_inputs_require_critical_review(root, vid
     assert all((root / path.decode()).is_file() for path in paths)
     assert critical_review.matching_paths(paths, critical) == paths
     assert critical_review.matching_paths(regression_inputs, coverage) == regression_inputs
-
-
-@pytest.mark.parametrize(("name", "source", "boundary"), [
-    ("admission.py", "from .media_validation import stable_mp4 as snapshot\n", True),
-    ("projection.py", "from ..core.exact_state_view import build_observer_safe_exact_state_v1\n", True),
-    ("proof.py", "from ..research.scenario_result import actor_public_proof_outcome_v1\n", True),
-    ("receipt.py", "from .encoded_audio_diagnostics import retain_meter_refusal as retain\n", True),
-    ("bundle.py", "from .render_bundle import build_render_bundle\n", True),
-    ("index.py", "output = root / 'candidate-index.json'\n", True),
-    ("upload.py", "client.upload_file(artifact, bucket, key)\n", True),
-    ("sidecar.mjs", "export { writeRenderEvidence as save } from './render-output.mjs';\n", True),
-    ("disclosure.js", "export const eligible = source => source.publicationEligible === true;\n", True),
-    ("computed.js", "const eligible = source['publicationEligible'];\n", True),
-    ("template.cjs", "const eligible = source[\x60publicationEligible\x60];\n", True),
-    ("destructure.mjs", "({ publicationEligible } = source);\n", True),
-    ("destructure.ts", "const { publicationEligible: eligible } = source;\n", True),
-    ("commented.js", "const { publicationEligible /* gate */ } = source;\n", True),
-    ("nested.ts", "const { source: { publicationEligible: canPublish } }: Input = bundle;\n", True),
-    ("parameter.tsx", "function render({ publicationEligible: eligible }: Input) { return eligible; }\n", True),
-    ("art.py", "from .cards import PremiumCardArt\n", False),
-    ("types.ts", "export type Source = {publicationEligible: boolean};\n", False),
-])
-def test_video_presentation_guard_detects_boundary_contracts(
-    tmp_path, video_source, video_review_patterns, name, source, boundary,
-):
-    critical, _ = video_review_patterns
-    excluded = video_source(name, source)
-    assert bool(_video_boundary_reference(tmp_path, excluded, critical)) is boundary
-
-
-@pytest.fixture
-def video_source(tmp_path):
-    def write(name, source):
-        relative = critical_review.VIDEO_DIRECTORY + name
-        path = tmp_path / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(source, encoding="utf-8")
-        return relative
-
-    return write
-
-
-@pytest.mark.parametrize(("name", "source"), [
-    ("named.js", "import { mayPublish } from './policy';"),
-    ("alias.ts", "import { mayPublish as allowed } from './policy.ts';"),
-    ("transpiled.ts", "import { mayPublish } from './policy.js';"),
-    ("namespace.tsx", "import * as rules from './policy';"),
-    ("default.mjs", "import allowed from './policy';"),
-    ("effect.js", "import './policy';"),
-    ("rooted.ts", "import { mayPublish } from '/src/baloot_platform/video/policy.ts';"),
-    ("reexport.js", "export { mayPublish as allowed } from './policy';"),
-    ("barrel.mjs", "export * from './policy';"),
-])
-def test_video_presentation_guard_rejects_protected_js_imports(
-    tmp_path, video_source, video_review_patterns, name, source,
-):
-    critical, _ = video_review_patterns
-    protected = video_source("policy.ts", "export const mayPublish = true;")
-    excluded = video_source(name, source)
-    assert _video_boundary_reference(tmp_path, excluded, critical) == f"{excluded} imports critical video path {protected}"
-
-
-@pytest.mark.parametrize(("specifier", "target"), [
-    ("./render-options.mjs?variant", "render-options.mjs"),
-    ("./render-options.mjs#variant", "render-options.mjs"),
-    ("./nested/../render-options.mjs?variant#clip", "render-options.mjs"),
-    ("../scripts/render-options.mjs?variant", "render-options.mjs"),
-    ("./%72ender-options.mjs?variant", "render-options.mjs"),
-    ("./policy?variant", "policy.ts"),
-    ("./policy#clip", "policy/index.ts"),
-    ("./policy.js?variant", "policy.ts"),
-    (".", "index.ts"),
-])
-def test_video_presentation_guard_normalizes_static_js_imports(
-    tmp_path, video_source, video_review_patterns, specifier, target,
-):
-    critical, _ = video_review_patterns
-    protected = video_source(f"remotion/scripts/{target}", "export const readValidatedRenderBundle = () => null;")
-    excluded = video_source(
-        "remotion/scripts/art.mjs", f"import {{ readValidatedRenderBundle }} from '{specifier}';",
-    )
-    assert _video_boundary_reference(tmp_path, excluded, critical) == f"{excluded} imports critical video path {protected}"
-
-
-@pytest.mark.parametrize(("source", "module"), [
-    ("from .render_plan import MultiAngleRenderPlanV1 as Plan", "render_plan"),
-    ("from .scenario_adapter import build_scenario_decision_scene_package as make_scene", "scenario_adapter"),
-    ("import baloot_platform.video.render_plan as plan", "render_plan"),
-    ("from baloot_platform.video.scenario_adapter import build_scenario_decision_scene_package", "scenario_adapter"),
-    ("from . import render_plan", "render_plan"),
-])
-def test_video_presentation_guard_rejects_protected_python_imports(
-    tmp_path, video_source, video_review_patterns, source, module,
-):
-    critical, _ = video_review_patterns
-    protected = video_source(f"{module}.py", "")
-    excluded = video_source("cards.py", source)
-    assert _video_boundary_reference(tmp_path, excluded, critical) == f"{excluded} imports critical video path {protected}"
-
-
-def test_video_presentation_guard_allows_importing_excluded_modules(tmp_path, video_source, video_review_patterns):
-    critical, _ = video_review_patterns
-    video_source("cards.py", "")
-    video_source("remotion/src/types.ts", "export type Props = { width: number };")
-    python = video_source("art.py", "from .cards import Art")
-    javascript = video_source("remotion/src/art.ts", "import type { Props } from './types';")
-    assert _video_boundary_reference(tmp_path, python, critical) is None
-    assert _video_boundary_reference(tmp_path, javascript, critical) is None
-
-
-@pytest.mark.parametrize(("name", "source"), [
-    ("art.py", "from importlib import __import__ as load\nload('baloot_platform.video.render_plan')"),
-    ("art.py", "import importlib.util as tools\nloader = tools.spec_from_file_location"),
-    ("art.py", "from importlib import import_module as load\nload(module_name)"),
-    ("art.py", "from builtins import __import__ as load\nload('math')"),
-    ("art.py", "__import__('math')"),
-    ("art.py", "exec(code)"),
-    ("art.py", "evaluate = eval"),
-    ("art.py", "builtins.compile(source, name, mode)"),
-    ("art.py", "import runpy as runner"),
-    ("art.py", "from pkgutil import resolve_name"),
-    ("art.py", "import sys as runtime\nruntime.modules['item'] = module"),
-    ("art.py", "from sys import modules as cache\ncache.update(patch)"),
-    ("art.py", "import sys\ngetattr(sys, 'modules').clear()"),
-    ("art.mjs", "const renderer = await import('./policy.mjs');"),
-    ("art.mjs", "const renderer = await import(moduleName);"),
-    ("art.cjs", "const renderer = require('node:path');"),
-    ("art.cjs", "const renderer = require('./' + moduleName);"),
-    ("art.js", "const load = require;"),
-    ("art.js", "const load = new Function(source);"),
-    ("art.ts", "const load = globalThis['eval'];"),
-    ("art.mjs", "import { createRequire as makeLoader } from 'node:module';"),
-    ("art.mjs", "const path = import.meta.resolve('./policy.mjs');"),
-    ("art.mjs", "const path = import.meta['resolve']('./policy.mjs');"),
-])
-def test_video_presentation_guard_rejects_dynamic_loading(
-    tmp_path, video_source, video_review_patterns, name, source,
-):
-    critical, _ = video_review_patterns
-    excluded = video_source(name, source)
-    with pytest.raises(ValueError, match="uses dynamic loading"):
-        _video_boundary_reference(tmp_path, excluded, critical)
-
-
-@pytest.mark.parametrize(("name", "source"), [
-    ("art.ts", r"import renderer from '\x2e/render';"),
-    ("art.mjs", "import renderer from '#renderer';"),
-    ("art.mjs", "import renderer from 'file:///video/renderer.mjs';"),
-])
-def test_video_presentation_guard_requires_static_import_targets(
-    tmp_path, video_source, video_review_patterns, name, source,
-):
-    critical, _ = video_review_patterns
-    excluded = video_source(name, source)
-    with pytest.raises(ValueError, match="needs a (?:literal|repository-relative) module path"):
-        _video_boundary_reference(tmp_path, excluded, critical)

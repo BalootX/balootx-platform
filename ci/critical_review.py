@@ -1,6 +1,7 @@
 """Require an App-recorded review for critical paths and test coverage changes."""
 
 import ast
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -70,15 +71,52 @@ def video_presentation_exclusions(config, commit):
     exclusions = config.get("videoPresentationExclusions", {})
     if not isinstance(exclusions, dict):
         raise ValueError(f"Invalid videoPresentationExclusions at {commit}")
-    for path, reason in exclusions.items():
+    for path, record in exclusions.items():
         if (
             not path.startswith(VIDEO_DIRECTORY) or not PATH_GLOB.fullmatch(path)
             or "*" in path or {".", ".."} & set(path.split("/"))
             or Path(path).suffix not in VIDEO_PRESENTATION_SUFFIXES
-            or not isinstance(reason, str) or not reason or reason != reason.strip() or len(reason.splitlines()) != 1
+            or not isinstance(record, dict) or record.keys() != {"reason", "sha256", "imports"}
         ):
             raise ValueError(f"Invalid video presentation exclusion {path!r} at {commit}")
+        reason, digest, imports = record["reason"], record["sha256"], record["imports"]
+        if not isinstance(reason, str) or not reason or reason != reason.strip() or len(reason.splitlines()) != 1:
+            raise ValueError(f"Invalid video presentation exclusion reason for {path!r} at {commit}")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError(f"Invalid video presentation exclusion SHA-256 for {path!r} at {commit}")
+        if not isinstance(imports, list) or any(
+            not isinstance(specifier, str) or not specifier or specifier != specifier.strip()
+            or len(specifier.splitlines()) != 1 or "\0" in specifier or specifier == "*"
+            for specifier in imports
+        ) or len(set(imports)) != len(imports):
+            raise ValueError(f"Invalid video presentation exclusion imports for {path!r} at {commit}")
     return exclusions
+
+
+def read_pinned_video_source(root, path, digest):
+    source = root / path
+    if source.is_symlink() or not source.is_file():
+        raise ValueError(f"Video presentation exclusion must be a regular file: {path}")
+    # Match Git's LF text normalization for the pinned source formats.
+    content = source.read_bytes().replace(b"\r\n", b"\n")
+    if sha256(content).hexdigest() != digest:
+        raise ValueError(f"Video presentation SHA-256 differs for {path}; update the reviewed pin in {POLICY_PATH}")
+    return content
+
+
+def check_pinned_python_imports(path, content, allowed):
+    imports = set()
+    for node in ast.walk(ast.parse(content, filename=path)):
+        if isinstance(node, ast.Import):
+            imports.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            prefix = "." * node.level
+            if node.module is None:
+                imports.update(prefix + alias.name for alias in node.names)
+            else:
+                imports.add(prefix + node.module)
+    if unlisted := imports.difference(allowed):
+        raise ValueError(f"{path} imports unlisted modules: {', '.join(sorted(unlisted))}")
 
 
 def policy(commit):
