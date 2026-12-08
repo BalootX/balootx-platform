@@ -95,6 +95,7 @@
     "tests/test_time_censored_service_boundaries.py": "Real gRPC service threads and local RPCs use 5s deadlines; run after the file pool joins without changing transport deadlines or censored-evidence assertions."
   },
   "seconds": {
+    "tests/test_account_health.py": 36.5,
     "tests/test_adjudication_research_boundary_v1.py": 84.899,
     "tests/test_adjudication_research_report_v1.py": 1.259,
     "tests/test_agent_configuration.py": 34.159,
@@ -198,6 +199,7 @@
   },
   "shardTimingSourceRun": 44812185812,
   "shardSeconds": {
+    "tests/test_account_health.py": 36.5,
     "tests/test_adjudication_research_boundary_v1.py": 48.882,
     "tests/test_adjudication_research_report_v1.py": 0.646,
     "tests/test_agent_configuration.py": 15.213,

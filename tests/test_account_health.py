@@ -8,7 +8,6 @@ import hmac
 import os
 from pathlib import Path
 import stat
-from tempfile import TemporaryDirectory
 from threading import Lock
 
 from hypothesis import given, settings, strategies as st
@@ -18,6 +17,7 @@ from baloot_platform.publishing.account_health import (
     Acknowledgement,
     AlertReceipt,
     AlertStatus,
+    CancellationState,
     Checkpoint,
     CheckpointBinding,
     ClassifierRule,
@@ -36,6 +36,7 @@ from baloot_platform.publishing.account_health import (
     Source,
     SourceRead,
     UploadDocument,
+    cancel_pending_on_hold,
     check_account_health,
     health_handoff_sha256,
 )
@@ -72,6 +73,7 @@ class Witness:
     def __init__(self):
         self.pin = None
         self.lock = Lock()
+        self.before_commit = lambda: None
         self.on_commit = lambda: None
 
     @contextmanager
@@ -85,15 +87,40 @@ class Witness:
 
     def commit(self, pin):
         assert pin.revision == (self.pin.revision if self.pin else 0) + 1
+        self.before_commit()
         self.pin = pin
         self.on_commit()
 
 
+class MemoryState:
+    """Exercise the gate through its state port for the generated inputs."""
+
+    current = None
+
+    @contextmanager
+    def __call__(self, account):
+        assert account == ACCOUNT
+        yield self
+
+    def load(self):
+        return (self.current.revision, self.current) if self.current else (0, None)
+
+    def save(self, state):
+        revision, _ = self.load()
+        assert state.revision == revision + 1
+        self.current = state
+
+
 class Scenario:
-    def __init__(self, root, *, provision=True, sync_directory=None):
+    def __init__(self, root, *, provision=True, sync_directory=None, memory=None):
         self.now = SLOT
         self.witness = Witness()
-        self.store = FileHealthStore(root, self.witness, sync_directory=sync_directory)
+        self.memory = memory
+        self.store = (
+            memory
+            if memory is not None
+            else FileHealthStore(root, self.witness, sync_directory=sync_directory)
+        )
         self.path = root / f"{ACCOUNT}.json"
         self.policy = HealthPolicy(
             locale="en-XA",
@@ -202,6 +229,8 @@ class Scenario:
 
     def load(self):
         # The fixture alert runs under the transaction's witness lock.
+        if self.memory is not None:
+            return self.memory.current
         return HealthState.model_validate_json(self.path.read_bytes())
 
     def sign(self, hold, default_role, **changes):
@@ -382,6 +411,57 @@ def test_partial_warning_requires_owner_after_read_recovers(tmp_path):
     assert flow.launch_if_clear(ack=flow.sign(held.hold, Role.OWNER)).clear
 
 
+def test_malformed_source_cannot_erase_independent_warning(tmp_path):
+    flow = Scenario(tmp_path)
+
+    def malformed(snapshot):
+        *other, analytics = flow.apply_markers(snapshot, ("sample-a",)).sources
+        broken = analytics.model_copy(update={"available_count": "fixture-invalid"})
+        return snapshot.model_copy(update={"sources": (*other, broken)})
+
+    flow.adjust = malformed
+    held = flow.launch_if_clear()
+    flow.assert_hold(held, Reason.UNREADABLE)
+    assert held.hold.required_role == Role.OWNER
+    active = flow.load().active_hold.hold
+    assert active.observation_error_classes == ("ValidationError",)
+    assert {signal.kind for signal in active.signals} == {SignalKind.VIOLATION}
+
+    flow.store = FileHealthStore(tmp_path, flow.witness)
+    flow.adjust = lambda snapshot: snapshot
+    flow.assert_hold(
+        flow.launch_if_clear(ack=flow.sign(held.hold, Role.MASTER)), Reason.SIGNAL
+    )
+    assert flow.launch_if_clear(ack=flow.sign(held.hold, Role.OWNER)).clear
+
+
+def test_transport_timeout_persists_hold_before_restart(tmp_path):
+    class FixtureTransportTimeout(Exception):
+        pass
+
+    flow = Scenario(tmp_path)
+
+    def stage():
+        def fail(snapshot):
+            assert snapshot.checkpoint == Checkpoint.BEFORE_SUBMIT
+            raise FixtureTransportTimeout("fixture-private-error-message")
+
+        flow.adjust = fail
+
+    held = flow.launch_if_clear(before_submit=stage)
+    flow.assert_hold(held, Reason.UNREADABLE)
+    assert flow.load().active_hold.hold.observation_error_classes == (
+        "FixtureTransportTimeout",
+    )
+    assert b"fixture-private-error-message" not in flow.path.read_bytes()
+    flow.store = FileHealthStore(tmp_path, flow.witness)
+    flow.adjust = lambda snapshot: snapshot
+    flow.reads.clear()
+    restarted = flow.launch_if_clear()
+    assert restarted.hold.sha256 == held.hold.sha256
+    assert not flow.reads and not flow.launches
+
+
 def unknown_marker(snapshot, label):
     studio, *rest = snapshot.sources
     first, *items = studio.items
@@ -490,6 +570,96 @@ def test_alert_failure_and_restart_retry(tmp_path):
     assert [key for key, _ in flow.alerts] == [held.hold.sha256] * 2
 
 
+@pytest.mark.parametrize("interruption", ["before_witness", "before_promotion"])
+def test_interrupted_retry_update_preserves_pending_alert(
+    tmp_path, monkeypatch, interruption
+):
+    flow = Scenario(tmp_path)
+    flow.markers("sample-a")
+    flow.alert_fails = True
+    first = flow.launch_if_clear()
+    flow.assert_hold(first, Reason.SIGNAL, alerted=False)
+    original_bytes = flow.path.read_bytes()
+    flow.now = flow.load().active_hold.retry_at
+
+    def interrupt():
+        raise OSError("fixture interruption during retry update")
+
+    replace_file = os.replace
+
+    def interrupt_promotion(source, destination):
+        if destination == flow.path:
+            interrupt()
+        replace_file(source, destination)
+
+    with monkeypatch.context() as crash:
+        if interruption == "before_witness":
+            crash.setattr(flow.witness, "before_commit", interrupt)
+        else:
+            crash.setattr(os, "replace", interrupt_promotion)
+        with pytest.raises(DurabilityError):
+            flow.launch_if_clear()
+
+    assert flow.path.read_bytes() == original_bytes
+    assert flow.path.with_suffix(".pending").is_file()
+    flow.store = FileHealthStore(tmp_path, flow.witness)
+    flow.alert_fails = False
+    flow.now += timedelta(seconds=flow.policy.alert_retry_seconds)
+    recovered = flow.launch_if_clear()
+    assert [key for key, _ in flow.alerts[:3]] == [first.hold.sha256] * 3
+    if interruption == "before_witness":
+        flow.assert_hold(recovered, Reason.STATE_UNVERIFIED)
+        assert recovered.hold.required_role == Role.OWNER
+        assert recovered.hold.signals == first.hold.signals
+    else:
+        flow.assert_hold(recovered, Reason.SIGNAL)
+        assert recovered.hold == first.hold
+
+
+def test_unverified_baseline_keeps_committed_alert_job(tmp_path, monkeypatch):
+    flow = Scenario(tmp_path)
+    flow.markers("sample-a")
+    flow.alert_fails = True
+    first = flow.launch_if_clear()
+    flow.assert_hold(first, Reason.SIGNAL, alerted=False)
+    monkeypatch.setitem(KEYS, SIGNERS[Role.OWNER], b"fixture-rotated-key")
+
+    flow.store = FileHealthStore(tmp_path, flow.witness)
+    assert flow.launch_if_clear().hold == first.hold
+    flow.now = flow.load().active_hold.retry_at
+    flow.alert_fails = False
+    recovered = flow.launch_if_clear()
+    flow.assert_hold(recovered, Reason.STATE_UNVERIFIED)
+    assert recovered.hold.signals == first.hold.signals
+    assert [key for key, _ in flow.alerts] == [
+        first.hold.sha256,
+        first.hold.sha256,
+        recovered.hold.sha256,
+    ]
+
+
+def test_unwitnessed_hold_never_falls_back_to_clear_admission(tmp_path, monkeypatch):
+    flow = Scenario(tmp_path)
+
+    def stage():
+        flow.markers("sample-c")
+
+        def interrupt():
+            raise OSError("fixture interrupted before hold witness")
+
+        monkeypatch.setattr(flow.witness, "before_commit", interrupt)
+
+    with pytest.raises(DurabilityError):
+        flow.launch_if_clear(before_submit=stage)
+    monkeypatch.undo()
+    flow.store = FileHealthStore(tmp_path, flow.witness)
+    flow.reads.clear()
+    result = flow.launch_if_clear()
+    flow.assert_hold(result, Reason.STATE_UNVERIFIED)
+    assert result.hold.required_role == Role.OWNER
+    assert not flow.reads
+
+
 def test_alert_readback_can_miss_the_deadline(tmp_path):
     flow = Scenario(tmp_path)
     flow.markers("sample-a")
@@ -503,7 +673,7 @@ def test_alert_readback_can_miss_the_deadline(tmp_path):
     )
 
 
-# 13. Exercise a synthetic scheduling variant with no capability on the real guard.
+# 13. Drive cancellation and read-only reconciliation through the scheduling variant.
 def test_synthetic_t_minus_15_cancellation(tmp_path):
     flow = Scenario(tmp_path)
     flow.markers("sample-a")
@@ -511,40 +681,75 @@ def test_synthetic_t_minus_15_cancellation(tmp_path):
     flow.now = scheduled_at - timedelta(minutes=15)
     held = flow.launch_if_clear()
     flow.assert_hold(held, Reason.SIGNAL)
-    pending = ("fixture-post-a", "fixture-post-b")
-    intents = {}
+    pending = (digest("fixture-post-a"), digest("fixture-post-b"))
     calls = []
+    reads = []
+    verify_second = False
+
+    class IntentStore:
+        def __init__(self):
+            self.claimed = {}
+            self.confirmed = set()
+
+        def claim(self, item, hold_sha256):
+            if item in self.confirmed:
+                return CancellationState.CANCELLED
+            if item in self.claimed:
+                return CancellationState.UNKNOWN
+            self.claimed[item] = hold_sha256
+            return CancellationState.NEW
+
+        def confirm(self, item):
+            assert item in self.claimed
+            self.confirmed.add(item)
+
+    intents = IntentStore()
 
     def cancel_stub(item):
+        assert intents.claimed[item] == held.hold.sha256
         calls.append(item)
-        return item == pending[0]
+        if item == pending[1]:
+            raise TimeoutError("fixture cancellation acknowledgement missing")
+        return True
 
-    def follow_synthetic_hold(result):
-        if not result.clear:
-            for item in pending:
-                if item not in intents:
-                    intents[item] = "UNKNOWN"
-                    if cancel_stub(item):
-                        intents[item] = "CANCELLED"
+    def read_stub(item):
+        reads.append(item)
+        return verify_second
 
-    follow_synthetic_hold(held)
-    follow_synthetic_hold(flow.check())
-    assert tuple(calls) == pending
-    assert intents == {pending[0]: "CANCELLED", pending[1]: "UNKNOWN"}
-    read_only_reconciliation = [
-        item for item, terminal in intents.items() if terminal == "UNKNOWN"
-    ]
-    assert read_only_reconciliation == [pending[1]]
+    def run_variant(decision):
+        return cancel_pending_on_hold(
+            decision,
+            (*pending, pending[1]),
+            intents=intents,
+            cancel=cancel_stub,
+            read_cancelled=read_stub,
+        )
+
+    unknown = {
+        pending[0]: CancellationState.CANCELLED,
+        pending[1]: CancellationState.UNKNOWN,
+    }
+    assert run_variant(held) == unknown
+    assert run_variant(flow.check()) == unknown
+    assert tuple(calls) == pending and reads == [pending[1]] * 2
+    assert intents.claimed == dict.fromkeys(pending, held.hold.sha256)
+    assert intents.confirmed == {pending[0]}
+
+    verify_second = True
+    assert run_variant(flow.check()) == dict.fromkeys(
+        pending, CancellationState.CANCELLED
+    )
+    assert tuple(calls) == pending and reads == [pending[1]] * 3
+    assert not flow.launches
 
 
 # 14. A marker outside the configured source's allowlist always denies.
 @given(label=st.text().filter(lambda value: value not in MARKER_ROWS))
 @settings(max_examples=30, deadline=None)
 def test_out_of_allowlist_property(label):
-    with TemporaryDirectory() as folder:
-        flow = Scenario(Path(folder))
-        flow.adjust = lambda snapshot: unknown_marker(snapshot, label)
-        flow.assert_hold(flow.launch_if_clear(), Reason.UNCLASSIFIED)
+    flow = Scenario(Path("."), memory=MemoryState())
+    flow.adjust = lambda snapshot: unknown_marker(snapshot, label)
+    flow.assert_hold(flow.launch_if_clear(), Reason.UNCLASSIFIED)
 
 
 @pytest.mark.parametrize(
@@ -687,10 +892,12 @@ def test_file_and_directory_sync_precede_hold_and_alert(tmp_path, monkeypatch):
         "file",
         "directory",
         "witness",
+        "directory",
         "alert",
         "file",
         "directory",
         "witness",
+        "directory",
     ]
 
 

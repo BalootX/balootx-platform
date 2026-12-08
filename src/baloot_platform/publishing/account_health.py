@@ -5,10 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -29,6 +30,10 @@ from .contracts import SlotHandoff, parse_utc
 Sha256 = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$", min_length=64, max_length=64)]
 Seconds = Annotated[int, Field(gt=0)]
 VersionOne = Annotated[int, Field(ge=1, le=1)]
+_ERROR_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")
+ErrorClass = Annotated[
+    str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,79}$", max_length=80)
+]
 
 
 def _require_utc(value: datetime) -> datetime:
@@ -176,11 +181,17 @@ class SourceRead(_Record):
     items: tuple[ItemRead, ...]
 
 
-class Observation(_Record):
+class _ObservationEnvelope(_Record):
     checkpoint: Checkpoint
     handoff_sha256: Sha256
     policy_sha256: Sha256
     observed_at: UTCInstant
+    sources: tuple[object, ...] | list[object] = ()
+    upload: object = None
+    readiness: object = None
+
+
+class Observation(_ObservationEnvelope):
     sources: tuple[SourceRead, ...]
     upload: UploadDocument | None
     readiness: Readiness
@@ -189,8 +200,12 @@ class Observation(_Record):
 class ObservationPort(Protocol):
     def __call__(
         self, handoff: SlotHandoff, checkpoint: Checkpoint, *, deadline: datetime
-    ) -> Observation:
-        """Read once within the deadline. Report all markers, including unknown ones."""
+    ) -> Observation | Mapping[str, object]:
+        """Read once within the deadline and report all markers, including unknown ones.
+
+        A partial result can supply its readings separately for validation by the guard.
+        An exception from the adapter becomes a durable unreadable hold.
+        """
 
 
 class Signal(_Record):
@@ -206,6 +221,7 @@ class Hold(_Record):
     detected_at: UTCInstant
     reasons: tuple[Reason, ...]
     signals: tuple[Signal, ...]
+    observation_error_classes: tuple[ErrorClass, ...] = ()
 
     @property
     def sha256(self) -> str:
@@ -301,6 +317,7 @@ class HealthState(_Record):
     active_hold: _ActiveHold | None = None
     clearances: tuple[_Clearance, ...] = ()
     admission: _Admission | None = None
+    needs_recovery: bool = False
 
 
 @dataclass(frozen=True)
@@ -382,22 +399,42 @@ class _FileTransaction:
     witness: StateWitness
     sync_directory: Callable[[Path], None]
 
+    @property
+    def _pending(self) -> Path:
+        return self.path.with_suffix(".pending")
+
     def load(self) -> tuple[int, HealthState | None]:
         pin = self.witness.read()
         if pin is None:
             return 0, None
+        staged = self._load_pinned(self._pending, pin)
+        if staged is not None:
+            self._promote_pending()
+            return pin.revision, staged
+        current = self._load_pinned(self.path, pin)
+        if current is not None and self._pending.exists():
+            # Keep witnessed alert work. An unwitnessed successor could also
+            # contain new warning evidence, so it precludes clearance.
+            current = current.model_copy(update={"needs_recovery": True})
+        return pin.revision, current
+
+    def _load_pinned(self, path: Path, pin: StatePin) -> HealthState | None:
         try:
-            data = self.path.read_bytes()
+            data = path.read_bytes()
             if _digest(data) == pin.sha256:
                 state = HealthState.model_validate_json(data)
                 if (
                     state.revision == pin.revision
                     and state.account_sha256 == self.account_sha256
                 ):
-                    return pin.revision, state
+                    return state
         except (OSError, ValidationError):
-            pass  # The next revision records STATE_UNVERIFIED against the intact witness.
-        return pin.revision, None
+            return None
+        return None
+
+    def _promote_pending(self) -> None:
+        os.replace(self._pending, self.path)
+        self.sync_directory(self.path.parent)
 
     def save(self, state: HealthState) -> None:
         current = self.witness.read()
@@ -416,13 +453,15 @@ class _FileTransaction:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, self.path)
+            os.replace(temporary, self._pending)
             self.sync_directory(self.path.parent)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
-        # A crash between file and witness commits leaves a mismatch and forces recovery HOLD.
+        # Until the witness advances, the canonical file still holds the last
+        # witnessed record, including its original pending alert.
         self.witness.commit(StatePin(revision=state.revision, sha256=_digest(data)))
+        self._promote_pending()
 
 
 def _fsync_directory(path: Path) -> None:
@@ -470,37 +509,61 @@ def _acknowledged(
         return False
     try:
         return verify(ack.signer_sha256, ack.signed_payload(), ack.signature) is True
-    except OSError:
+    except Exception:
         return False
 
 
 _SOURCE_LIMITS = {Source.STUDIO: 30, Source.FYF: 3}
 
 
+@dataclass
+class _ReadResult:
+    reasons: set[Reason]
+    signals: set[Signal] = field(default_factory=set)
+    error_classes: set[str] = field(default_factory=set)
+    admission: _Admission | None = None
+
+
+def _observer_error_class(error: Exception) -> str:
+    name = type(error).__name__
+    return name if _ERROR_CLASS.fullmatch(name) else "UnknownObserverError"
+
+
+def _observer_failure(error: Exception) -> _ReadResult:
+    return _ReadResult(
+        {Reason.UNREADABLE}, error_classes={_observer_error_class(error)}
+    )
+
+
 def _classify(
-    observation: Observation,
+    observation: _ObservationEnvelope,
     handoff: SlotHandoff,
     binding: CheckpointBinding,
     policy: HealthPolicy,
     required: set[Source],
-) -> tuple[set[Reason], set[Signal]]:
-    reasons: set[Reason] = set()
-    signals: set[Signal] = set()
+) -> _ReadResult:
+    result = _ReadResult(set())
     rules = {(row.source, row.marker_sha256): row.kind for row in policy.classifier}
     seen: set[Source] = set()
-    for reading in observation.sources:
+    for payload in observation.sources:
+        try:
+            reading = SourceRead.model_validate(payload)
+        except ValidationError as error:
+            result.reasons.add(Reason.UNREADABLE)
+            result.error_classes.add(_observer_error_class(error))
+            continue
         source = reading.source
         if source not in required or source in seen:
-            reasons.add(Reason.UNCLASSIFIED)
+            result.reasons.add(Reason.UNCLASSIFIED)
         seen.add(source)
         if reading.binding.account_sha256 != handoff.account_binding_sha256:
-            reasons.add(Reason.WRONG_ACCOUNT)
+            result.reasons.add(Reason.WRONG_ACCOUNT)
             continue
         if reading.binding.session_sha256 != binding.session_sha256:
-            reasons.add(Reason.UNREADABLE)
+            result.reasons.add(Reason.UNREADABLE)
             continue
         if reading.binding.locale != policy.locale:
-            reasons.add(Reason.UNCLASSIFIED)
+            result.reasons.add(Reason.UNCLASSIFIED)
             continue
         expected = min(
             reading.available_count, _SOURCE_LIMITS.get(source, reading.available_count)
@@ -510,18 +573,18 @@ def _classify(
             or len(reading.items) != expected
             or len({item.identity_sha256 for item in reading.items}) != expected
         ):
-            reasons.add(Reason.UNREADABLE)
+            result.reasons.add(Reason.UNREADABLE)
         # A partial read may still contain an observed, account-bound warning.
         for item in reading.items:
             if len(set(item.marker_sha256s)) != len(item.marker_sha256s):
-                reasons.add(Reason.UNCLASSIFIED)
+                result.reasons.add(Reason.UNCLASSIFIED)
             for marker in item.marker_sha256s:
                 kind = rules.get((source, marker))
                 if kind is None:
-                    reasons.add(Reason.UNCLASSIFIED)
+                    result.reasons.add(Reason.UNCLASSIFIED)
                     kind = SignalKind.UNKNOWN
                 if kind != SignalKind.NEUTRAL:
-                    signals.add(
+                    result.signals.add(
                         Signal(
                             source=source,
                             item_sha256=item.identity_sha256,
@@ -530,12 +593,22 @@ def _classify(
                         )
                     )
     if required - seen:
-        reasons.add(Reason.UNREADABLE)
-    if observation.upload != binding.upload:
-        reasons.add(Reason.UNCOMMITTED)
-    if observation.readiness != Readiness.READY:
-        reasons.add(Reason(observation.readiness))
-    return reasons, signals
+        result.reasons.add(Reason.UNREADABLE)
+    try:
+        upload = (
+            UploadDocument.model_validate(observation.upload)
+            if observation.upload is not None
+            else None
+        )
+    except ValidationError:
+        upload = None
+    if upload != binding.upload:
+        result.reasons.add(Reason.UNCOMMITTED)
+    if not isinstance(observation.readiness, Readiness):
+        result.reasons.add(Reason.UNREADABLE)
+    elif observation.readiness != Readiness.READY:
+        result.reasons.add(Reason(observation.readiness))
+    return result
 
 
 def _read(
@@ -546,7 +619,7 @@ def _read(
     observe: ObservationPort,
     clock: Callable[[], datetime],
     admission: _Admission | None,
-) -> tuple[set[Reason], set[Signal], _Admission | None]:
+) -> _ReadResult:
     started = _require_utc(clock())
     digest = health_handoff_sha256(handoff)
     slot = parse_utc(handoff.slot_utc)
@@ -554,7 +627,7 @@ def _read(
     deadline = started + timedelta(seconds=policy.full_read_budget_seconds)
     required = set(Source)
     if binding.policy_sha256 != policy.sha256:
-        return {Reason.UNREADABLE}, set(), None
+        return _ReadResult({Reason.UNREADABLE})
     if checkpoint in (Checkpoint.BEFORE_SUBMIT, Checkpoint.AFTER_ACK):
         if (
             admission is None
@@ -571,11 +644,11 @@ def _read(
                 )
             )
         ):
-            return {Reason.ADMISSION_UNVERIFIED}, set(), None
+            return _ReadResult({Reason.ADMISSION_UNVERIFIED})
     if checkpoint == Checkpoint.BEFORE_SUBMIT:
         assert admission is not None
         if not slot <= started < cutoff or admission.before_submit_at is not None:
-            return {Reason.SLOW}, set(), None
+            return _ReadResult({Reason.SLOW})
         deadline = min(
             cutoff,
             started + timedelta(seconds=policy.submit_read_budget_seconds),
@@ -583,18 +656,22 @@ def _read(
         )
         required = {Source.UPLOAD}
         if deadline <= started:
-            return {Reason.ADMISSION_UNVERIFIED}, set(), None
+            return _ReadResult({Reason.ADMISSION_UNVERIFIED})
     elif checkpoint == Checkpoint.ADMISSION:
         deadline = min(cutoff, deadline)
         if deadline <= started:
-            return {Reason.SLOW}, set(), None
+            return _ReadResult({Reason.SLOW})
 
     try:
-        observation = Observation.model_validate(
-            observe(handoff, checkpoint, deadline=deadline)
-        )
-    except (OSError, ValidationError):
-        return {Reason.UNREADABLE}, set(), None
+        payload = observe(handoff, checkpoint, deadline=deadline)
+        if isinstance(payload, Observation):
+            payload = {
+                name: getattr(payload, name)
+                for name in _ObservationEnvelope.model_fields
+            }
+        observation = _ObservationEnvelope.model_validate(payload)
+    except Exception as error:
+        return _observer_failure(error)
     ended = _require_utc(clock())
     if (
         observation.checkpoint != checkpoint
@@ -602,10 +679,10 @@ def _read(
         or observation.policy_sha256 != binding.policy_sha256
         or not started <= observation.observed_at <= ended
     ):
-        return {Reason.UNREADABLE}, set(), None
-    reasons, signals = _classify(observation, handoff, binding, policy, required)
+        return _ReadResult({Reason.UNREADABLE})
+    result = _classify(observation, handoff, binding, policy, required)
     if ended >= deadline:
-        reasons.add(Reason.SLOW)
+        result.reasons.add(Reason.SLOW)
     if checkpoint == Checkpoint.ADMISSION:
         admission = _Admission(
             handoff_sha256=digest,
@@ -618,7 +695,8 @@ def _read(
         admission = admission.model_copy(update={"before_submit_at": ended})
     else:
         admission = None
-    return reasons, signals, admission
+    result.admission = admission
+    return result
 
 
 def _save(transaction: StateTransaction, state: HealthState, **changes) -> HealthState:
@@ -649,7 +727,7 @@ def _deliver(
             if raw_receipt is not None
             else None
         )
-    except (OSError, ValidationError):
+    except Exception:
         receipt = None
     now = _require_utc(clock())
     if receipt is not None and (
@@ -671,8 +749,7 @@ def _deliver(
 def _new_hold(
     transaction: StateTransaction,
     state: HealthState,
-    reasons: set[Reason],
-    signals: set[Signal],
+    result: _ReadResult,
     clearances: tuple[_Clearance, ...],
     now: datetime,
 ) -> HealthState:
@@ -680,8 +757,9 @@ def _new_hold(
         account_sha256=state.account_sha256,
         generation=state.revision + 1,
         detected_at=now,
-        reasons=tuple(sorted(reasons)),
-        signals=tuple(sorted(signals, key=_record_digest)),
+        reasons=tuple(sorted(result.reasons)),
+        signals=tuple(sorted(result.signals, key=_record_digest)),
+        observation_error_classes=tuple(sorted(result.error_classes)),
     )
     return _save(
         transaction,
@@ -713,10 +791,13 @@ def check_account_health(
     account = handoff.account_binding_sha256
     with state(account) as transaction:
         revision, current = transaction.load()
+        if current is not None and (
+            current.account_sha256 != account or current.revision != revision
+        ):
+            current = None
         recovered = (
             current is None
-            or current.account_sha256 != account
-            or current.revision != revision
+            or current.needs_recovery
             or any(
                 grant.hold.account_sha256 != account
                 or not _acknowledged(
@@ -726,13 +807,29 @@ def check_account_health(
             )
         )
         if recovered:
-            # Revision zero never reaches the store. An empty installation also needs recovery.
-            current = HealthState(revision=revision, account_sha256=account)
+            findings = _ReadResult({Reason.STATE_UNVERIFIED})
+            if current is not None and current.active_hold is not None:
+                # Failure to reverify the baseline cannot erase a witnessed alert job.
+                current = _deliver(
+                    transaction, current, current.active_hold, policy, alert, clock
+                )
+                previous = current.active_hold
+                assert previous is not None
+                if previous.receipt is None:
+                    return HealthDecision(
+                        checkpoint, previous.hold, previous.alert_status
+                    )
+                findings.reasons.update(previous.hold.reasons)
+                findings.signals.update(previous.hold.signals)
+                findings.error_classes.update(previous.hold.observation_error_classes)
+            current = HealthState(
+                revision=current.revision if current is not None else revision,
+                account_sha256=account,
+            )
             current = _new_hold(
                 transaction,
                 current,
-                {Reason.STATE_UNVERIFIED},
-                set(),
+                findings,
                 (),
                 _require_utc(clock()),
             )
@@ -752,15 +849,16 @@ def check_account_health(
             ):
                 return HealthDecision(checkpoint, active.hold, active.alert_status)
 
-        reasons, signals, admission = _read(
+        findings = _read(
             handoff, checkpoint, binding, policy, observe, clock, current.admission
         )
         clearances = current.clearances
-        if active is not None and reasons:
+        if active is not None and findings.reasons:
             # Preserve unresolved risks while reads are failing, including warnings
             # conclusively seen on otherwise incomplete sources.
-            reasons.update(active.hold.reasons)
-            signals.update(active.hold.signals)
+            findings.reasons.update(active.hold.reasons)
+            findings.signals.update(active.hold.signals)
+            findings.error_classes.update(active.hold.observation_error_classes)
         elif active is not None:
             assert acknowledgement is not None
             clearances += (
@@ -771,13 +869,17 @@ def check_account_health(
             _record_digest(signal)
             for grant in clearances
             for signal in grant.hold.signals
+            if signal.kind != SignalKind.UNKNOWN
         }
-        signals = {
-            signal for signal in signals if _record_digest(signal) not in baseline
+        findings.signals = {
+            signal
+            for signal in findings.signals
+            if _record_digest(signal) not in baseline
         }
-        if signals:
-            reasons.add(Reason.SIGNAL)
-        if not reasons:
+        if findings.signals:
+            findings.reasons.add(Reason.SIGNAL)
+        if not findings.reasons:
+            admission = findings.admission
             current = _save(
                 transaction,
                 current,
@@ -799,18 +901,18 @@ def check_account_health(
                 )
             ):
                 return HealthDecision(checkpoint)
-            reasons.add(Reason.SLOW)
+            findings.reasons.add(Reason.SLOW)
 
         if (
             active is None
-            or reasons != set(active.hold.reasons)
-            or signals != set(active.hold.signals)
+            or findings.reasons != set(active.hold.reasons)
+            or findings.signals != set(active.hold.signals)
+            or findings.error_classes != set(active.hold.observation_error_classes)
         ):
             current = _new_hold(
                 transaction,
                 current,
-                reasons,
-                signals,
+                findings,
                 clearances,
                 _require_utc(clock()),
             )
@@ -820,3 +922,57 @@ def check_account_health(
         active = current.active_hold
         assert active is not None
         return HealthDecision(checkpoint, active.hold, active.alert_status)
+
+
+class CancellationState(StrEnum):
+    NEW = "NEW"
+    UNKNOWN = "UNKNOWN"
+    CANCELLED = "CANCELLED"
+
+
+class CancellationIntents(Protocol):
+    def claim(self, item_sha256: str, hold_sha256: str) -> CancellationState:
+        """Atomically persist UNKNOWN once per item, returning NEW for its first claim."""
+
+    def confirm(self, item_sha256: str) -> None:
+        """Durably mark a verified cancellation."""
+
+
+def cancel_pending_on_hold(
+    decision: HealthDecision,
+    pending: tuple[str, ...],
+    *,
+    intents: CancellationIntents,
+    cancel: Callable[[str], bool | None],
+    read_cancelled: Callable[[str], bool | None],
+) -> dict[str, CancellationState]:
+    """Exercise the scheduling variant through injected ports.
+
+    The immediate-action caller has no scheduling ports. A claimed intent with an
+    uncertain outcome can only enter read-only reconciliation on re-entry.
+    """
+    if decision.hold is None:
+        return {}
+    outcomes: dict[str, CancellationState] = {}
+    for item in dict.fromkeys(pending):
+        status = intents.claim(item, decision.hold.sha256)
+        if status == CancellationState.CANCELLED:
+            outcomes[item] = status
+            continue
+        confirmed = False
+        if status == CancellationState.NEW:
+            try:
+                confirmed = cancel(item) is True
+            except Exception:
+                pass  # The transport may have emitted the cancellation before failing.
+        if not confirmed:
+            try:
+                confirmed = read_cancelled(item) is True
+            except Exception:
+                pass  # Leave the intent UNKNOWN until a verified readback.
+        if confirmed:
+            intents.confirm(item)
+        outcomes[item] = (
+            CancellationState.CANCELLED if confirmed else CancellationState.UNKNOWN
+        )
+    return outcomes
