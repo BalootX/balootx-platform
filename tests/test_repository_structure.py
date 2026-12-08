@@ -157,15 +157,18 @@ def _python_checkout_references(path, source, modules):
             imports.add(imported)
             imports.update(f"{imported}.{alias.name}" for alias in node.names)
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if re.fullmatch(r"[\w./-]+", node.value):
+            # Research receipts contain documentation links as metadata.
+            if not node.value.endswith(".md") and re.fullmatch(r"[\w./-]+", node.value):
                 references.add(node.value)
-        elif isinstance(node, ast.Call) and node.args and (
-            getattr(node.func, "id", None) in {"__import__", "import_module"}
-            or getattr(node.func, "attr", None) == "import_module"
-        ):
+        elif isinstance(node, ast.Call) and node.args:
             target = node.args[0]
-            if isinstance(target, ast.Constant) and isinstance(target.value, str):
+            if not isinstance(target, ast.Constant) or not isinstance(target.value, str):
+                continue
+            function = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+            if function in {"__import__", "import_module"}:
                 imports.add(resolve_name(target.value, package))
+            elif function in {"Path", "open", "joinpath"}:
+                references.add(target.value)
         elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
             # Follow resource paths composed as root / "configs" / "name.yaml".
             parts = []
@@ -214,6 +217,7 @@ def _nightly_checkout_inputs(root, tracked):
             path.startswith((".github/workflows/", "assets/"))
             and suffix in {".yml", ".yaml", ".json"}
             or name in {"CMakeLists.txt", "pyproject.toml"}
+            or path == "configs/bundle.yaml"
             or suffix in {".py", ".cmake", ".cpp", ".h", ".mjs", ".ts", ".tsx", ".css"}
             or path.startswith("configs/video/") and suffix == ".yaml"
         ):
@@ -250,6 +254,10 @@ def _nightly_checkout_inputs(root, tracked):
                     tracked.intersection(file.relative_to(root).as_posix() for file in root.glob(pattern))
                 )
             continue
+        elif path == "configs/bundle.yaml":
+            components = yaml.safe_load(source)["components"]
+            references = {components["analysis"], components["belief"]}
+            bases = (parent,)
         elif suffix == ".py":
             references, imports = _python_checkout_references(path, source, modules)
             pending.update(imports)
