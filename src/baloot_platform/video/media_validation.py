@@ -75,6 +75,43 @@ def approved_layout_table_sha256() -> str:
     return pin
 
 
+def additional_layout_checkpoints(evidence: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    rows = evidence.get("additionalCheckpoints", [])
+    if not isinstance(rows, list):
+        raise ValueError("invalid additional layout checkpoints")
+    checkpoints = {}
+    for row in rows:
+        frame = row.get("frame") if isinstance(row, dict) else None
+        if type(frame) is not int or frame < 0:
+            raise ValueError("invalid additional layout checkpoint frame")
+        key = f"layout:frame-{frame}"
+        if key in checkpoints:
+            raise ValueError("duplicate additional layout checkpoint frame")
+        checkpoints[key] = row
+    return checkpoints
+
+
+def verified_layout_checkpoint(
+    directory: Path, row: Mapping[str, Any], binding: Mapping[str, Any]
+) -> Path:
+    source = row.get("source")
+    validation = row.get("validation", {})
+    if (
+        not isinstance(source, str)
+        or not source.endswith(".png")
+        or any(character in source for character in '\\/:*?"<>|\0')
+        or row.get("binding") != binding
+        or not isinstance(validation, Mapping)
+        or validation.get("tableSha256") != binding["tableSha256"]
+        or validation.get("status") != "passed"
+    ):
+        raise ValueError("qualified layout checkpoint binding mismatch")
+    path = directory / source
+    if path.is_symlink() or not path.is_file() or _media_sha256(path) != row.get("pngSha256"):
+        raise ValueError("qualified layout checkpoint binding mismatch")
+    return path
+
+
 def renderer_source_files(root: Path) -> tuple[Path, ...]:
     package = root / "src/baloot_platform/video/remotion"
     values = [

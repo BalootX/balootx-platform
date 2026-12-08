@@ -51,3 +51,11 @@ Each `media-render` shard requires a `media-stage-logs-<shard>-attempt-<attempt>
 The [public producer admission preflight](../DELIVERY.md#manual-render-kickoff) runs the checksum and installed dependency comparisons inside the selected worker. Use the deployed launcher's source-bound admission record to qualify that worker.
 
 CODEOWNERS protects the CI control plane, including the gate, plan, coverage guard, launchers, and their startup and import paths. Media and release verifiers are product checks reviewed with the product. Existing ownership of verifier scripts governs review of changes to those files.
+
+### Scene Preview WebVTT safe-area check
+
+BalootX QA performs this step for each target player that displays a WebVTT sidecar. Use the exact hosted render's generated Scene Preview, clip, track and render bundle. Serve the preview and media together over HTTP, select the clip, and enable captions. Native video players expose the active cue text and timing through `TextTrack`. The browser draws the cue boxes internally and exposes no standard DOM rectangle for them.
+
+Inspect every cue while it is active, both with the player's controls visible and after they hide. Use the displayed video image rectangle, excluding letterboxing. Convert each `vertical_social_v1` inset in the bundle's `presentation.safe_areas` from composition pixels to display pixels using the displayed image width and height. Use those boundaries for comparison because Scene Preview's inset toggle draws a generic guide. Pass only when every visible cue box lies wholly within those four boundaries in every supported playback mode that displays the sidecar. An unreadable track or unavailable target mode leaves the check unverified. Record an empty sidecar as not applicable after confirming it contains no cues.
+
+Record PASS, FAIL, unverified or not applicable on the private media QA item for the exact clip. Include the hosted run and attempt, player and version, playback modes, clip and track SHA-256, and screenshots of the cues with the calculated boundaries marked. Record the cue timestamp and crossed edge for any failure.

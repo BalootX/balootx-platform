@@ -806,3 +806,33 @@ def test_release_layout_rejects_mismatched_receipt_pins(tmp_path, approved_layou
 
     with pytest.raises(ValueError, match=error):
         notice._release_layout(manifest, video, "bundle-sha")
+
+
+def test_release_layout_retains_and_verifies_additional_checkpoint(tmp_path, approved_layout_bytes):
+    video = tmp_path / "final.mp4"
+    video.write_bytes(b"qualified MP4")
+    for phase in ("hook", "question", "reveal"):
+        (tmp_path / f"{phase}.png").write_bytes(phase.encode())
+    files = {}
+    geometry = _fake_qualification(video, "bundle-sha", files, approved_layout_bytes)
+    receipt = tmp_path / files["layoutGeometry"]["name"]
+    evidence = json.loads(receipt.read_bytes())
+    setup = tmp_path / "layout-frame-40.png"
+    setup.write_bytes(b"setup still")
+    png_sha = notice._sha256(setup)
+    evidence["additionalCheckpoints"] = [{
+        "phase": "setup", "frame": 40, "source": setup.name, "pngSha256": png_sha,
+        "binding": evidence["binding"],
+        "validation": {"status": "passed", "tableSha256": geometry["tableSha256"]},
+    }]
+    receipt.write_text(json.dumps(evidence), encoding="utf-8")
+    files["layoutGeometry"]["sha256"] = geometry["evidenceSha256"] = notice._sha256(receipt)
+    manifest = {"files": files, "layoutGeometry": geometry}
+    with pytest.raises(ValueError, match="checkpoint evidence does not match"):
+        notice._release_layout(manifest, video, "bundle-sha")
+    files["layout:frame-40"] = {"name": setup.name, "sha256": png_sha}
+    _, paths = notice._release_layout(manifest, video, "bundle-sha")
+    assert setup in paths
+    setup.write_bytes(b"changed setup still")
+    with pytest.raises(ValueError, match="checkpoint binding mismatch"):
+        notice._release_layout(manifest, video, "bundle-sha")

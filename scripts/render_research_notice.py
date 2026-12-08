@@ -26,7 +26,11 @@ from PIL import Image, ImageDraw, ImageFont
 from baloot_platform.core.rules import RuleBook
 from baloot_platform.research.exact_state import ExactStateNormalizerV1
 from baloot_platform.research.scenario_contracts import canonical_sha256
-from baloot_platform.video.media_validation import approved_layout_table_sha256
+from baloot_platform.video.media_validation import (
+    additional_layout_checkpoints,
+    approved_layout_table_sha256,
+    verified_layout_checkpoint,
+)
 from baloot_platform.video.remotion_renderer import (
     RemotionProfessionalRenderer,
     _json_write,
@@ -465,6 +469,11 @@ def _release_layout(manifest: dict, video: Path, bundle_sha256: str) -> tuple[di
         or evidence.get("videoSha256") != geometry["rendererVideoSha256"]
     ):
         raise ValueError("release layout checkpoint evidence does not match the qualification receipt")
+    for key, row in additional_layout_checkpoints(evidence).items():
+        file = files.get(key, {})
+        if file.get("name") != row.get("source") or file.get("sha256") != row.get("pngSha256"):
+            raise ValueError("release layout checkpoint evidence does not match the qualification receipt")
+        paths.append(verified_layout_checkpoint(video.parent, row, binding))
     return geometry, paths
 
 

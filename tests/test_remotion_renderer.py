@@ -424,6 +424,82 @@ def test_layout_receipt_binds_raw_mp4_bundle_table_and_checkpoint_bytes(
         read()
 
 
+def test_export_retains_and_verifies_all_layout_checkpoint_pngs(root, tmp_path):
+    work = tmp_path / "rendered"
+    work.mkdir()
+    output = tmp_path / "output"
+    digest = remotion_renderer_module._sha256
+    table = work / "layout-table.json"
+    table.write_bytes(
+        (root / "src/baloot_platform/video/remotion" / media_validation.APPROVED_LAYOUT_TABLE).read_bytes()
+    )
+    bundle = work / "bundle.json"
+    bundle.write_text("{}", encoding="utf-8")
+    video = work / "render.mp4"
+    video.write_bytes(b"synthetic render")
+    binding = {
+        "mode": "qualification",
+        "tableSha256": digest(table),
+        "bundleSha256": "bundle-sha",
+        "bundleFileSha256": digest(bundle),
+    }
+
+    def checkpoint(phase, frame):
+        png = work / f"still-{frame}.png"
+        png.write_bytes(phase.encode())
+        return {
+            "phase": phase, "frame": frame, "source": png.name, "pngSha256": digest(png),
+            "binding": binding, "validation": {"status": "passed", "tableSha256": digest(table)},
+        }
+
+    canonical = [checkpoint(phase, frame) for phase, frame in [("hook", 30), ("question", 150), ("reveal", 180)]]
+    additional = [
+        checkpoint(phase, frame)
+        for phase, frame in [("hook", 0), ("setup", 35), ("replay", 80), ("outcome", 400)]
+    ]
+    receipt = work / "layout-evidence.json"
+    evidence = {
+        "schemaVersion": 1, "status": "passed", "binding": binding, "videoSha256": digest(video),
+        "items": canonical, "additionalCheckpoints": additional,
+    }
+
+    def validate():
+        receipt.write_text(json.dumps(evidence), encoding="utf-8")
+        return remotion_renderer_module._qualified_layout_evidence(
+            work, bundle_path=bundle, bundle_sha256="bundle-sha",
+        )
+
+    setup = additional[1]
+    source = setup["source"]
+    outside = tmp_path / "outside.png"
+    outside.write_bytes((work / source).read_bytes())
+    setup["source"] = "../outside.png"
+    with pytest.raises(ValueError, match="checkpoint binding"):
+        validate()
+    setup["source"] = source
+    (work / source).write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="checkpoint binding"):
+        validate()
+    (work / source).write_bytes(outside.read_bytes())
+    additional.append(setup)
+    with pytest.raises(ValueError, match="duplicate additional layout checkpoint frame"):
+        validate()
+    additional.pop()
+
+    files = remotion_renderer_module._export_layout_evidence(work, output, "clip", validate())
+    shutil.rmtree(work)
+    exported = json.loads(files["layoutGeometry"].read_bytes())
+    checkpoint_paths = {path for key, path in files.items() if key.startswith("layout:")}
+    assert checkpoint_paths == {
+        output / row["source"] for row in (*exported["items"], *exported["additionalCheckpoints"])
+    }
+    assert len(checkpoint_paths) == len(canonical) + len(additional)
+    for row in (*exported["items"], *exported["additionalCheckpoints"]):
+        png = output / row["source"]
+        assert png.resolve().parent == output.resolve()
+        assert digest(png) == row["pngSha256"]
+
+
 @pytest.mark.parametrize("pause", [24, 25, 26])
 def test_decision_clip_checks_selected_states_without_claiming_full_replay(root: Path, pause) -> None:
     script = (root / "src/baloot_platform/video/remotion/scripts/render-decision-clip.mjs").read_text(encoding="utf-8")

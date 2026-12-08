@@ -37,7 +37,7 @@ from baloot_platform.challenge.evidence_v3 import (
 )
 from baloot_platform.core.scenario import EpisodeSpec
 from baloot_platform.core.rules import RuleBook
-from baloot_platform.filesystem import atomic_write_text
+from baloot_platform.filesystem import atomic_write_text, staged_render_output
 from baloot_platform.plugins.base import PluginDescriptor, RenderArtifacts
 
 from .render_bundle import (
@@ -50,6 +50,7 @@ from .audio_postprocess import finish_remotion_audio
 from .media_validation import (
     APPROVED_LAYOUT_TABLE,
     REMOTION_RENDERER_VERSION,
+    additional_layout_checkpoints,
     approved_layout_table_sha256,
     compare_source_frame,
     media_tool,
@@ -57,6 +58,7 @@ from .media_validation import (
     stable_mp4,
     validate_audio_finishing,
     validate_media_probe,
+    verified_layout_checkpoint,
 )
 from .perspective_adapter import build_perspective_decision_scene_package
 from .scenario_adapter import build_scenario_decision_scene_package
@@ -136,18 +138,33 @@ def _qualified_layout_evidence(
     rows = evidence.get("items", [])
     if tuple(row.get("phase") for row in rows) != _LAYOUT_PHASES:
         raise ValueError("qualified layout checkpoint coverage is incomplete")
-    for row in rows:
-        source = row.get("source", "")
-        validation = row.get("validation", {})
-        if (
-            not source or Path(source).name != source or not source.endswith(".png")
-            or row.get("binding") != binding
-            or validation.get("tableSha256") != approved_sha256
-            or validation.get("status") != "passed"
-            or _sha256(work / source) != row.get("pngSha256")
-        ):
-            raise ValueError("qualified layout checkpoint binding mismatch")
+    for row in (*rows, *additional_layout_checkpoints(evidence).values()):
+        verified_layout_checkpoint(work, row, binding)
     return evidence
+
+
+def _export_layout_evidence(
+    work: Path, output_dir: Path, basename: str, evidence: dict[str, Any]
+) -> dict[str, Path]:
+    checkpoints = {
+        **{f"layout:{row['phase']}": row for row in evidence["items"]},
+        **additional_layout_checkpoints(evidence),
+    }
+    files = {}
+    with staged_render_output(output_dir) as staging:
+        staging.mkdir()
+        for key, row in checkpoints.items():
+            filename = f"{basename}-{key.replace(':', '-')}.png"
+            shutil.copyfile(work / row["source"], staging / filename)
+            row["source"] = filename
+            verified_layout_checkpoint(staging, row, evidence["binding"])
+            files[key] = output_dir / filename
+        table = f"{basename}-layout-table.json"
+        shutil.copyfile(work / "layout-table.json", staging / table)
+        receipt = f"{basename}-layout.json"
+        _json_write(staging / receipt, evidence)
+    files.update(layoutTable=output_dir / table, layoutGeometry=output_dir / receipt)
+    return files
 
 
 def _process_exists(pid: int) -> bool:
@@ -1030,17 +1047,7 @@ class RemotionProfessionalRenderer:
                 )
                 shutil.copyfile(snapshot.path, video)
             if layout_evidence is not None:
-                for row in layout_evidence["items"]:
-                    phase = row["phase"]
-                    destination = output_dir / f"{basename}-layout-{phase}.png"
-                    shutil.copyfile(work / row["source"], destination)
-                    row["source"] = destination.name
-                    layout_files[f"layout:{phase}"] = destination
-                table_destination = output_dir / f"{basename}-layout-table.json"
-                shutil.copyfile(work / "layout-table.json", table_destination)
-                evidence_destination = output_dir / f"{basename}-layout.json"
-                _json_write(evidence_destination, layout_evidence)
-                layout_files.update(layoutTable=table_destination, layoutGeometry=evidence_destination)
+                layout_files = _export_layout_evidence(work, output_dir, basename, layout_evidence)
                 layout_geometry = {
                     "status": "passed",
                     "mode": "qualification",
@@ -1049,7 +1056,7 @@ class RemotionProfessionalRenderer:
                     "tableSha256": layout_evidence["binding"]["tableSha256"],
                     "rendererVideoSha256": layout_evidence["videoSha256"],
                     "videoSha256": _sha256(video),
-                    "evidenceSha256": _sha256(evidence_destination),
+                    "evidenceSha256": _sha256(layout_files["layoutGeometry"]),
                 }
             playback_rows: list[dict[str, Any]] = []
             playback_files: dict[str, Path] = {}
