@@ -43,6 +43,7 @@ SDK_TESTS = {
     "tests/test_v18_hitl_governance.py",
     "tests/test_v20_protocol_ui_performance.py",
 }
+SDK_BUILD_INPUTS = {"sdk/go/go.mod", "sdk/go/go.sum", "sdk/typescript/tsconfig.json"}
 CI_TESTS = {
     "tests/test_heavy_pytest.py", "tests/test_isolated_pytest.py",
     "tests/test_repository_structure.py", "tests/test_media_render_artifact.py",
@@ -107,7 +108,8 @@ def scoped_plan(paths: set[str]) -> dict | None:
         elif path.startswith(FOUNDRY) and path.endswith((".ts", ".tsx", ".css")):
             foundry = True
             tests.update(FOUNDRY_TESTS)
-        elif ((path.startswith("sdk/go/") and path.endswith(".go"))
+        elif (path in SDK_BUILD_INPUTS
+              or (path.startswith("sdk/go/") and path.endswith(".go"))
               or (path.startswith("sdk/typescript/src/") and path.endswith(".ts"))):
             sdk = True
             tests.update(SDK_TESTS)
@@ -163,7 +165,7 @@ def validate_results(event: str, results: dict) -> None:
         "preflight": "success",
         "commit-screen": "skipped" if event in ("workflow_dispatch", "schedule") else "success",
         "dependency-review": "success" if event == "pull_request" else "skipped",
-        "python-version-smoke": "success" if event == "pull_request" else "skipped",
+        "python-version-smoke": "success" if event == "pull_request" and (full or tests) else "skipped",
         "python-affected": "success" if tests else "skipped",
         **{job: "success" if selection[key] == "true" else "skipped" for job, key in SCOPED.items()},
         **{job: "success" if full or (tests and job in TEST_SETUP) else "skipped" for job in FULL},

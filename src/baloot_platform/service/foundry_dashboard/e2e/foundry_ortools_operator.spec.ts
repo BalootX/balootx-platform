@@ -392,7 +392,9 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
     const liveRunDocument = object(JSON.parse(await liveRunEvidence.locator('pre').innerText()));
     expect(object(liveRunDocument.run).status).toBe('completed');
     expect(object(liveRunDocument.run).progress).toBe(1);
+    const drawerLayer = page.locator('dialog.drawer-layer');
     await runDialog.locator('aside > header > button').click();
+    await expect(drawerLayer).not.toBeAttached();
     const runListItem = page.locator('button.list-item').filter({hasText: /^RUN-/}).first();
     await expect(runListItem).toBeVisible();
     await runListItem.click();
@@ -411,7 +413,116 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
       path: test.info().outputPath('alternate-first-result-terminal-run.png'),
       fullPage: true,
     });
-    await terminalRunDialog.locator('aside > header > button').click();
+    const drawer = terminalRunDialog.locator('.drawer');
+    const shellHeader = drawer.locator(':scope > header');
+    const close = shellHeader.getByRole('button');
+    const performanceHeader = drawer.locator('.research-performance-summary > header');
+    const performanceButton = performanceHeader.getByRole('button');
+    await close.click();
+    await expect(drawerLayer).not.toBeAttached();
+
+    const viewport = page.viewportSize()!;
+    for (const [width, height] of [[1280, 900], [390, 844], [320, 844]]) {
+      await test.step(`keeps the terminal run header clear at ${width}px`, async () => {
+        await page.setViewportSize({width, height});
+        await runListItem.press('Enter');
+        await expect(terminalRunDialog).toBeVisible();
+        await expect(shellHeader.getByRole('heading', {level: 2})).toHaveText(`تفاصيل عملية البحث · ${run.runCode}`);
+        await expect(performanceHeader).toBeVisible();
+
+        await expect(close).toBeFocused();
+        await page.keyboard.press('Tab');
+        await expect(performanceButton).toBeFocused();
+        await page.keyboard.press('Shift+Tab');
+        await expect(close).toBeFocused();
+        const layout = await performanceHeader.evaluate(async (performance) => {
+          const drawer = performance.closest<HTMLElement>('.drawer')!;
+          const shell = drawer.querySelector(':scope > header')!;
+          const close = shell.querySelector('button')!;
+          // The translating drawer can skew fractional DOM bounds until it settles.
+          const entrance = drawer.getAnimations().find((animation) =>
+            animation instanceof CSSAnimation && animation.animationName === 'drawer-in',
+          );
+          await entrance?.finished;
+          drawer.scrollTop = 0;
+          const drawerTop = drawer.getBoundingClientRect().top;
+          // Scroll past where the performance heading sits in normal flow.
+          drawer.scrollTop = Math.ceil(performance.getBoundingClientRect().bottom - drawerTop) + 1;
+
+          const headerBounds = shell.getBoundingClientRect();
+          const labelIsClear = (label: Element) => {
+            const text = document.createRange();
+            text.selectNodeContents(label);
+            const lines = Array.from(text.getClientRects()).filter((line) => line.width > 0);
+            return lines.length > 0 && lines.every((line) =>
+              line.top >= 0 && line.bottom <= window.innerHeight &&
+              line.left >= headerBounds.left && line.right <= headerBounds.right &&
+              [0.1, 0.5, 0.9].every((fraction) => label.contains(document.elementFromPoint(
+                line.left + line.width * fraction, line.top + line.height / 2,
+              ))),
+            );
+          };
+          const button = close.getBoundingClientRect();
+          const samples = [0.25, 0.5, 0.75];
+          const focus = getComputedStyle(close);
+          return {
+            scrollTop: drawer.scrollTop,
+            shellAtTop: Math.abs(headerBounds.top - drawerTop) < 1,
+            performanceClearsShell: performance.getBoundingClientRect().bottom <= headerBounds.top,
+            titleClear: labelIsClear(shell.querySelector('h2')!),
+            statusClear: labelIsClear(shell.querySelector('span')!),
+            closeSize: {width: button.width, height: button.height},
+            closeClear: samples.every((x) => samples.every((y) => close.contains(document.elementFromPoint(
+              button.left + button.width * x, button.top + button.height * y,
+            )))),
+            closeFocusVisible: close.matches(':focus-visible') && focus.outlineStyle === 'solid' &&
+              parseFloat(focus.outlineWidth) >= 2,
+          };
+        });
+        expect(layout.scrollTop).toBeGreaterThan(0);
+        expect(layout).toMatchObject({
+          shellAtTop: true, performanceClearsShell: true, titleClear: true, statusClear: true,
+          closeClear: true, closeFocusVisible: true,
+        });
+        const expectCloseSize = (
+          size: {width: number; height: number},
+          expected = {width: true, height: true},
+        ) => {
+          expect({width: size.width >= 44, height: size.height >= 44},
+            `Close target measures ${size.width} × ${size.height} CSS px`,
+          ).toEqual(expected);
+        };
+        expectCloseSize(layout.closeSize);
+        if (width === 320) {
+          for (const axis of ['width', 'height'] as const) {
+            const {undersized, restored} = await close.evaluate((button, axis) => {
+              const measure = () => {
+                const {width, height} = button.getBoundingClientRect();
+                return {width, height};
+              };
+              const previousStyle = button.getAttribute('style');
+              let undersized;
+              try {
+                button.style.setProperty(axis, '43.75px');
+                undersized = measure();
+              } finally {
+                if (previousStyle === null) button.removeAttribute('style');
+                else button.setAttribute('style', previousStyle);
+              }
+              return {undersized, restored: measure()};
+            }, axis);
+            expect(undersized[axis]).toBe(43.75);
+            expectCloseSize(undersized, {width: axis !== 'width', height: axis !== 'height'});
+            expectCloseSize(restored);
+          }
+        }
+        await page.screenshot({path: test.info().outputPath(`terminal-run-header-${width}.png`)});
+        await page.keyboard.press('Enter');
+        await expect(drawerLayer).not.toBeAttached();
+        await expect(runListItem).toBeFocused();
+      });
+    }
+    await page.setViewportSize(viewport);
 
     const results = page.locator('button.list-item').filter({hasText: /^LAF-/});
     await expect(results).toHaveCount(1);
