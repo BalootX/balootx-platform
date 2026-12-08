@@ -1586,7 +1586,8 @@ jobs:
             for file in "$checker" ci/flaky_quarantine.py AGENTS.md ci/expected-pytest-skips.txt; do
               git cat-file blob "$POLICY_BASE:$file" > "$trusted/$file"
             done
-            python3 -I -S -B "$trusted/$checker" "$GITHUB_WORKSPACE"
+            git cat-file blob "$POLICY_BASE:ci/flaky-quarantine.json" > "$trusted/base-policy.json"
+            python3 -I -S -B "$trusted/$checker" "$GITHUB_WORKSPACE" "$trusted/base-policy.json"
           fi
       - id: validate-results
         env:

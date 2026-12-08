@@ -1,6 +1,6 @@
 """Hosted workflow policy and its fail-closed producer contract."""
 import ast
-from datetime import date
+from datetime import UTC, date, datetime
 from hashlib import sha256
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
 from io import BytesIO
@@ -123,6 +123,11 @@ def test_flaky_quarantine_refuses_protected_names_and_project_enforcement(tmp_pa
     "tests/test_v20_state_of_art_closure.py::test_v20_live_store_rejects_stale_writes_and_preserves_events",
     "tests/test_configuration_draft_governance.py::test_postgres_draft_patch_uses_same_optimistic_contract",
     "tests/test_configuration_draft_governance.py::test_sqlite_draft_patch_uses_etag_and_keeps_published_immutable",
+    "tests/test_research_api_contract_closure.py::test_operator_audit_route_is_trusted_strict_and_integrity_checked",
+    "tests/test_model_governance.py::test_governed_dataset_training_fails_closed_after_consent_withdrawal",
+    "tests/test_research_audit_trace_retention.py::test_sqlite_old_draft_audit_schema_upgrades_without_losing_the_row",
+    "tests/test_research_runtime_proposal_queue.py::test_parallel_queue_preserves_serial_data_hashes_and_closes_at_limit",
+    "tests/test_research_ortools_nonplay_observation.py::test_project_disclosure_is_governed_and_path_dependent",
     "tests/test_observer_information_projection.py::test_runtime_rank_policy_is_optional_and_events_are_redacted",
 ])
 def test_existing_protected_contracts_are_ineligible(root, tmp_path, quarantine_config, node):
@@ -158,6 +163,7 @@ def capture_signature(root, source, **globals_):
     (14, "setup_skip", 1, None, "setup skipped"),
     (14, "setup_failure", 1, None, "setup failed"),
     (14, "collection_failure", 2, None, None),
+    (14, "usage_failure", 4, None, None),
     (15, "fail", 1, "failed", "call failed"),
     (14, "protected", 4, None, None),
     (14, "missing", 4, None, None),
@@ -218,13 +224,15 @@ def test_flaky_quarantine_pytest_execution(
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-qx", "-p", "ci.pytest_quarantine",
          "-p", "scripts.run_heavy_pytest", "tests/test_example.py",
+         *(["--quarantine-nonexistent"] if mode == "usage_failure" else []),
          *(["-k", "test_other"] if mode == "deselected" else [])],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15,
     )
     assert result.returncode == exit_code, result.stdout + result.stderr
     if summary_status is None:
         error = {"protected": "names a protected test", "missing": "were not collected",
-                 "invalid": "entry 1", "deselected": "were deselected", "collection_failure": "collection failure"}
+                 "invalid": "entry 1", "deselected": "were deselected", "collection_failure": "collection failure",
+                 "usage_failure": "unrecognized arguments: --quarantine-nonexistent"}
         assert error[mode] in result.stdout + result.stderr
         assert not (tmp_path / "calls").exists() and not summary.exists()
         return
@@ -337,7 +345,7 @@ def test_quarantine_is_enabled_only_in_workflow_steps_that_schedule_listed_tests
 
 @pytest.mark.parametrize("fault", [
     None, "wrong_repo", "missing_run", "wrong_run", "unrelated_artifact", "wrong_node", "skipped_call", "bad_digest",
-    "two_passes", "wrong_signature", "absent_signature", "xfail",
+    "two_passes", "wrong_signature", "absent_signature", "xfail", "short_retention",
 ])
 def test_flaky_run_links_require_exact_node_execution(monkeypatch, fault):
     row = quarantine_row()
@@ -370,6 +378,7 @@ def test_flaky_run_links_require_exact_node_execution(monkeypatch, fault):
         path = f"{prefix}/actions/artifacts/{artifact_id}"
         responses[path] = {
             "id": artifact_id, "name": "python-fast-run-3.13-1", "expired": False, "size_in_bytes": len(raw),
+            "expires_at": "2026-12-14T23:59:59Z" if fault == "short_retention" else "2026-12-15T00:00:00Z",
             "digest": "sha256:" + ("0" * 64 if fault == "bad_digest" else sha256(raw).hexdigest()),
             "workflow_run": {"id": 9 if fault == "unrelated_artifact" else run_id},
         }
@@ -384,21 +393,79 @@ def test_flaky_run_links_require_exact_node_execution(monkeypatch, fault):
 
     monkeypatch.setattr(flaky_quarantine_evidence, "api", fake_api)
     if fault:
-        with pytest.raises(ValueError, match=re.escape(FLAKY_NODE)):
+        message = "expires before the quarantine ends" if fault == "short_retention" else re.escape(FLAKY_NODE)
+        with pytest.raises(ValueError, match=message):
             flaky_quarantine_evidence.verify({FLAKY_NODE: row}, QUARANTINE_REPO)
     else:
         flaky_quarantine_evidence.verify({FLAKY_NODE: row}, QUARANTINE_REPO)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_receipt_expiry_does_not_gate_unchanged_or_expired_rows(tmp_path, monkeypatch, quarantine_config, changed):
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz):
+            assert tz == UTC
+            return datetime(2026, 12, 14, tzinfo=UTC)
+
+    original = quarantine_row()
+    active = quarantine_row()
+    if changed:
+        active["reason"]["summary"] = "Updated admission evidence"
+    expired = quarantine_row("tests/test_example.py::test_expired") | {"added": "2026-11-30", "expires": "2026-12-14"}
+    quarantine_config([active, expired])
+    base = tmp_path / "base-policy.json"
+    base.write_text(json.dumps({"schemaVersion": 1, "tests": [original]}), encoding="utf-8")
+    summary = tmp_path / "summary.md"
+    verified = []
+    load = flaky_quarantine.load
+    monkeypatch.setattr(flaky_quarantine, "load", lambda **kwargs: load(tmp_path, **kwargs))
+    monkeypatch.setattr(flaky_quarantine_evidence, "datetime", FixedClock)
+    monkeypatch.setattr(flaky_quarantine_evidence, "verify", lambda entries, repo: verified.extend(entries))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("GITHUB_REPOSITORY", QUARANTINE_REPO)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    if changed:
+        monkeypatch.setenv("GH_TOKEN", "test-only")
+    flaky_quarantine_evidence.main(tmp_path, base)
+    assert verified == ([FLAKY_NODE] if changed else [])
+    assert expired["nodeid"] in summary.read_text(encoding="utf-8")
 
 
 def test_flaky_signature_survives_unrelated_line_insertion(tmp_path):
     (tmp_path / "tests").mkdir()
     source = "def test_example():\n    helper()\n\ndef helper():\n    raise ValueError('message  with spacing')\n"
     shifted = "\n# Unrelated line above the test\n" + source.replace("    helper()", "    unrelated = 1\n    helper()")
-    shifted = shifted.replace("message  with", "message with")
     signature = capture_signature(tmp_path, source)
     assert signature == capture_signature(tmp_path, shifted)
     assert signature["messageSha256"] == sha256(b"message with spacing").hexdigest()
     assert [frame.split("#")[0] for frame in signature["frames"]] == [FLAKY_NODE, "tests/test_example.py::helper"]
+
+
+def test_flaky_signature_normalizes_runtime_message_whitespace(tmp_path):
+    (tmp_path / "tests").mkdir()
+    source = "def test_example():\n    raise ValueError(message)\n"
+    assert capture_signature(tmp_path, source, message="some  text\n") == capture_signature(tmp_path, source, message="some text")
+
+
+def test_flaky_signature_stays_with_the_surviving_branch_after_a_call_is_deleted(tmp_path):
+    (tmp_path / "tests").mkdir()
+    source = ("def test_example():\n    if first:\n        helper()\n    else:\n        helper()\n\n"
+              "def helper():\n    raise ValueError('same')\n")
+    removed = capture_signature(tmp_path, source, first=True)
+    surviving = capture_signature(tmp_path, source, first=False)
+    edited = source.replace("    if first:\n        helper()", "    if first:\n        pass")
+    assert surviving == capture_signature(tmp_path, edited, first=False)
+    assert not flaky_quarantine.covers_signature({"active": True, "reason": {"signature": removed}}, surviving)
+
+
+def test_deleting_an_identical_call_in_the_same_branch_invalidates_the_signature(tmp_path):
+    (tmp_path / "tests").mkdir()
+    prefix = "def test_example():\n    helper()\n"
+    helper = "\ndef helper():\n    calls.append(1)\n    if len(calls) == fail_at:\n        raise ValueError('same')\n"
+    removed = capture_signature(tmp_path, prefix + "    helper()\n" + helper, calls=[], fail_at=1)
+    surviving = capture_signature(tmp_path, prefix + helper, calls=[], fail_at=1)
+    assert not flaky_quarantine.covers_signature({"active": True, "reason": {"signature": removed}}, surviving)
 
 
 def test_flaky_signature_distinguishes_inline_calls_to_the_same_helper(tmp_path):
@@ -780,7 +847,7 @@ def test_codeowners_covers_hosted_ci_and_release_controls(root, codeowners_rules
         for script in re.findall(r"\bscripts/[\w.]+\.py\b", workflow.read_text(encoding="utf-8"))
     }
     required = {
-        "/.github/", "/ci/", "/scripts/__init__.py", "/scripts/*/", "/scripts/ci_known_failures.py",
+        "/.github/", "/ci/", "/scripts/__init__.py", "/scripts/*/",
         "/scripts/run_required_pytest.py", "/scripts/run_local_capped.ps1",
         "/tests/conftest.py", "/tests/test_ci_hosted_contract.py",
         "/scripts/remotion_image_parity.py", "/tests/test_remotion_image_parity.py", "/tests/test_remotion_image_parity/",
@@ -817,12 +884,12 @@ def test_codeowners_covers_hosted_ci_and_release_controls(root, codeowners_rules
 def test_codeowners_matches_gate_import_package_and_non_source_shadows(tmp_path, codeowners_rules):
     # These paths are evaluated as Git patterns without creating or importing modules.
     paths = [
-        "scripts/ci_known_failures/__init__.py",
-        "scripts/__pycache__/ci_known_failures.cpython-312.pyc",
+        "scripts/run_isolated_pytest/__init__.py",
+        "scripts/__pycache__/run_isolated_pytest.cpython-312.pyc",
         "scripts/run_heavy_pytest.abi3.so",
         "scripts/run_isolated_pytest.cp313-win_amd64.pyd",
-        "scripts/ci_known_failures.pyc",
-        "src/scripts/ci_known_failures/__init__.py",
+        "scripts/run_isolated_pytest.pyc",
+        "src/scripts/run_isolated_pytest/__init__.py",
         "tests/deterministic_work/__init__.py",
         "tests/.pytest.toml",
         ".npmrc",

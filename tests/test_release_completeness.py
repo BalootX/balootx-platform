@@ -694,7 +694,7 @@ def test_archive_file_requires_fresh_expected_node_phases(
     (clean_root / "tests").mkdir(parents=True)
     (clean_root / "scripts").mkdir()
     (clean_root / "ci").mkdir()
-    for name in ("run_archive_pytest_file", "run_heavy_pytest", "run_isolated_pytest", "ci_known_failures"):
+    for name in ("run_archive_pytest_file", "run_heavy_pytest", "run_isolated_pytest"):
         relative = f"scripts/{name}.py"
         shutil.copyfile(root / relative, clean_root / relative)
     (clean_root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")

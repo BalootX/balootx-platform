@@ -26,10 +26,10 @@ ISSUE = re.compile(rf"{_REPO}/issues/(?P<id>[1-9][0-9]*)", re.ASCII)
 RUN = re.compile(rf"{_REPO}/actions/runs/(?P<id>[1-9][0-9]*)", re.ASCII)
 _PROTECTED_NAME = re.compile(
     r"(?:^|[^a-z0-9])(?:auth|authz|authenticat[a-z]*|authoriz[a-z]*|unauth[a-z]*|"
-    r"permissions?|privacy|private|sensitive|secrets?|credentials?|redact[a-z]*|"
-    r"migrat[a-z]*|concurren[a-z]*|leases?|lock(?:s|ed|ing)?|fenc[a-z]*|reclaim[a-z]*|"
+    r"permissions?|operator[-_]audit|privacy|private|sensitive|secrets?|credentials?|redact[a-z]*|consent|"
+    r"migrat[a-z]*|upgrad[a-z]*|concurren[a-z]*|parallel|leases?|lock(?:s|ed|ing)?|fenc[a-z]*|reclaim[a-z]*|"
     r"stale[-_]writes?|etags?|optimistic|readers?|writers?|races?|idempoten[a-z]*|rls|"
-    r"safety|observer[a-z]*|publish[a-z]*|publication|never_post|tenant[a-z]*|"
+    r"safety|observer[a-z]*|disclos[a-z]*|publish[a-z]*|publication|never_post|tenant[a-z]*|"
     r"access|roles?|commit_screen|release_readiness|release_completeness)(?:$|[^a-z0-9])",
     re.IGNORECASE,
 )
@@ -37,6 +37,7 @@ _CI_TEST = re.compile(
     r"tests/test_(?:ci_\w+|repository_structure|media_render_artifact|heavy_pytest|isolated_pytest|local_cpu_launcher)\.py"
 )
 _SERVICE_BOUNDARIES = {"tests/test_mcp_builtin.py", "tests/test_v8_api_sakka.py"}
+_SUITE_FIELDS = {"body", "orelse", "finalbody", "handlers", "cases"}
 
 
 def _unique_object(pairs):
@@ -143,6 +144,42 @@ def _bounds(node):
     return (node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset)
 
 
+def _site_shape(node):
+    fields = []
+    for name, value in ast.iter_fields(node):
+        if name in _SUITE_FIELDS:
+            continue
+        if isinstance(value, ast.AST):
+            value = ast.dump(value)
+        elif isinstance(value, list):
+            value = [ast.dump(item) if isinstance(item, ast.AST) else repr(item) for item in value]
+        else:
+            value = repr(value)
+        fields.append((name, value))
+    return type(node).__name__, fields
+
+
+def _site_path(scope, site):
+    parents = {}
+    for parent in ast.walk(scope):
+        for name, value in ast.iter_fields(parent):
+            siblings = value if isinstance(value, list) else [value]
+            for child in siblings:
+                if isinstance(child, ast.AST):
+                    parents[child] = parent, name, siblings
+
+    path = []
+    while site != scope:
+        parent, field, siblings = parents[site]
+        shape = _site_shape(site)
+        equivalent = [node for node in siblings if type(node) is type(site) and _site_shape(node) == shape]
+        # The named edge identifies the branch. Counting matching siblings also
+        # invalidates old signatures if an ambiguous, identical sibling is removed.
+        path.append((field, shape, equivalent.index(site), len(equivalent)))
+        site = parent
+    return path
+
+
 def _statement_digest(path: Path, frame: TracebackType) -> str | None:
     position = inspect.getframeinfo(frame, context=0).positions
     if position is None or None in position:
@@ -164,19 +201,10 @@ def _statement_digest(path: Path, frame: TracebackType) -> str | None:
     scopes = (node for node in ast.walk(tree)
               if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and encloses(node))
     scope = max(scopes, key=innermost, default=tree)
-    statements = [node for node in ast.walk(scope) if isinstance(node, ast.stmt)]
-    statement = max((node for node in statements if encloses(node)), key=innermost, default=None)
-    if statement is None:
+    site = max((node for node in ast.walk(scope) if encloses(node)), key=innermost, default=None)
+    if site is None or site == scope:
         return None
-
-    # The AST removes formatting and line numbers. The occurrence distinguishes
-    # repeated statements, and the position within the AST distinguishes inline calls.
-    syntax = ast.dump(statement)
-    occurrence = sum(type(node) is type(statement) and _bounds(node)[0] < _bounds(statement)[0]
-                     and ast.dump(node) == syntax for node in statements)
-    index, _ = max(((i, node) for i, node in enumerate(ast.walk(statement)) if encloses(node)),
-                   key=lambda item: (innermost(item[1]), item[0]))
-    return sha256(json.dumps([syntax, occurrence, index]).encode("utf-8")).hexdigest()
+    return sha256(json.dumps(_site_path(scope, site)).encode("utf-8")).hexdigest()
 
 
 def failure_signature(error: BaseException, node: str, traceback: TracebackType | None,

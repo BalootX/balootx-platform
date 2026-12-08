@@ -25,11 +25,11 @@ def pytest_configure(config):
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
-def pytest_collection_modifyitems(config, items):
+def pytest_collection_modifyitems(session, config, items):
     entries = config.stash.get(_ENTRIES, {})
     initial_items = tuple(items) if entries else ()
     result = yield
-    if not entries:
+    if not entries or session.testsfailed:
         return result
     selected = {item.nodeid for item in items}
     required = entries.keys() & {item.nodeid for item in initial_items}

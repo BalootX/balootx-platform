@@ -14,7 +14,6 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from scripts.ci_known_failures import is_known
 FILE_SAFETY_SECONDS = 840.0
 FAST_SHARDS = 3
 
@@ -101,7 +100,7 @@ def quarantine_nodes() -> set[str]:
 
 def validate_execution(execution: dict, expected_skips: dict | None = None, *, expected_deselections=(),
                        required_nodes=(), allow_quarantine: bool = False) -> dict:
-    if (execution["exitstatus"] not in (0, 1) or execution["collectionIssues"]
+    if (execution["exitstatus"] != 0 or execution["collectionIssues"]
             or sorted(execution["deselected"]) != sorted(expected_deselections)):
         raise ValueError("pytest failed, unexpectedly deselected tests, or skipped/failed collection")
     expected_skips = expected_skips or {}
@@ -111,7 +110,6 @@ def validate_execution(execution: dict, expected_skips: dict | None = None, *, e
     required_nodes = set(required_nodes)
     if required_nodes - set(nodes):
         raise ValueError("quarantine nodes are missing from the execution receipt")
-    known = []
     for node, phases in reports.items():
         if not phases:
             raise ValueError(f"incomplete test phases: {node}")
@@ -127,17 +125,12 @@ def validate_execution(execution: dict, expected_skips: dict | None = None, *, e
                         or expected_skips.get(node) != (phase, event.get("skipReason"))):
                     raise ValueError(f"unexpected pytest skip in {phase}: {node}: {event.get('skipReason')}")
             elif outcome != "passed" and not (allow_quarantine and quarantined_call(node, event)):
-                if not is_known(node, event):
-                    raise ValueError(f"incomplete or failed test phases: {node}")
-                known.append(node)
-    if bool(execution["exitstatus"]) != bool(known):
-        raise ValueError("pytest failed outside the known resource failures")
+                raise ValueError(f"incomplete or failed test phases: {node}")
     calls = sum(event["phase"] == "call" for phases in reports.values() for event in phases)
     all_skipped = all(any(event["outcome"] == "skipped" for event in phases) for phases in reports.values())
-    if not calls and not all_skipped and not known:
+    if not calls and not all_skipped:
         raise ValueError("no test call executed and tests were not all skipped")
-    return {"callCount": calls, "allSkipped": all_skipped,
-            **({"knownFailures": sorted(set(known))} if known else {})}
+    return {"callCount": calls, "allSkipped": all_skipped}
 
 
 def expected_skip_phases(available: set[str], *, policy: Path | None = None) -> dict[str, tuple[str, str]]:
@@ -300,7 +293,7 @@ def run(
                             evidence = validate_execution(json.loads(execution.read_text(encoding="utf-8")),
                                                           allowed, required_nodes=required,
                                                           allow_quarantine=allow_quarantine)
-                            if evidence["callCount"] == 0 and not evidence.get("knownFailures"):
+                            if evidence["callCount"] == 0:
                                 raise ValueError("zero call phases: no tests executed in file")
                         except (OSError, ValueError, KeyError, TypeError) as exc:
                             code, error = 1, f"invalid execution receipt: {exc}"
@@ -321,10 +314,8 @@ def run(
         results.append(result)
         with (output / "results.jsonl").open("a", encoding="utf-8") as receipt:
             receipt.write(json.dumps(result) + "\n")
-        status = "PASS" if result["returncode"] == 0 else "KNOWN_FAILURES" if result.get("knownFailures") else "FAIL"
+        status = "PASS" if result["returncode"] == 0 else "FAIL"
         print(f"{status} {result['file']} ({result['seconds']}s, exit {result['returncode']})", flush=True)
-        if result.get("knownFailures"):
-            print("Known resource failures: " + ", ".join(result["knownFailures"]), flush=True)
         if result["allSkipped"]:
             print(f"ALL SKIPPED {result['file']}", flush=True)
         if status == "FAIL":
@@ -343,7 +334,7 @@ def run(
         if path in serial:
             record(execute(path, heavy))
     (output / "results.json").write_text(json.dumps(sorted(results, key=lambda row: row["file"]), indent=2) + "\n", encoding="utf-8")
-    failed = sum(row["returncode"] != 0 and not row.get("knownFailures") for row in results)
+    failed = sum(row["returncode"] != 0 for row in results)
     resources["afterTests"] = resource_snapshot()
     (output / "resources.json").write_text(json.dumps(resources, indent=2) + "\n", encoding="utf-8")
     print("All-skipped files: " + ", ".join(row["file"] for row in results if row["allSkipped"]), flush=True)

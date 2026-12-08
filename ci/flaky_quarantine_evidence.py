@@ -76,6 +76,10 @@ def verify(entries: dict, repo: str) -> None:
                         or artifact["expired"] is not False or type(size) is not int
                         or not 0 < size <= _MAX_RECEIPT_BYTES):
                     raise ValueError(f"artifact {artifact_id} is unavailable or does not belong to run {run_id}")
+                artifact_expiry = datetime.fromisoformat(artifact["expires_at"])
+                expiry = datetime.fromisoformat(row["expires"]).replace(tzinfo=UTC)
+                if artifact_expiry.tzinfo is None or artifact_expiry < expiry:
+                    raise ValueError(f"artifact {artifact_id} expires before the quarantine ends")
                 data = api(f"{path}/zip", binary=True)
                 if len(data) != size or artifact["digest"] != "sha256:" + sha256(data).hexdigest():
                     raise ValueError(f"artifact {artifact_id} has the wrong size or digest")
@@ -91,21 +95,24 @@ def expiry_summary(entries: dict, today: date) -> str:
     )
 
 
-def main(checkout: Path) -> None:
+def main(checkout: Path, base_policy: Path) -> None:
     today = datetime.now(UTC).date()
     entries = flaky_quarantine.load(checkout=checkout, today=today)
     if expiry := expiry_summary(entries, today):
         print(expiry, end="")
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
             summary.write(expiry)
-    if entries:
+    base = {row["nodeid"]: row for row in json.loads(base_policy.read_bytes())["tests"]}
+    admissions = {node: row for node, row in entries.items()
+                  if row["active"] and row != (base.get(node, {}) | {"active": True})}
+    if admissions:
         if not os.environ.get("GH_TOKEN"):
             raise ValueError("the CI read-only GitHub token is unavailable")
-        verify(entries, os.environ["GITHUB_REPOSITORY"])
+        verify(admissions, os.environ["GITHUB_REPOSITORY"])
 
 
 if __name__ == "__main__":
     try:
-        main(Path(sys.argv[1]))
+        main(Path(sys.argv[1]), Path(sys.argv[2]))
     except (IndexError, KeyError, OSError, TypeError, ValueError) as exc:
         sys.exit(f"Quarantine run evidence failed: {exc}")
