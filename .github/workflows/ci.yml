@@ -31,8 +31,10 @@ permissions:
   contents: read
 
 concurrency:
-  # Keep one group per PR and a unique group for every other run.
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name != 'pull_request' && github.run_id || 'pr' }}
+  group: >-
+    ${{ github.event_name == 'push' && format('ci-{0}', github.sha) ||
+        format('ci-{0}-{1}-{2}', github.event_name, github.event.pull_request.number || github.ref,
+          github.event_name == 'pull_request' && 'pr' || github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -953,7 +955,6 @@ jobs:
       BALOOT_PYTEST_JOB_MINUTES: *backend-timeout
     strategy:
       fail-fast: false
-      max-parallel: 7
       matrix:
         python: *primary-python
         shard: [1, 2, 3, 4]
@@ -1507,7 +1508,7 @@ jobs:
       - name: Exercise Go SDK
         if: inputs.qa-journey == 'api-sdk'
         run: |
-          (cd sdk/go && go test -count=1 -json ./...) | tee "$RUNNER_TEMP/qa-journey/go.jsonl"
+          (cd sdk/go && go test -count=1 -json -timeout=15s ./...) | tee "$RUNNER_TEMP/qa-journey/go.jsonl"
           python -P scripts/verify_qa_journey.py go "$RUNNER_TEMP/qa-journey/go.jsonl"
       - name: Exercise Foundry authoring and research on desktop and mobile
         if: inputs.qa-journey == 'foundry'

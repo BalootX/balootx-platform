@@ -1826,7 +1826,7 @@ def test_qa_journey_dispatch_rejects_unknown_and_conflicting_choices(root, monke
         "${{ github.event_name == 'workflow_dispatch' && inputs.qa-journey && inputs.qa-journey != 'none' }}"
     )
     steps = {step.get("name"): step for step in job["steps"]}
-    assert "go test -count=1 -json ./..." in steps["Exercise Go SDK"]["run"]
+    assert "go test -count=1 -json -timeout=15s ./..." in steps["Exercise Go SDK"]["run"]
     assert 'verify_qa_journey.py go "$RUNNER_TEMP/qa-journey/go.jsonl"' in steps["Exercise Go SDK"]["run"]
     assert all("runner." not in value for value in job["env"].values())
     source = steps["Bind evidence to the dispatched source"]
@@ -3085,15 +3085,12 @@ def test_dev_runtime_replaces_packaged_foundry_only_with_a_valid_build(root, tmp
 
 def test_workflow_only_cancels_superseded_runs_of_the_same_pr(root):
     workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
-    # A PR group has its PR number and a stable suffix. Push, dispatch and merge
-    # group events include their unique run ID, protecting pending runs as well.
-    assert workflow["concurrency"] == {
-        "group": (
-            "ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-"
-            "${{ github.event_name != 'pull_request' && github.run_id || 'pr' }}"
-        ),
-        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
-    }
+    concurrency = workflow["concurrency"]
+    group = " ".join(concurrency["group"].split())
+    assert "github.event_name == 'push' && format('ci-{0}', github.sha)" in group
+    assert "github.event.pull_request.number || github.ref" in group
+    assert "github.event_name == 'pull_request' && 'pr' || github.run_id" in group
+    assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
 
 
 def test_main_runs_one_suite_with_packaged_runtime_and_foundry_checks(root):
@@ -3908,7 +3905,7 @@ def test_reference_scan_error_forces_full(monkeypatch):
     assert ci_scope.current_plan("pull_request") == ci_scope.current_plan()
 
 
-def test_plan_runs_selected_tests_on_all_python_versions(root):
+def test_plan_runs_selected_tests_on_the_primary_python_version(root):
     selection = ci_scope.scoped_plan({ci_scope.FOUNDRY + "main.tsx"})
     assert selection and not selection["full"] and selection["tests"]
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
@@ -3994,7 +3991,7 @@ def test_hosted_workflows_give_main_and_merge_groups_four_separate_slots(root):
     used_slots = set()
 
     for workflow in workflows:
-        if workflow.name in {"commit-screen.yml", "main-fast.yml"}:
+        if workflow.name == "commit-screen.yml":
             continue
         jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
         if workflow.name == "ci.yml":
