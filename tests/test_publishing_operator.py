@@ -1191,8 +1191,37 @@ def fixture_gate_schema():
     schema_path = os.environ.get("BALOOT_TEST_CUSTODY_WIRE_SCHEMA")
     if schema_path is not None:
         return GateReplySchema(Path(schema_path).read_bytes(), os.environ["BALOOT_TEST_CUSTODY_WIRE_SCHEMA_SHA256"])
-    payload = (Path(__file__).parent / "fixtures/publishing/custody-wire-v1.schema.json").read_bytes()
-    return GateReplySchema(payload, "7a55b8226add87dad7f9e4a831d7d1c88fa5bbb1375b005b937cc1e6b0e45159")
+
+    def closed_object(properties):
+        return {
+            "type": "object", "properties": properties, "required": list(properties), "additionalProperties": False,
+        }
+
+    def nullable(schema):
+        return {"anyOf": [schema, {"type": "null"}]}
+
+    text = {"type": "string"}
+    count = {"type": "integer", "minimum": 0}
+    decision = closed_object({
+        "decision": {"enum": ["RELEASED", "NEVER_POST", "AUDIT_STATE_UNCERTAIN"]},
+        "reasons": {"type": "array", "items": text},
+        "auditRow": {"type": "object"},
+    })
+    audit = closed_object({
+        "attempt_id": nullable(text), "record_name": nullable(text), "sha256": nullable(text),
+        "record_count": count, "pending_count": count, "bytes_b64": nullable(text),
+    })
+    definitions = {
+        f"{operation}_reply": closed_object({
+            "schema_version": {"const": 1}, "operation": {"const": operation},
+            "invocation_sha256": nullable(text), "gate_exit_status": nullable(count),
+            "decision": nullable(decision), "audit": nullable(audit), "hold_reason": nullable(text),
+            "timing": nullable({"type": "object"}),
+        })
+        for operation in ("gate_invoke", "gate_readback")
+    }
+    payload = gate_wire({"$defs": definitions})
+    return GateReplySchema(payload, sha256(payload).hexdigest())
 
 
 @lru_cache(maxsize=1)
