@@ -118,10 +118,13 @@ async function measure(name, frames, {motionFrame, fixture = bundleData, fixture
         if (checkpoint.expectedCountdown !== undefined) {
           assert.equal(row.countdownText, checkpoint.expectedCountdown, `rendered countdown at frame ${frame}`);
         }
-        if (fixture.exportPreset === "decision_clip") {
+        if (fixture.exportPreset === "decision_clip" || phase === "question" || phase === "reveal") {
           row.validation = checkLayoutGeometry(geometry, {...checkpoint, width, height, playDecision: decisionKind === "play", binding}, table);
         }
-        if (motionFrame === undefined) assertSafeArea(geometry, row.safeAreaGeometry, fixture);
+        if (motionFrame === undefined) {
+          assert.deepEqual(row.validation.intersections ?? [], [], "the layout uses no overlap allowances");
+          assertSafeArea(geometry, row.safeAreaGeometry, fixture);
+        }
         row.validation = {...row.validation, status: "passed"};
       } catch (error) {
         row.validation = error.validation ?? {status: "failed", error: String(error)};

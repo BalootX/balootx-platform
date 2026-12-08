@@ -629,6 +629,14 @@
   margin-top: 8px;
 }
 
+.row-west > :is(.call, .ptray, .project-badge) {
+  align-self: flex-end;
+}
+
+.row-east > :is(.call, .ptray, .project-badge) {
+  align-self: flex-start;
+}
+
 /* North and south side items sit in a lane around an invisible copy of the name pill,
    so long names push them outward instead of overlapping. */
 .seat-lane {
