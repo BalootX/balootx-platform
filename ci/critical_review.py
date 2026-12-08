@@ -12,6 +12,8 @@ import sys
 POLICY_PATH = "ci/critical-paths.json"
 VIDEO_DIRECTORY = "src/baloot_platform/video/"
 VIDEO_GLOB = VIDEO_DIRECTORY + "**"
+VIDEO_JS_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".tsx")
+VIDEO_PRESENTATION_SUFFIXES = frozenset((".py", *VIDEO_JS_SUFFIXES))
 PATH_GLOB = re.compile(r"[\w.*-]+(?:/[\w.*-]+)*", re.ASCII)
 SHA = r"[0-9a-f]{40}"
 VERDICT = re.compile(rf"VERDICT: (GO|NO_GO) ({SHA})")
@@ -72,6 +74,7 @@ def video_presentation_exclusions(config, commit):
         if (
             not path.startswith(VIDEO_DIRECTORY) or not PATH_GLOB.fullmatch(path)
             or "*" in path or {".", ".."} & set(path.split("/"))
+            or Path(path).suffix not in VIDEO_PRESENTATION_SUFFIXES
             or not isinstance(reason, str) or not reason or reason != reason.strip() or len(reason.splitlines()) != 1
         ):
             raise ValueError(f"Invalid video presentation exclusion {path!r} at {commit}")

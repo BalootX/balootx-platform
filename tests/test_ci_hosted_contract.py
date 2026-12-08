@@ -2,10 +2,12 @@
 import ast
 from hashlib import sha256
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
+from importlib.util import resolve_name
 from ipaddress import IPv4Address, IPv6Address
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
 import subprocess
@@ -4198,8 +4200,7 @@ VIDEO_BOUNDARY_SOURCE = re.compile(
         |observerIsolation|productionRecommendationIncluded|crowdConsensusIncluded
         |build_observer_safe_render_episode|build_observer_safe_exact_state_v1
         |public_proof_outcome_v1|actor_public_proof_outcome_v1|reduce_scene_document
-        |observer_safe_episode_payload|media_validation|render_bundle|render_projection
-        |exact_state_view|scenario_result|render_service|render-output|encoded_audio_diagnostics
+        |observer_safe_episode_payload|exact_state_view|scenario_result|render_service
         |candidate-index\.json|render-bundle\.json|bundle\.json|manifest\.json|sidecar\.json)\b
     |\.notice-sentence\b
     |\btrim(?:Before|After)\s*=
@@ -4208,46 +4209,117 @@ VIDEO_BOUNDARY_SOURCE = re.compile(
     """,
     re.VERBOSE,
 )
-VIDEO_JS_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".tsx")
-VIDEO_SCAN_SUFFIXES = {".py", ".css", ".json", *VIDEO_JS_SUFFIXES}
-VIDEO_RELATIVE_MODULE = re.compile(r"""(?P<quote>["'\x60])(?P<path>\.\.?/[^"'\x60\s]+)(?P=quote)""")
-VIDEO_ELIGIBILITY_TYPE = re.compile(
-    r"(?m)^[ \t]*(?:(?:export\s+)?type\s+\w+\s*=\s*\{\s*)?"
-    r"publicationEligible\s*\??:\s*boolean(?=\s*(?:;|\}\s*;))"
+VIDEO_JS_TARGET_SUFFIXES = (*critical_review.VIDEO_JS_SUFFIXES, ".jsx", ".mts", ".cts", ".json")
+VIDEO_MODULE_SPECIFIER = re.compile(
+    rf"""(?P<quote>["'\x60])(?P<path>(?:\.\.?/|/?{re.escape(critical_review.VIDEO_DIRECTORY)})[^"'\x60\s]+)(?P=quote)"""
 )
+VIDEO_JS_MODULE_LOAD = re.compile(
+    rf"(?P<call>\b(?:import|require)\s*\()|(?P<static>\b(?:import|from)\s*(?:{source_literals.QUOTED}))"
+    rf"|{source_literals.QUOTED}"
+)
+VIDEO_JS_LITERAL_ARG = re.compile(r"""\s*(?P<quote>["'\x60])[^"'\x60\\$\r\n]+(?P=quote)\s*[,)]""")
+VIDEO_POLICY_TYPE = re.compile(
+    r"(?m)^[ \t]*(?:(?:export\s+)?type\s+\w+\s*=\s*\{\s*)?"
+    r"(?:publicationEligible\s*\??:\s*boolean"
+    r"|publicationPolicy\s*\??:\s*Record<\s*string\s*,\s*unknown\s*>)"
+    r"(?=\s*(?:;|\}\s*;))"
+)
+PYTHON_MODULE_LOADERS = {"importlib": "import_module", "builtins": "__import__"}
 
 
-def _video_boundary_reference(root, excluded):
-    """Return the boundary token and source reachable from one presentation exclusion."""
-    pending = [root / excluded]
-    visited = set()
-    while pending:
-        path = pending.pop()
-        if path in visited or path.suffix not in VIDEO_SCAN_SUFFIXES:
+def _call_argument(call, name, position):
+    positional = call.args[position] if position < len(call.args) else None
+    return next((keyword.value for keyword in call.keywords if keyword.arg == name), positional)
+
+
+def _python_import_modules(path, source):
+    package = ".".join(path.relative_to("src").parts[:-1])
+    nodes = tuple(ast.walk(ast.parse(source, filename=path.as_posix())))
+    loaders = {"__import__": "__import__"}
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                yield alias.name
+                binding = alias.name.split(".", 1)[0] if alias.asname is None else alias.name
+                if method := PYTHON_MODULE_LOADERS.get(binding):
+                    loaders[f"{alias.asname or binding}.{method}"] = method
+        elif isinstance(node, ast.ImportFrom):
+            module = resolve_name("." * node.level + (node.module or ""), package)
+            yield module
+            for alias in node.names:
+                yield f"{module}.{alias.name}"
+                if alias.name == PYTHON_MODULE_LOADERS.get(module):
+                    loaders[alias.asname or alias.name] = alias.name
+
+    for node in nodes:
+        if not isinstance(node, ast.Call) or not isinstance(node.func, (ast.Name, ast.Attribute)):
             continue
-        visited.add(path)
-        source = source_literals.without_comments(path.name, path.read_text(encoding="utf-8"))
-        if path.suffix in VIDEO_JS_SUFFIXES:
-            source = VIDEO_ELIGIBILITY_TYPE.sub("", source)
-        if match := VIDEO_BOUNDARY_SOURCE.search(source):
-            return f"{path.relative_to(root)} uses {match[0]}"
-        if path.suffix not in VIDEO_JS_SUFFIXES:
+        method = loaders.get(ast.unparse(node.func))
+        if method is None:
             continue
-        # A literal relative module reference has the same target for imports,
-        # re-exports, require(), and import(), regardless of the local binding.
-        for match in VIDEO_RELATIVE_MODULE.finditer(source):
-            target = (path.parent / match["path"]).resolve()
-            if not target.is_relative_to(root):
-                continue
-            candidates = [target]
-            if target.suffix in VIDEO_JS_SUFFIXES:
-                candidates.extend(target.with_suffix(suffix) for suffix in VIDEO_JS_SUFFIXES)
-            else:
-                candidates.extend(
-                    candidate for suffix in VIDEO_JS_SUFFIXES
-                    for candidate in (Path(f"{target}{suffix}"), target / f"index{suffix}")
-                )
-            pending.extend(candidate for candidate in candidates if candidate.is_file())
+        argument = _call_argument(node, "name", 0)
+        if not isinstance(argument, ast.Constant) or not isinstance(argument.value, str):
+            raise ValueError(f"{path}:{node.lineno} needs a literal module name")
+        module, target_package = argument.value, package
+        if method == "import_module" and module.startswith("."):
+            target = _call_argument(node, "package", 1)
+            if isinstance(target, ast.Constant) and isinstance(target.value, str):
+                target_package = target.value
+            elif not isinstance(target, ast.Name) or target.id != "__package__":
+                raise ValueError(f"{path}:{node.lineno} needs a known package for {module}")
+        if method == "__import__" and (level := _call_argument(node, "level", 4)) is not None:
+            if not isinstance(level, ast.Constant) or type(level.value) is not int or level.value < 0:
+                raise ValueError(f"{path}:{node.lineno} needs a literal import level")
+            module = "." * level.value + module
+        yield resolve_name(module, target_package)
+
+
+def _video_import_paths(path, source):
+    if path.suffix == ".py":
+        for module in _python_import_modules(path, source):
+            stem = Path("src", *module.removeprefix("src.").split("."))
+            yield stem.with_suffix(".py")
+            yield stem / "__init__.py"
+        return
+
+    for match in VIDEO_JS_MODULE_LOAD.finditer(source):
+        if match["call"] and not VIDEO_JS_LITERAL_ARG.match(source, match.end()):
+            raise ValueError(f"{path} needs a literal import() or require() target")
+        if match["static"] and "\\" in match["static"]:
+            raise ValueError(f"{path} needs a literal module path without escapes")
+
+    # JS binding syntax does not change the local module specifier.
+    for match in VIDEO_MODULE_SPECIFIER.finditer(source):
+        specifier = match["path"]
+        target = Path(posixpath.normpath(
+            posixpath.join(path.parent.as_posix(), specifier) if specifier.startswith(".") else specifier.lstrip("/")
+        ))
+        yield target
+        if target.suffix in VIDEO_JS_TARGET_SUFFIXES:
+            yield from (target.with_suffix(suffix) for suffix in VIDEO_JS_TARGET_SUFFIXES)
+        elif not target.suffix:
+            for suffix in VIDEO_JS_TARGET_SUFFIXES:
+                yield target.with_suffix(suffix)
+                yield target / f"index{suffix}"
+
+
+def _video_boundary_reference(root, excluded, critical):
+    path = Path(excluded)
+    if path.suffix not in critical_review.VIDEO_PRESENTATION_SUFFIXES:
+        raise ValueError(f"Unsupported video presentation source {path}")
+    source = source_literals.without_comments(path.name, (root / path).read_text(encoding="utf-8"))
+    dependencies = {
+        target.as_posix().encode() for target in _video_import_paths(path, source)
+        if target.as_posix().startswith(critical_review.VIDEO_DIRECTORY) and (root / target).is_file()
+    }
+    protected = critical_review.matching_paths(dependencies, critical)
+    if protected:
+        return f"{excluded} imports critical video path {min(protected).decode()}"
+
+    if path.suffix in critical_review.VIDEO_JS_SUFFIXES:
+        source = VIDEO_POLICY_TYPE.sub("", source)
+    if match := VIDEO_BOUNDARY_SOURCE.search(source):
+        return f"{excluded} uses {match[0]}"
     return None
 
 
@@ -4271,20 +4343,21 @@ def test_video_critical_review_defaults_to_all_paths_except_presentation_files(r
     assert critical_review.matching_paths(files, critical) == files - exempt
     new_paths = {
         f"{critical_review.VIDEO_DIRECTORY}new/subdir/module{suffix}".encode()
-        for suffix in (*VIDEO_SCAN_SUFFIXES, ".md")
+        for suffix in (*critical_review.VIDEO_PRESENTATION_SUFFIXES, ".jsx", ".md")
     }
     assert critical_review.matching_paths(new_paths, critical) == new_paths
 
     for excluded in exclusions:
         path = root / excluded
         assert path.is_file() and not path.is_symlink(), excluded
-        assert (reference := _video_boundary_reference(root, excluded)) is None, reference
+        assert (reference := _video_boundary_reference(root, excluded, critical)) is None, reference
 
 
 @pytest.mark.parametrize(("path", "reason"), [
     ("scripts/render_release.py", "Outside the video tree"),
     ("src/baloot_platform/video/remotion/**", "A wildcard"),
     ("src/baloot_platform/video/../core/exact_state_view.py", "A parent path"),
+    ("src/baloot_platform/video/art.jsx", "An unsupported source format"),
     ("src/baloot_platform/video/cards.py", ""),
     ("src/baloot_platform/video/cards.py", "Two\nlines"),
 ])
@@ -4364,9 +4437,24 @@ def test_public_media_boundary_and_test_inputs_require_critical_review(root, vid
     ("art.py", "from .cards import PremiumCardArt\n", False),
     ("types.ts", "export type Source = {publicationEligible: boolean};\n", False),
 ])
-def test_video_presentation_guard_detects_boundary_contracts(tmp_path, name, source, boundary):
-    (tmp_path / name).write_text(source, encoding="utf-8")
-    assert bool(_video_boundary_reference(tmp_path, name)) is boundary
+def test_video_presentation_guard_detects_boundary_contracts(
+    tmp_path, video_source, video_review_patterns, name, source, boundary,
+):
+    critical, _ = video_review_patterns
+    excluded = video_source(name, source)
+    assert bool(_video_boundary_reference(tmp_path, excluded, critical)) is boundary
+
+
+@pytest.fixture
+def video_source(tmp_path):
+    def write(name, source):
+        relative = critical_review.VIDEO_DIRECTORY + name
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+        return relative
+
+    return write
 
 
 @pytest.mark.parametrize(("name", "source"), [
@@ -4375,17 +4463,62 @@ def test_video_presentation_guard_detects_boundary_contracts(tmp_path, name, sou
     ("transpiled.ts", "import { mayPublish } from './policy.js';"),
     ("namespace.tsx", "import * as rules from './policy';"),
     ("default.mjs", "import allowed from './policy';"),
+    ("rooted.ts", "import { mayPublish } from '/src/baloot_platform/video/policy.ts';"),
     ("dynamic.mjs", "const rules = await import('./policy.ts');"),
     ("require.cjs", "const { mayPublish } = require('./policy.ts');"),
     ("reexport.js", "export { mayPublish as allowed } from './policy';"),
-    ("barrel.mjs", "import { allowed } from './reexport.js';"),
+    ("barrel.mjs", "export * from './policy';"),
 ])
-def test_video_presentation_guard_follows_module_references(tmp_path, name, source):
-    sources = {
-        "policy.ts": "export const mayPublish = source => source.publicationEligible === true;",
-        "reexport.js": "export { mayPublish as allowed } from './policy';",
-        name: source,
-    }
-    for filename, text in sources.items():
-        (tmp_path / filename).write_text(text, encoding="utf-8")
-    assert _video_boundary_reference(tmp_path, name) == "policy.ts uses publicationEligible"
+def test_video_presentation_guard_rejects_protected_js_imports(
+    tmp_path, video_source, video_review_patterns, name, source,
+):
+    critical, _ = video_review_patterns
+    protected = video_source("policy.ts", "export const mayPublish = true;")
+    excluded = video_source(name, source)
+    assert _video_boundary_reference(tmp_path, excluded, critical) == f"{excluded} imports critical video path {protected}"
+
+
+@pytest.mark.parametrize(("source", "module"), [
+    ("from .render_plan import MultiAngleRenderPlanV1 as Plan", "render_plan"),
+    ("from .scenario_adapter import build_scenario_decision_scene_package as make_scene", "scenario_adapter"),
+    ("import baloot_platform.video.render_plan as plan", "render_plan"),
+    ("from baloot_platform.video.scenario_adapter import build_scenario_decision_scene_package", "scenario_adapter"),
+    ("from . import render_plan", "render_plan"),
+    ("import importlib as lib\nlib.import_module('baloot_platform.video.render_plan')", "render_plan"),
+    ("from importlib import import_module as load\nload('.scenario_adapter', __package__)", "scenario_adapter"),
+    ("import importlib.util\nimportlib.import_module(name='baloot_platform.video.render_plan')", "render_plan"),
+    ("from builtins import __import__ as load\nload('baloot_platform.video.render_plan')", "render_plan"),
+    ("__import__('scenario_adapter', globals(), locals(), level=1)", "scenario_adapter"),
+])
+def test_video_presentation_guard_rejects_protected_python_imports(
+    tmp_path, video_source, video_review_patterns, source, module,
+):
+    critical, _ = video_review_patterns
+    protected = video_source(f"{module}.py", "")
+    excluded = video_source("cards.py", source)
+    assert _video_boundary_reference(tmp_path, excluded, critical) == f"{excluded} imports critical video path {protected}"
+
+
+def test_video_presentation_guard_allows_importing_excluded_modules(tmp_path, video_source, video_review_patterns):
+    critical, _ = video_review_patterns
+    video_source("cards.py", "")
+    video_source("remotion/src/types.ts", "export type Props = { width: number };")
+    python = video_source("art.py", "from .cards import Art")
+    javascript = video_source("remotion/src/art.ts", "import type { Props } from './types';")
+    assert _video_boundary_reference(tmp_path, python, critical) is None
+    assert _video_boundary_reference(tmp_path, javascript, critical) is None
+
+
+@pytest.mark.parametrize(("name", "source"), [
+    ("art.py", "from importlib import import_module as load\nload(module_name)"),
+    ("art.mjs", "const renderer = await import(moduleName);"),
+    ("art.cjs", "const renderer = require('./' + moduleName);"),
+    ("art.ts", r"import renderer from '\x2e/render';"),
+])
+def test_video_presentation_guard_requires_static_import_targets(
+    tmp_path, video_source, video_review_patterns, name, source,
+):
+    critical, _ = video_review_patterns
+    excluded = video_source(name, source)
+    with pytest.raises(ValueError, match="needs a literal"):
+        _video_boundary_reference(tmp_path, excluded, critical)

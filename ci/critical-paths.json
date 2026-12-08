@@ -2,7 +2,8 @@
   "schemaVersion": 1,
   "reviewerAccountIds": [357558349],
   "videoPresentationExclusions": {
-    "src/baloot_platform/video/cards.py": "Draws card faces, backs and shadows in memory from caller-provided card IDs and display settings."
+    "src/baloot_platform/video/cards.py": "Draws card faces, backs and shadows in memory from caller-provided card IDs and display settings.",
+    "src/baloot_platform/video/remotion/src/types.ts": "Declares Remotion props and data shapes at compile time."
   },
   "testCoveragePaths": [
     "tests/**",
