@@ -1,4 +1,4 @@
-import {useEffect, useId, useMemo, useRef, useState, type ReactNode} from 'react';
+import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode} from 'react';
 
 import type {JsonObject, JsonValue} from '../../shared/json';
 import {hasFoundryCopy, number, t, tCatalog} from '../../shared/localization';
@@ -126,7 +126,7 @@ type ScenarioStudioProps = {
   setMessage: (value: string) => void;
   refresh: () => Promise<void>;
   onOpenRun: (item: ResearchRun, focusFallback?: DrawerFocusFallback) => void;
-  onOpenResult: (item: ResearchResult) => void;
+  onOpenResult: (item: ResearchResult, queryStillActive: () => boolean) => void;
   runs: ResearchRun[];
 };
 
@@ -2291,21 +2291,35 @@ export function ScenarioStudio({
   const [loadedSource, setLoadedSource] = useState('');
   const [loadingRecipe, setLoadingRecipe] = useState(false);
   const [conversionPreview, setConversionPreview] = useState<ResearchRecipeV4ConversionPreview | null>(null);
-  const [renderBatch, setRenderBatch] = useState<JsonObject | null>(null);
+  const [renderBatches, setRenderBatches] = useState(() => new Map<string, RenderJob>());
   const renderIntentKeys = useRef(new Map<string, string>());
-  const renderBatchRun = useRef('');
   const [activeRunCode, setActiveRunCode] = useState('');
-  const runSelector = useRef<HTMLSelectElement>(null);
+  const renderBatch = renderBatches.get(activeRunCode);
+  const visibleRunCode = useRef('');
+  useLayoutEffect(() => {
+    visibleRunCode.current = activeRunCode;
+    return () => { visibleRunCode.current = ''; };
+  }, [activeRunCode]);
+  const rememberRenderBatch = useCallback((runCode: string, job: RenderJob) => {
+    setRenderBatches((current) => new Map(current).set(runCode, job));
+  }, []);
+  const setRunRenderMessage = useCallback((runCode: string, message: string) => {
+    if (visibleRunCode.current === runCode) setMessage(message);
+  }, [setMessage]);
   const initialRunSelected = useRef(false);
   const [resultFilters, setResultFilters] = useState<ResearchV4ResultFilters>({});
   const [lessonTagFilters, setLessonTagFilters] = useState<ResearchLessonTagQuery>({});
   const [generation, setGeneration] = useState<ResearchGenerationRequest | null>(null);
   const [auctionSeedError, setAuctionSeedError] = useState(false);
   const [resultGroupBy, setResultGroupBy] = useState<ResearchV4ResultFacetName|''>('');
-  const [resultGroups, setResultGroups] = useState<ResearchResultPage['groups']>([]);
-  const [studioResults, setStudioResults] = useState<ResearchResult[]>([]);
-  const [studioResultTotal, setStudioResultTotal] = useState(0);
-  const [resultBusy, setResultBusy] = useState(false);
+  const [resultRead, setResultRead] = useState<{
+    query: string;
+    status: 'loading' | 'ready' | 'failed';
+    page?: ResearchResultPage;
+  } | null>(null);
+  const [resultAttempt, setResultAttempt] = useState(0);
+  const resultRunFilter = useRef<HTMLSelectElement>(null);
+  const resultQueryIntent = useRef(0);
   const fingerprintRef = useRef('');
   const studioRef = useRef<HTMLElement>(null);
 
@@ -3022,34 +3036,35 @@ export function ScenarioStudio({
     }
   };
   const prepareSelectedRun = async () => {
-    if (!activeRunCode || Number(renderPolicy.videoCount??0) < 1) return;
+    const runCode = activeRunCode;
+    if (!runCode || Number(renderPolicy.videoCount??0) < 1) return;
     setBusy(true);
     try {
-      const baseKey = `scenario-${activeRunCode}-render-selected-v1`;
-      const intentKey = renderIntentKeys.current.get(activeRunCode) ?? baseKey;
+      const baseKey = `scenario-${runCode}-render-selected-v1`;
+      const intentKey = renderIntentKeys.current.get(runCode) ?? baseKey;
       const job = await request<RenderJob>(
-        `/api/v2/research-runs/${encodeURIComponent(activeRunCode)}:render-selected`,
+        `/api/v2/research-runs/${encodeURIComponent(runCode)}:render-selected`,
         {
           method:'POST',
           headers:{'Idempotency-Key':intentKey},
           body:'{}',
         },
       );
-      renderIntentKeys.current.set(activeRunCode, ['failed','cancelled'].includes(job.status)
+      renderIntentKeys.current.set(runCode, ['failed','cancelled'].includes(job.status)
         ? renderRetryKey(baseKey, job) : intentKey);
-      renderBatchRun.current = activeRunCode;
-      setRenderBatch(job as unknown as JsonObject);
-      setMessage(t(job.status === 'completed' ? 'workflow.batch_completed_help'
+      rememberRenderBatch(runCode, job);
+      setRunRenderMessage(runCode, t(job.status === 'completed' ? 'workflow.batch_completed_help'
         : ['failed','cancelled'].includes(job.status) ? 'workflow.research_scenario_render_batch_failed'
           : 'workflow.research_scenario_render_batch_started'));
       await refresh();
     } catch {
-      setMessage(t('workflow.research_scenario_render_batch_failed'));
+      setRunRenderMessage(runCode, t('workflow.research_scenario_render_batch_failed'));
     } finally {
       setBusy(false);
     }
   };
   const cancelRenderBatch = async () => {
+    const runCode = activeRunCode;
     if (!renderBatchJobId || !renderBatchActive) return;
     setBusy(true);
     try {
@@ -3057,14 +3072,13 @@ export function ScenarioStudio({
         `/api/v2/render-batches/${encodeURIComponent(renderBatchJobId)}:cancel`,
         {method:'POST'},
       );
-      if (renderBatchRun.current && ['failed','cancelled'].includes(job.status)) {
-        const runCode = renderBatchRun.current;
+      if (['failed','cancelled'].includes(job.status)) {
         renderIntentKeys.current.set(runCode, renderRetryKey(`scenario-${runCode}-render-selected-v1`, job));
       }
-      setRenderBatch(job as unknown as JsonObject);
-      setMessage(t('workflow.batch_cancel_requested'));
+      rememberRenderBatch(runCode, job);
+      setRunRenderMessage(runCode, t('workflow.batch_cancel_requested'));
     } catch {
-      setMessage(t('workflow.research_scenario_render_batch_failed'));
+      setRunRenderMessage(runCode, t('workflow.research_scenario_render_batch_failed'));
     } finally {
       setBusy(false);
     }
@@ -3169,7 +3183,6 @@ export function ScenarioStudio({
     const card=action.card&&typeof action.card==='object'&&!Array.isArray(action.card)?action.card as JsonObject:null;
     if(code&&card) playActionLabels.set(code,`${String(card.label??code)}${action.ekka===true?` · ${t('workflow.research_scenario_action_ekka')}`:''}`);
   });
-  const filterFingerprint = JSON.stringify({resultFilters, lessonTagFilters});
   const lessonTagCatalog = authoringCatalog.lessonTags;
   const familyGeneration = frozenFamilyGeneration(authoringCatalog);
   const tagControlsReady = lessonTagCatalogReady(lessonTagCatalog, (key) => hasFoundryCopy(`workflow.${key}`))
@@ -3245,13 +3258,12 @@ export function ScenarioStudio({
   const renderBatchStatus = String(renderBatch?.status??'');
   const renderBatchActive = ['queued','running'].includes(renderBatchStatus);
   const renderBatchTerminal = ['completed','failed','cancelled'].includes(renderBatchStatus);
-  const renderJob = (renderBatch??{}) as unknown as RenderJob;
-  const renderedMedia = renderBatchMediaEntries(renderJob);
-  const preparedPlayers = renderBatchPlayerEntries(renderJob);
+  const renderedMedia = renderBatch ? renderBatchMediaEntries(renderBatch) : [];
+  const preparedPlayers = renderBatch ? renderBatchPlayerEntries(renderBatch) : [];
   const renderProgress = jsonObject(jsonObject(renderBatch?.result).itemProgress);
   useEffect(() => {
     if (!renderBatchJobId || !renderBatchActive) return;
-    const runCode = renderBatchRun.current;
+    const runCode = activeRunCode;
     const controller = new AbortController();
     let timer = 0;
     const poll = async () => {
@@ -3261,12 +3273,12 @@ export function ScenarioStudio({
           {signal: controller.signal},
         );
         if (controller.signal.aborted) return;
-        setRenderBatch(current as unknown as JsonObject);
-        if (runCode && ['failed','cancelled'].includes(current.status)) {
+        rememberRenderBatch(runCode, current);
+        if (['failed','cancelled'].includes(current.status)) {
           renderIntentKeys.current.set(runCode, renderRetryKey(`scenario-${runCode}-render-selected-v1`, current));
         }
         if (!['queued','running'].includes(current.status)) {
-          setMessage(t(current.status==='completed'
+          setRunRenderMessage(runCode, t(current.status==='completed'
             ? 'workflow.batch_completed_help'
             : current.status==='cancelled'
               ? 'workflow.laffa_library_render_cancelled'
@@ -3284,35 +3296,51 @@ export function ScenarioStudio({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [refresh, renderBatchActive, renderBatchJobId, request, setMessage]);
+  }, [activeRunCode, refresh, rememberRenderBatch, renderBatchActive, renderBatchJobId, request, setRunRenderMessage]);
+  const resultParameters = new URLSearchParams({
+    limit: String(Math.min(500,Math.max(1,desiredResultCount,Number(activeRun?.resultCount??0)))),
+    offset: '0',
+    sort: 'score_desc',
+  });
+  if (activeRunCode) resultParameters.set('runCode',activeRunCode);
+  Object.entries(resultFilters).forEach(([field,value])=>{
+    if (field==='exactStateId' && !/^STATE-[A-F0-9]{20}$/.test(String(value))) return;
+    if (value) resultParameters.set(field,value);
+  });
+  if (resultGroupBy) resultParameters.set('groupBy',resultGroupBy);
+  if (lessonTagCatalog && tagControlsReady) appendLessonTagQuery(resultParameters,lessonTagCatalog,lessonTagFilters);
+  resultParameters.sort();
+  const resultQuery = resultParameters.toString();
+  // A drawer request expires as soon as its query stops being displayed.
+  useLayoutEffect(() => () => { resultQueryIntent.current += 1; }, [resultQuery]);
+  const openResultFromQuery = (item: ResearchResult) => {
+    const intent = resultQueryIntent.current;
+    onOpenResult(item, () => resultQueryIntent.current === intent);
+  };
+  const currentResultRead = resultRead?.query === resultQuery ? resultRead : null;
+  const resultBusy = !currentResultRead || currentResultRead.status === 'loading';
+  const resultFailed = currentResultRead?.status === 'failed';
+  const studioResults = currentResultRead?.page?.items ?? [];
+  const resultGroups = currentResultRead?.page?.groups ?? [];
   useEffect(() => {
     let disposed = false;
+    // A background refresh can keep the last page for this exact query.
+    setResultRead((current) => ({
+      query: resultQuery,
+      status: 'loading',
+      page: current?.query === resultQuery ? current.page : undefined,
+    }));
     const timer = window.setTimeout(() => {
-      const query = new URLSearchParams({
-        limit: String(Math.min(500,Math.max(1,desiredResultCount,Number(activeRun?.resultCount??0)))),
-        offset: '0',
-        sort: 'score_desc',
-      });
-      if (activeRunCode) query.set('runCode',activeRunCode);
-      Object.entries(resultFilters).forEach(([field,value])=>{
-        if (field==='exactStateId' && !/^STATE-[A-F0-9]{20}$/.test(String(value))) return;
-        if (value) query.set(field,value);
-      });
-      if (resultGroupBy) query.set('groupBy',resultGroupBy);
-      if (lessonTagCatalog && tagControlsReady) appendLessonTagQuery(query,lessonTagCatalog,lessonTagFilters);
-      setResultBusy(true);
-      request<ResearchResultPage>(`/api/v2/research-results?${query.toString()}`)
-        .then((page)=>{
-          if (disposed) return;
-          setStudioResults(page.items);
-          setStudioResultTotal(page.total);
-          setResultGroups(page.groups);
+      request<ResearchResultPage>(`/api/v2/research-results?${resultQuery}`)
+        .then((page) => {
+          if (!disposed) setResultRead({query: resultQuery, status: 'ready', page});
         })
-        .catch(()=>{ if (!disposed) setMessage(t('workflow.research_scenario_results_load_failed')); })
-        .finally(()=>{ if (!disposed) setResultBusy(false); });
+        .catch(() => {
+          if (!disposed) setResultRead({query: resultQuery, status: 'failed'});
+        });
     },250);
     return ()=>{ disposed=true; window.clearTimeout(timer); };
-  },[activeRun?.resultCount,activeRunCode,desiredResultCount,filterFingerprint,ortools,resultGroupBy,request,setMessage,terminalRunRefresh,lessonTagCatalog,tagControlsReady]);
+  },[activeRun?.resultCount,desiredResultCount,request,resultAttempt,resultQuery,terminalRunRefresh]);
 
   const v4Recipes = availableRecipes.filter((item)=>Number(item.schemaVersion)===4);
   const legacyRecipeCount = availableRecipes.length-v4Recipes.length;
@@ -3341,13 +3369,14 @@ export function ScenarioStudio({
     configurationBundle: [selectedBundle.revisionId],
     scenarioCategory: authoringCatalog.sections,
   };
-  const facetOptions = Object.fromEntries(facetFields.map((field)=>[
-    field,
-    [...new Set([
+  const facetOptions = Object.fromEntries(facetFields.map((field)=>{
+    const selected = resultFilters[field];
+    return [field,[...new Set([
       ...(facetSeedOptions[field] ?? []),
       ...studioResults.flatMap((result)=>resultFacetValues(result,field)),
-    ])].sort(),
-  ])) as Record<keyof ResearchV4ResultFilters,string[]>;
+      ...(selected ? [selected] : []),
+    ])].sort()];
+  })) as Record<keyof ResearchV4ResultFilters,string[]>;
   const facetLabels: Record<keyof ResearchV4ResultFilters,string> = {
     scenarioTemplate:t('workflow.research_scenario_facet_template'),
     scenarioOrigin:t('workflow.research_scenario_facet_origin'),
@@ -3833,12 +3862,23 @@ export function ScenarioStudio({
     </section> : null}
 
     <section className="panel scenario-result-facets" id="scenario-results">
-      <header><div><h3>{t('workflow.research_scenario_facets_title')}</h3><p>{t('workflow.research_scenario_facets_help')}</p></div><span aria-live="polite">{resultBusy?t('workflow.research_scenario_results_loading'):`${studioResultTotal}`}</span></header>
+      <header>
+        <div><h3>{t('workflow.research_scenario_facets_title')}</h3><p>{t('workflow.research_scenario_facets_help')}</p></div>
+        <div className={resultFailed ? 'scenario-launch-block scenario-result-actions' : 'scenario-result-count'}>
+          <span role="status" aria-live="polite">{resultFailed
+            ? t('workflow.research_scenario_results_load_failed')
+            : resultBusy ? t('workflow.research_scenario_results_loading') : currentResultRead?.page?.total}</span>
+          {resultFailed ? <button type="button" className="secondary" onClick={()=>{
+            setResultAttempt((attempt)=>attempt+1);
+            resultRunFilter.current?.focus();
+          }}>{t('workflow.research_bundle_retry')}</button> : null}
+        </div>
+      </header>
       <div className="scenario-grid">
         <div className="scenario-run-filter">
           <label className="field-label">
             <span>{t('workflow.research_scenario_facet_run')}</span>
-            <select ref={runSelector} value={activeRunCode} onChange={(event)=>setActiveRunCode(event.target.value)}>
+            <select ref={resultRunFilter} value={activeRunCode} onChange={(event)=>setActiveRunCode(event.target.value)}>
               <option value="">{t('workflow.research_scenario_facet_all')}</option>
               {runs.map((run)=><option value={run.runCode} key={run.runCode}>{run.runCode}</option>)}
             </select>
@@ -3847,7 +3887,7 @@ export function ScenarioStudio({
             <button type="button" className="secondary" aria-haspopup="dialog"
               onClick={(event)=>onOpenRun(olderSelectedRun, {
                 opener: event.currentTarget,
-                getTarget: () => runSelector.current,
+                getTarget: () => resultRunFilter.current,
               })}>
               {t('workflow.research_run_details')}
             </button>
@@ -3860,7 +3900,7 @@ export function ScenarioStudio({
       {tagControlsReady && lessonTagCatalog ? <LessonTagQueryControl catalog={lessonTagCatalog}
         query={lessonTagFilters} onChange={setLessonTagFilters} message={tCatalog}
         label={t('workflow.research_lesson_tags_title')} help={t('workflow.research_lesson_tags_help')}/> : null}
-      <div className="scenario-result-actions"><button type="button" className="quiet" onClick={()=>{setResultFilters({});setLessonTagFilters({});setResultGroupBy('');setActiveRunCode('');setRenderBatch(null);}}>{t('workflow.research_filters_clear')}</button><button type="button" className="primary" disabled={busy||!activeRunCode||Number(renderPolicy.videoCount??0)<1||!normalBatchMediaAllowed} onClick={()=>void prepareSelectedRun()}>{t('workflow.research_scenario_render_selected')}</button>{auditBatchMediaAvailable?<button type="button" className="secondary" disabled={busy||!activeRunCode||Number(renderPolicy.videoCount??0)<1} onClick={()=>void prepareSelectedRun()}>{t('workflow.research_render_audit')}</button>:null}{renderBatchActive?<button type="button" className="quiet-danger" disabled={busy} onClick={()=>void cancelRenderBatch()}>{t('workflow.batch_cancel')}</button>:null}</div>
+      <div className="scenario-result-actions"><button type="button" className="quiet" onClick={()=>{setResultFilters({});setLessonTagFilters({});setResultGroupBy('');setActiveRunCode('');}}>{t('workflow.research_filters_clear')}</button><button type="button" className="primary" disabled={busy||!activeRunCode||Number(renderPolicy.videoCount??0)<1||!normalBatchMediaAllowed} onClick={()=>void prepareSelectedRun()}>{t('workflow.research_scenario_render_selected')}</button>{auditBatchMediaAvailable?<button type="button" className="secondary" disabled={busy||!activeRunCode||Number(renderPolicy.videoCount??0)<1} onClick={()=>void prepareSelectedRun()}>{t('workflow.research_render_audit')}</button>:null}{renderBatchActive?<button type="button" className="quiet-danger" disabled={busy} onClick={()=>void cancelRenderBatch()}>{t('workflow.batch_cancel')}</button>:null}</div>
       {renderBatch ? <p className="context-proof" data-render-status={renderBatchStatus} role="status" aria-live="polite"><strong>{t(renderBatchStatus==='completed'?'workflow.batch_completed_help':renderBatchTerminal?'workflow.research_scenario_render_batch_failed':'workflow.research_scenario_render_batch_started')}</strong><code dir="ltr">{renderBatchJobId||'—'} · {renderBatchStatus||'—'} · {number.format(Number(renderProgress.finished??0))}/{number.format(Number(renderProgress.total??preparedPlayers.length))}</code></p> : null}
       {preparedPlayers.length ? <div className="scenario-result-actions scenario-prepared-players" aria-label={t('workflow.laffa_library_play_challenge')}>{preparedPlayers.map((player)=><a className="button-link secondary" data-testid="scenario-prepared-player-link" href={player.playerHref} target="_blank" rel="noreferrer" key={`${player.ordinal}-${player.playerHref}`}>{t('workflow.batch_item_prefix')}{number.format(player.ordinal+1)} · {t('workflow.laffa_library_play_challenge')}</a>)}</div> : null}
       {renderedMedia.length ? <div className="video-library-grid scenario-render-media">{renderedMedia.map((media,index)=><article className="video-library-card" key={media.basename}><img src={media.posterUrl} alt={t('workflow.label_video_poster')} loading="lazy"/><div className="video-library-copy"><span>{t('workflow.batch_item_prefix')}{number.format(index+1)}</span><b dir="ltr">{media.sourceCode||media.basename}</b><small>{t(media.auditOnly?'workflow.research_render_research_audit':'workflow.batch_item_ready')}</small></div><div className="video-library-actions"><a className="button-link primary" href={media.videoUrl}>{t('workflow.label_open_video')}</a>{media.manifestUrl?<a className="button-link secondary" href={media.manifestUrl}>{t('evidence.m_97b7815c26dc')}</a>:null}{media.playerHref?<a className="button-link secondary" data-testid="scenario-player-link" href={media.playerHref}>{t('workflow.laffa_library_play_challenge')}</a>:null}</div></article>)}</div> : null}
@@ -3868,7 +3908,7 @@ export function ScenarioStudio({
 
     <section className="scenario-expression-grid">
       <section className="panel"><h3>{t('workflow.research_runs_title')}</h3>{visibleRuns.length ? <div className="friendly-list">{visibleRuns.map((run)=><button type="button" className="list-item" key={run.runCode} onClick={()=>{setActiveRunCode(run.runCode);onOpenRun(run);}}><i className={`status-dot ${researchRunDisplayStatus(run)}`}/><span className="list-copy"><b dir="ltr">{run.runCode}</b><small>{researchRunStatusLabel(run)} · {scenarioStatusLabel(String(run.scenarioStatus??''))}</small></span><span className="chevron">‹</span></button>)}</div> : <p className="empty-state">{t('workflow.research_empty_runs')}</p>}</section>
-      <section className="panel"><h3>{t('workflow.research_results_title')}</h3>{provisionalResults.length?<div className="friendly-list" role="status" aria-live="polite" aria-atomic="true">{provisionalResults.map((result)=>{const candidateHash=String(result.candidateHash??'');return <article className="list-item" key={candidateHash}><i className="status-dot running"/><span className="list-copy"><b>{t('workflow.research_truth_provisional')}</b><code dir="ltr">{candidateHash}</code><small>{String(result.decisionKind??'')} · {String(result.contract??'')} · {String(result.actingSeat??'')}</small><small><span>{t('workflow.research_scenario_exact_state_id')}</span> <code dir="ltr">{String(result.exactStateId??'—')}</code> · <span>{t('workflow.research_scenario_winning_actions')}</span> {String(result.winningRootActionCount??'—')} · <span>{t('workflow.research_scenario_selected_action')}</span> <code dir="ltr">{String(result.selectedAction??'—')}</code></small></span></article>;})}</div>:null}{studioResults.length ? <div className="friendly-list">{studioResults.slice(0,Math.max(desiredResultCount,Number(activeRun?.resultCount??0))).map((result)=>{const projection=jsonObject(result.scenarioProjection);const proof=jsonObject(result.proofOutcome);const compatibility=resultRuntimeCompatibilityStatus(result);const timing=result.executionReceipt?.stageTimings;const tags=tagControlsReady&&lessonTagCatalog?lessonTagResultLabels(lessonTagCatalog,jsonObject(jsonObject(projection.lessonTags).tags)):[];return <button type="button" className="list-item" key={result.resultCode} onClick={()=>onOpenResult(result)}><i className={`status-dot ${String(projection.status??result.disposition)}`}/><span className="list-copy"><b dir="ltr">{result.resultCode}</b><small>{String(projection.decisionKind??'')} · {String(proof.achievedMode??'none')} · {String(proof.completionStatus??'')}</small>{tags.length?<small>{tags.map(tCatalog).join(' · ')}</small>:null}{compatibility!=='legacy'?<small>{tCatalog('research_scenario_runtime_compatibility')} · {tCatalog(`research_scenario_runtime_compatibility_${compatibility}`)}{timing?` · ${Number(timing.total??Object.values(timing).reduce((sum,value)=>sum+Number(value),0)).toFixed(3)}s`:''}</small>:null}</span><span className="chevron">‹</span></button>;})}</div> : provisionalResults.length ? null : <p className="empty-state">{t('workflow.research_empty_results')}</p>}</section>
+      <section className="panel"><h3>{t('workflow.research_results_title')}</h3>{provisionalResults.length?<div className="friendly-list" role="status" aria-live="polite" aria-atomic="true">{provisionalResults.map((result)=>{const candidateHash=String(result.candidateHash??'');return <article className="list-item" key={candidateHash}><i className="status-dot running"/><span className="list-copy"><b>{t('workflow.research_truth_provisional')}</b><code dir="ltr">{candidateHash}</code><small>{String(result.decisionKind??'')} · {String(result.contract??'')} · {String(result.actingSeat??'')}</small><small><span>{t('workflow.research_scenario_exact_state_id')}</span> <code dir="ltr">{String(result.exactStateId??'—')}</code> · <span>{t('workflow.research_scenario_winning_actions')}</span> {String(result.winningRootActionCount??'—')} · <span>{t('workflow.research_scenario_selected_action')}</span> <code dir="ltr">{String(result.selectedAction??'—')}</code></small></span></article>;})}</div>:null}{studioResults.length ? <div className="friendly-list">{studioResults.slice(0,Math.max(desiredResultCount,Number(activeRun?.resultCount??0))).map((result)=>{const projection=jsonObject(result.scenarioProjection);const proof=jsonObject(result.proofOutcome);const compatibility=resultRuntimeCompatibilityStatus(result);const timing=result.executionReceipt?.stageTimings;const tags=tagControlsReady&&lessonTagCatalog?lessonTagResultLabels(lessonTagCatalog,jsonObject(jsonObject(projection.lessonTags).tags)):[];return <button type="button" className="list-item" key={result.resultCode} onClick={()=>openResultFromQuery(result)}><i className={`status-dot ${String(projection.status??result.disposition)}`}/><span className="list-copy"><b dir="ltr">{result.resultCode}</b><small>{String(projection.decisionKind??'')} · {String(proof.achievedMode??'none')} · {String(proof.completionStatus??'')}</small>{tags.length?<small>{tags.map(tCatalog).join(' · ')}</small>:null}{compatibility!=='legacy'?<small>{tCatalog('research_scenario_runtime_compatibility')} · {tCatalog(`research_scenario_runtime_compatibility_${compatibility}`)}{timing?` · ${Number(timing.total??Object.values(timing).reduce((sum,value)=>sum+Number(value),0)).toFixed(3)}s`:''}</small>:null}</span><span className="chevron">‹</span></button>;})}</div> : currentResultRead?.status==='ready'&&!provisionalResults.length ? <p className="empty-state">{t('workflow.research_empty_results')}</p> : null}</section>
     </section>
   </>;
   return <section ref={studioRef} className="scenario-studio" aria-labelledby="scenario-studio-title">

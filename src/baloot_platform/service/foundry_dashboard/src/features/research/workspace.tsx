@@ -115,7 +115,7 @@ type ResearchStudioProps = {
   request:ResearchWorkspaceRequest;
   createRecipeAndRun:(payload:JsonObject)=>Promise<{recipe:ResearchRecipe;run:ResearchRun}>;
   refresh:()=>Promise<void>;
-  onOpenResult:(item:ResearchResult)=>void;
+  onOpenResult:(item:ResearchResult, queryStillActive:()=>boolean)=>void;
   onOpenRun:(item:ResearchRun, focusFallback?:DrawerFocusFallback)=>void;
   onOpenDisagreement:(item:SemanticDisagreement)=>void;
 };
