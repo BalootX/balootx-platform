@@ -12,6 +12,7 @@ GateDecision = Literal["NOT_RUN", "NEVER_POST", "AUDIT_STATE_UNCERTAIN", "RELEAS
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _UTC_SECONDS = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+# Packet IDs cross the gate and the operator as ASCII identifiers.
 _PACKET_ID = re.compile(r"[0-9]{4}-[0-9]{9}-[0-9]{2}")
 _AUDIT_ROW_ID = re.compile(r"[0-9a-f]{32}")
 _SLOT_WINDOW = timedelta(seconds=120)
