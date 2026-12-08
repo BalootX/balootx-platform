@@ -251,9 +251,11 @@ python -B -m scripts.build_nightly_shadow_day \
   --locations-sha "$LOCATIONS_SHA" --output "$SLOT_RECORDS"
 ```
 
-Use the same pre-created private `SLOT_RECORDS` directory across runs. The command verifies the pick against the shadow day's ledger digest, then screens the slot's primary and reserves against current canonical history. A confirmed post with no explicit slot occupies the slot if its verified post time falls between the scheduled start and the deadline, exclusive of the deadline. A range that crosses either boundary leaves occupancy uncertain.
+Use the same pre-created private `SLOT_RECORDS` directory across runs. A clip must pass at least one sealed combination for the exact slot and pass the current canonical history screen. A verified TikTok post with no explicit slot occupies the slot if its verified post time falls between the scheduled start and the deadline, exclusive of the deadline. A range that crosses either boundary leaves occupancy uncertain.
 
-The command binds the resolved canonical ledger and its digest on read, then checks the snapshot immediately before and after linking the staged record. Read records after the command exits, since detected drift replaces a provisional record with `UNKNOWN` under the output lock.
+The command binds the resolved canonical ledger and its digest on read, then checks the snapshot across the private intent link and records the validation completion time. It checks the snapshot and deadline again before publishing the completed `.json` receipt. An interrupted run with only a `.pending` intent resolves to `UNKNOWN` on restart.
+
+Use a persistent UTC calendar timer with triggers at the scheduled starts and original deadlines. On each activation, reconcile every expired slot in the configured schedule, including earlier UTC dates, using `--reconcile-slot "$SLOT_UTC" --deadline-utc "$DEADLINE_UTC" --output "$SLOT_RECORDS"`. Reconciliation preserves completed receipts and writes `UNKNOWN` for a missed slot, including when the nightly artifacts are unavailable. The service may prepare the current slot only during its original window. Collect all receipts even when a slot command returns nonzero.
 
 `PREPARED` binds the exact clip digest, slot, branch and evidence. `SKIP` records the no-post reason. `UNKNOWN` covers unverified inputs or history and an exceeded deadline. A repeated invocation validates and reads the existing record for that UTC slot, including an `UNKNOWN`. JSON logs identify the run and slot. `PREPARED` and `SKIP` exit zero. `UNKNOWN` and failures to write a record exit nonzero.
 
