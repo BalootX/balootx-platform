@@ -921,7 +921,9 @@ def test_hosted_ci_contract(root):
     assert triggers["merge_group"] == {"types": ["checks_requested"], "branches": ["main"]}
     assert "pull_request_target" not in triggers
     assert not {"paths", "paths-ignore"} & triggers["pull_request"].keys()
-    assert triggers["pull_request"]["types"] == ["opened", "synchronize", "reopened"]
+    assert triggers["pull_request"]["types"] == [
+        "opened", "synchronize", "reopened", "edited", "labeled", "unlabeled",
+    ]
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
     main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main' && "
@@ -3840,7 +3842,7 @@ def test_gate_requires_exact_scoped_producers(root, paths, producers):
 
 
 @pytest.mark.parametrize("path", [
-    "ci/TIMINGS.md",
+    "AGENTS.md", "CLAUDE.md", "DELIVERY.md", "DESIGN.md", "ci/TIMINGS.md",
     "sdk/typescript/package.json", ci_scope.FOUNDRY + "../package-lock.json",
     "tests/conftest.py", "tests/test_ci_hosted_contract.py", "tests/test_core.py",
     "tests/test_research_ortools_unified_executor.py", "tests/test_unmeasured.py",
@@ -3852,7 +3854,7 @@ def test_gate_requires_exact_scoped_producers(root, paths, producers):
     "assets/fonts/manifest.json", "release/saudi-baloot-official-source-verification-20260831-v2.json",
 ])
 def test_unknown_shared_and_ci_paths_force_the_full_profile(monkeypatch, path):
-    monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {"README.md", path})
+    monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {"SECURITY.md", path})
     assert ci_scope.current_plan("pull_request") == ci_scope.current_plan() | {"docker_constraints": False}
 
 
@@ -4038,7 +4040,10 @@ def test_python_job_deadline_and_ortools_wheelhouse_follow_the_matrix(root, monk
     assert any(step.get("with", {}).get("name") == "python-runtime-${{ matrix.python }}" for step in heavy["steps"])
 
 
-def test_only_exact_pr_merge_diff_can_select_scoped_work(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("document", "requires_full_profile"), [
+    ("SECURITY.md", False), ("README.md", True),
+])
+def test_only_exact_pr_merge_diff_can_select_scoped_work(tmp_path, monkeypatch, document, requires_full_profile):
     def git(*args):
         return subprocess.check_output(["git", "-C", str(tmp_path), *args], timeout=10)
 
@@ -4048,16 +4053,16 @@ def test_only_exact_pr_merge_diff_can_select_scoped_work(tmp_path, monkeypatch):
     git("commit", "--allow-empty", "-qm", "base")
     base = git("rev-parse", "HEAD").decode().strip()
     git("switch", "-qc", "pr")
-    (tmp_path / "README.md").write_text("Documentation\n", encoding="utf-8")
-    git("add", "README.md")
+    (tmp_path / document).write_text("Documentation\n", encoding="utf-8")
+    git("add", document)
     git("commit", "-qm", "docs")
     head = git("rev-parse", "HEAD").decode().strip()
     git("switch", "-q", "base")
     git("merge", "-q", "--no-ff", "pr", "-m", "PR merge")
     monkeypatch.setattr(ci_scope, "git", git)
 
-    assert ci_scope.changed_paths(base, head) == {"README.md"}
-    assert ci_scope.current_plan("pull_request", base, head)["full"] is False
+    assert ci_scope.changed_paths(base, head) == {document}
+    assert ci_scope.current_plan("pull_request", base, head)["full"] is requires_full_profile
     full = ci_scope.current_plan()
     assert ci_scope.current_plan("pull_request", head, base) == full
     assert ci_scope.current_plan("push", base, head) == full

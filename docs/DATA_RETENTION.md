@@ -11,4 +11,10 @@ The service can hold these records outside Git. See the [project data safety rul
 | Player IDs, ability estimates and challenge response timings | Estimates are updated in place and responses are stored separately. The service has no automatic expiry or deletion flow. PostgreSQL deletes responses when their player or challenge is deleted. |
 | Reviewer IDs, role verification and reputation profiles | The current profile is updated in place. The service has no automatic expiry or deletion flow. |
 | Free-text decision feedback and optional reviewer names | The service has no automatic expiry or deletion flow. PostgreSQL deletes feedback when its decision is deleted. |
-| Request network addresses and rate-limit activity | When enabled, the limiter keeps client network addresses as keys in process memory until restart. A later request for the same key trims timestamps older than one minute. See [service logging](../DELIVERY.md#service-logging) for the application request log fields. Deployment-level access-log retention and deletion depend on the deployment. |
+| Request network addresses and rate-limit activity | When enabled, the limiter keeps client network addresses as keys in process memory until restart. A later request for the same key trims timestamps older than one minute. See [service logging](#service-logging) for the application request log fields. Deployment-level access-log retention and deletion depend on the deployment. |
+
+## Service logging
+
+Use `baloot-api` for HTTP API traffic and `baloot-mcp` with `BALOOT_MCP_TRANSPORT=streamable-http` for MCP HTTP traffic. Their request logs carry a server-generated request ID and response status. Uvicorn applies the same logging policy in the parent and in spawned workers. The packaged service and worker commands write structured diagnostics to stderr. MCP stdio keeps stdout for JSON-RPC. Python library diagnostics keep severity, source, a trace ID and the exception type when available. Unexpected startup failures exit with status 1 and log a trace ID and exception type.
+
+The gRPC launcher disables native diagnostic output and reports startup failures through the structured service log. Command parsers report malformed arguments with status 2 and a `--help` hint while keeping argument values private.

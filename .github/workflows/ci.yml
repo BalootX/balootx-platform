@@ -22,7 +22,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
   merge_group:
     types: [checks_requested]
     branches: [main]
@@ -65,6 +65,11 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Check agent context budget
+        if: github.event_name == 'pull_request'
+        env:
+          PYTHONPATH: .
+        run: python3 -P -m ci.context_budget
       - id: plan
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
@@ -112,7 +117,7 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install 'pytest>=8.3' 'PyYAML>=6.0' 'ruff>=0.11' 'jsonschema>=4.23'
       - run: |
-          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py
+          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci
           python -m compileall -q src scripts sdk/python
           python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py \
             tests/test_package_resources.py::test_generated_package_resources_match_authoritative_files
