@@ -8,13 +8,17 @@ Follows engineering standard r53.
 
 ### r54 CI rollout
 
-Protected `main` accepts squash merges without an up-to-date branch or a merge queue. The CI workflow still accepts merge-group events during the migration. Adoption of the shared CI workflows is pending their availability and a side-by-side run that proves coverage parity.
+Protected `main` accepts squash merges without an up-to-date branch or a merge queue. The CI workflow still accepts merge-group events during the migration.
 
 | Tier | Target checks and timing |
 | --- | --- |
 | Pull request | One required fail-closed `ci-gate`. A change selector chooses affected checks and the gate requires privacy screening and any applicable independent verdict. Measure time to the gate over the latest 150 first-attempt PR runs. Target p95 is at most 4 minutes, with a p50 goal of 2 minutes. |
 | Protected main push | One CI run per source SHA, with a p95 target of at most 5 minutes and a p50 goal of 3 minutes. |
 | Scheduled full suite | Run fresh browser, end-to-end, compatibility and CodeQL checks. Only the exact SHA with a green full suite and no blocking CodeQL findings qualifies as last known good (LKGR). Production requires an RC from an LKGR SHA and owner approval. |
+
+#### Shared workflow adoption
+
+The reusable r54 workflows are pending. Delivery will compare the shared and repository workflows on the same source SHA before switching. Verify the test inventory, affected selection, main-only result saves, cache-hit checks, and a fresh nightly run. Preview and production deployment are paused under [development and staging](#development-and-staging).
 
 #### DEV promotion and revert-first
 
