@@ -320,6 +320,10 @@ def command_writer(exchange, intent):
     return CommandCustodyWriter(exchange, grant_journal(intent), lambda: datetime.fromisoformat(ACK))
 
 
+def absence_reply(update):
+    return CommandReply(4, encode_reply({"present": False, "update_sha256": update.sha256}))
+
+
 @pytest.mark.parametrize("grant_state", [
     "active", "missing", "different", "expired", "short-window", "revoked", "receiver-revoked", "stale-head",
     "invalid-head", "other-issuer", "wrong-account", "wrong-pack", "unapproved-slot",
@@ -380,7 +384,7 @@ def test_writer_command_enforces_independent_grant_at_append(tmp_path, intent, g
                 writer.compare_and_append(update)
                 return CommandReply(0, encode_reply(asdict(writer.readback(update))))
         proof = writer.readback(update)
-        return CommandReply(4, b"") if proof is None else CommandReply(10, encode_reply(asdict(proof)))
+        return absence_reply(update) if proof is None else CommandReply(10, encode_reply(asdict(proof)))
 
     command = CommandCustodyWriter(exchange, journal, clock)
     with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
@@ -412,13 +416,35 @@ def test_readback_refusal_or_uncertainty_cannot_authorize_an_append(tmp_path, in
         assert slot.read("custody-attempt") is None
 
 
+@pytest.mark.parametrize("mode", ["empty", "wrong-update", "wrong-presence", "extra-field", "noncanonical"])
+def test_readback_requires_request_bound_absence(tmp_path, intent, mode):
+    with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
+        claim(slot, intent)
+        terminal = record_outcome(slot, intent, evidence_for(intent), ACK)
+        update = LedgerUpdate(intent, terminal, None)
+        invalid = {
+            "empty": b"",
+            "wrong-update": encode_reply({"present": False, "update_sha256": "9" * 64}),
+            "wrong-presence": encode_reply({"present": 0, "update_sha256": update.sha256}),
+            "extra-field": encode_reply({"present": False, "update_sha256": update.sha256, "extra": False}),
+            "noncanonical": b" " + absence_reply(update).stdout,
+        }[mode]
+
+        def exchange(raw):
+            assert json.loads(raw)["operation"] == "readback"
+            return CommandReply(4, invalid)
+
+        assert sync_custody(slot, command_writer(exchange, intent), update) == "UNKNOWN"
+        assert slot.read("custody-attempt") is None
+
+
 def test_already_present_requires_exact_canonical_readback(tmp_path, intent):
     with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
         claim(slot, intent)
         terminal = record_outcome(slot, intent, evidence_for(intent), ACK)
         update = LedgerUpdate(intent, terminal, None)
         proof = LedgerReadback(update.sha256, "8" * 64)
-        replies = iter((CommandReply(4, b""), CommandReply(10, encode_reply(asdict(proof))),
+        replies = iter((absence_reply(update), CommandReply(10, encode_reply(asdict(proof))),
                         CommandReply(10, encode_reply(asdict(proof)))))
         assert sync_custody(slot, command_writer(lambda raw: next(replies), intent), update) == "VERIFIED"
         corrupt = command_writer(lambda raw: CommandReply(10, encode_reply(

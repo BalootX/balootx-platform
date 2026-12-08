@@ -671,8 +671,11 @@ class CommandCustodyWriter:
 
     def readback(self, update: LedgerUpdate) -> LedgerReadback | None:
         reply = self._request("readback", update=asdict(update))
-        if reply.exit_status == 4 and reply.stdout == b"":
-            return None
+        if reply.exit_status == 4:
+            absence = _encode({"present": False, "update_sha256": update.sha256}) + b"\n"
+            if reply.stdout == absence:
+                return None
+            raise CustodyUncertain("invalid custody absence proof")
         if reply.exit_status != 10:
             raise CustodyUncertain("unexpected custody readback response")
         return self._proof(reply.stdout, update)
