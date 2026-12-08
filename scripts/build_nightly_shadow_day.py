@@ -86,10 +86,9 @@ def read_slots(reference, digest):
     return checked_slots(json.loads(raw))
 
 
-def scheduled_windows(day):
+def scheduled_windows(day, raw):
     reason = "INVALID_SLOT_TIMER_SCHEDULE"
     try:
-        raw = TIMER_SCHEDULE.read_bytes()
         schedule = json.loads(raw, object_pairs_hook=unique_fields)
         require(schedule.keys() == {"schemaVersion", "timeZone", "windows", "maxClockSampleNs"}
                 and type(schedule["schemaVersion"]) is int and schedule["schemaVersion"] == 1
@@ -558,9 +557,14 @@ class SlotAdmission:
         return self.anchor.before_ns + slot_elapsed_ns(self.deadline - self.anchor.utc)
 
     def binding(self):
-        return {
+        window = {
             "slotUtc": utc_text(self.slot), "deadlineUtc": utc_text(self.deadline),
-            "scheduleSha256": self.schedule_digest, "boot": self.boot,
+            "scheduleSha256": self.schedule_digest,
+        }
+        return {
+            "schemaVersion": 1, "status": "NEVER_POST", "submissionAttempts": 0,
+            **window, "deadlineSha256": sha256(json.dumps(window, sort_keys=True).encode()).hexdigest(),
+            "boot": self.boot,
             "admissionSample": self.anchor.encoded(), "monotonicDeadlineNs": self.deadline_ns,
         }
 
@@ -593,21 +597,30 @@ def decoded_clock_sample(value, bound_ns):
     return require_clock_sample(ClockSample(value["beforeNs"], utc_stamp(value["utc"]), value["afterNs"]), bound_ns)
 
 
-def load_slot_admission(path, directory, stamp, windows, digest, bound_ns):
-    slot = utc_text(stamp)
-    require(slot in windows, "SLOT_NOT_IN_TIMER_SCHEDULE")
+def load_slot_admission(path, directory, stamp):
     reason = "SLOT_ADMISSION_UNVERIFIED"
+    stored = None
     if path.exists() or path.is_symlink():
         stored = read_slot_object(path, reason)
-        require(matches(SHA256, stored.get("boot")), reason)
+        require(isinstance(stored.get("scheduleSource"), str) and matches(SHA256, stored.get("boot")), reason)
+        source = stored["scheduleSource"]
+    else:
+        source = TIMER_SCHEDULE.read_bytes().decode("utf-8")
+    windows, digest, bound_ns = scheduled_windows(stamp, source.encode("utf-8"))
+    slot = utc_text(stamp)
+    require(slot in windows, "SLOT_NOT_IN_TIMER_SCHEDULE")
+    if stored is not None:
         anchor = decoded_clock_sample(stored.get("admissionSample"), bound_ns)
         admission = SlotAdmission(stamp, windows[slot], digest, bound_ns, stored["boot"], anchor)
-        require(stored == admission.binding() and type(stored["monotonicDeadlineNs"]) is int, reason)
+        expected = {**admission.binding(), "scheduleSource": source}
+        require(stored.keys() == expected.keys()
+                and all(type(stored[key]) is type(value) and stored[key] == value
+                        for key, value in expected.items()), reason)
         os.fsync(directory)
-        return admission
-    admission = SlotAdmission(stamp, windows[slot], digest, bound_ns, boot_clock_identity(), clock_sample(bound_ns))
-    write_handoff(path, admission.binding(), directory_fd=directory)
-    return admission
+    else:
+        admission = SlotAdmission(stamp, windows[slot], digest, bound_ns, boot_clock_identity(), clock_sample(bound_ns))
+        write_handoff(path, {**admission.binding(), "scheduleSource": source}, directory_fd=directory)
+    return admission, tuple(windows)
 
 
 def unique_fields(pairs):
@@ -984,9 +997,6 @@ def run_slot(args):
         stamp = utc_stamp(scheduled)
         slot = event["slotUtc"] = utc_text(stamp)
         require(not args.override_deadline, "CALLER_SLOT_DEADLINE_UNSUPPORTED")
-        windows, schedule_digest, bound_ns = scheduled_windows(stamp)
-        require(slot in windows, "SLOT_NOT_IN_TIMER_SCHEDULE")
-        args.scheduled_slots = tuple(windows)
         output = args.output.resolve(strict=True)
         require(
             output.is_dir() and not any((parent / ".git").exists() for parent in (output, *output.parents)),
@@ -1004,8 +1014,9 @@ def run_slot(args):
                         "PRIVATE_SLOT_AUTHORITY_DIRECTORY_REQUIRED")
                 fcntl.flock(custody, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 custody_path = Path(f"/proc/self/fd/{custody}")
-                admission = load_slot_admission(custody_path / destination.with_suffix(".admission.json").name,
-                                                custody, stamp, windows, schedule_digest, bound_ns)
+                admission, args.scheduled_slots = load_slot_admission(
+                    custody_path / destination.with_suffix(".admission.json").name, custody, stamp,
+                )
                 record, reused = write_slot_record(args, destination, directory, custody_path, custody, admission, run_id)
             finally:
                 os.close(custody)
