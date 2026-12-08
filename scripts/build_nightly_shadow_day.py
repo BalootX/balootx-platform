@@ -59,7 +59,7 @@ NANOSECONDS_PER_UTC_TICK = 1000
 SLOT_EVIDENCE_DIGESTS = {
     "pickSha256", "poolSealSha256", "referenceSha256", "shadowSealSha256", "shadowDaySha256",
     "slotCombinationChecksSha256", "ledgerSha256", "captionPoolSha256", "gateSha256",
-    "policySha256", "locationsSha256",
+    "policySha256", "locationsSha256", "ledgerLocatorSha256",
 }
 
 
@@ -435,8 +435,9 @@ def slot_decision(args, slot, deadline, gate, bound_inputs):
         "shadowDaySha256": paths[SHADOW_DAY],
         "slotCombinationChecksSha256": paths[COMBINATIONS],
         "ledgerSha256": ledger_sha,
+        "ledgerLocatorSha256": ledger_locator_sha(inputs),
         "captionPoolSha256": gate.CAPTION_POOL_SHA,
-        **gate_binding,
+        **pick["gateBinding"],
     }
     captions = approved_captions(gate, inputs, args.caption_pool, private_path)
     primary = primaries[slot_index]
@@ -512,7 +513,7 @@ def check_slot_clock(anchor, deadline, earliest):
     before, wall, after = clock_sample()
     initial_before, initial_wall, initial_after = anchor
     budget = (deadline - initial_wall) // UTC_TICK * NANOSECONDS_PER_UTC_TICK
-    require(wall <= deadline and after - initial_before <= budget,
+    require(wall < deadline and after - initial_before < budget,
             "SLOT_PREPARATION_DEADLINE_EXCEEDED")
     wall_elapsed = (wall - initial_wall) // UTC_TICK * NANOSECONDS_PER_UTC_TICK
     # The realtime sample lies between two monotonic reads and has microsecond precision.
@@ -520,6 +521,26 @@ def check_slot_clock(anchor, deadline, earliest):
             <= wall_elapsed <= after - initial_before + (NANOSECONDS_PER_UTC_TICK - 1),
             "SLOT_CLOCK_ORDER_INVALID")
     return wall
+
+
+def boot_clock_identity():
+    return sha256(Path("/proc/sys/kernel/random/boot_id").read_bytes()).hexdigest()
+
+
+def commit_clock(anchor):
+    before, wall, after = anchor
+    return {"boot": boot_clock_identity(), "utc": utc_text(wall), "beforeNs": before, "afterNs": after}
+
+
+def verified_clock_anchor(clock):
+    require(
+        isinstance(clock, dict) and clock.keys() == {"boot", "utc", "beforeNs", "afterNs"}
+        and matches(SHA256, clock["boot"])
+        and type(clock["beforeNs"]) is type(clock["afterNs"]) is int
+        and 0 <= clock["beforeNs"] <= clock["afterNs"],
+        "SLOT_COMMIT_UNVERIFIED",
+    )
+    return clock["beforeNs"], utc_stamp(clock["utc"]), clock["afterNs"]
 
 
 def unique_fields(pairs):
@@ -578,7 +599,7 @@ def existing_slot_record(destination, common):
     return record, sha256(raw).hexdigest()
 
 
-def commit_binding(record, receipt_digest, ledger_digest):
+def commit_binding(record, receipt_digest, ledger_digest, clock):
     return {
         "schemaVersion": 1,
         "status": "NEVER_POST",
@@ -587,44 +608,47 @@ def commit_binding(record, receipt_digest, ledger_digest):
         "scheduleSha256": record["scheduleSha256"],
         "receiptSha256": receipt_digest,
         "ledgerSha256": ledger_digest,
+        "clock": clock,
     }
 
 
-def committed_slot_record(destination, journal, common, deadline):
+def committed_slot_record(destination, journal_source, common, deadline):
     record, receipt_digest = existing_slot_record(destination, common)
     reason = "SLOT_COMMIT_UNVERIFIED"
-    require(journal.is_file() and not journal.is_symlink(), reason)
     try:
-        with journal.open("rb") as source:
-            header, completion = source.read().splitlines(keepends=True)
-            require(header.endswith(b"\n") and completion.endswith(b"\n"), reason)
-            pending = json.loads(header, object_pairs_hook=unique_fields)
-            final = json.loads(completion, object_pairs_hook=unique_fields)
-            binding = commit_binding(record, receipt_digest, record["evidence"]["ledgerSha256"])
-            require(
-                record["outcome"] in ("PREPARED", "SKIP") and isinstance(pending, dict)
-                and pending.keys() == binding.keys()
-                and all(type(pending.get(key)) is type(value) and pending[key] == value
-                        for key, value in binding.items())
-                and isinstance(final, dict) and final.keys() == {"bindingSha256", "committedAtUtc"}
-                and final["bindingSha256"] == sha256(header).hexdigest()
-                and utc_stamp(record["recordedAtUtc"]) <= utc_stamp(final["committedAtUtc"]) <= deadline,
-                reason,
-            )
-            os.fsync(source.fileno())
+        header, completion = journal_source.read().splitlines(keepends=True)
+        require(header.endswith(b"\n") and completion.endswith(b"\n"), reason)
+        pending = json.loads(header, object_pairs_hook=unique_fields)
+        final = json.loads(completion, object_pairs_hook=unique_fields)
+        clock = pending["clock"]
+        verified_clock_anchor(clock)
+        binding = commit_binding(record, receipt_digest, record["evidence"]["ledgerSha256"], clock)
+        require(
+            record["outcome"] in ("PREPARED", "SKIP") and isinstance(pending, dict)
+            and pending.keys() == binding.keys()
+            and all(type(pending.get(key)) is type(value) and pending[key] == value
+                    for key, value in binding.items())
+            and isinstance(final, dict) and final.keys() == {"bindingSha256", "committedAtUtc"}
+            and final["bindingSha256"] == sha256(header).hexdigest(),
+            reason,
+        )
+        committed_at = utc_stamp(final["committedAtUtc"])
+        require(utc_stamp(record["recordedAtUtc"]) <= committed_at <= deadline, reason)
     except (OSError, ValueError, TypeError, KeyError, RecursionError, PlanError) as error:
         raise PlanError(reason) from error
-    return record
+    return record, committed_at, clock
 
 
 def append_commit_completion(journal, binding_digest, confirm):
     with journal.open("a+b", buffering=0) as target:
         target.seek(0)
         require(sha256(target.read()).hexdigest() == binding_digest, "SLOT_COMMIT_UNVERIFIED")
-        completion = {"bindingSha256": binding_digest, "committedAtUtc": utc_text(confirm())}
+        committed_at = confirm()
+        completion = {"bindingSha256": binding_digest, "committedAtUtc": utc_text(committed_at)}
         payload = json.dumps(completion, sort_keys=True).encode() + b"\n"
         require(target.write(payload) == len(payload), "SLOT_COMMIT_WRITE_INCOMPLETE")
         os.fsync(target.fileno())
+    return committed_at
 
 
 def bind_slot_ledger(args):
@@ -635,14 +659,43 @@ def bind_slot_ledger(args):
     return files, gate, bound_inputs
 
 
-def check_reuse_ledger(args, prior):
+def ledger_locator_sha(inputs):
+    return sha256(os.fsencode(inputs.ledger_path)).hexdigest()
+
+
+def read_reuse_ledger(args, trusted_locations, trusted_locator, expected_ledger):
+    require(args.locations_sha == trusted_locations, "SLOT_LOCATIONS_BINDING_MISMATCH")
     files, gate, bound_inputs = bind_slot_ledger(args)
-    inputs, _, _ = bound_inputs
+    inputs, _, binding = bound_inputs
+    require(binding["locationsSha256"] == trusted_locations and ledger_locator_sha(inputs) == trusted_locator,
+            "SLOT_LOCATIONS_BINDING_MISMATCH")
     raw = inputs.read(inputs.ledger_path)
-    expected = prior["evidence"]["ledgerSha256"]
-    require(sha256(raw).hexdigest() == expected, "CANONICAL_LEDGER_CHANGED_SINCE_PREPARATION")
-    with files.verify(args, gate, bound_inputs, {"canonicalLedgerSha256": expected}):
-        pass
+    digest = sha256(raw).hexdigest()
+    if digest != expected_ledger:
+        return digest
+    with files.verify(args, gate, bound_inputs, {"canonicalLedgerSha256": digest}) as verify_snapshot:
+        return verify_snapshot(rehash_ledger=True)
+
+
+def verify_prepared(record, committed_at, clock, *, locations_identity, read_ledger):
+    slot = record["slotUtc"]
+    start = utc_stamp(slot)
+    windows, digest = scheduled_windows(start)
+    deadline = utc_stamp(record["deadlineUtc"])
+    require(digest == record["scheduleSha256"] and windows.get(slot) == deadline,
+            "SLOT_SCHEDULE_CHANGED_DURING_PREPARATION")
+    recorded = utc_stamp(record["recordedAtUtc"])
+    require(start <= recorded <= committed_at <= deadline, "SLOT_CLOCK_ORDER_INVALID")
+    require(clock["boot"] == boot_clock_identity(), "SLOT_CLOCK_BOOT_CHANGED")
+    anchor = verified_clock_anchor(clock)
+    check_slot_clock(anchor, deadline, committed_at)
+    evidence = record["evidence"]
+    trusted_locations = evidence["locationsSha256"]
+    require(locations_identity == trusted_locations, "SLOT_LOCATIONS_BINDING_MISMATCH")
+    ledger_digest = evidence["ledgerSha256"]
+    require(read_ledger(trusted_locations, evidence["ledgerLocatorSha256"], ledger_digest) == ledger_digest,
+            "CANONICAL_LEDGER_CHANGED_SINCE_PREPARATION")
+    return check_slot_clock(anchor, deadline, committed_at)
 
 
 def write_slot_record(args, destination, directory, slot, deadline, schedule_digest, run_id):
@@ -680,20 +733,29 @@ def write_slot_record(args, destination, directory, slot, deadline, schedule_dig
 
     if any(path.exists() or path.is_symlink() for path in (destination, journal)):
         try:
-            prior = committed_slot_record(destination, journal, record, deadline)
-            os.fsync(directory)
+            require(journal.is_file() and not journal.is_symlink(), "SLOT_COMMIT_UNVERIFIED")
+            with journal.open("rb") as source:
+                prior, committed_at, clock = committed_slot_record(destination, source, record, deadline)
+
+                def verify_reuse():
+                    return verify_prepared(
+                        prior, committed_at, clock, locations_identity=args.locations_sha,
+                        read_ledger=lambda *pins: read_reuse_ledger(args, *pins),
+                    )
+
+                # Sync a surviving frame only after its checks pass, then verify again before reuse.
+                verify_reuse()
+                os.fsync(source.fileno())
+                os.fsync(directory)
+                verify_reuse()
         except PlanError as error:
-            return unknown(error.reason)
-        if args.reconcile_slot is not None:
-            return prior, True
-        require(now <= deadline, "SLOT_PREPARATION_DEADLINE_EXCEEDED")
-        try:
-            check_reuse_ledger(args, prior)
-        except PlanError as error:
+            if args.reconcile_slot is not None and error.reason in (
+                "SLOT_PREPARATION_DEADLINE_EXCEEDED", "SLOT_CLOCK_BOOT_CHANGED", "SLOT_CLOCK_ORDER_INVALID",
+            ):
+                raise
             return unknown(error.reason)
         except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):
             return unknown("SLOT_REUSE_HISTORY_UNVERIFIED")
-        check_slot_clock(anchor, deadline, utc_stamp(prior["recordedAtUtc"]))
         return prior, True
 
     require(now >= start, "SLOT_NOT_DUE")
@@ -713,6 +775,8 @@ def write_slot_record(args, destination, directory, slot, deadline, schedule_dig
         files, gate, bound_inputs = bind_slot_ledger(args)
         decision = slot_decision(args, slot, deadline, gate, bound_inputs)
         ledger_pin = {"canonicalLedgerSha256": decision["evidence"]["ledgerSha256"]}
+        clock = commit_clock(anchor)
+        inputs, _, gate_binding = bound_inputs
 
         with files.verify(args, gate, bound_inputs, ledger_pin, check_on_exit=False) as verify_snapshot:
             observed = utc_stamp(decision["historyObservedAtUtc"])
@@ -721,17 +785,19 @@ def write_slot_record(args, destination, directory, slot, deadline, schedule_dig
             require(recorded < deadline, "SLOT_PREPARATION_DEADLINE_EXCEEDED")
             handoff = {**record, **decision, "runId": run_id, "recordedAtUtc": utc_text(recorded)}
             receipt_digest = write_handoff(destination, handoff, directory_fd=directory)
-            commit = commit_binding(record, receipt_digest, ledger_pin["canonicalLedgerSha256"])
+            commit = commit_binding(record, receipt_digest, ledger_pin["canonicalLedgerSha256"], clock)
 
-            def check_commit_boundary():
-                windows, digest = scheduled_windows(start)
-                require(digest == schedule_digest and windows.get(slot) == deadline,
-                        "SLOT_SCHEDULE_CHANGED_DURING_PREPARATION")
+            def read_bound_ledger(_locations, locator, _digest):
+                require(ledger_locator_sha(inputs) == locator, "SLOT_LOCATIONS_BINDING_MISMATCH")
                 require(sha256(destination.read_bytes()).hexdigest() == receipt_digest,
                         "HANDOFF_READBACK_MISMATCH")
-                require(verify_snapshot(rehash_ledger=True) == commit["ledgerSha256"],
-                        "CANONICAL_LEDGER_CHANGED_DURING_PLANNING")
-                return check_slot_clock(anchor, deadline, recorded)
+                return verify_snapshot(rehash_ledger=True)
+
+            def check_commit_boundary(committed_at=recorded):
+                return verify_prepared(
+                    handoff, committed_at, clock, locations_identity=gate_binding["locationsSha256"],
+                    read_ledger=read_bound_ledger,
+                )
 
             @contextmanager
             def before_commit():
@@ -739,7 +805,11 @@ def write_slot_record(args, destination, directory, slot, deadline, schedule_dig
                 check_commit_boundary()
 
             binding_digest = write_handoff(journal, commit, validation=before_commit, directory_fd=directory)
-            append_commit_completion(journal, binding_digest, check_commit_boundary)
+            committed_at = append_commit_completion(journal, binding_digest, check_commit_boundary)
+            with journal.open("rb") as source:
+                durable, frame_time, frame_clock = committed_slot_record(destination, source, record, deadline)
+            require((durable, frame_time, frame_clock) == (handoff, committed_at, clock), "SLOT_COMMIT_UNVERIFIED")
+            check_commit_boundary(frame_time)
     except PlanError as error:
         return unknown(error.reason.split()[0])
     except (Rejected, ValueError, OSError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):

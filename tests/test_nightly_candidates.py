@@ -1827,6 +1827,7 @@ def test_scheduled_slot_handoff(tmp_path, monkeypatch, capsys, nightly_pick, cas
     tick = 0
     monkeypatch.setattr(shadow, "datetime", SimpleNamespace(now=lambda _: now, fromisoformat=datetime.fromisoformat))
     monkeypatch.setattr(shadow, "monotonic_ns", lambda: tick)
+    monkeypatch.setattr(shadow, "boot_clock_identity", lambda: "c" * 64)
     monkeypatch.setattr(slot_sequencer, "_load_gate_module", lambda *_: gate)
     monkeypatch.setattr(render_kickoff, "load_policy", lambda: {"offlineGate": pins})
 
@@ -1920,8 +1921,9 @@ def test_scheduled_slot_handoff(tmp_path, monkeypatch, capsys, nightly_pick, cas
                 if case == "deadline-at-completion":
                     now = deadline + timedelta(microseconds=1)
                 if case == "commit-time":
-                    tick += (deadline - now) // timedelta(microseconds=1) * 1000
-                    now = deadline
+                    committed_at = deadline - timedelta(microseconds=1)
+                    tick += (committed_at - now) // timedelta(microseconds=1) * 1000
+                    now = committed_at
 
         monkeypatch.setattr(slot_sequencer.os, "link", link_receipt)
     flags = {
@@ -2092,67 +2094,81 @@ def slot_commit_job(tmp_path, monkeypatch, capsys):
     deadline = start + timedelta(minutes=30)
     monkeypatch.setattr(shadow, "datetime", SimpleNamespace(now=lambda _: clock.now, fromisoformat=datetime.fromisoformat))
     monkeypatch.setattr(shadow, "monotonic_ns", lambda: clock.tick)
+    monkeypatch.setattr(shadow, "boot_clock_identity", lambda: "c" * 64)
 
     inputs = {}
     for key in ("pick", "ledger", "reference", "gate", "policy", "caption-pool", "locations", "shadow-day"):
         inputs[key] = tmp_path / key
         inputs[key].write_bytes(b"synthetic evidence")
     ledger = inputs["ledger"]
+    ledger.write_text(json.dumps({"records": []}), encoding="utf-8")
+    inputs["locations"].write_text(json.dumps({"ledger": ledger.name}), encoding="utf-8")
     ledger_digest = sha256(ledger.read_bytes()).hexdigest()
     location_digest = sha256(inputs["locations"].read_bytes()).hexdigest()
 
     def load_gate(args, *, input_files):
-        input_files.bind(args.ledger, ledger)
         def read(path):
             raw = path.read_bytes()
             input_files.pin(path, sha256(raw).hexdigest())
             return raw
 
-        input_files.pin(ledger, sha256(ledger.read_bytes()).hexdigest())
-        input_files.pin(args.locations, location_digest)
+        locations_raw = read(args.locations)
+        manifest_digest = sha256(locations_raw).hexdigest()
+        assert args.locations_sha == manifest_digest
+        canonical = args.locations.parent / json.loads(locations_raw)["ledger"]
+        input_files.bind(args.ledger, canonical)
+        input_files.pin(canonical, sha256(canonical.read_bytes()).hexdigest())
         gate = SimpleNamespace(
             Inputs=object, Reject=ValueError,
-            load_locations=lambda *_: {}, ledger_location=lambda *_: ledger,
+            load_locations=lambda *_: {}, ledger_location=lambda *_: canonical,
         )
-        tracked = SimpleNamespace(ledger_path=ledger, locations={}, read=read)
-        return gate, (tracked, None, {"locationsSha256": location_digest})
+        tracked = SimpleNamespace(ledger_path=canonical, locations={}, read=read)
+        return gate, (tracked, None, {"locationsSha256": manifest_digest})
 
     def decide(*_):
         return {
             "outcome": "PREPARED", "branch": "PRIMARY", "clipId": "candidate-0123456789abcdef-1",
             "clipSha256": "a" * 64, "captionSha256": "b" * 64,
-            "evidence": dict.fromkeys(shadow.SLOT_EVIDENCE_DIGESTS, ledger_digest),
+            "evidence": {**dict.fromkeys(shadow.SLOT_EVIDENCE_DIGESTS, ledger_digest),
+                         "locationsSha256": location_digest,
+                         "ledgerLocatorSha256": shadow.ledger_locator_sha(SimpleNamespace(ledger_path=ledger))},
             "historyObservedAtUtc": shadow.utc_text(clock.now),
         }
 
     monkeypatch.setattr(shadow, "load_nightly_gate", load_gate)
     monkeypatch.setattr(shadow, "slot_decision", decide)
 
-    def execute(mode="prepare"):
+    def execute(mode="prepare", **overrides):
         argv = ["shadow", f"--{mode}-slot", slot, "--output", str(output)]
         if mode == "prepare":
-            for key, path in inputs.items():
+            flags = {**inputs, **dict.fromkeys(("reference-sha", "shadow-seal-sha", "locations-sha"), location_digest)}
+            flags.update({key.replace("_", "-"): value for key, value in overrides.items()})
+            for key, path in flags.items():
                 argv.extend((f"--{key}", str(path)))
-            for key in ("reference-sha", "shadow-seal-sha", "locations-sha"):
-                argv.extend((f"--{key}", location_digest))
         monkeypatch.setattr(sys, "argv", argv)
         code = shadow.main()
         return code, json.loads(capsys.readouterr().out)
 
     return SimpleNamespace(execute=execute, clock=clock, deadline=deadline, receipt=receipt,
-                           ledger=ledger, commit=receipt.with_suffix(".commit"),
+                           ledger=ledger, locations=inputs["locations"], commit=receipt.with_suffix(".commit"),
                            recovery=receipt.with_suffix(".unknown.json"))
 
 
-@pytest.mark.parametrize(("artifact", "operation"), [
+SLOT_FAULTS = ("ledger", "late", "backward", "monotonic-cutoff")
+SLOT_OPERATIONS = [
     *((artifact, operation) for artifact in ("receipt", "commit", "recovery")
       for operation in ("write", "file-fsync", "link", "directory-fsync")),
-    ("completion", "write"),
-    ("completion", "file-fsync"),
+    ("completion", "write"), ("completion", "file-fsync"),
+]
+
+
+@pytest.mark.parametrize(("artifact", "operation", "fault", "restart_after_fault"), [
+    *((artifact, operation, fault, False) for artifact, operation in SLOT_OPERATIONS
+      for fault in ("interrupt", *SLOT_FAULTS)),
+    *(("completion", operation, fault, True) for operation in ("write", "file-fsync") for fault in SLOT_FAULTS),
 ])
 @pytest.mark.parametrize("when", ["before", "after"])
-@pytest.mark.parametrize("fault", ["interrupt", "ledger", "late", "backward", "monotonic-cutoff"])
-def test_scheduled_slot_commit_boundary(slot_commit_job, monkeypatch, artifact, operation, when, fault):
+def test_scheduled_slot_commit_boundary(slot_commit_job, monkeypatch, artifact, operation, when, fault, restart_after_fault):
     job = slot_commit_job
     active = None
     injected = False
@@ -2172,6 +2188,8 @@ def test_scheduled_slot_commit_boundary(slot_commit_job, monkeypatch, artifact, 
             job.clock.tick += (job.deadline - job.clock.now) // timedelta(microseconds=1) * 1000 + 1
         else:
             job.clock.now -= timedelta(seconds=1)
+        if restart_after_fault:
+            raise KeyboardInterrupt
 
     write_handoff = shadow.write_handoff
 
@@ -2242,24 +2260,28 @@ def test_scheduled_slot_commit_boundary(slot_commit_job, monkeypatch, artifact, 
 
     if artifact == "recovery":
         job.clock.now = job.deadline
-    if fault == "interrupt":
+    if fault == "interrupt" or restart_after_fault:
         with pytest.raises(KeyboardInterrupt):
             job.execute("reconcile" if artifact == "recovery" else "prepare")
         assert injected
-        visible_commit = artifact == "completion" and (operation != "write" or when == "after")
-        job.clock.now = job.deadline + timedelta(minutes=1)
-        code, outcome = job.execute("reconcile")
-        assert (code, outcome["outcome"]) == ((0, "PREPARED") if visible_commit else (1, "UNKNOWN"))
+        if fault == "interrupt":
+            job.clock.now = job.deadline + timedelta(minutes=1)
+            code, outcome = job.execute("reconcile")
+        else:
+            code, outcome = job.execute()
     else:
         code, outcome = job.execute("reconcile" if artifact == "recovery" else "prepare")
         assert injected
-        assert (code, outcome["outcome"]) == ((0, "PREPARED") if artifact == "completion" else (1, "UNKNOWN"))
+        retried_code, retried = job.execute()
+        assert (retried_code, retried["outcome"], retried["submissionAttempts"]) == (1, "UNKNOWN", 0)
+    assert (code, outcome["outcome"]) == (1, "UNKNOWN")
     assert outcome["status"] == "NEVER_POST" and outcome["submissionAttempts"] == 0
-    if outcome["outcome"] == "UNKNOWN":
-        assert json.loads(job.recovery.read_bytes())["outcome"] == "UNKNOWN"
-        assert not job.commit.exists() or len(job.commit.read_bytes().splitlines()) == 1
+    historical_frame = fault == "interrupt" and artifact == "completion" and (operation != "write" or when == "after")
+    if historical_frame:
+        assert not job.recovery.exists()
+        assert len(job.commit.read_bytes().splitlines()) == 2
     else:
-        assert json.loads(job.commit.read_bytes().splitlines()[0])["receiptSha256"] == sha256(job.receipt.read_bytes()).hexdigest()
+        assert json.loads(job.recovery.read_bytes())["outcome"] == "UNKNOWN"
 
 
 def rewrite_synthetic_commit(path, field, value):
@@ -2367,6 +2389,60 @@ def test_scheduled_slot_retry_rechecks_canonical_history(slot_commit_job, monkey
     )
     assert job.receipt.read_bytes() == receipt and job.commit.read_bytes() == journal
     assert job.execute()[1]["reused"] is True
+
+
+@pytest.mark.parametrize("same_manifest_bytes", [False, True])
+def test_scheduled_slot_retry_rejects_alternate_locations_with_old_ledger(slot_commit_job, tmp_path, same_manifest_bytes):
+    job = slot_commit_job
+    assert job.execute()[0] == 0
+    receipt = job.receipt.read_bytes()
+    commit = job.commit.read_bytes()
+    alternate = tmp_path / "alternate-custody"
+    alternate.mkdir()
+    snapshot = alternate / (job.ledger.name if same_manifest_bytes else "older-ledger.json")
+    snapshot.write_bytes(job.ledger.read_bytes())
+    locations = alternate / job.locations.name
+    manifest = job.locations.read_bytes() if same_manifest_bytes else json.dumps({"ledger": snapshot.name}).encode()
+    locations.write_bytes(manifest)
+    job.ledger.write_text(json.dumps({"records": [{
+        "status": "CONFIRMED", "platform": "TikTok", "slotUtc": json.loads(receipt)["slotUtc"],
+    }]}), encoding="utf-8")
+    code, outcome = job.execute(ledger=snapshot, locations=locations, locations_sha=sha256(manifest).hexdigest())
+    assert (code, outcome["outcome"], outcome["reason"], outcome["submissionAttempts"]) == (
+        1, "UNKNOWN", "SLOT_LOCATIONS_BINDING_MISMATCH", 0,
+    )
+    assert job.receipt.read_bytes() == receipt and job.commit.read_bytes() == commit
+
+
+def test_scheduled_slot_retry_uses_the_durable_commit_clock_floor(slot_commit_job, monkeypatch):
+    job = slot_commit_job
+    append = shadow.append_commit_completion
+
+    def advance_then_append(*args):
+        job.clock.now += timedelta(seconds=2)
+        job.clock.tick += 2_000_000_000
+        return append(*args)
+
+    monkeypatch.setattr(shadow, "append_commit_completion", advance_then_append)
+    assert job.execute()[0] == 0
+    recorded_at = datetime.fromisoformat(json.loads(job.receipt.read_bytes())["recordedAtUtc"])
+    committed_at = datetime.fromisoformat(json.loads(job.commit.read_bytes().splitlines()[1])["committedAtUtc"])
+    job.clock.now -= timedelta(seconds=1)
+    assert recorded_at < job.clock.now < committed_at
+    code, outcome = job.execute()
+    assert (code, outcome["outcome"], outcome["reason"], outcome["submissionAttempts"]) == (
+        1, "UNKNOWN", "SLOT_CLOCK_ORDER_INVALID", 0,
+    )
+
+
+def test_scheduled_slot_retry_holds_after_boot_clock_changes(slot_commit_job, monkeypatch):
+    job = slot_commit_job
+    assert job.execute()[0] == 0
+    monkeypatch.setattr(shadow, "boot_clock_identity", lambda: "b" * 64)
+    code, outcome = job.execute()
+    assert (code, outcome["outcome"], outcome["reason"], outcome["submissionAttempts"]) == (
+        1, "UNKNOWN", "SLOT_CLOCK_BOOT_CHANGED", 0,
+    )
 
 
 def test_scheduled_slot_has_no_submission_entry_point():
