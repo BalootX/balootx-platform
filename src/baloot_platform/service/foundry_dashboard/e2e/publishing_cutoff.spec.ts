@@ -1,6 +1,7 @@
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
+import {writeFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {expect, test, type Frame, type Locator, type Page} from '@playwright/test';
 
@@ -87,8 +88,10 @@ declare global {
     startCutoffTestClock(wall: number): number;
     stallCutoffTestUntil(wall: number): void;
     realCutoffTestTime(): number;
+    lastCutoffClockSample(): number | null;
     announceCutoffTransportReady(deadline: number): Promise<void>;
     cutoffTestEvents: string[];
+    cutoffTestDispatchSamples: number[];
     cutoffTestSlowListener: boolean;
     cutoffTestHandlerTime: number | null;
   }
@@ -101,9 +104,13 @@ const fixture = `<!doctype html>
   </form>
   <script>
     window.cutoffTestEvents = [];
+    window.cutoffTestDispatchSamples = [];
     window.cutoffTestSlowListener = false;
     window.cutoffTestHandlerTime = null;
+    let admittedAt = null;
     window.addEventListener('click', () => {
+      // This first fixture listener runs immediately after the guard's capture check.
+      admittedAt = lastCutoffClockSample();
       if (cutoffTestSlowListener) {
         // Deliberately occupy the renderer across the seal while the real clock advances.
         stallCutoffTestUntil(${deadline});
@@ -119,6 +126,9 @@ const fixture = `<!doctype html>
     document.querySelector('button').onclick = () => {
       cutoffTestEvents.push('post');
       window.cutoffTestHandlerTime = Date.now();
+      const start = admittedAt;
+      admittedAt = null;
+      if (start !== null) cutoffTestDispatchSamples.push(realCutoffTestTime() - start);
     };
     document.querySelector('button[type="button"]').onclick = () => cutoffTestEvents.push('other');
   </script>`;
@@ -164,9 +174,17 @@ async function openFixture(page: Page, missingGuard = false, injectedScript = in
       let wall = ${anchor};
       let elapsed = location.search === '?rolled-back' ? ${deadline - anchor} : 0;
       let started = null;
-      const advance = () => started === null ? 0 : realNow() - started;
+      let lastSample = null;
+      const advance = (now = realNow()) => started === null ? 0 : now - started;
       Date.now = () => wall + Math.floor(advance());
-      Object.defineProperties(performance, {timeOrigin: {value: ${anchor}}, now: {value: () => elapsed + advance()}});
+      Object.defineProperties(performance, {
+        timeOrigin: {value: ${anchor}},
+        now: {value: () => {
+          lastSample = realNow();
+          return elapsed + advance(lastSample);
+        }},
+      });
+      window.lastCutoffClockSample = () => lastSample;
       window.setCutoffTestClock = (nextWall, nextElapsed) => { wall = nextWall; elapsed = nextElapsed; started = null; };
       window.startCutoffTestClock = nextWall => {
         wall = nextWall;
@@ -503,22 +521,32 @@ test('rejects another Post control in the same document', async ({page}) => {
 test('measures synchronous dispatch in the two-origin Post fixture', async ({page}, testInfo) => {
   const frame = await openFixture(page);
   await arm(page, frame);
-  const samples = await postButton(frame).evaluate((button: HTMLButtonElement) => {
-    return Array.from({length: 64}, () => {
-      const start = window.realCutoffTestTime();
-      button.click();
-      return window.realCutoffTestTime() - start;
-    });
-  });
-  expect((await events(frame)).filter(event => event === 'post')).toHaveLength(samples.length);
+  const sampleCount = 64;
+  const headroomMs = 25;
+  const button = postButton(frame);
+  for (let index = 0; index < sampleCount; index++) await button.click();
+  const samples = await frame.evaluate(() => window.cutoffTestDispatchSamples);
+  expect(samples).toHaveLength(sampleCount);
+  expect(samples.every(sample => Number.isFinite(sample) && sample >= 0)).toBe(true);
+  const worstCaseMs = Math.max(...samples);
   const timing = {
-    method: 'Chromium performance.now around synchronous click and form event dispatch in a two-origin OOPIF',
-    samples_ms: samples, max_ms: Math.max(...samples), admit_margin_ms: margin,
+    method: 'Native performance.now from the guard capture sample through the end of the Post handler in a two-origin OOPIF',
+    guard_sha256: createHash('sha256').update(readFileSync(checkedInGuard)).digest('hex'),
+    sample_count: samples.length,
+    samples_ms: samples,
+    worst_case_ms: worstCaseMs,
+    headroom_ms: headroomMs,
+    minimum_admit_margin_ms: Math.ceil(worstCaseMs + headroomMs),
+    configured_admit_margin_ms: margin,
   };
   const receipt = JSON.stringify(timing);
-  await testInfo.attach('publishing-cutoff-timing', {body: receipt, contentType: 'application/json'});
+  const receiptPath = testInfo.outputPath('publishing-cutoff-timing.json');
+  await writeFile(receiptPath, `${receipt}\n`);
+  await testInfo.attach('publishing-cutoff-timing', {path: receiptPath, contentType: 'application/json'});
   console.log(`Publishing cutoff timing ${receipt}`);
-  expect(timing.max_ms, 'Observed synchronous dispatch must fit the proposed margin').toBeLessThan(margin);
+  expect(timing.minimum_admit_margin_ms, 'Measured margin plus headroom exceeds the approved cap').toBeLessThanOrEqual(30_000);
+  expect(margin, 'Configured margin must cover the worst synchronous dispatch plus headroom')
+    .toBeGreaterThanOrEqual(timing.minimum_admit_margin_ms);
 });
 
 test('refuses at the margin and holds the day for a real synchronous listener overrun', async ({page}, testInfo) => {
