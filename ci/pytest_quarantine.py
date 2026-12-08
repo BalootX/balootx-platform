@@ -9,6 +9,9 @@ import pytest
 from ci import flaky_quarantine
 
 _ENTRIES = pytest.StashKey[dict]()
+_SELECTED = pytest.StashKey[set[str]]()
+_CALLS = pytest.StashKey[set[str]]()
+_SKIPPED = pytest.StashKey[set[str]]()
 
 
 def pytest_configure(config):
@@ -17,6 +20,8 @@ def pytest_configure(config):
             config.stash[_ENTRIES] = flaky_quarantine.load()
         except ValueError as exc:
             raise pytest.UsageError(str(exc)) from exc
+        config.stash[_CALLS] = set()
+        config.stash[_SKIPPED] = set()
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
@@ -26,26 +31,40 @@ def pytest_collection_modifyitems(config, items):
     result = yield
     if not entries:
         return result
-    collected = {item.nodeid for item in initial_items}
+    selected = {item.nodeid for item in items}
+    required = entries.keys() & {item.nodeid for item in initial_items}
+    explicit_nodes = set(config.args)
     whole_paths = [(config.invocation_params.dir / arg).resolve() for arg in config.args if "::" not in arg]
-    for node in entries.keys() - collected:
+    for node in entries:
         path = config.rootpath / node.split("::", 1)[0]
-        if any(path.is_relative_to(whole_path) for whole_path in whole_paths):
-            raise pytest.UsageError(f"{flaky_quarantine.POLICY} node was not collected: {node}")
+        if node in explicit_nodes or any(path.is_relative_to(whole_path) for whole_path in whole_paths):
+            required.add(node)
+    if missing := required - selected:
+        raise pytest.UsageError(f"{flaky_quarantine.POLICY} nodes were not collected or were deselected: {', '.join(sorted(missing))}")
     for item in initial_items:
         if item.nodeid in entries and item.get_closest_marker(flaky_quarantine.PROTECTED_MARKER):
             raise pytest.UsageError(f"{flaky_quarantine.POLICY} names a protected test: {item.nodeid}")
+    config.stash[_SELECTED] = required
     return result
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_makereport(item, call):
     report = yield
-    row = item.config.stash.get(_ENTRIES, {}).get(item.nodeid)
+    entries = item.config.stash.get(_ENTRIES, None)
+    if entries is None:
+        return report
+    if (report.when == "call" and report.failed and call.excinfo is not None
+            and not hasattr(report, "wasxfail")):
+        report.failure_signature = flaky_quarantine.failure_signature(call.excinfo.value)
+    row = entries.get(item.nodeid)
     if row is None:
         return report
-    if (report.when == "call" and report.failed and row["active"]
-            and call.excinfo is not None and not hasattr(report, "wasxfail")):
+    if report.skipped or hasattr(report, "wasxfail"):
+        item.config.stash[_SKIPPED].add(item.nodeid)
+    elif report.when == "call":
+        item.config.stash[_CALLS].add(item.nodeid)
+    if flaky_quarantine.covers_signature(row, getattr(report, "failure_signature", None)):
         report.quarantined_failure = True
         # Pytest's session counts failed reports. Preserve the failure separately
         # for the terminal and phase receipts without triggering that counter.
@@ -61,6 +80,21 @@ def pytest_runtest_makereport(item, call):
             with Path(summary).open("a", encoding="utf-8") as output:
                 output.write(line)
     return report
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionfinish(session):
+    if session.config.option.collectonly:
+        return
+    stash = session.config.stash
+    missing = stash.get(_SELECTED, set()) - stash.get(_CALLS, set())
+    skipped = stash.get(_SKIPPED, set())
+    if missing or skipped:
+        terminal = session.config.pluginmanager.get_plugin("terminalreporter")
+        if terminal is not None:
+            terminal.write_line(f"{flaky_quarantine.POLICY} nodes require a complete call: {', '.join(sorted(missing | skipped))}")
+        if session.exitstatus == pytest.ExitCode.OK:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 def pytest_report_teststatus(report):

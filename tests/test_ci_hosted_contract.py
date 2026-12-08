@@ -3,6 +3,7 @@ import ast
 from datetime import date
 from hashlib import sha256
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
+from io import BytesIO
 from ipaddress import IPv4Address, IPv6Address
 import json
 import os
@@ -14,12 +15,13 @@ import sys
 import tomllib
 from types import SimpleNamespace
 from xml.etree import ElementTree
+from zipfile import ZipFile
 
 import pytest
 import yaml
 from jsonschema import Draft202012Validator, ValidationError
 
-from ci import commit_screen, critical_review, flaky_quarantine, source_literals
+from ci import commit_screen, critical_review, flaky_quarantine, flaky_quarantine_evidence, source_literals
 from ci import review_verdict_poster, tier3
 from scripts import ci_scope
 from scripts import run_heavy_pytest, run_isolated_pytest
@@ -30,14 +32,19 @@ import asan_verifier_integration
 
 FLAKY_NODE = "tests/test_example.py::test_example"
 QUARANTINE_DAY = date(2026, 12, 14)
+QUARANTINE_REPO = "BalootX/balootx-platform"
 
 
 def quarantine_row(node=FLAKY_NODE):
-    repo = "https://github.com/example/project"
+    repo = f"https://github.com/{QUARANTINE_REPO}"
     return {
         "nodeid": node, "added": "2026-12-01", "expires": "2026-12-15", "bug": f"{repo}/issues/1",
-        "reason": {"summary": "Observed both outcomes", "commit": "a" * 40,
-                   "passedRun": f"{repo}/actions/runs/2", "failedRun": f"{repo}/actions/runs/3"},
+        "reason": {
+            "summary": "Observed both outcomes", "commit": "a" * 40,
+            "passedRun": f"{repo}/actions/runs/2", "failedRun": f"{repo}/actions/runs/3",
+            "passedArtifact": 4, "failedArtifact": 5,
+            "signature": flaky_quarantine.failure_signature(AssertionError("observed test failure")),
+        },
     }
 
 
@@ -46,6 +53,8 @@ def quarantine_config(root, tmp_path):
     (tmp_path / "AGENTS.md").write_bytes((root / "AGENTS.md").read_bytes())
     policy = tmp_path / flaky_quarantine.POLICY
     policy.parent.mkdir()
+    skips = Path("ci/expected-pytest-skips.txt")
+    (tmp_path / skips).write_bytes((root / skips).read_bytes())
     (tmp_path / "tests").mkdir()
     (tmp_path / "pytest.ini").write_text("[pytest]\nmarkers = quarantine_protected\n", encoding="utf-8")
 
@@ -102,14 +111,37 @@ def test_flaky_quarantine_refuses_protected_names_and_project_enforcement(tmp_pa
         flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
 
 
+@pytest.mark.parametrize("node", [
+    "tests/test_v8_api_sakka.py::test_operator_jobs_and_media_require_role_and_tenant_over_http_and_grpc",
+    "tests/test_mcp_builtin.py::test_mcp_tool_failures_keep_safe_refusals_and_task_errors",
+    "tests/test_configuration_postgres_migration_v25.py::test_v25_preserves_published_predecessor_migration_bytes",
+    "tests/test_combined_finalist_policy_pilot.py::test_atomic_checkpoint_retries_while_a_real_reader_denies_delete",
+    "tests/test_observer_information_projection.py::test_runtime_rank_policy_is_optional_and_events_are_redacted",
+])
+def test_existing_protected_contracts_are_ineligible(root, tmp_path, quarantine_config, node):
+    path, name = node.split("::")
+    assert any(isinstance(test, ast.FunctionDef) and test.name == name for test in ast.parse((root / path).read_bytes()).body)
+    quarantine_config([quarantine_row(node)])
+    with pytest.raises(ValueError, match="protected test"):
+        flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
+
+
 @pytest.mark.parametrize(("day", "mode", "exit_code", "outcome", "summary_status"), [
     (14, "fail", 0, "quarantined", "call failed (non-blocking)"),
     (14, "pass", 0, "passed", "call passed"),
     (14, "ordinary_failure", 1, "quarantined", "call failed (non-blocking)"),
     (14, "teardown_failure", 1, "quarantined", "teardown failed"),
+    (14, "different_message", 1, "failed", "call failed"),
+    (14, "different_type", 1, "failed", "call failed"),
+    (14, "empty_message", 1, "failed", "call failed"),
+    (14, "call_skip", 1, "skipped", "call skipped"),
+    (14, "setup_skip", 1, None, "setup skipped"),
+    (14, "setup_failure", 1, None, "setup failed"),
+    (14, "collection_failure", 2, None, None),
     (15, "fail", 1, "failed", "call failed"),
     (14, "protected", 4, None, None),
     (14, "missing", 4, None, None),
+    (15, "deselected", 4, None, None),
     (14, "invalid", 4, None, None),
 ])
 def test_flaky_quarantine_pytest_execution(
@@ -129,13 +161,22 @@ def test_flaky_quarantine_pytest_execution(
     source = "from pathlib import Path\nimport pytest\n"
     if mode == "teardown_failure":
         source += "@pytest.fixture(autouse=True)\ndef cleanup():\n    yield\n    assert False, 'cleanup failure'\n"
+    if mode in {"setup_skip", "setup_failure"}:
+        operation = "pytest.skip('setup skip')" if mode == "setup_skip" else "raise RuntimeError('setup failure')"
+        source += f"@pytest.fixture(autouse=True)\ndef fixture():\n    {operation}\n"
+    if mode == "collection_failure":
+        source += "raise RuntimeError('collection failure')\n"
     if mode == "protected":
         source += "@pytest.mark.quarantine_protected\n"
     name = "test_other" if mode == "missing" else "test_example"
     source += f"def {name}():\n    with Path('calls').open('a') as calls:\n        calls.write('call\\n')\n"
-    if mode != "pass":
-        source += "    assert False, 'observed test failure'\n"
-    if mode == "ordinary_failure":
+    if mode == "call_skip":
+        source += "    pytest.skip('call skip')\n"
+    elif mode != "pass":
+        exception = "ValueError" if mode == "different_type" else "AssertionError"
+        message = {"different_message": "unrelated test failure", "empty_message": ""}.get(mode, "observed test failure")
+        source += f"    raise {exception}({message!r})\n"
+    if mode in {"ordinary_failure", "deselected"}:
         source += "def test_other():\n    assert False, 'ordinary test failure'\n"
     (tmp_path / "tests/test_example.py").write_text(source, encoding="utf-8")
     summary = tmp_path / "summary.md"
@@ -145,21 +186,28 @@ def test_flaky_quarantine_pytest_execution(
                BALOOT_CI_NODE_RECEIPT=str(receipt), **{flaky_quarantine.ENABLED: "1"})
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-qx", "-p", "ci.pytest_quarantine",
-         "-p", "scripts.run_heavy_pytest", "tests/test_example.py"],
+         "-p", "scripts.run_heavy_pytest", "tests/test_example.py",
+         *(["-k", "test_other"] if mode == "deselected" else [])],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15,
     )
     assert result.returncode == exit_code, result.stdout + result.stderr
-    if outcome is None:
-        error = {"protected": "names a protected test", "missing": "node was not collected", "invalid": "entry 1"}
-        assert error[mode] in result.stderr
+    if summary_status is None:
+        error = {"protected": "names a protected test", "missing": "were not collected",
+                 "invalid": "entry 1", "deselected": "were deselected", "collection_failure": "collection failure"}
+        assert error[mode] in result.stdout + result.stderr
         assert not (tmp_path / "calls").exists() and not summary.exists()
         return
 
-    assert (tmp_path / "calls").read_text(encoding="utf-8") == "call\n"
     execution = json.loads(receipt.read_bytes())
+    assert execution["exitstatus"] == exit_code
+    assert f"**{summary_status}**" in summary.read_text(encoding="utf-8")
+    if outcome is None:
+        assert not (tmp_path / "calls").exists()
+        assert [phase["phase"] for phase in execution["reports"][FLAKY_NODE]] == ["setup", "teardown"]
+        return
+    assert (tmp_path / "calls").read_text(encoding="utf-8") == "call\n"
     call = execution["reports"][FLAKY_NODE][1]
     assert call["outcome"] == outcome
-    assert f"**{summary_status}**" in summary.read_text(encoding="utf-8")
     if day == 15:
         assert "expired" in summary.read_text(encoding="utf-8")
     if outcome == "quarantined":
@@ -183,10 +231,124 @@ def test_flaky_quarantine_pytest_execution(
 
 
 def test_flaky_quarantine_keeps_listed_files_in_scoped_ci(monkeypatch):
-    row = quarantine_row("tests/test_mcp_builtin.py::test_mcp_streamable_http_json_mode")
+    row = quarantine_row("tests/test_analysis_signals.py::test_example")
     monkeypatch.setattr(ci_scope, "has_repository_reference", lambda *_: False)
     monkeypatch.setattr(flaky_quarantine, "load", lambda _: {row["nodeid"]: row | {"active": False}})
-    assert ci_scope.scoped_plan({"docs/example.md"})["tests"] == ["tests/test_mcp_builtin.py"]
+    assert ci_scope.scoped_plan({"docs/example.md"})["tests"] == ["tests/test_analysis_signals.py"]
+
+
+def test_quarantine_expiry_is_reported_without_any_collection(tmp_path, quarantine_config):
+    quarantine_config([quarantine_row()])
+    active = flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
+    expired = flaky_quarantine.load(tmp_path, today=date(2026, 12, 15))
+    assert flaky_quarantine_evidence.expiry_summary(active) == ""
+    assert f"**expired** on 2026-12-15 UTC. Failures block for <code>{FLAKY_NODE}</code>" in (
+        flaky_quarantine_evidence.expiry_summary(expired)
+    )
+
+
+def test_required_quarantine_receipts_reject_missing_calls_and_expected_skips():
+    other = "tests/test_example.py::test_other"
+    passing = [{"phase": phase, "outcome": "passed", "xfail": False} for phase in ("setup", "call", "teardown")]
+    receipt = {"exitstatus": 0, "collectionIssues": [], "deselected": [],
+               "collected": [other], "reports": {other: passing}}
+    with pytest.raises(ValueError, match="missing from the execution receipt"):
+        run_isolated_pytest.validate_execution(receipt, required_nodes=[FLAKY_NODE])
+    with pytest.raises(ValueError, match="missing or unexpected nodes ran"):
+        run_heavy_pytest.validate_execution([FLAKY_NODE, other], receipt)
+    receipt["collected"].append(FLAKY_NODE)
+    receipt["reports"][FLAKY_NODE] = [
+        {"phase": "setup", "outcome": "skipped", "xfail": False, "skipReason": "expected elsewhere"}, passing[2],
+    ]
+    skips = {FLAKY_NODE: ("setup", "expected elsewhere")}
+    assert run_isolated_pytest.validate_execution(receipt, skips)["callCount"] == 1
+    with pytest.raises(ValueError, match="unexpected pytest skip"):
+        run_isolated_pytest.validate_execution(receipt, skips, required_nodes=[FLAKY_NODE])
+
+
+def test_quarantine_is_enabled_only_in_workflow_steps_that_schedule_listed_tests(root):
+    ci = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
+    guard = (root / ".github/workflows/main-fast.yml").read_text(encoding="utf-8")
+    assert flaky_quarantine.ENABLED not in guard and flaky_quarantine.ENABLED not in ci["env"]
+    enabled = {name for name, job in ci["jobs"].items() if any(
+        step.get("env", {}).get(flaky_quarantine.ENABLED) == "1" for step in job.get("steps", [])
+    )}
+    assert enabled == {"python-fast-run", "python-affected", "python-backend-run", "python-heavy"}
+    assert ci["jobs"]["preflight"]["permissions"] == {"contents": "read", "actions": "read", "issues": "read"}
+
+
+@pytest.mark.parametrize("fault", [
+    None, "wrong_repo", "missing_issue", "wrong_issue_type", "wrong_commit", "wrong_run", "same_outcome",
+    "missing_node", "bad_digest", "unrelated_signature", "wrong_version", "incomplete_receipt", "missing_artifact",
+])
+def test_flaky_evidence_verifies_github_issue_run_and_exact_node(monkeypatch, fault):
+    row = quarantine_row()
+    reason = row["reason"]
+    prefix = f"repos/{QUARANTINE_REPO}"
+    issue = {"number": 1, "labels": [{"name": "bug"}]}
+    responses = {f"{prefix}/issues/1": issue}
+    for run_id, outcome in ((2, "passed"), (3, "failed")):
+        artifact_id = reason[outcome + "Artifact"]
+        commit = reason["commit"]
+        run = {"id": run_id, "run_attempt": 1, "head_branch": "main", "event": "push",
+               "head_repository": {"full_name": QUARANTINE_REPO}, "head_sha": commit,
+               "path": ".github/workflows/ci.yml", "status": "completed",
+               "conclusion": "success" if outcome == "passed" else "failure"}
+        phases = [{"phase": phase, "outcome": "passed", "xfail": False} for phase in ("setup", "call", "teardown")]
+        phases[1]["outcome"] = outcome
+        if outcome == "failed":
+            phases[1]["failureSignature"] = dict(reason["signature"])
+            if fault == "same_outcome":
+                phases[1]["outcome"] = "passed"
+            if fault == "unrelated_signature":
+                phases[1]["failureSignature"]["messageSha256"] = "0" * 64
+            if fault == "incomplete_receipt":
+                phases.pop()
+        python = "3.13.4" if outcome == "failed" and fault == "wrong_version" else "3.13.3"
+        receipt = {"exitstatus": int(outcome == "failed"), "collected": [FLAKY_NODE],
+                   "deselected": [], "collectionIssues": [], "reports": {FLAKY_NODE: phases},
+                   "provider": {"head": commit, "runId": str(run_id), "runAttempt": "1",
+                                "job": "python-fast-run", "python": python}}
+        if fault == "missing_node":
+            receipt["reports"].clear()
+        stream = BytesIO()
+        with ZipFile(stream, "w") as archive:
+            archive.writestr("test_example.execution.json", json.dumps(receipt))
+        zip_bytes = stream.getvalue()
+        path = f"{prefix}/actions/artifacts/{artifact_id}"
+        responses[f"{prefix}/actions/runs/{run_id}"] = run
+        responses[path] = {"id": artifact_id, "expired": False, "name": "python-fast-run-3.13-1",
+                           "size_in_bytes": len(zip_bytes), "digest": "sha256:" + sha256(zip_bytes).hexdigest(),
+                           "workflow_run": {"id": run_id, "head_sha": commit}}
+        responses[f"{path}/zip"] = zip_bytes
+    if fault == "wrong_repo":
+        row["bug"] = "https://github.com/example/project/issues/1"
+    elif fault == "missing_issue":
+        responses.pop(f"{prefix}/issues/1")
+    elif fault == "wrong_issue_type":
+        issue["labels"].clear()
+    elif fault == "wrong_commit":
+        responses[f"{prefix}/actions/runs/3"]["head_sha"] = "b" * 40
+    elif fault == "wrong_run":
+        responses[f"{prefix}/actions/artifacts/5"]["workflow_run"]["id"] = 2
+    elif fault == "bad_digest":
+        responses[f"{prefix}/actions/artifacts/5"]["digest"] = "sha256:" + "0" * 64
+    elif fault == "missing_artifact":
+        responses.pop(f"{prefix}/actions/artifacts/5")
+
+    def fake_api(path, *, binary=False):
+        if path not in responses:
+            raise ValueError("GitHub refused the evidence read")
+        response = responses[path]
+        assert binary == isinstance(response, bytes)
+        return response
+
+    monkeypatch.setattr(flaky_quarantine_evidence, "api", fake_api)
+    if fault:
+        with pytest.raises(ValueError, match=re.escape(FLAKY_NODE)):
+            flaky_quarantine_evidence.verify({FLAKY_NODE: row}, QUARANTINE_REPO)
+    else:
+        flaky_quarantine_evidence.verify({FLAKY_NODE: row}, QUARANTINE_REPO)
 
 
 NO_QA_JOURNEY = "(!inputs.qa-journey || inputs.qa-journey == 'none')"
@@ -3645,10 +3807,11 @@ def test_windows_job_requires_all_platform_nodes_and_the_capped_launcher(root, m
         assert ci_scope.current_plan("pull_request")["full"]
 
 
-@pytest.mark.parametrize("outcome", ["passed", "skipped"])
+@pytest.mark.parametrize("outcome", ["passed", "skipped", "quarantined"])
 def test_required_pytest_uses_exact_nodes_and_rejects_skips(monkeypatch, outcome):
     node = "tests/test_sample.py::test_example"
     monkeypatch.setattr(run_required_pytest.sys, "argv", ["run_required_pytest", node])
+    monkeypatch.setattr(run_heavy_pytest, "quarantined_call", lambda _, event: event["outcome"] == "quarantined")
 
     def run(command, *, env, check):
         assert command[-1] == node and check is False
@@ -3656,7 +3819,7 @@ def test_required_pytest_uses_exact_nodes_and_rejects_skips(monkeypatch, outcome
         receipt = Path(env["BALOOT_CI_NODE_RECEIPT"])
         receipt.write_text(json.dumps({
             "exitstatus": 0, "deselected": [], "collectionIssues": [], "collected": [node],
-            "reports": {node: [{"phase": phase, "outcome": outcome, "xfail": False}
+            "reports": {node: [{"phase": phase, "outcome": outcome if phase == "call" else "passed", "xfail": False}
                                for phase in ("setup", "call", "teardown")]},
         }), encoding="utf-8")
         return SimpleNamespace(returncode=0)

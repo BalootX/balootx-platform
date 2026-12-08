@@ -25,7 +25,7 @@ def main() -> int:
         )
         if result.returncode:
             return result.returncode
-        validate_execution(nodes, json.loads(receipt.read_bytes()))
+        validate_execution(nodes, json.loads(receipt.read_bytes()), allow_quarantine=False)
     return 0
 
 

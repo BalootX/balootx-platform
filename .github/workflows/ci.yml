@@ -42,7 +42,6 @@ env:
   NPM_CONFIG_FETCH_TIMEOUT: '40000'
   CMAKE_BUILD_PARALLEL_LEVEL: '4'
   PYTHONPATH: src
-  BALOOT_CI_FLAKY_QUARANTINE: '1'
 
 # Give protected main and merge groups their own four slot positions.
 jobs:
@@ -79,6 +78,10 @@ jobs:
       group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}2
       queue: max
     timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: read
+      issues: read
     outputs:
       tier3-jobs: ${{ steps.tier3-inventory.outputs.jobs }}
     steps:
@@ -113,10 +116,15 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install 'pytest>=8.3' 'PyYAML>=6.0' 'ruff>=0.11' 'jsonschema>=4.23'
       - run: |
-          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py ci/flaky_quarantine.py ci/pytest_quarantine.py
+          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py ci/flaky_quarantine.py ci/flaky_quarantine_evidence.py ci/pytest_quarantine.py
           python -m compileall -q src scripts sdk/python
           python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py \
             tests/test_package_resources.py::test_generated_package_resources_match_authoritative_files
+      - name: Verify flaky quarantine evidence
+        if: '!cancelled()'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m ci.flaky_quarantine_evidence
       - name: Resolve scheduled provider job names
         id: tier3-inventory
         if: github.event_name == 'schedule'
@@ -835,6 +843,7 @@ jobs:
       - name: Run isolated Python shard
         if: '!cancelled()'
         env:
+          BALOOT_CI_FLAKY_QUARANTINE: '1'
           SHARD: ${{ matrix.shard }}
           REPORT_CODE_COVERAGE: ${{ github.job == 'python-fast-run' && matrix.python == '3.13' && matrix.shard == 2 }}
         run: |
@@ -873,7 +882,7 @@ jobs:
           name: ${{ github.job }}-${{ matrix.python }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/python-receipts/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
 
   python-affected:
     needs: [plan, native-build, ffmpeg-packages]
@@ -906,6 +915,7 @@ jobs:
       - run: python -m pip install -e '.[dev,grpc,security]'
       - env:
           AFFECTED_TESTS: ${{ needs.plan.outputs.tests }}
+          BALOOT_CI_FLAKY_QUARANTINE: '1'
         run: |
           python - <<'PY'
           import json, os

@@ -88,10 +88,19 @@ def quarantined_call(node: str, event: dict) -> bool:
         return False
     from ci import flaky_quarantine
 
-    return os.environ.get(flaky_quarantine.ENABLED) == "1" and flaky_quarantine.allows_call_failure(node, event)
+    return flaky_quarantine.allows_call_failure(node, event)
 
 
-def validate_execution(execution: dict, expected_skips: dict | None = None, *, expected_deselections=()) -> dict:
+def quarantine_nodes() -> set[str]:
+    if os.environ.get("BALOOT_CI_FLAKY_QUARANTINE") != "1":
+        return set()
+    from ci import flaky_quarantine
+
+    return set(flaky_quarantine.load())
+
+
+def validate_execution(execution: dict, expected_skips: dict | None = None, *, expected_deselections=(),
+                       required_nodes=()) -> dict:
     if (execution["exitstatus"] not in (0, 1) or execution["collectionIssues"]
             or sorted(execution["deselected"]) != sorted(expected_deselections)):
         raise ValueError("pytest failed, unexpectedly deselected tests, or skipped/failed collection")
@@ -99,6 +108,9 @@ def validate_execution(execution: dict, expected_skips: dict | None = None, *, e
     nodes, reports = execution["collected"], execution["reports"]
     if not nodes or len(nodes) != len(set(nodes)) or set(nodes) != set(reports):
         raise ValueError("no tests executed or collected tests have no execution receipt")
+    required_nodes = set(required_nodes)
+    if required_nodes - set(nodes):
+        raise ValueError("quarantine nodes are missing from the execution receipt")
     known = []
     for node, phases in reports.items():
         if not phases:
@@ -111,7 +123,8 @@ def validate_execution(execution: dict, expected_skips: dict | None = None, *, e
             if event.get("xfail"):
                 raise ValueError(f"unexpected pytest xfail/xpass in {phase}: {node}")
             if outcome == "skipped":
-                if phase not in {"setup", "call"} or expected_skips.get(node) != (phase, event.get("skipReason")):
+                if (node in required_nodes or phase not in {"setup", "call"}
+                        or expected_skips.get(node) != (phase, event.get("skipReason"))):
                     raise ValueError(f"unexpected pytest skip in {phase}: {node}: {event.get('skipReason')}")
             elif outcome != "passed" and not quarantined_call(node, event):
                 if not is_known(node, event):
@@ -218,6 +231,7 @@ def run(
         raise ValueError("serial files must be unique repository test files")
     serial = set(serial)
     allowed = expected_skip_phases(available)
+    required_nodes = quarantine_nodes()
     planned = schedule(files, history)
     resources = {"beforeAffinity": resource_snapshot()}
     # Descendants inherit this affinity even if a native library ignores thread caps.
@@ -281,7 +295,9 @@ def run(
                     code = result.returncode
                     if code in (0, 1):
                         try:
-                            evidence = validate_execution(json.loads(execution.read_text(encoding="utf-8")), allowed)
+                            required = {node for node in required_nodes if node.split("::", 1)[0] == path}
+                            evidence = validate_execution(json.loads(execution.read_text(encoding="utf-8")),
+                                                          allowed, required_nodes=required)
                             if evidence["callCount"] == 0 and not evidence.get("knownFailures"):
                                 raise ValueError("zero call phases: no tests executed in file")
                         except (OSError, ValueError, KeyError, TypeError) as exc:
