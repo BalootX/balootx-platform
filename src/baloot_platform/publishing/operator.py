@@ -366,8 +366,9 @@ class PublishingPorts:
     retain_execution_receipt: Callable[[LedgerUpdate, bytes], str]
     # Return the update digest after the protected receipt service confirms durable UNKNOWN intake.
     retain_unknown_receipt: Callable[[LedgerUpdate], str]
-    # Both ports bind their receipts to the immutable hold digest.
+    # Verify explicit owner clearance for hold.sha256.
     owner_cleared: Callable[[DayHold], bool]
+    # Deliver idempotently by hold.sha256 and return True after verified acceptance.
     notify_master: Callable[[DayHold], bool]
     revoke_grant: Callable[[ScheduledSlot, str], bool]
     alert: Callable[[str, str], bool]
@@ -475,6 +476,18 @@ def _has_capabilities(ports: PublishingPorts) -> bool:
     ))
 
 
+def _notify_master_once(ports: PublishingPorts, hold: DayHold) -> bool:
+    key = hold.sha256
+    record = {"hold_sha256": key}
+    with ports.state.lock(key) as notice:
+        saved = notice.read("master-notice")
+        if saved is None:
+            if ports.notify_master(hold) is not True:
+                return False
+            saved = notice.commit_once("master-notice", record).value
+        return saved == record
+
+
 def _hold(ports: PublishingPorts, schedule: ScheduledSlot, result: PublishResult, reason: str) -> PublishResult:
     try:
         revoked = ports.revoke_grant(schedule, reason) is True
@@ -492,7 +505,7 @@ def _hold(ports: PublishingPorts, schedule: ScheduledSlot, result: PublishResult
             notified = False
     if result.day_hold is not None:
         try:
-            if ports.notify_master(result.day_hold) is not True:
+            if not _notify_master_once(ports, result.day_hold):
                 notified = False
         except Exception:
             notified = False
@@ -882,7 +895,7 @@ def _dispatch(
             raise ValueError("native hold receipt binding mismatch")
         late = True
         day_hold = _hold_late_day(account, ports, intent)
-        if ports.notify_master(day_hold) is not True:
+        if not _notify_master_once(ports, day_hold):
             raise OSError("Master notification readback missing")
 
     native_failed = near_cutoff = False

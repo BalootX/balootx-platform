@@ -127,7 +127,7 @@ class Harness:
         self.revoke_after_press = False
         self.revoked = []
         self.alerts = []
-        self.master_alerts = set()
+        self.master_alerts = []
         self.owner_clearances = set()
         self.observations = 0
         self.resolve_read_only = False
@@ -268,7 +268,7 @@ class Harness:
         return update.sha256
 
     def notify_master(self, hold):
-        self.master_alerts.add(hold.sha256)
+        self.master_alerts.append(hold.sha256)
         return True
 
     def grant_head(self):
@@ -753,9 +753,11 @@ def test_native_late_receipt_holds_rest_of_day_and_never_replays(tmp_path, mode)
     assert result.hold_reason == "LATE_POSSIBLE"
     assert result.reconciliation.status == "CONFIRMED"
     assert (harness.schedule.intent_id, "LATE_POSSIBLE") in harness.alerts
-    assert result.day_hold.sha256 in harness.master_alerts
     assert all(held.day_hold == result.day_hold for held in results)
-    assert all(result.day_hold.sha256 in slot.master_alerts for slot in later)
+    notice = result.day_hold.sha256
+    sender = later[0] if mode == "late_crash" else harness
+    assert sender.master_alerts == [notice]
+    assert sum(slot.master_alerts.count(notice) for slot in [harness, *later]) == 1
     assert harness.native_calls == 1 and harness.writer.calls == 0
     assert result.custody_status == "UNKNOWN"
     harness.alerts.clear()
@@ -778,6 +780,7 @@ def test_native_late_receipt_holds_rest_of_day_and_never_replays(tmp_path, mode)
     assert held.hold_reason == "DAY_HELD_LATE_POSSIBLE"
     assert held.day_hold == result.day_hold
     assert tomorrow.gate_calls == tomorrow.native_calls == 0
+    assert not tomorrow.master_alerts
 
     # The held invocation never reached the gate. Reopen the slot after clearance.
     reopened_slot = Harness(tmp_path, tomorrow.schedule.slot_utc)
@@ -804,6 +807,64 @@ def test_structured_late_outcome_holds_even_without_transport_evidence(tmp_path)
     assert held.hold_reason == "DAY_HELD_LATE_POSSIBLE" and held.day_hold == result.day_hold
     assert held.day_hold.sha256 in restarted.master_alerts
     assert restarted.gate_calls == restarted.native_calls == restarted.writer.calls == 0
+
+
+def test_master_notice_acknowledgement_lost_reuses_hold_identity_across_restart(tmp_path):
+    first = Harness(tmp_path)
+    first.mode = "late"
+    delivered = set()
+    calls = []
+
+    def deliver(hold):
+        calls.append(hold.sha256)
+        delivered.add(hold.sha256)
+        if len(calls) == 1:
+            raise SimulatedCrash()
+        return True
+
+    with pytest.raises(SimulatedCrash):
+        first.run(notify_master=deliver)
+    key, = delivered
+    with first.state.lock(key) as notice:
+        assert notice.read("master-notice") is None
+
+    restarted = Harness(tmp_path, "2030-01-01T13:00:00Z")
+    held = restarted.run(notify_master=deliver)
+    assert held.hold_reason == "DAY_HELD_LATE_POSSIBLE" and held.hold_notification_verified
+    assert calls == [key, key] and delivered == {key}
+    with restarted.state.lock(key) as notice:
+        assert notice.read("master-notice") == {"hold_sha256": key}
+
+    tomorrow = Harness(tmp_path, "2030-01-02T12:00:00Z")
+    assert tomorrow.run(notify_master=deliver).hold_reason == "DAY_HELD_LATE_POSSIBLE"
+    assert len(calls) == 2
+    assert restarted.native_calls == tomorrow.native_calls == 0
+
+
+def test_concurrent_slots_share_one_master_notice_attempt(tmp_path):
+    first = Harness(tmp_path)
+    first.mode = "returned_late"
+    started, finish = Event(), Event()
+    calls = []
+
+    def deliver(hold):
+        calls.append(hold.sha256)
+        started.set()
+        assert finish.wait(5)
+        return True
+
+    later = Harness(tmp_path, "2030-01-01T13:00:00Z")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        publishing = executor.submit(first.run, notify_master=deliver)
+        try:
+            assert started.wait(5)
+            held = later.run(notify_master=deliver)
+            assert held.hold_reason == "DAY_HELD_LATE_POSSIBLE" and not held.hold_notification_verified
+        finally:
+            finish.set()
+        result = publishing.result(timeout=5)
+    assert result.hold_notification_verified and result.day_hold == held.day_hold
+    assert calls == [result.day_hold.sha256] and later.native_calls == 0
 
 
 def test_next_slot_reopens_late_terminal_when_initial_day_hold_write_fails(tmp_path, monkeypatch):
@@ -1079,39 +1140,39 @@ def test_gate_crash_blocks_next_slot_before_an_old_intent_is_reopened(tmp_path):
 
 @pytest.mark.parametrize("mode", ["bare-absence", "pending-audit", "missing-decision", "known-nonrelease"])
 def test_gate_pending_clears_only_on_verified_terminal_readback(tmp_path, mode):
-    harness = Harness(tmp_path)
+    cases = writer_golden_cases()
+    known_hold = mode in {"missing-decision", "known-nonrelease"}
+    invoke = cases["gate_hold" if known_hold else "gate_unknown"]
+    request = GateRequest(**{
+        key: value for key, value in json.loads(invoke["stdin"]).items() if key not in ("operation", "schema_version")
+    })
+    schedule = ScheduledSlot(request.account_binding_sha256, request.slot_utc)
+    harness = Harness(tmp_path, request.slot_utc)
 
     def exchange(raw):
         op = json.loads(raw)["operation"]
         if op == "gate_invoke":
-            return gate_reply(harness, op, 3)
+            assert raw == invoke["stdin"].encode("ascii")
+            if known_hold:
+                raise OSError("injected lost gate HOLD acknowledgement")
+            return CommandReply(invoke["exit"], invoke["stdout"].encode("ascii"))
+        readback = cases["gate_held_readback" if known_hold else "gate_absent"]
+        assert raw == readback["stdin"].encode("ascii")
         if mode == "bare-absence":
             return CommandReply(4, b"")
-        code = 4 if mode == "pending-audit" else 10
-        response = json.loads(gate_reply(harness, op, code).stdout)
+        if mode == "known-nonrelease":
+            return CommandReply(readback["exit"], readback["stdout"].encode("ascii"))
+        response = json.loads(readback["stdout"])
         if mode == "pending-audit":
-            response["audit"] = {
-                "attempt_id": None, "record_name": None, "sha256": None, "bytes_b64": None,
-                "record_count": 0, "pending_count": 1,
-            }
-        elif mode == "missing-decision":
-            del response["decision"]["reasons"]
+            response["audit"] = json.loads(cases["gate_pending_readback"]["stdout"])["audit"]
         else:
-            response["decision"] = {
-                "decision": "NEVER_POST", "reasons": [{"code": "FIXTURE_DENIED"}],
-                "auditRow": {"decision": "NEVER_POST"},
-            }
-            response["gate_exit_status"] = 1
-            response["audit"] = {
-                "attempt_id": None, "record_name": None, "sha256": None, "bytes_b64": None,
-                "record_count": 0, "pending_count": 0,
-            }
-        return CommandReply(code, gate_wire(response))
+            del response["decision"]["reasons"]
+        return CommandReply(readback["exit"], gate_wire(response))
 
     gate = gate_client(exchange)
-    assert invoke_slot_gate(gate_request_for(harness), gate=gate, ports=harness.ports()).status == "UNCERTAIN"
-    result = readback_slot_gate(harness.schedule, gate=gate, ports=harness.ports())
-    with harness.state.lock(harness.schedule.account_hold_key) as account:
+    assert invoke_slot_gate(request, gate=gate, ports=harness.ports()).status == "UNCERTAIN"
+    result = readback_slot_gate(schedule, gate=gate, ports=harness.ports())
+    with harness.state.lock(schedule.account_hold_key) as account:
         assert (account.pending_action() is None) == (mode == "known-nonrelease")
     assert result.settled_readback == (mode == "known-nonrelease")
     assert harness.native_calls == 0
