@@ -28,6 +28,7 @@ from .oidc import (
     resolve_oidc_client_secrets,
     validate_oidc_provider_profile,
 )
+from .oidc_transport import oidc_http_transport
 from .state_v20 import oidc_identity_rls_active
 
 
@@ -36,7 +37,7 @@ class _OIDCMigrationRefusal(ValueError):
 
 
 def legacy_oidc_profile(
-    client: httpx.Client, *, profile_id: str, version: str, reason: str, algorithms: list[str]
+    client: httpx.BaseTransport, *, profile_id: str, version: str, reason: str, algorithms: list[str]
 ) -> tuple[str, dict[str, Any]]:
     fields = ("issuer", "authorization_endpoint", "token_endpoint", "client_id", "redirect_uri")
     provider = {field: os.environ.get(f"BALOOT_OIDC_{field.upper()}") for field in fields}
@@ -259,7 +260,7 @@ def _run() -> None:
 
     try:
         if not closing_revision:
-            with httpx.Client(follow_redirects=False) as client:
+            with oidc_http_transport() as client:
                 legacy_issuer, payload = legacy_oidc_profile(
                     client, profile_id=profile_id, version=args.version,
                     reason=reason, algorithms=args.algorithm,

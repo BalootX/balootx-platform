@@ -11,6 +11,7 @@ AUTHORITY_RECEIPTS = (
     "saudi-baloot-official-source-verification-20260831.json",
     "saudi-baloot-official-source-verification-20260831-v2.json",
 )
+KICKOFF_AUTHORITY = ("render-kickoff.json", "render-kickoff.schema.json")
 
 
 def write_marker(path: Path) -> None:
@@ -39,6 +40,10 @@ def main() -> None:
     release.mkdir()
     for filename in AUTHORITY_RECEIPTS:
         shutil.copy2(root / "release" / filename, release / filename)
+    scripts = target / "scripts"
+    scripts.mkdir()
+    for filename in KICKOFF_AUTHORITY:
+        shutil.copy2(root / "scripts" / filename, scripts / filename)
     write_marker(target / "GENERATED_FROM_REPOSITORY_ROOT.txt")
     print(target)
 

@@ -74,6 +74,9 @@ def test_generated_package_resources_match_authoritative_files(root):
         assert target_files == source_files
         for relative in source_files:
             assert (target / relative).read_bytes() == (source / relative).read_bytes()
+    for filename in ("render-kickoff.json", "render-kickoff.schema.json"):
+        relative = Path("scripts") / filename
+        assert (packaged / relative).read_bytes() == (root / relative).read_bytes()
     for name in (
         "localization-usage-v1.json",
         "localization-usage-ortools-v4.json",
@@ -95,6 +98,7 @@ def test_resource_sync_retains_pinned_receipts_and_localization_history(tmp_path
         "generated/localization-usage-ortools-v4.json": b"current\n",
         "generated/localization-history/frozen.json": b"historical\n",
         **{f"release/{name}": name.encode() for name in sync_package_resources.AUTHORITY_RECEIPTS},
+        **{f"scripts/{name}": name.encode() for name in sync_package_resources.KICKOFF_AUTHORITY},
     }
     for relative, payload in canonical.items():
         path = tmp_path / relative
