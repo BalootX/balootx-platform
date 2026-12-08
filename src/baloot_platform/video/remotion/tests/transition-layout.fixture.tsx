@@ -4,9 +4,10 @@ import {ProfessionalDecisionClip} from "../src/professional-decision-clip";
 
 type FixtureProps = React.ComponentProps<typeof ProfessionalDecisionClip> & {
   overlapFrame?: number;
+  compositionScale?: number;
 };
 
-const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
+const SyntheticDecisionClip = ({overlapFrame, compositionScale, ...props}: FixtureProps) => {
   const frame = useCurrentFrame();
   const {height, fps} = props.bundle.render;
   const pulse = overlapFrame === undefined ? 0 : Math.max(0, 1 - Math.abs(frame - overlapFrame) / (fps / 2));
@@ -30,6 +31,7 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
   }, [height, pulse]);
   return <>
     <ProfessionalDecisionClip {...props} />
+    {compositionScale !== undefined && <style>{`.canvas.majlis { transform: scale(${compositionScale}); transform-origin: top left; }`}</style>}
     {countdown !== null && <Artifact filename="countdown.txt" content={countdown} />}
   </>;
 };

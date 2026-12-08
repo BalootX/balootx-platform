@@ -46,6 +46,7 @@ const layoutBinding = table && {
 };
 const layoutEvidence = table && {
   schemaVersion: 1, status: "running", binding: {...layoutBinding, propsSha256: propsSha256(bundleData)}, items: [],
+  ...(!layoutOnly ? {additionalCheckpoints: []} : {}),
   ...(measure ? {disposition: "NEVER_POST", postingAuthorized: false} : {}),
   ...(hookOnly ? {scope: "hook", postingAuthorized: false} : {}),
 };
@@ -78,7 +79,6 @@ if (table) {
 }
 const revealScene = bundleData.scenes.find((scene) => scene.stage === "reveal");
 const analysisLayer = revealScene?.layers.find((layer) => layer.id === "analysis");
-const playDecision = (analysisLayer?.content?.decisionKind ?? "play") === "play";
 if (!hookOnly) {
   const showJustification = bundleData.presentation?.presentation?.show_justification_text !== false;
   const captionSegment = segment("reveal");
@@ -152,13 +152,18 @@ const checkpoints = layoutOnly ? layoutStills : completeReplay ? replayCheckpoin
 ];
 const evidence = [];
 if (!layoutOnly) {
-  checkpoints.push(...layoutStills.filter(([, frame, phase]) =>
-    !checkpoints.some(([, existingFrame, existingPhase]) => frame === existingFrame && phase === existingPhase)));
+  checkpoints.push(...layoutStills.filter(([, frame]) =>
+    !checkpoints.some(([, existingFrame]) => frame === existingFrame)));
 }
 for (const [name, frame, phase, completedPlayCount] of checkpoints) {
   let renderedDom;
   let geometry;
-  const geometryFrame = geometryFrames.find(row => row.frame === frame && row.phase === phase);
+  const geometryFrame = table && {
+    frame,
+    phase: timeline.segments.find(segment => frame >= segment.startFrame
+      && frame < segment.startFrame + segment.durationFrames)?.stage,
+  };
+  if (geometryFrame && !geometryFrame.phase) throw new Error(`layout gate frame ${frame}: missing timeline phase`);
   const capturePlayback = playbackEvidence && phase && completedPlayCount !== undefined;
   const stillProps = {
     ...inputProps,
@@ -184,9 +189,10 @@ for (const [name, frame, phase, completedPlayCount] of checkpoints) {
   if (geometryFrame) {
     const {width, height} = bundleData.render;
     const row = {...geometry, source: `${name}.png`, pngSha256: pngHash(await readFile(stillPath), width, height)};
-    layoutEvidence.items.push(row);
+    const canonicalCheckpoint = geometryFrames.some(expected => expected.frame === frame && expected.phase === geometryFrame.phase);
+    (canonicalCheckpoint ? layoutEvidence.items : layoutEvidence.additionalCheckpoints).push(row);
     try {
-      row.validation = checkLayoutGeometry(geometry, {...geometryFrame, width, height, playDecision,
+      row.validation = checkLayoutGeometry(geometry, {...geometryFrame, width, height,
         binding: layoutEvidence.binding, presentation: bundleData.presentation}, table);
     } catch (error) {
       row.validation = error.validation ?? {status: "failed", error: String(error)};

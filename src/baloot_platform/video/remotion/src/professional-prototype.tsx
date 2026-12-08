@@ -2,6 +2,7 @@ import React from "react";
 import {QRCodeSVG} from "qrcode.react";
 import {AbsoluteFill, Artifact, cancelRender, continueRender, delayRender, Easing, Img, interpolate, staticFile, useCurrentFrame} from "remotion";
 import {playbackMotionTiming, trickCollectionProgress} from "./playback-timing.mjs";
+import {LayoutGeometryArtifact, type LayoutRoleCounts} from "./layout-geometry";
 import {
   derivePlaybackState,
   collectionOpacity,
@@ -387,6 +388,7 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
   storyFrame,
   rewinding = false,
   capturePlaybackDom = false,
+  layoutBinding,
 }) => {
   const frame = storyFrame ?? compositionFrame;
   const localized = (key: string): string => {
@@ -865,12 +867,13 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
   const researchShort = localized("video.governance.research_short");
   const notPublishable = localized("video.governance.not_publishable");
   const positive = (value: number): string | undefined => (value > 0 ? "is-plus" : undefined);
-  type Placed = {visual: Seat; node: React.ReactNode};
+  type Placed = {visual: Seat; node: React.ReactNode; opacity: number; cards?: number};
   const northActual = actualAtVisual("north");
   const setupCalls: Placed[] = [...latestCalls.entries()].map(([seat, call]) => {
     const {kind, body} = callFor(call.action, call.current);
     const visual = visualOfActual(seat);
-    return {visual, node: <CallBubble key={`setup-${seat}`} seat={visual} kind={kind} placement="setup" opacity={fade(call.current ? currentActionAge : fadeInFrames, setupRemaining)}>{body}</CallBubble>};
+    const opacity = fade(call.current ? currentActionAge : fadeInFrames, setupRemaining);
+    return {visual, opacity, node: <CallBubble key={`setup-${seat}`} seat={visual} kind={kind} placement="setup" opacity={opacity}>{body}</CallBubble>};
   });
   const playCallouts: Placed[] = projects.flatMap((project, index) => {
     const visual = visualOfActual(project.owner);
@@ -879,18 +882,20 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
     const revealAge = frame - projectTurnStart(project, projectRevealTrick);
     const cards = asCards(project.cards);
     const placed: Placed[] = [];
-    if (showProjectAnnouncement(project)) placed.push({visual, node: (
-      <CallBubble key={`call-${key}`} seat={visual} kind="proj" placement="play" opacity={fade(announcementAge, announcementFrames - announcementAge)}>
+    const announcementOpacity = fade(announcementAge, announcementFrames - announcementAge);
+    if (showProjectAnnouncement(project)) placed.push({visual, opacity: announcementOpacity, node: (
+      <CallBubble key={`call-${key}`} seat={visual} kind="proj" placement="play" opacity={announcementOpacity}>
         <small>{localized("video.project.call_label")}</small><b>{projectLabel(project)}</b>
       </CallBubble>
     )});
-    if (showProjectReveal(project)) placed.push({visual, node: (
-      <div key={`tray-${key}`} className={`ptray tray-at-${visual} ${cards.length > 3 ? "is-dense" : ""}`} style={{opacity: fade(revealAge, projectRevealFrames - revealAge)}}>
+    const revealOpacity = fade(revealAge, projectRevealFrames - revealAge);
+    if (showProjectReveal(project)) placed.push({visual, opacity: revealOpacity, cards: cards.length, node: (
+      <div key={`tray-${key}`} className={`ptray tray-at-${visual} ${cards.length > 3 ? "is-dense" : ""}`} style={{opacity: revealOpacity}}>
         <span className="ptray-label"><small>{localized("video.project.call_label")}</small><b>{projectLabel(project)}</b></span>
         <span className="ptray-cards">{cards.map((card) => <Card key={card.id} size="small" card={card} className="tray-card" />)}</span>
       </div>
     )});
-    if (showProjectBadge(project)) placed.push({visual, node: (
+    if (showProjectBadge(project)) placed.push({visual, opacity: 1, node: (
       <div key={`badge-${key}`} className={`project-badge tray-at-${visual}`}>
         <span>{projectLabel(project)}</span>
         <b className={cards[0] && redSuit(cards[0].suit) ? "red" : undefined}>{cards[0] ? suitSymbol[cards[0].suit] : ""}</b>
@@ -900,8 +905,9 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
   });
   if (showBaloot && lastTablePlay) {
     const visual = visualOfActual(lastTablePlay.seat);
-    playCallouts.push({visual, node: (
-      <CallBubble key="baloot" seat={visual} kind="baloot" placement="play" opacity={fade(lastPlayAge, balootFrames - lastPlayAge)}>
+    const opacity = fade(lastPlayAge, balootFrames - lastPlayAge);
+    playCallouts.push({visual, opacity, cards: 2, node: (
+      <CallBubble key="baloot" seat={visual} kind="baloot" placement="play" opacity={opacity}>
         <b>{localized("video.call.baloot")}</b>
         <span className="minis"><Card size="small" card={{rank: "king", suit: balootSuit}} className="pcard" /><Card size="small" card={{rank: "queen", suit: balootSuit}} className="pcard" /></span>
       </CallBubble>
@@ -918,6 +924,34 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
   // Answer-only reveal: the badge joins the south lane beside the name pill, clear of the raised card.
   const answerOnlyReveal = showReveal && !showJustification;
   const southLaneState = answerOnlyReveal ? " is-reveal" : showPrompt && decisionKind === "play" ? " is-play-prompt" : "";
+  const showChoiceList = showPrompt && decisionKind !== "play";
+  const showAnswer = showReveal && Boolean(selectedActionCode);
+  const showLedger = showOutcome && terminalOutcomeAvailable;
+  const showProofBoundary = showOutcome && !terminalOutcomeAvailable && showJustification;
+  const firstHandCard = Number(!isFlagship && frame > 0);
+  const demoOpacity = reducedMotion ? interpolate(demoMotionFrame, [0, 8], [0, 1], {extrapolateRight: "clamp"}) : 1;
+  let expectedVisible: LayoutRoleCounts | undefined;
+  if (layoutBinding) {
+    // Counts come from the scene state, before the DOM selectors run.
+    const shownCallouts = [...setupCalls, ...playCallouts].filter(({opacity}) => opacity > 0);
+    const purchaseCards = purchaseCard ? Number(buyer !== null) + Number(contractPending) + Number(biddingOpen) : 0;
+    expectedVisible = {
+      promptPill: Number(showPrompt),
+      namePills: 3 + Number(!showPrompt),
+      buyerBadge: Number(buyer !== null),
+      dealerBadge: 1,
+      choiceBox: Number(showAnswer) + Number(showChoiceList),
+      researchNotice: 1,
+      broadcastHud: 1,
+      answerBadge: Number(showReveal),
+      cards: Math.max(0, hand.length - firstHandCard) + (tableOpacity > 0 ? plays.length : 0)
+        + purchaseCards + Number(showAnswer && decisionKind === "play" && Boolean(recommended))
+        + Number(Boolean(demoMotionCard) && frame > 0 && demoOpacity > 0)
+        + shownCallouts.reduce((count, {cards}) => count + (cards ?? 0), 0),
+      callouts: shownCallouts.length,
+      outcomeOverlay: Number(showLedger || showProofBoundary),
+    };
+  }
   const revealPanel = showReveal ? (
     <section
       className="reveal-reason"
@@ -927,7 +961,7 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
       <div className={showJustification ? "reason" : "reason is-answer-only"} role="status">
         <svg className="reason-band" width="780" height="14" aria-hidden="true"><rect width="780" height="14" fill="url(#mj-tris)" /></svg>
         <div className="reason-body">
-          {selectedActionCode ? <div className="pick">
+          {showAnswer ? <div className="pick">
             <small>{localized("video.decision.best_move")}</small>
             <strong className="winning-move-code" dir="auto" aria-label={decisionKind === "play" && recommended ? cardLabel(recommended) : undefined}>{
               decisionKind === "play"
@@ -1049,7 +1083,7 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
           })}
           {demoMotionCard && frame > 0 ? (
             <Card card={demoMotionCard} className="played motion-card" style={{
-              opacity: reducedMotion ? interpolate(demoMotionFrame, [0, 8], [0, 1], {extrapolateRight: "clamp"}) : 1,
+              opacity: demoOpacity,
               transform: reducedMotion
                 ? "translate(-50%, -50%)"
                 : `translate(calc(-50% + ${interpolate(demoMotionProgress, [0, 1], [0, -105])}px), calc(-50% + ${interpolate(demoMotionProgress, [0, 1], [610, 0])}px)) scale(${interpolate(demoMotionProgress, [0, 1], [1.06, 1])})`,
@@ -1081,13 +1115,13 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
             <span className="timer" style={{background: `conic-gradient(${paint("decision_red")} 0 ${promptFraction * 100}%, ${paint("timer_track")} 0)`}}><span>{promptTimer}</span></span>
             <span><small>{formatted("video.decision.your_turn", {name: playerNames[actingSeat]})}</small><strong>{localized(questionKey)}</strong></span>
           </div>
-          {decisionKind !== "play" ? <ul className="decision-choices" aria-label={localized("video.accessibility.decision_choices")}>
+          {showChoiceList ? <ul className="decision-choices" aria-label={localized("video.accessibility.decision_choices")}>
             {legalChoices.map((action) => <li key={String(action.code)} dir="auto">{actionLabel(action)}</li>)}
           </ul> : null}
         </section>
       </> : null}
       {answerOnlyReveal ? null : revealPanel}
-      {showOutcome && terminalOutcomeAvailable ? (
+      {showLedger ? (
         <section className={`outcome-card ledger ${showScoreBreakdown ? "has-breakdown" : ""}`}>
           <svg width="500" height="14" aria-hidden="true" style={{display: "block"}}><rect width="500" height="14" fill="url(#mj-tris)" /></svg>
           <h2>{localized("video.result.title")}</h2>
@@ -1101,7 +1135,7 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
           </div> : null}
         </section>
       ) : null}
-      {showOutcome && !terminalOutcomeAvailable && showJustification ? (
+      {showProofBoundary ? (
         <section className="reveal-reason proof-boundary-only">
           <div className="reason" role="status"><div className="reason-body"><div className="reason-text"><p>{reason}</p></div></div></div>
         </section>
@@ -1122,7 +1156,7 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
 
       <section className={`observer-hand ${!showOutcome && currentPlayer === observer ? "is-active" : ""}`} aria-label={localized("video.accessibility.hand")} data-seat={observer} data-hand-count={hand.length}>
         {hand.map((card, index) => {
-          if (!isFlagship && frame > 0 && index === 0) return null;
+          if (index < firstHandCard) return null;
           const middle = (hand.length - 1) / 2;
           const offset = index - middle;
           const spacing = Math.min(102, 720 / Math.max(1, hand.length - 1));
@@ -1146,6 +1180,8 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
           <span className="rhead-text"><span className="notice-sentence" dir="rtl">{localized("video.notice.sentence")}</span></span>
         </div>
       ) : null}
+      {layoutBinding && expectedVisible && <LayoutGeometryArtifact bundle={bundle} binding={layoutBinding}
+        reducedMotion={reducedMotion} capturePlaybackDom={capturePlaybackDom} expectedVisible={expectedVisible} />}
     </AbsoluteFill>
   );
 };

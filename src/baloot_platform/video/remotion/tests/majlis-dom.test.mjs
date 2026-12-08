@@ -33,10 +33,12 @@ export const cancelRender = (error) => { throw error; };
 export const useCurrentFrame = () => 0;
 `);
 transpile("playback-state.ts");
+transpile("layout-geometry.tsx", (text) => text.replace('from "remotion";', 'from "./remotion-stub.mjs";'));
 copyFileSync(new URL("../src/playback-timing.mjs", import.meta.url), new URL("playback-timing.mjs", out));
 transpile("professional-prototype.tsx", (text) => text
   .replace('import "./style.css";', "")
   .replace('} from "remotion";', '} from "./remotion-stub.mjs";')
+  .replace('from "./layout-geometry";', 'from "./layout-geometry.mjs";')
   .replace('from "./playback-state";', 'from "./playback-state.mjs";'));
 const React = (await import("react")).default;
 const {renderToStaticMarkup} = await import("react-dom/server");
@@ -417,6 +419,17 @@ async function isolateLayoutGate(t) {
   };
 }
 
+function measuredCheckpoint(expected, groups) {
+  const {width, height} = expected;
+  const roles = Object.fromEntries(Object.entries(groups).map(([role, rectangles]) => [role, {
+    matchedCount: rectangles.length,
+    items: rectangles.map((bounds, index) => ({id: `${role}:${index}`, visible: true, ...bounds})),
+  }]));
+  const expectedVisible = Object.fromEntries(Object.entries(groups).map(([role, bounds]) => [role, bounds.length]));
+  return {...expected, schemaVersion: 1, measurementMethod: "DOM.getBoundingClientRect", expectedVisible,
+    coordinateSpace: "composition_pixels", rootRect: {left: 0, top: 0, width, height}, roles};
+}
+
 test("the calibration table qualifies exact red notice checkpoints and excludes planted contacts", async t => {
   const table = await loadLayoutTable();
   const widened = JSON.parse(table.bytes);
@@ -448,16 +461,12 @@ test("the calibration table qualifies exact red notice checkpoints and excludes 
       answerBadge: reveal ? [rect(390, 610, 220, 100)] : [],
       cards: [rect(220, 435, 40, 65), rect(660, 1350, 220, 300)],
       callouts: [rect(250, 1150, 140, 90)],
+      outcomeOverlay: [],
     };
-    const roles = Object.fromEntries(Object.entries(groups).map(([role, rectangles]) => [role, {
-      matchedCount: rectangles.length,
-      items: rectangles.map((bounds, index) => ({id: `${role}:${index}`, visible: true, ...bounds})),
-    }]));
     const binding = {mode: "qualification", tableSha256: table.tableSha256};
     const presentation = {safe_areas: {profile: "synthetic", top_px: 180, right_px: 60, bottom_px: 240, left_px: 80}};
-    const expected = {phase, frame: 30, width: 1080, height: 1920, binding, playDecision: true, presentation};
-    const row = {...expected, schemaVersion: 1, measurementMethod: "DOM.getBoundingClientRect",
-      coordinateSpace: "composition_pixels", rootRect: {left: 0, top: 0, width: 1080, height: 1920}, roles};
+    const expected = {phase, frame: 30, width: 1080, height: 1920, binding, presentation};
+    const row = measuredCheckpoint(expected, groups);
     const result = checkLayoutGeometry(row, expected, table);
     assert.equal(result.status, "passed");
     assert.equal(result.tableSha256, sha256(table.bytes));
@@ -506,7 +515,7 @@ test("the layout gate enforces the bundle safe area on every checkpoint", async 
   const inside = rect(100, 900, 200, 1000);
   for (const [phase, frame] of [["hook", 30], ["question", 100], ["reveal", 180]]) {
     const reveal = phase === "reveal";
-    const expected = {phase, frame, width: 1080, height: 1920, binding, playDecision: true, presentation};
+    const expected = {phase, frame, width: 1080, height: 1920, binding, presentation};
     const groups = {
       researchNotice: [rect(120, 200, 960, 316)],
       broadcastHud: [rect(120, 330, 960, 380)],
@@ -519,19 +528,20 @@ test("the layout gate enforces the bundle safe area on every checkpoint", async 
       answerBadge: reveal ? [rect(390, 610, 510, 710)] : [],
       cards: [inside],
       callouts: [rect(250, 1150, 390, 1240)],
+      outcomeOverlay: [],
     };
-    const roles = Object.fromEntries(Object.entries(groups).map(([role, rectangles]) => [role, {
-      matchedCount: rectangles.length,
-      items: rectangles.map((bounds, index) => ({id: `${role}:${index}`, visible: true, ...bounds})),
-    }]));
-    const row = {...expected, schemaVersion: 1, measurementMethod: "DOM.getBoundingClientRect",
-      coordinateSpace: "composition_pixels", rootRect: {left: 0, top: 0, width: 1080, height: 1920}, roles};
+    const row = measuredCheckpoint(expected, groups);
     const withBounds = (role, bounds) => {
       const candidate = structuredClone(row);
       Object.assign(candidate.roles[role].items[0], bounds);
       return candidate;
     };
     assert.equal(checkLayoutGeometry(row, expected, table).status, "passed");
+    const missing = structuredClone(row);
+    missing.roles.cards = {matchedCount: 0, items: []};
+    assert.throws(() => checkLayoutGeometry(missing, expected, table), /cards expected 1 visible, measured 0/);
+    assert.throws(() => checkLayoutGeometry(withBounds("cards", {visible: false}), expected, table),
+      /cards expected 1 visible, measured 0/);
     const touchesAllEdges = withBounds("cards", rect(80, 180, 1020, 1680));
     assert.equal(checkLayoutGeometry(touchesAllEdges, expected, table).status, "passed");
     for (const [role, bounds, overflow] of [
@@ -561,6 +571,51 @@ test("the layout gate enforces the bundle safe area on every checkpoint", async 
       assert.throws(() => checkLayoutGeometry(row, {...expected, presentation: {safe_areas: config}}, table),
         /invalid presentation\.safe_areas/);
     }
+  }
+});
+
+test("setup and outcome require their visible overlays inside the safe area", async () => {
+  const table = await loadLayoutTable();
+  const binding = {mode: "qualification", tableSha256: table.tableSha256};
+  const presentation = {safe_areas: {profile: "synthetic", top_px: 180, right_px: 60, bottom_px: 240, left_px: 80}};
+  const rect = (left, top, right, bottom) => ({left, top, right, bottom});
+  for (const [phase, frame, role] of [["setup", 45, "callouts"], ["outcome", 480, "outcomeOverlay"]]) {
+    const expected = {phase, frame, width: 1080, height: 1920, binding, presentation};
+    const groups = {
+      promptPill: [],
+      namePills: [rect(90, 410, 190, 450), rect(200, 410, 300, 450),
+        rect(700, 410, 800, 450), rect(850, 410, 950, 450)],
+      buyerBadge: phase === "setup" ? [] : [rect(100, 600, 220, 680)],
+      dealerBadge: [rect(850, 600, 950, 680)],
+      choiceBox: [],
+      researchNotice: [rect(120, 200, 960, 316)],
+      broadcastHud: [rect(120, 330, 960, 380)],
+      answerBadge: [],
+      cards: phase === "setup" ? [rect(400, 1000, 600, 1297)] : [],
+      callouts: [],
+      outcomeOverlay: [],
+      [role]: [rect(240, 720, 600, 880)],
+    };
+    const row = measuredCheckpoint(expected, groups);
+    assert.equal(checkLayoutGeometry(row, expected, table).status, "passed");
+    const missing = structuredClone(row);
+    missing.roles[role] = {matchedCount: 0, items: []};
+    assert.throws(() => checkLayoutGeometry(missing, expected, table),
+      new RegExp(`${phase} frame ${frame}: ${role} expected 1 visible, measured 0`));
+    const hidden = structuredClone(row);
+    hidden.roles[role].items[0].visible = false;
+    assert.throws(() => checkLayoutGeometry(hidden, expected, table),
+      new RegExp(`${phase} frame ${frame}: ${role} expected 1 visible, measured 0`));
+    const zeroWidth = structuredClone(row);
+    zeroWidth.roles[role].items[0].right = zeroWidth.roles[role].items[0].left;
+    assert.throws(() => checkLayoutGeometry(zeroWidth, expected, table), new RegExp(`${role}:0 invalid rectangle`));
+    const overflow = structuredClone(row);
+    overflow.roles[role].items[0].right = 1023;
+    assert.throws(() => checkLayoutGeometry(overflow, expected, table),
+      new RegExp(`${phase} frame ${frame}: synthetic safe area overflow: ${role}:0 .*right 3px`));
+    const missingExpectation = structuredClone(row);
+    delete missingExpectation.expectedVisible[role];
+    assert.throws(() => checkLayoutGeometry(missingExpectation, expected, table), /required role counts missing or invalid/);
   }
 });
 
