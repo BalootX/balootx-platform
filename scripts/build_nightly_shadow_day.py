@@ -2,7 +2,7 @@
 
 import argparse
 from contextlib import contextmanager
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
 from hashlib import sha256
 import json
 import os
@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 from tempfile import TemporaryDirectory
+from time import monotonic_ns
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -53,6 +54,8 @@ DAY_INPUTS = ("pick", "ledger", "reference", "reference_sha", "gate", "policy", 
 SLOT_INPUTS = (*DAY_INPUTS, "shadow_day", "shadow_seal_sha", "locations", "locations_sha")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 TIMER_SCHEDULE = Path(__file__).with_name("nightly-shadow-schedule.json")
+UTC_TICK = timedelta(microseconds=1)
+NANOSECONDS_PER_UTC_TICK = 1000
 SLOT_EVIDENCE_DIGESTS = {
     "pickSha256", "poolSealSha256", "referenceSha256", "shadowSealSha256", "shadowDaySha256",
     "slotCombinationChecksSha256", "ledgerSha256", "captionPoolSha256", "gateSha256",
@@ -499,6 +502,26 @@ def utc_stamp(value):
     return stamp
 
 
+def clock_sample():
+    before = monotonic_ns()
+    wall = datetime.now(UTC)
+    return before, wall, monotonic_ns()
+
+
+def check_slot_clock(anchor, deadline, earliest):
+    before, wall, after = clock_sample()
+    initial_before, initial_wall, initial_after = anchor
+    budget = (deadline - initial_wall) // UTC_TICK * NANOSECONDS_PER_UTC_TICK
+    require(wall <= deadline and after - initial_before <= budget,
+            "SLOT_PREPARATION_DEADLINE_EXCEEDED")
+    wall_elapsed = (wall - initial_wall) // UTC_TICK * NANOSECONDS_PER_UTC_TICK
+    # The realtime sample lies between two monotonic reads and has microsecond precision.
+    require(wall >= earliest and before - initial_after - (NANOSECONDS_PER_UTC_TICK - 1)
+            <= wall_elapsed <= after - initial_before + (NANOSECONDS_PER_UTC_TICK - 1),
+            "SLOT_CLOCK_ORDER_INVALID")
+    return wall
+
+
 def unique_fields(pairs):
     value = dict(pairs)
     require(len(value) == len(pairs), "INVALID_EXISTING_SLOT_RECORD")
@@ -572,23 +595,60 @@ def committed_slot_record(destination, journal, common, deadline):
     reason = "SLOT_COMMIT_UNVERIFIED"
     require(journal.is_file() and not journal.is_symlink(), reason)
     try:
-        commit = json.loads(journal.read_bytes(), object_pairs_hook=unique_fields)
-        binding = commit_binding(record, receipt_digest, record["evidence"]["ledgerSha256"])
-        require(
-            record["outcome"] in ("PREPARED", "SKIP") and isinstance(commit, dict)
-            and commit.keys() == binding.keys() | {"committedAtUtc"}
-            and all(type(commit.get(key)) is type(value) and commit[key] == value
-                    for key, value in binding.items())
-            and utc_stamp(record["recordedAtUtc"]) <= utc_stamp(commit["committedAtUtc"]) <= deadline,
-            reason,
-        )
+        with journal.open("rb") as source:
+            header, completion = source.read().splitlines(keepends=True)
+            require(header.endswith(b"\n") and completion.endswith(b"\n"), reason)
+            pending = json.loads(header, object_pairs_hook=unique_fields)
+            final = json.loads(completion, object_pairs_hook=unique_fields)
+            binding = commit_binding(record, receipt_digest, record["evidence"]["ledgerSha256"])
+            require(
+                record["outcome"] in ("PREPARED", "SKIP") and isinstance(pending, dict)
+                and pending.keys() == binding.keys()
+                and all(type(pending.get(key)) is type(value) and pending[key] == value
+                        for key, value in binding.items())
+                and isinstance(final, dict) and final.keys() == {"bindingSha256", "committedAtUtc"}
+                and final["bindingSha256"] == sha256(header).hexdigest()
+                and utc_stamp(record["recordedAtUtc"]) <= utc_stamp(final["committedAtUtc"]) <= deadline,
+                reason,
+            )
+            os.fsync(source.fileno())
     except (OSError, ValueError, TypeError, KeyError, RecursionError, PlanError) as error:
         raise PlanError(reason) from error
     return record
 
 
+def append_commit_completion(journal, binding_digest, confirm):
+    with journal.open("a+b", buffering=0) as target:
+        target.seek(0)
+        require(sha256(target.read()).hexdigest() == binding_digest, "SLOT_COMMIT_UNVERIFIED")
+        completion = {"bindingSha256": binding_digest, "committedAtUtc": utc_text(confirm())}
+        payload = json.dumps(completion, sort_keys=True).encode() + b"\n"
+        require(target.write(payload) == len(payload), "SLOT_COMMIT_WRITE_INCOMPLETE")
+        os.fsync(target.fileno())
+
+
+def bind_slot_ledger(args):
+    files = PlanningFiles()
+    for key in ("gate", "policy", "locations", "caption_pool"):
+        setattr(args, key, files.resolve(getattr(args, key)))
+    gate, bound_inputs = load_nightly_gate(args, input_files=files)
+    return files, gate, bound_inputs
+
+
+def check_reuse_ledger(args, prior):
+    files, gate, bound_inputs = bind_slot_ledger(args)
+    inputs, _, _ = bound_inputs
+    raw = inputs.read(inputs.ledger_path)
+    expected = prior["evidence"]["ledgerSha256"]
+    require(sha256(raw).hexdigest() == expected, "CANONICAL_LEDGER_CHANGED_SINCE_PREPARATION")
+    with files.verify(args, gate, bound_inputs, {"canonicalLedgerSha256": expected}):
+        pass
+
+
 def write_slot_record(args, destination, directory, slot, deadline, schedule_digest, run_id):
-    now = datetime.now(UTC)
+    anchor = clock_sample()
+    now = anchor[1]
+    start = utc_stamp(slot)
     if args.reconcile_slot is not None:
         require(now >= deadline, "SLOT_RECONCILIATION_NOT_DUE")
     record = {
@@ -621,12 +681,21 @@ def write_slot_record(args, destination, directory, slot, deadline, schedule_dig
     if any(path.exists() or path.is_symlink() for path in (destination, journal)):
         try:
             prior = committed_slot_record(destination, journal, record, deadline)
+            os.fsync(directory)
         except PlanError as error:
             return unknown(error.reason)
-        os.fsync(directory)
+        if args.reconcile_slot is not None:
+            return prior, True
+        require(now <= deadline, "SLOT_PREPARATION_DEADLINE_EXCEEDED")
+        try:
+            check_reuse_ledger(args, prior)
+        except PlanError as error:
+            return unknown(error.reason)
+        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):
+            return unknown("SLOT_REUSE_HISTORY_UNVERIFIED")
+        check_slot_clock(anchor, deadline, utc_stamp(prior["recordedAtUtc"]))
         return prior, True
 
-    start = utc_stamp(slot)
     require(now >= start, "SLOT_NOT_DUE")
     if args.reconcile_slot is not None:
         return unknown("SLOT_PREPARATION_MISSED")
@@ -641,36 +710,36 @@ def write_slot_record(args, destination, directory, slot, deadline, schedule_dig
             "MISSING_OR_INVALID_SLOT_EVIDENCE_ARGUMENTS",
         )
         args.day_index = checked_day_index(args.day_index)
-        files = PlanningFiles()
-        for key in ("gate", "policy", "locations", "caption_pool"):
-            setattr(args, key, files.resolve(getattr(args, key)))
-        gate, bound_inputs = load_nightly_gate(args, input_files=files)
+        files, gate, bound_inputs = bind_slot_ledger(args)
         decision = slot_decision(args, slot, deadline, gate, bound_inputs)
         ledger_pin = {"canonicalLedgerSha256": decision["evidence"]["ledgerSha256"]}
 
         with files.verify(args, gate, bound_inputs, ledger_pin, check_on_exit=False) as verify_snapshot:
-            recorded = datetime.now(UTC)
             observed = utc_stamp(decision["historyObservedAtUtc"])
-            require(start <= observed <= recorded, "SLOT_CLOCK_ORDER_INVALID")
+            require(start <= observed, "SLOT_CLOCK_ORDER_INVALID")
+            recorded = check_slot_clock(anchor, deadline, observed)
             require(recorded < deadline, "SLOT_PREPARATION_DEADLINE_EXCEEDED")
             handoff = {**record, **decision, "runId": run_id, "recordedAtUtc": utc_text(recorded)}
             receipt_digest = write_handoff(destination, handoff, directory_fd=directory)
-            ledger_digest = verify_snapshot(rehash_ledger=True)
-            committed = datetime.now(UTC)
-            require(recorded <= committed, "SLOT_CLOCK_ORDER_INVALID")
-            require(committed <= deadline, "SLOT_PREPARATION_DEADLINE_EXCEEDED")
-            commit = {**commit_binding(record, receipt_digest, ledger_digest),
-                      "committedAtUtc": utc_text(committed)}
+            commit = commit_binding(record, receipt_digest, ledger_pin["canonicalLedgerSha256"])
+
+            def check_commit_boundary():
+                windows, digest = scheduled_windows(start)
+                require(digest == schedule_digest and windows.get(slot) == deadline,
+                        "SLOT_SCHEDULE_CHANGED_DURING_PREPARATION")
+                require(sha256(destination.read_bytes()).hexdigest() == receipt_digest,
+                        "HANDOFF_READBACK_MISMATCH")
+                require(verify_snapshot(rehash_ledger=True) == commit["ledgerSha256"],
+                        "CANONICAL_LEDGER_CHANGED_DURING_PLANNING")
+                return check_slot_clock(anchor, deadline, recorded)
 
             @contextmanager
             def before_commit():
                 yield
-                verify_snapshot()
-                observed_now = datetime.now(UTC)
-                require(committed <= observed_now, "SLOT_CLOCK_ORDER_INVALID")
-                require(observed_now <= deadline, "SLOT_PREPARATION_DEADLINE_EXCEEDED")
+                check_commit_boundary()
 
-            write_handoff(journal, commit, validation=before_commit, directory_fd=directory)
+            binding_digest = write_handoff(journal, commit, validation=before_commit, directory_fd=directory)
+            append_commit_completion(journal, binding_digest, check_commit_boundary)
     except PlanError as error:
         return unknown(error.reason.split()[0])
     except (Rejected, ValueError, OSError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):
