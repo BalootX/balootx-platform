@@ -2978,6 +2978,12 @@ def test_preflight_parses_the_shipped_cutoff_guard(root):
     parser = next(index for index, step in enumerate(steps) if step.get("name") == "Check publication guard JavaScript syntax")
     assert steps[parser - 1]["uses"].startswith("actions/setup-node@")
     assert steps[parser]["run"] == "node --check src/baloot_platform/publishing/cutoff_guard.js"
+    rendered = next(step for step in steps if step.get("name") == "Check rendered publication guard JavaScript syntax")
+    assert rendered["shell"] == "bash"
+    assert "render_cutoff_init_script" in rendered["run"]
+    assert "sys.stdout.write" in rendered["run"]
+    assert rendered["run"].strip().endswith("| node --check")
+    assert "if" not in rendered
     assert "if" not in steps[parser]
     assert "preflight" in jobs["ci-gate"]["needs"]
 
