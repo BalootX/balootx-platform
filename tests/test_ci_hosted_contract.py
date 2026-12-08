@@ -953,10 +953,10 @@ def test_hosted_ci_contract(root):
         "${{ !inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}"
     )
     assert jobs["plan"]["steps"][0]["with"]["fetch-depth"] == 2
-    assert jobs["plan"]["steps"][-1]["env"] == {
-        "PR_BASE": "${{ github.event.pull_request.base.sha }}",
-        "PR_HEAD": "${{ github.event.pull_request.head.sha }}",
-    }
+    plan_env = jobs["plan"]["steps"][-1]["env"]
+    assert set(plan_env) == {"PR_BASE", "PR_HEAD", "PR_HOSTED_SLOT_COUNT"}
+    assert plan_env["PR_BASE"] == "${{ github.event.pull_request.base.sha }}"
+    assert plan_env["PR_HEAD"] == "${{ github.event.pull_request.head.sha }}"
     assert jobs["dependency-review"]["if"] == "github.event_name == 'pull_request'"
     smoke = jobs["python-version-smoke"]
     assert smoke["needs"] == "plan"
