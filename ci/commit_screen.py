@@ -319,7 +319,8 @@ def screen_content(base, commits, event_name, event, candidate):
         hits.update({name for name, matcher in rules[surface] if matcher.search(text)})
 
     entries = set()
-    for commit in commits:
+    for commit, _, _, _, _, message, _ in commits:
+        check("text", message)
         entries.update(changed_entries(commit))
     if event_name == "pull_request":
         # Include the merge preview relative to its base for the prospective squash tree.
@@ -367,8 +368,9 @@ def screen(event_name, event, candidate):
             fields = raw.decode("utf-8").split("\0")[:-1]
     if len(fields) % 7:
         raise ScreenError("Git did not return complete commit records.")
+    commits = list(batched(fields, 7))
     failures = []
-    for sha, author, author_email, committer, committer_email, message, trailers in batched(fields, 7):
+    for sha, author, author_email, committer, committer_email, message, trailers in commits:
         commit_sha(sha)
         for field, pair in (("author", (author, author_email)), ("committer", (committer, committer_email))):
             if identities.get(pair) != "all":
@@ -397,8 +399,8 @@ def screen(event_name, event, candidate):
             failures.append(f"Commit {sha} message: use listed no-reply addresses for attribution.")
     if failures:
         raise ScreenError("\n".join(failures))
-    screen_content(base, fields[::7], event_name, event, candidate)
-    print(f"Screened {len(fields) // 7} commits using the policy at {base}.")
+    screen_content(base, commits, event_name, event, candidate)
+    print(f"Screened {len(commits)} commits using the policy at {base}.")
 
 
 if __name__ == "__main__":

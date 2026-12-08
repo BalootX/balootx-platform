@@ -1002,6 +1002,21 @@ def test_content_screen_checks_only_added_lines_in_a_modified_blob(screen_histor
     assert "zero content matches" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("denied", [False, True])
+def test_content_screen_checks_the_squash_message_on_a_main_push(screen_history, capsys, denied):
+    history = screen_history
+    text = SCREEN_CREDENTIAL if denied else "Clean fixture"
+    head = history.commit(f"Squash fixture\n\n{text}")
+    event = screen_push(history.base, head, branch="main")
+    if denied:
+        with pytest.raises(commit_screen.ScreenError, match="credential=1") as error:
+            commit_screen.screen("push", event, head)
+        assert SCREEN_CREDENTIAL not in str(error.value) + capsys.readouterr().out
+    else:
+        commit_screen.screen("push", event, head)
+        assert "zero content matches" in capsys.readouterr().out
+
+
 def test_commit_screen_workflow_contract(root):
     caller = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
     shared = yaml.safe_load((root / ".github/workflows/commit-screen.yml").read_bytes())
