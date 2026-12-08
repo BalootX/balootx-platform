@@ -1060,6 +1060,16 @@ def test_preflight_checks_committed_package_resources(root):
     assert "preflight" in jobs["ci-gate"]["needs"]
 
 
+def test_preflight_parses_the_shipped_cutoff_guard(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    steps = jobs["preflight"]["steps"]
+    parser = next(index for index, step in enumerate(steps) if step.get("name") == "Check publication guard JavaScript syntax")
+    assert steps[parser - 1]["uses"].startswith("actions/setup-node@")
+    assert steps[parser]["run"] == "node --check src/baloot_platform/publishing/cutoff_guard.js"
+    assert "if" not in steps[parser]
+    assert "preflight" in jobs["ci-gate"]["needs"]
+
+
 REVIEW_TEST_MODULE = "tests/test_coverage_case.py"
 REVIEW_TEST_SOURCE = "def test_existing(example):\n    assert example == (1, 2)\n"
 REVIEW_TEST_ADDITION = "\n\ndef test_added():\n    assert (1, 2)[0] == 1\n"

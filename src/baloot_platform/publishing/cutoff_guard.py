@@ -39,7 +39,7 @@ def render_cutoff_init_script(deadline_utc: str, *, uncertainty_ms: int, authori
         "authorization_token": authorization_token,
     }
     script = files(__package__).joinpath("cutoff_guard.js").read_text(encoding="utf-8")
-    return f"{script}({json.dumps(config)});\n"
+    return f"(() => {{\n{script}\ninstallCutoffGuard({json.dumps(config)});\n}})();\n"
 
 
 def cutoff_handshake_script() -> str:

@@ -240,6 +240,8 @@ The [viewer-seat workflow](.github/workflows/viewer-seat-proof.yml) can run the 
 
 ### Browser publication cutoff
 
+Hosted preflight parses the checked-in guard with Node before the browser jobs run. The synthetic browser spec also loads the exact file as a script and verifies that it arms before input.
+
 Render the [cutoff init script](src/baloot_platform/publishing/cutoff_guard.py) from the verified handoff's `deadline_utc`, the uncertainty margin and a fresh host-generated authorization token. Register it with `page.addInitScript` before navigation on the owned Chromium page. Playwright installs it through per-target auto-attach, before site scripts run in each new document. Use a fresh page for a different deadline. Both host and page close admission at the sealed deadline minus the [reviewed admission margin](src/baloot_platform/publishing/cutoff_policy.json).
 
 Call `readCutoffHandshake` in the [Playwright host](src/baloot_platform/publishing/cutoff_handshake.js) with the independently resolved live target and its control locator, expected version, deadline digest, admission margin and trusted desktop touch-emulation state. The collector checks the Chromium census against current frame readbacks and records the control's CDP frame, target, document and node identities. The guard's `identify` method supplies the document and node IDs for the native target. Only `READY` permits `authorizeCutoffTarget` with the matching token and control. Hold on a missing read, an unarmed frame or target, a changed document or control, unknown touch-emulation state, or any touch capability. Recheck the live handshake before the host authorizes each native press and release.

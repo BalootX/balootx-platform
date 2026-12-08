@@ -1,6 +1,7 @@
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
 import {expect, test, type Frame, type Locator, type Page} from '@playwright/test';
 
 const deadlineUtc = '2040-01-01T00:00:10Z';
@@ -10,6 +11,7 @@ const digest = createHash('sha256').update(deadlineUtc, 'ascii').digest('hex');
 const token = 'f'.repeat(64);
 const topUrl = 'http://127.0.0.1/cutoff-fixture/top';
 const leafUrl = 'http://127.0.0.1/cutoff-fixture/leaf';
+const checkedInGuard = new URL('../../../publishing/cutoff_guard.js', import.meta.url);
 
 type Target = {tab_id: string; document_id: string; target_id: string};
 type GuardEvent = {type: string; state: string; reason: string | null; blocked: boolean; remaining_ms: number; phase?: string};
@@ -77,7 +79,7 @@ type CutoffHost = {
 declare global {
   interface Window {
     __balootCutoffGuard?: {
-      read(): {document_id: string};
+      read(): {version: number; deadline_sha256: string; armed: boolean; document_id: string};
       identify(control: Element): {document_id: string; control_id: string} | null;
       observations(): GuardEvent[];
     };
@@ -141,6 +143,7 @@ print(json.dumps([
 ]))
 `, deadlineUtc, token], {encoding: 'utf8'});
   const [init, collector, admitMargin] = JSON.parse(output) as [string, string, number];
+  expect(init).toContain(readFileSync(checkedInGuard, 'utf8'));
   initScript = init;
   host = new Function(`return ${collector}`)();
   margin = admitMargin;
@@ -229,6 +232,35 @@ function events(frame: Frame) {
 function observations(frame: Frame) {
   return frame.evaluate(() => window.__balootCutoffGuard!.observations());
 }
+
+test('arms the checked-in guard bytes before the first input', async ({page}) => {
+  const url = 'http://127.0.0.1/cutoff-fixture/shipped';
+  const asset = new URL('guard.js', url).href;
+  const config = {
+    deadline_ms: deadline, deadline_sha256: digest, uncertainty_ms: margin + 25,
+    admit_margin_ms: margin, authorization_token: token,
+  };
+  await page.route(asset, route => route.fulfill({path: fileURLToPath(checkedInGuard), contentType: 'text/javascript'}));
+  await page.route(url, route => route.fulfill({contentType: 'text/html', body: `<!doctype html>
+    <script src="guard.js"></script>
+    <script>installCutoffGuard(${JSON.stringify(config)});</script>
+    <button type="button" onclick="this.dataset.activated = 'yes'">Post</button>`}));
+
+  const loaded = page.waitForResponse(asset);
+  await page.goto(url);
+  expect(await (await loaded).body()).toEqual(readFileSync(checkedInGuard));
+  expect(await page.evaluate(() => window.__balootCutoffGuard?.read())).toMatchObject({
+    version: 1, deadline_sha256: digest, armed: true,
+  });
+  expect(await observations(page.mainFrame())).toEqual([]);
+
+  const button = postButton(page.mainFrame());
+  await button.click();
+  expect(await button.getAttribute('data-activated')).toBeNull();
+  expect(await observations(page.mainFrame())).toContainEqual(expect.objectContaining({
+    type: 'click', blocked: true, reason: 'NOT_AUTHORIZED',
+  }));
+});
 
 test('keeps pre-handshake input closed and blocks the margin and deadline ticks', async ({page}) => {
   const frame = await openFixture(page);
