@@ -2538,31 +2538,40 @@ def test_scheduled_slot_receiver_refuses_delayed_prepared_response(slot_commit_j
 
 def test_scheduled_slot_reuse_rejects_twelve_millisecond_step_across_fsync(slot_commit_job, monkeypatch):
     job = slot_commit_job
-    offset_ms = 0
+    rolled_back = False
 
     def full_width_sample(bound_ns):
         before = job.clock.tick
         job.clock.tick += bound_ns
-        utc = job.clock.now + timedelta(microseconds=(before + bound_ns // 2) // 1000,
-                                        milliseconds=offset_ms)
+        read_ns = bound_ns * 9 // 10 if rolled_back else bound_ns // 2
+        utc = job.clock.now + timedelta(microseconds=(before + read_ns) // 1000,
+                                        milliseconds=-12 if rolled_back else 0)
         return shadow.require_clock_sample(shadow.ClockSample(before, utc, job.clock.tick), bound_ns)
 
     monkeypatch.setattr(shadow, "clock_sample", full_width_sample)
     assert job.execute()[0] == 0
-    offset_ms = 4
     verified_reuse = shadow.verify_prepared
     checked = []
 
-    def verify_then_step(*args, **kwargs):
-        nonlocal offset_ms
+    def track_verification(*args, **kwargs):
         sample = verified_reuse(*args, **kwargs)
         checked.append(sample)
-        offset_ms = -8
         return sample
 
-    monkeypatch.setattr(shadow, "verify_prepared", verify_then_step)
+    fsync = os.fsync
+    frame = job.commit.stat()
+
+    def step_during_frame_sync(fd):
+        nonlocal rolled_back
+        fsync(fd)
+        opened = os.fstat(fd)
+        if checked and (opened.st_dev, opened.st_ino) == (frame.st_dev, frame.st_ino):
+            rolled_back = True
+
+    monkeypatch.setattr(shadow, "verify_prepared", track_verification)
+    monkeypatch.setattr(os, "fsync", step_during_frame_sync)
     code, outcome = job.execute()
-    assert len(checked) == 1
+    assert rolled_back and len(checked) == 1
     assert (code, outcome["outcome"], outcome["reason"], outcome["submissionAttempts"]) == (
         1, "UNKNOWN", "SLOT_CLOCK_ORDER_INVALID", 0,
     )
