@@ -210,21 +210,25 @@ Then add `What:` for the change, `Why:` for the reason, `Test:` for the test or 
 
 ### Historical V17 evidence
 
-The retired **baseline builder** deterministically initialized the
-`numpy_multitask_linear_v17_baseline` model at version `17.0.0` with default
-seed `17001`. It wrote `numpy_multitask_linear_v17.npz` and a manifest that
-records the seed and the SHA-256 of the artifact bytes. The model was
-untrained and ineligible for promotion.
+The retired **baseline builder** deterministically initialized an untrained
+model from a seed (default `17001`). It wrote `numpy_multitask_linear_v17.npz`
+with float32 policy, belief, value, and intention weights. Its `manifest.json`
+identified the model as `numpy_multitask_linear_v17_baseline` version `17.0.0`,
+recorded the seed and the SHA-256 of the artifact bytes, and marked the model
+ineligible for promotion. The default output directory was
+`release/models/v17-baseline`.
 
 ```sh
 git show 4536821a3b64e4a4e9207bc9115f4d26a4bcb0d0:scripts/build_baseline_model_v17.py
 ```
 
-The retired **self-play league runner** produced `release/selfplay-league-v17.json`
-by comparing lowest-legal and highest-legal action baselines on identical
-seeded boards. The report records per-board seeds, score margins, step counts
-and the league snapshot. Its strength claim was limited to baseline pipeline
-validation.
+The retired **self-play league runner** ran each seeded Hokum board separately
+with the lowest-legal and highest-legal action baselines. It ran at least two
+boards and used 16 by default, with consecutive seeds starting at `17000`.
+Its JSON report, written to `release/selfplay-league-v17.json` by default,
+recorded per-board seeds, North–South minus East–West match points, decision
+counts, and the league snapshot. Its strength claim was limited to baseline
+pipeline validation.
 
 ```sh
 git show 4536821a3b64e4a4e9207bc9115f4d26a4bcb0d0:scripts/run_selfplay_league_v17.py
