@@ -149,9 +149,11 @@ because Git can change the bytes of pinned inputs during checkout. Hosted
 preflight checks that the policy covers the nightly workflow's repository
 inputs, including the native configure tree, the active bundle's analysis and
 belief profiles, and Remotion's complete public asset directory, which the
-bundler copies recursively. The check follows imports and file reads, including
-paths passed through local variables and research receipt fields. It treats
-citation-only receipt values as metadata.
+bundler copies recursively. The check treats tracked paths found in reachable
+source as possible inputs. This includes literals in containers, aliases and
+paths that match an interpolated expression. Paths with ambiguous use remain
+covered, so changes to referenced test and documentation files can make an
+older pool ineligible.
 [Pickup policy](../scripts/render-kickoff.json)
 
 Pickup holds with `PUBLIC_POOL_NOT_CURRENT_MAIN` for a producing-path change,
