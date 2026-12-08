@@ -2144,7 +2144,9 @@ def run_scored_search(
         now = clock
         if cross_cutoff_after_read:
             cross_cutoff_after_read = False
-            advance(deadline - deadline / nightly.PROVISIONAL_FILL_BUDGET_DIVISOR - now)
+            advance(
+                deadline - deadline * nightly.PROVISIONAL_FILL_RESERVE_SHARE - now
+            )
         return now
 
     def prefixes(*_):
@@ -2153,6 +2155,8 @@ def run_scored_search(
         for play, (mechanism, base, *options) in enumerate(positions):
             name = f"{deal}.{play}"
             if name == cutoff_crossing_candidate:
+                # fill_order() reads prioritizing_score_supply() before iterating
+                # prefixes, so the next monotonic() call is the dispatch-site read.
                 cross_cutoff_after_read = True
             hints, seconds, refuses = options or ({mechanism}, 1, False)
             yield (
@@ -2380,7 +2384,13 @@ def test_dispatch_crossing_fill_cutoff_keeps_the_priority_cutoff(
     tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
 ):
     lead, capture = "LEAD", "FOLLOW_SUIT_CAPTURE"
-    deals = [[(lead, 59, {lead}, 19, False)], [(capture, 60)]] + [[]] * 3
+    # At deadline=30 and target=5, fill_start() is 30 * (1 - 0.72) = 8.4.
+    # Deal 0 finishes at t=7 (< 8.4), and Deal 1 scores in 0s so it can only
+    # defer if the dispatch-time crossing enforces priority_cutoff.
+    deals = [
+        [(lead, 59, {lead}, 7, False)],
+        [(capture, 60, {capture}, 0, False)],
+    ] + [[]] * 3
     index, events = run_scored_search(
         monkeypatch,
         tmp_path / "shard",
@@ -2395,6 +2405,7 @@ def test_dispatch_crossing_fill_cutoff_keeps_the_priority_cutoff(
     first, preferred = index["candidates"]
     assert index["qualified"] == [first["id"]]
     assert preferred["reasons"] == ["time_budget"]
+    assert events.index(("score", "1.0")) < events.index(("render", "0.0"))
     assert events.index(("render", "0.0")) < events.index(("bundle", "1.0"))
 
 
@@ -2402,7 +2413,11 @@ def test_backfill_reaching_target_skips_provisional_extra_clip(
     tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
 ):
     lead, capture = "LEAD", "FOLLOW_SUIT_CAPTURE"
-    deals = [[(lead, 59)]] * 4 + [[(capture, 59)], [(capture, 60)]]
+    deals = (
+        [[(lead, 59)]] * 3
+        + [[(lead, 59, {lead}, 34, False)]]
+        + [[(capture, 59)], [(capture, 60)]]
+    )
     index, events = run_scored_search(
         monkeypatch,
         tmp_path / "shard",
@@ -2410,8 +2425,7 @@ def test_backfill_reaching_target_skips_provisional_extra_clip(
         pool_binding,
         audio_finishing_receipt,
         target=4,
-        deadline=30,
-        render_seconds={"2.0": 16},
+        deadline=45,
     )
     expected = ["0.0", "1.0", "2.0", "3.0", "5.0"]
     assert [name for stage, name in events if stage == "render"] == expected
@@ -2675,11 +2689,21 @@ def test_score_priority_uses_only_the_remaining_round_time_and_video_budget(
     audio_finishing_receipt,
     mode,
 ):
-    lead, capture, discard = "LEAD", "FOLLOW_SUIT_CAPTURE", "VOID_OFF_SUIT_DISCARD"
-    target, deadline = 5, 33
-    deals = [[(lead, 60, {lead}, 20, False)]] + [[(lead, 60)]] * 4
+    lead, capture, discard, underplay = (
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "VOID_OFF_SUIT_DISCARD",
+        "FOLLOW_SUIT_UNDERPLAY",
+    )
+    target, deadline = 5, 50
+    deals = [[(lead, 60, {lead}, 36, False)]] + [[(lead, 60)]] * 4
     if mode == "enough":
-        deals[:3] = [[(lead, 60, {lead}, 19, False)], [(capture, 60)], [(discard, 60)]]
+        deals[:4] = [
+            [(lead, 60, {lead}, 10, False)],
+            [(capture, 60)],
+            [(discard, 60)],
+            [(underplay, 60)],
+        ]
     if mode == "one_round":
         target, deals = 1, [[(lead, 59)]]
     else:
@@ -2687,7 +2711,7 @@ def test_score_priority_uses_only_the_remaining_round_time_and_video_budget(
         # slot. Its score reaches the deadline in the deadline case.
         deals += [
             [(lead, 60)],
-            [(capture, 59, {capture}, 1 if mode != "deadline" else 4, False)],
+            [(capture, 59, {capture}, 1 if mode != "deadline" else 5, False)],
             [(capture, 60)],
             [(discard, 60)],
             [(capture, 60)],
@@ -2704,7 +2728,7 @@ def test_score_priority_uses_only_the_remaining_round_time_and_video_budget(
     )
     expected = [f"{i}.0" for i in range(target)] + (["7.0"] if mode == "extra" else [])
     if mode == "enough":
-        expected[:2] = reversed(expected[:2])
+        expected = ["1.0", "2.0", "3.0", "0.0", "4.0"]
     assert [name for stage, name in events if stage == "render"] == expected
     assert (
         len(index["qualified"])
@@ -2719,6 +2743,297 @@ def test_score_priority_uses_only_the_remaining_round_time_and_video_budget(
     }
     assert [name for stage, name in events if stage == "score"] == expected_scored[mode]
     assert index.get("stopReason") == ("time_budget" if mode == "deadline" else None)
+
+
+def test_search_holds_provisional_leads_so_late_score_qualified_nonlead_renders_in_budget(
+    tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
+):
+    lead, capture, discard, underplay = (
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "VOID_OFF_SUIT_DISCARD",
+        "FOLLOW_SUIT_UNDERPLAY",
+    )
+    deals = [
+        [(lead, 63.0)],
+        [(discard, 46.0)],
+        [(lead, 55.0)],
+        [(capture, 47.0)],
+        [(lead, 64.0)],
+        [(capture, 62.7)],
+        [(discard, 62.3)],
+        [(underplay, 61.5)],
+    ]
+    render_seconds = {f"{i}.0": 18 for i in range(len(deals))}
+    index, events = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard",
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=5,
+        deadline=100,
+        render_seconds=render_seconds,
+        alarm=True,
+    )
+    rows = {row["id"]: row for row in index["candidates"]}
+    admitted = [rows[key] for key in index["qualified"]]
+    assert index.get("stopReason") is None
+    assert len(admitted) == 5
+    # All three late score-qualified non-LEAD clips render before provisional fill.
+    rendered = [name for stage, name in events if stage == "render"]
+    assert rendered[:3] == ["5.0", "6.0", "7.0"]
+    assert rendered[3] == "4.0"
+    assert sum(
+        nightly.supplies_score_qualified_nonlead(
+            row["scoreInputs"]["mechanism"], row["scorecard"]
+        )
+        for row in admitted
+    ) == 3
+    assert {
+        row["scoreInputs"]["mechanism"]
+        for row in admitted
+        if row["scoreInputs"]["mechanism"] != lead
+    } == {capture, discard, underplay}
+    assert sum(row["scoreInputs"]["mechanism"] == lead for row in admitted) == 1
+
+
+def test_provisional_backfill_prefers_missing_nonlead_mechanisms_and_higher_base_over_fifo_leads(
+    tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
+):
+    lead, capture, discard, underplay, ruff = (
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "VOID_OFF_SUIT_DISCARD",
+        "FOLLOW_SUIT_UNDERPLAY",
+        "TRUMP_RUFF",
+    )
+    deals = [
+        [(lead, 48.0)],
+        [(capture, 50.2), (underplay, 54.6)],
+        [(lead, 64.0)],
+        [(ruff, 52.5)],
+        [(discard, 47.0)],
+    ]
+    index, events = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard",
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=4,
+        deadline=60,
+    )
+    rendered = [name for stage, name in events if stage == "render"]
+    # Unseen non-LEAD mechanisms fill in descending base order, followed by the
+    # highest base-score LEAD anchor rather than the earlier FIFO LEAD or lower-base capture.
+    assert rendered == ["1.1", "3.0", "4.0", "2.0"]
+    assert len(index["qualified"]) == 4
+    for stage in ("round_proof", "viewer_proof", "replay", "score"):
+        assert events.count((stage, "1.1")) == 1
+        assert events.count((stage, "2.0")) == 1
+
+
+def test_shard_complementary_priorities_and_lead_skip_expand_nonlead_mechanism_spread(
+    tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
+):
+    lead, capture, discard, underplay, ruff = (
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "VOID_OFF_SUIT_DISCARD",
+        "FOLLOW_SUIT_UNDERPLAY",
+        "TRUMP_RUFF",
+    )
+    assert nightly.COMPLEMENTARY_MECHANISMS == {
+        1: discard,
+        2: ruff,
+        3: underplay,
+    }
+    # Shard 2 prioritizes TRUMP_RUFF in its complementary window before falling back to LEAD.
+    ruff_deals = [
+        [(lead, 64.0), (ruff, 61.0)],
+        [(capture, 62.0)],
+        [(discard, 61.0)],
+        [(underplay, 60.5)],
+    ]
+    shard2, events2 = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard-2",
+        ruff_deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=3,
+        shard=2,
+        deadline=60,
+    )
+    assert [name for stage, name in events2 if stage == "render"][0] == "0.1"
+    assert ("round_proof", "0.0") not in events2
+    assert shard2["mechanismCounts"]["qualifiedWithoutVariety"][ruff] == 1
+
+    # Once a shard has buffered target provisional deals including a V=0-capable LEAD anchor,
+    # subsequent LEAD-only deals are skipped during non-LEAD score discovery.
+    skip_deals = [
+        [(lead, 64.0)],
+        [(lead, 55.0)],
+        [(lead, 54.0)],
+        [(lead, 53.0)],
+        [(lead, 52.0)],
+        [(lead, 65.0)],
+        [(capture, 62.0)],
+        [(discard, 61.5)],
+        [(underplay, 60.5)],
+    ]
+    shard0, events0 = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard-0",
+        skip_deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=5,
+        shard=0,
+        deadline=100,
+    )
+    assert ("round_proof", "5.0") not in events0
+    assert ("score", "5.0") not in events0
+    assert [name for stage, name in events0 if stage == "render"][:3] == [
+        "6.0",
+        "7.0",
+        "8.0",
+    ]
+    assert shard0["mechanismCounts"]["qualifiedWithoutVariety"] == {
+        capture: 1,
+        discard: 1,
+        underplay: 1,
+        lead: 1,
+    }
+
+
+def test_four_shard_pool_yields_score_qualified_nonlead_spread_and_preserves_seal_gates(
+    tmp_path,
+    monkeypatch,
+    pool_binding,
+    audio_finishing_receipt,
+    first_audio_probe_standin,
+    capsys,
+):
+    lead, capture, discard, underplay, ruff = (
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "VOID_OFF_SUIT_DISCARD",
+        "FOLLOW_SUIT_UNDERPLAY",
+        "TRUMP_RUFF",
+    )
+    shards = tmp_path / "shards"
+    shard_deals = {
+        0: [
+            [(lead, 64.0)],
+            [(discard, 46.0)],
+            [(lead, 56.0)],
+            [(capture, 47.0)],
+            [(lead, 63.0)],
+            # Gate-failing non-LEAD must stay rejected fail-closed.
+            [(capture, 66.0, {capture}, 1, True)],
+            [(capture, 62.7)],
+            [(discard, 61.5)],
+        ],
+        1: [
+            [(lead, 63.5)],
+            [(capture, 50.2), (underplay, 54.6)],
+            [(lead, 58.0)],
+            [(discard, 62.7)],
+            [(lead, 57.0)],
+            [(discard, 62.3)],
+        ],
+        2: [
+            [(lead, 63.8)],
+            [(lead, 48.3)],
+            [(discard, 48.0)],
+            [(lead, 62.0), (ruff, 61.2)],
+            [(capture, 66.0)],
+            [(ruff, 52.3)],
+        ],
+        3: [
+            [(lead, 64.7)],
+            [(lead, 55.7)],
+            [(lead, 54.0)],
+            [(underplay, 61.8)],
+            [(capture, 60.3)],
+            [(discard, 62.3)],
+        ],
+    }
+    for shard, deals in shard_deals.items():
+        render_seconds = {
+            f"{deal}.{play}": 14
+            for deal, positions in enumerate(deals)
+            for play in range(len(positions))
+        }
+        index, _ = run_scored_search(
+            monkeypatch,
+            shards / f"shard-{shard}",
+            deals,
+            pool_binding,
+            audio_finishing_receipt,
+            target=5,
+            shard=shard,
+            deadline=100,
+            render_seconds=render_seconds,
+            alarm=True,
+        )
+        assert index["status"] == "passed"
+    pool = tmp_path / "pool"
+    nightly.seal_pool(shards, pool, **pool_binding)
+    log = capsys.readouterr().out
+    sealed, _ = picker.verified_pool(pool)
+    assert sealed["status"] == "NEVER_POST" and sealed["postingAuthorized"] is False
+    assert len(sealed["qualified"]) >= nightly.MINIMUM_POOL_SIZE
+    score_qualified_nonlead = [
+        row
+        for row in sealed["candidates"]
+        if nightly.supplies_score_qualified_nonlead(
+            row["scoreInputs"]["mechanism"], row["scorecard"]
+        )
+    ]
+    nonlead_mechanisms = {
+        row["scoreInputs"]["mechanism"]
+        for row in sealed["candidates"]
+        if row["scoreInputs"]["mechanism"] != lead
+    }
+    assert len(score_qualified_nonlead) >= 6
+    assert len(nonlead_mechanisms) >= 3
+    assert sum(row["scoreInputs"]["mechanism"] == lead for row in sealed["candidates"]) <= 6
+    assert f"score_qualified_nonlead={len(score_qualified_nonlead)}" in log
+    assert f"nonlead_mechanisms={len(nonlead_mechanisms)}" in log
+
+    # Verify the sealed pool clears Policy C for 2 days + 2 distinct reserves even at V=0.
+    captions = [f"synthetic-caption-{i}" for i in range(picker.PICKS)]
+    gate = SimpleNamespace(
+        CONFIRMED="CONFIRMED",
+        variety_windows=lambda chronology: ([entry[2] for entry in chronology], ()),
+        check_history=lambda _known, _captions, latest, _forbidden, binding, _chronology: (
+            ["CONSECUTIVE_MECHANISM"]
+            if binding["opener"]["mechanism"] == latest[-1]["mechanism"]
+            else [],
+            0,
+        ),
+        check_score=lambda base, *_: ["SCORE_BELOW_60"] if base < 60 else [],
+    )
+    picker_rows = [
+        {
+            **row,
+            "scoreInputs": {
+                **row["scoreInputs"],
+                "contract": row.get("contract", "sun"),
+                "trickBand": "16-23",
+            },
+        }
+        for row in sealed["candidates"]
+    ]
+    stamp = datetime(2026, 1, 1, tzinfo=UTC)
+    for previous in nightly.PublicPlayMechanism:
+        live = ([], set(), [], [], [(stamp, stamp, {"mechanism": previous.value})], [])
+        days, reserves = picker.select(gate, picker_rows, captions, live)
+        assert [len(day) for day in days] == [4, 4]
+        assert len(reserves) >= 2 and len({row["mechanism"] for row in reserves}) >= 2
 
 
 @pytest.mark.parametrize(
