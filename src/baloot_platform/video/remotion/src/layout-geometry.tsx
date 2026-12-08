@@ -15,8 +15,9 @@ const selectors = {
   callouts: ".call, .ptray-label, .project-badge",
 };
 
-function visibleBounds(element: Element, root: Element) {
-  const rects = [element, ...Array.from(element.querySelectorAll("*"))].filter(node => {
+function visibleBounds(element: Element, root: Element, includeDescendants = true) {
+  const nodes = includeDescendants ? [element, ...Array.from(element.querySelectorAll("*"))] : [element];
+  const rects = nodes.filter(node => {
     const visibility = getComputedStyle(node).visibility;
     if (visibility === "hidden" || visibility === "collapse") return false;
     for (let ancestor: Element | null = node; ancestor; ancestor = ancestor.parentElement) {
@@ -66,7 +67,8 @@ export const LayoutGeometryArtifact: React.FC<{
       const scaleY = bundle.render.height / height;
       const roles = Object.fromEntries(Object.entries(selectors).map(([role, selector]) => {
         const items = Array.from(root.querySelectorAll(selector), (element, index) => {
-          const rect = visibleBounds(element, root);
+          // The answer panel clips its contents, including the full-width SVG pattern.
+          const rect = visibleBounds(element, root, role !== "answerBadge");
           return {id: `${role}:${index}`, visible: rect.visible,
             left: (rect.left - left) * scaleX, top: (rect.top - top) * scaleY,
             right: (rect.right - left) * scaleX, bottom: (rect.bottom - top) * scaleY};
