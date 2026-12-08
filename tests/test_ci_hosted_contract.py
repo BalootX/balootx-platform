@@ -3956,62 +3956,82 @@ def test_file_receipts_reject_unexpected_skip_xfail_and_xpass(phase):
         isolated.validate_execution(receipt, allowed)
 
 
+PROTECTED_HOSTED_PREFIX = (
+    "balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || "
+    "github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}"
+)
+PLANNED_HOSTED_PREFIX = "${{ needs.plan.outputs.hosted-group-prefix }}"
+PLANNED_HOSTED_SLOT = "${{ fromJSON(needs.plan.outputs.hosted-job-slots)"
+# These jobs start before planning, must report even if planning fails, or only run outside PRs.
+FIXED_HOSTED_SLOTS = {
+    "plan": 1, "preflight": 2, "dependency-review": 3, "ci-gate": 2, "qa-journey": 3, "dev-runtime": 4,
+}
+
+
+def planned_hosted_slot(job_id, job):
+    group = job["concurrency"]["group"]
+    if job_id in FIXED_HOSTED_SLOTS:
+        assert group == f"{PROTECTED_HOSTED_PREFIX}{FIXED_HOSTED_SLOTS[job_id]}", job_id
+        return "fixed"
+
+    needs = job["needs"]
+    assert needs == "plan" or isinstance(needs, list) and "plan" in needs, job_id
+    prefix = PLANNED_HOSTED_PREFIX + PLANNED_HOSTED_SLOT
+    if "matrix" not in job.get("strategy", {}):
+        assert group == prefix + f".single['{job_id}'] }}}}", (job_id, group)
+        return "single"
+    family = "media" if job_id == "media-render" else "producer"
+    assert group == prefix + f".{family}[strategy.job-index] }}}}", (job_id, group)
+    return family
+
+
 def test_hosted_workflows_give_main_and_merge_groups_four_separate_slots(root):
     workflow_dir = root / ".github/workflows"
     workflows = sorted([*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")])
     assert workflows
     local_workflows = {f"./.github/workflows/{path.name}" for path in workflows}
-    slots = {str(slot) for slot in range(1, 5)}
-    matrix_slot = "${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}"
-    ci_matrix_slot = re.compile(
-        r"\$\{\{\s*fromJSON\(needs\.plan\.outputs\.hosted-matrix-slots\)"
-        r"\.(producer|media)\[strategy\.job-index\]\s*\}\}"
-    )
-    protected_namespace = (
-        "${{ github.event_name == 'merge_group' && 'merge-' || "
-        "github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}"
-    )
+    legacy_matrix_slot = "balootx-hosted-${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}"
+    mapping = ci_scope.hosted_job_slots(None)
+    single_jobs = set()
     used_slots = set()
 
     for workflow in workflows:
         if workflow.name in {"commit-screen.yml", "main-fast.yml"}:
             continue
-        prefix = "balootx-hosted-"
-        if workflow.name == "ci.yml":
-            prefix += protected_namespace
         jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
+        if workflow.name == "ci.yml":
+            assert jobs["plan"]["outputs"]["hosted-group-prefix"] == PROTECTED_HOSTED_PREFIX
         for job_id, job in jobs.items():
             if "uses" in job:
                 assert job["uses"] in local_workflows
                 assert "concurrency" not in job, (workflow.name, job_id)
                 continue
-
             rule = job["concurrency"]
             assert rule["queue"] == "max" and not rule.get("cancel-in-progress"), (workflow.name, job_id)
-            group = rule["group"]
-            assert group.startswith(prefix), (workflow.name, job_id, group)
-            slot = group[len(prefix):]
-            if workflow.name == "ci.yml" and ci_matrix_slot.fullmatch(slot):
-                assert "plan" in job["needs"], job_id
-                assert "matrix" in job["strategy"], job_id
-            elif workflow.name != "ci.yml" and slot == matrix_slot:
+
+            if workflow.name == "ci.yml":
+                family = planned_hosted_slot(job_id, job)
+                if family == "single":
+                    single_jobs.add(job_id)
+                    used_slots.add(mapping[family][job_id])
+                elif family == "fixed":
+                    used_slots.add(FIXED_HOSTED_SLOTS[job_id])
+            elif rule["group"] == legacy_matrix_slot:
                 assert "matrix" in job["strategy"], (workflow.name, job_id)
             else:
-                assert slot in slots, (workflow.name, job_id, group)
-                if workflow.name == "ci.yml":
-                    used_slots.add(slot)
+                assert rule["group"] in {f"balootx-hosted-{n}" for n in range(1, 5)}, (workflow.name, job_id)
 
-    assert used_slots == slots
-    original_order = [1, 2, 3, 4] * 2
-    for mapping in ci_scope.hosted_matrix_slots(None).values():
-        assert mapping[:8] == original_order and set(mapping[8:]) == {4}
+    assert single_jobs == set(mapping["single"])
+    assert used_slots == set(range(1, 5))
+    for family in ("producer", "media"):
+        assert mapping[family][:8] == [1, 2, 3, 4] * 2 and set(mapping[family][8:]) == {4}
 
 
 def test_pr_heavy_jobs_use_exactly_the_configured_slots(root, tmp_path, monkeypatch):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     plan = jobs["plan"]
     step = next(step for step in plan["steps"] if step.get("id") == "plan")
-    assert plan["outputs"]["hosted-matrix-slots"] == "${{ steps.plan.outputs.hosted-matrix-slots }}"
+    assert plan["outputs"]["hosted-job-slots"] == "${{ steps.plan.outputs.hosted-job-slots }}"
     configured = int(step["env"]["PR_HOSTED_SLOT_COUNT"])
     outputs = tmp_path / "outputs"
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
@@ -4024,35 +4044,40 @@ def test_pr_heavy_jobs_use_exactly_the_configured_slots(root, tmp_path, monkeypa
         outputs.write_text("", encoding="utf-8")
         ci_scope.main()
         key, value = outputs.read_text(encoding="utf-8").strip().split("=", 1)
-        assert key == "hosted-matrix-slots"
+        assert key == "hosted-job-slots"
         mapping = json.loads(value)
         available = set(range(1, count + 1))
-        assert all(set(slots) <= available for slots in mapping.values())
         used_slots = set()
         for job_id, job in jobs.items():
             if "uses" in job:
                 continue
-            group = job["concurrency"]["group"]
-            matrix_group = re.search(r"hosted-matrix-slots\)\.(producer|media)\[strategy\.job-index\]", group)
-            if not matrix_group:
-                used_slots.add(int(group[-1]))
-                continue
-            matrix = job["strategy"]["matrix"]
-            if "include" in matrix:
-                size = len(matrix["include"])
+            family = planned_hosted_slot(job_id, job)
+            if family == "fixed":
+                slots = [FIXED_HOSTED_SLOTS[job_id]]
+            elif family == "single":
+                slots = [mapping[family][job_id]]
             else:
-                size = 1
-                for axis in matrix.values():
-                    if isinstance(axis, str):
-                        pr_values = re.fullmatch(r"\$\{\{ fromJSON\(github.event_name == 'pull_request' "
-                                                 r"&& '([^']+)' \|\| '[^']+'\) \}\}", axis)
-                        assert pr_values, (job_id, axis)
-                        axis = json.loads(pr_values[1])
-                    size *= len(axis)
-            slots = mapping[matrix_group[1]][:size]
-            assert len(slots) == size, job_id
+                matrix = job["strategy"]["matrix"]
+                if "include" in matrix:
+                    size = len(matrix["include"])
+                else:
+                    size = 1
+                    for axis in matrix.values():
+                        if isinstance(axis, str):
+                            pr_values = re.fullmatch(r"\$\{\{ fromJSON\(github.event_name == 'pull_request' "
+                                                     r"&& '([^']+)' \|\| '[^']+'\) \}\}", axis)
+                            assert pr_values, (job_id, axis)
+                            axis = json.loads(pr_values[1])
+                        size *= len(axis)
+                slots = mapping[family][:size]
+                assert len(slots) == size, job_id
+            assert set(slots) <= available, (job_id, slots, count)
             used_slots.update(slots)
         assert used_slots == available
+
+        heavy_jobs = ("foundry", "sdks", "native-build", "remotion-image-parity")
+        heavy_slots = {mapping["single"][job] for job in heavy_jobs}
+        assert len(heavy_slots) == len(heavy_jobs)
 
 
 def test_code_coverage_report_reuses_one_required_shard_artifact(root):
@@ -4153,7 +4178,7 @@ def test_merge_group_plan_binds_checkout_and_event_context(tmp_path, monkeypatch
     ci_scope.main()
     pairs = dict(line.split("=", 1) for line in outputs.read_text(encoding="utf-8").splitlines())
     assert {key: json.loads(value) for key, value in pairs.items()} == {
-        **ci_scope.current_plan(), "hosted-matrix-slots": ci_scope.hosted_matrix_slots(None),
+        **ci_scope.current_plan(), "hosted-job-slots": ci_scope.hosted_job_slots(None),
     }
     outputs.unlink()
     for key, wrong in (("GITHUB_REF", "refs/heads/main"), ("GITHUB_SHA", base_sha)):
@@ -4179,7 +4204,7 @@ def test_scheduled_plan_requires_protected_main_and_the_event_checkout(tmp_path,
     ci_scope.main()
     pairs = dict(line.split("=", 1) for line in outputs.read_text(encoding="utf-8").splitlines())
     assert {key: json.loads(value) for key, value in pairs.items()} == {
-        **ci_scope.current_plan(), "hosted-matrix-slots": ci_scope.hosted_matrix_slots(None),
+        **ci_scope.current_plan(), "hosted-job-slots": ci_scope.hosted_job_slots(None),
     }
     outputs.unlink()
     for key, value, error in (

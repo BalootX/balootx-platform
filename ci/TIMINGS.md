@@ -41,7 +41,7 @@ The screening workflow gives topic pushes, PRs, main pushes and merge groups sep
 
 ## PR hosted job slots
 
-The standing PR heavy-pool size is five, temporarily raised to ten. Set `PR_HOSTED_SLOT_COUNT` back to five after the number of pending PR jobs stays below 20 for two hours, by 2026-12-11 at 10:00 UTC at the latest, or immediately if the runner capacity owner reports that the borrowed slots are delaying a release cut. Main-push and merge-group jobs each keep four keys. Other CI events share the first four standard keys with PR jobs. [Configured workflow](../.github/workflows/ci.yml)
+The standing PR heavy-pool size is five, temporarily raised to ten. Set `PR_HOSTED_SLOT_COUNT` back to five when pending PR jobs stay under 20 for 2 h, by 2026-12-11T10:00Z at the latest, or immediately if the release-cut CI queues. Main-push and merge-group jobs each keep four keys. Other CI events share the first four standard keys with PR jobs. [Configured workflow](../.github/workflows/ci.yml)
 
 With only the screening split, the workflow configuration could demand 18 runners at once (12 CI slots, four screening keys and two main fast guard jobs), or 23 with one five-job managed CodeQL run. The temporary PR setting adds six, for 24 repository-controlled jobs and 29 with that CodeQL overlap. The shared 180-job enterprise ceiling also covers other repositories and workflows, so GitHub may still delay pickup. [Shared hosted capacity](https://github.com/WasalX/wasalx-platform/issues/952#issuecomment-7407846644) · [Managed CodeQL sample](https://github.com/BalootX/balootx-platform/actions/runs/48035661902)
 
