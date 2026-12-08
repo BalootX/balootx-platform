@@ -2,8 +2,6 @@ changelog:
   exclude:
     labels:
       - ignore-for-release
-      - chore
-      - dependencies
     authors:
       - dependabot[bot]
       - renovate[bot]
@@ -12,22 +10,23 @@ changelog:
       labels:
         - security
         - vulnerability
+        - cve
     - title: Breaking & Upgrade Notes
       labels:
         - breaking
         - breaking-change
+        - breaking change
         - migration
         - upgrade
-    - title: Added
-      labels:
-        - feat
-        - feature
-        - enhancement
+        - deprecation
     - title: Fixed
       labels:
         - bug
         - fix
         - bugfix
-    - title: Other Changes
+        - defect
+        - regression
+        - hotfix
+    - title: Added
       labels:
         - "*"

@@ -20,8 +20,9 @@ import pytest
 import yaml
 from jsonschema import Draft202012Validator, ValidationError
 
-from ci import commit_screen, critical_review, pr_format_check, source_literals
+from ci import commit_screen, critical_review, source_literals
 from ci import review_verdict_poster, tier3
+from ci.vendor.pr_metadata import standard_checks as pr_metadata
 from scripts import ci_scope
 from scripts import run_required_pytest
 from scripts import verify_qa_journey
@@ -1019,6 +1020,7 @@ def test_hosted_ci_contract(root):
 
 PR_TITLE = "Keep the review evidence current"
 PR_BODY = "Refs #42\nWhat: Update the record.\nWhy: Preserve evidence.\nTest: pytest\nChangelog: none"
+PR_METADATA_SNAPSHOT = Path("ci/vendor/pr_metadata")
 
 
 def pr_event(**values):
@@ -1035,6 +1037,91 @@ def run_pr_format(root, tmp_path, *, event=None, raw=None):
         [sys.executable, "-I", "-B", str(root / "ci/pr_format_check.py"), "--event", str(path)],
         capture_output=True, text=True, check=False,
     )
+
+
+def render_release_notes(root, tmp_path, prs):
+    snapshot = tmp_path / "release.json"
+    snapshot.write_text(
+        json.dumps({"repo": "example/project", "tag": "v1.0.0", "prs": prs}),
+        encoding="utf-8",
+    )
+    return subprocess.check_output(
+        [sys.executable, "-I", "-B", str(root / PR_METADATA_SNAPSHOT / "release_notes.py"),
+         "--input", str(snapshot)],
+        text=True, timeout=10,
+    )
+
+
+def test_pr_metadata_snapshot_matches_pinned_source_bytes(root):
+    snapshot = root / PR_METADATA_SNAPSHOT
+    pins = dict(line.split()[::-1] for line in (snapshot / "SHA256SUMS").read_text().splitlines())
+    assert set(pins) == {"pr_format_check.py", "release_notes.py", "standard_checks.py"}
+    for name, digest in pins.items():
+        assert sha256((snapshot / name).read_bytes()).hexdigest() == digest, name
+
+
+def test_pr_gate_and_release_command_read_the_same_visible_metadata(root, tmp_path):
+    body = (
+        "****Closes #42****\nWhat: Document `Closes #91`.\nWhy: Preserve evidence.\nTest: pytest\n"
+        "<!-- Closes #92\nChangelog: Comment example. -->\n"
+        "> ~~~md\n> Closes #93\n> Changelog: Fenced example.\n> ~~~\n"
+    )
+    pr = pr_event(number=17, body=body)["pull_request"]
+    assert run_pr_format(root, tmp_path, event={"pull_request": pr}).returncode == 1
+    assert "(#17" not in render_release_notes(root, tmp_path, [pr])
+
+    pr["body"] += "**Changelog:** Explain `<!--` markers.\nRefs #43\n"
+    assert run_pr_format(root, tmp_path, event={"pull_request": pr}).returncode == 0
+    notes = render_release_notes(root, tmp_path, [pr])
+    assert "Explain `<!--` markers. (#17, closes #42)" in notes
+    assert all(f"#{number}" not in notes for number in (43, 91, 92, 93))
+
+
+def test_github_release_config_agrees_with_release_command_for_labeled_notes(root, tmp_path):
+    config = yaml.safe_load((root / ".github/release.yml").read_bytes())["changelog"]
+    contributor_labels = [
+        ["chore"], ["dependencies"], [], ["documentation"], ["enhancement"],
+        ["bug", "feature"], ["migration", "fix"], ["security", "breaking"],
+        ["vulnerability"], ["cve"], ["breaking"], ["breaking-change"], ["breaking change"],
+        ["upgrade"], ["deprecation"], ["fix"], ["bugfix"], ["defect"], ["regression"], ["hotfix"],
+    ]
+    excluded = [
+        (["ignore-for-release", "security"], "contributor"),
+        (["dependencies"], "dependabot[bot]"),
+        (["chore"], "renovate[bot]"),
+    ]
+    prs = [
+        {
+            "number": number, "title": "Document a control", "labels": labels,
+            "user": {"login": login}, "state": "closed", "merged_at": "2026-01-02T00:00:00Z",
+            "body": PR_BODY.replace("Changelog: none", f"Changelog: Document control {number}."),
+        }
+        for number, (labels, login) in enumerate(
+            [(labels, "contributor") for labels in contributor_labels] + excluded,
+            start=1,
+        )
+    ]
+    # GitHub applies global exclusions and assigns the first matching category, with * as a fallback.
+    assert all("exclude" not in category for category in config["categories"])
+    github = {}
+    for pr in prs:
+        labels = set(pr["labels"])
+        if labels.intersection(config["exclude"]["labels"]) or pr["user"]["login"] in config["exclude"]["authors"]:
+            continue
+        for category in config["categories"]:
+            if "*" in category["labels"] or labels.intersection(category["labels"]):
+                github[pr["number"]] = category["title"]
+                break
+
+    notes = render_release_notes(root, tmp_path, prs)
+    deterministic = {}
+    for section in notes.split("\n## "):
+        heading, _, entries = section.partition("\n")
+        if heading in {"Added", "Fixed", "Breaking & Upgrade Notes", "Security"}:
+            for number in re.findall(r"\(#(\d+)\)$", entries, re.MULTILINE):
+                deterministic[int(number)] = heading
+    assert github == deterministic
+    assert set(github) == set(range(1, len(contributor_labels) + 1))
 
 
 def test_pull_request_template_requires_filled_values(root, tmp_path):
@@ -1089,7 +1176,7 @@ def test_pull_request_format_uses_real_changelog_after_fenced_example(root, tmp_
         f"{example}\nChangelog: Add the new check.\nChangelog: Later note.",
     )
     assert run_pr_format(root, tmp_path, event=pr_event(body=body)).returncode == 0
-    assert pr_format_check.body_metadata(body)[1]["Changelog"] == "Add the new check."
+    assert pr_metadata.pr_field_values(body)[1]["Changelog"] == "Add the new check."
 
 
 @pytest.mark.parametrize("example", [
@@ -1100,7 +1187,7 @@ def test_pull_request_format_uses_real_changelog_after_fenced_example(root, tmp_
 def test_pull_request_format_resumes_after_list_fence_outdent(root, tmp_path, example):
     body = PR_BODY.replace("Changelog: none", f"{example}Changelog: Add the new check.")
     assert run_pr_format(root, tmp_path, event=pr_event(body=body)).returncode == 0
-    assert pr_format_check.body_metadata(body)[1]["Changelog"] == "Add the new check."
+    assert pr_metadata.pr_field_values(body)[1]["Changelog"] == "Add the new check."
 
 
 @pytest.mark.parametrize("example", [
@@ -1119,12 +1206,12 @@ def test_pull_request_format_ignores_labels_inside_code(root, tmp_path, example)
     body = PR_BODY.replace("Changelog: none", example)
     result = run_pr_format(root, tmp_path, event=pr_event(body=body))
     assert result.returncode == 1
-    assert "Fill in Changelog:" in result.stderr
-    assert "Changelog" not in pr_format_check.body_metadata(body)[1]
+    assert "Changelog:" in result.stderr
+    assert "Changelog" not in pr_metadata.pr_field_values(body)[1]
 
     body += "\nChangelog: Add the new check."
     assert run_pr_format(root, tmp_path, event=pr_event(body=body)).returncode == 0
-    assert pr_format_check.body_metadata(body)[1]["Changelog"] == "Add the new check."
+    assert pr_metadata.pr_field_values(body)[1]["Changelog"] == "Add the new check."
 
 
 @pytest.mark.parametrize(("value", "selected"), [
@@ -1142,8 +1229,8 @@ def test_pull_request_format_ignores_labels_inside_code(root, tmp_path, example)
 ])
 def test_pull_request_format_keeps_active_field_text(value, selected):
     body = PR_BODY.replace("Changelog: none", f"Changelog: {value}")
-    assert list(pr_format_check.body_errors(body)) == []
-    assert pr_format_check.body_metadata(body)[1]["Changelog"] == selected
+    assert pr_metadata.pr_format_gaps(body) == []
+    assert pr_metadata.pr_field_values(body)[1]["Changelog"] == selected
 
 
 @pytest.mark.parametrize(("title", "message"), [
@@ -1170,7 +1257,7 @@ def test_pull_request_format_rejects_invalid_titles(root, tmp_path, title, messa
     "Track work in progress limits",
 ])
 def test_pull_request_format_allows_status_words_used_as_prose(title):
-    assert list(pr_format_check.title_errors(title)) == []
+    assert pr_metadata.pr_title_gaps(title) == []
 
 
 @pytest.mark.parametrize(("old", "new", "message"), [
@@ -1258,7 +1345,7 @@ def test_pull_request_format_stays_linear_on_nested_containers_and_long_titles()
         ("- " * 4000) + "a\n" + "\n" * 4000,
         ("> " + "- " * 2000) + "a\n" + ">\n" * 2000,
     ):
-        assert cpu_seconds(lambda: list(pr_format_check.body_errors(body))) < 0.5
+        assert cpu_seconds(lambda: pr_metadata.pr_format_gaps(body)) < 0.5
 
     def deep_indent(scale):
         return ("- " * (125 * scale)) + "a\n" + (" " * (250 * scale) + "a\n") * (50 * scale)
@@ -1268,13 +1355,13 @@ def test_pull_request_format_stays_linear_on_nested_containers_and_long_titles()
 
     for build in (deep_indent, deep_quote):
         small, large = build(2), build(4)
-        small_cpu = cpu_seconds(lambda: list(pr_format_check.body_errors(small)))
-        large_cpu = cpu_seconds(lambda: list(pr_format_check.body_errors(large)))
+        small_cpu = cpu_seconds(lambda: pr_metadata.pr_format_gaps(small))
+        large_cpu = cpu_seconds(lambda: pr_metadata.pr_format_gaps(large))
         assert large_cpu < 0.5
         assert large_cpu < 8 * max(small_cpu, 0.005)
 
     long_title = "Update docs " + " " * 4000 + "draft" + " .!" * 500
-    assert cpu_seconds(lambda: list(pr_format_check.title_errors(long_title))) < 0.1
+    assert cpu_seconds(lambda: pr_metadata.pr_title_gaps(long_title)) < 0.1
 
     for adversarial in (
         "Closes #12\nWhat: [a](" + "x" * 20000,
@@ -1283,7 +1370,7 @@ def test_pull_request_format_stays_linear_on_nested_containers_and_long_titles()
         "Closes #12\nWhat: " + "[a](()" * 5000,
         "Closes #12\nWhat: " + "<a " * 10000 + "!",
     ):
-        assert cpu_seconds(lambda: list(pr_format_check.body_errors(adversarial))) < 0.1
+        assert cpu_seconds(lambda: pr_metadata.pr_format_gaps(adversarial)) < 0.1
 
 
 def test_preflight_requires_an_approved_pull_request_opener(root, commit_identity_policy):

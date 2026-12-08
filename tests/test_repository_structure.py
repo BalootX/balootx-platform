@@ -131,7 +131,8 @@ def test_agent_context_budget_is_required_and_reruns_on_label_edits(root):
 
 
 @pytest.mark.parametrize(("base_state", "growth"), [
-    ("installed", True), ("uninstalled", True), ("uninstalled", False), ("partial", False),
+    ("installed", True), ("uninstalled", True), ("uninstalled", False),
+    ("partial", False), ("tampered", False),
 ])
 def test_pr_gate_uses_base_code_and_live_metadata(root, tmp_path, base_state, growth):
     workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
@@ -150,8 +151,14 @@ def test_pr_gate_uses_base_code_and_live_metadata(root, tmp_path, base_state, gr
     base_files = ["critical_review.py"]
     if base_state != "uninstalled":
         base_files.extend(("context_budget.py", "agent-context-budget.json"))
-    if base_state == "installed":
+    snapshot_path = Path("ci/vendor/pr_metadata")
+    if base_state in {"installed", "tampered"}:
         base_files.append("pr_format_check.py")
+        shutil.copytree(root / snapshot_path, checkout / snapshot_path)
+    if base_state == "tampered":
+        (checkout / snapshot_path / "standard_checks.py").write_text(
+            'raise SystemExit("Selected PR code")\n', encoding="utf-8",
+        )
     for filename in base_files:
         shutil.copyfile(root / "ci" / filename, checkout / "ci" / filename)
     (checkout / "AGENTS.md").write_text("a", encoding="utf-8")
@@ -165,6 +172,10 @@ def test_pr_gate_uses_base_code_and_live_metadata(root, tmp_path, base_state, gr
         (checkout / "AGENTS.md").write_text("é", encoding="utf-8")
     for filename in ("context_budget.py", "critical_review.py", "pr_format_check.py"):
         (checkout / "ci" / filename).write_text('raise SystemExit("Selected PR code")\n', encoding="utf-8")
+    if base_state in {"installed", "tampered"}:
+        (checkout / snapshot_path / "pr_format_check.py").write_text(
+            'raise SystemExit("Selected PR code")\n', encoding="utf-8",
+        )
     git("add", ".")
     git("commit", "-qm", "Proposed context")
     head = git("rev-parse", "HEAD")
@@ -210,6 +221,10 @@ def test_pr_gate_uses_base_code_and_live_metadata(root, tmp_path, base_state, gr
         assert first.returncode == 1
         assert "incomplete PR admission check installation" in first.stdout
         return
+    if base_state == "tampered":
+        assert first.returncode == 1
+        assert "standard_checks.py: FAILED" in first.stdout
+        return
     if base_state == "uninstalled" and growth:
         assert first.returncode == 1
         assert "must be installed on the base before changing the measured files" in first.stdout
@@ -226,7 +241,7 @@ def test_pr_gate_uses_base_code_and_live_metadata(root, tmp_path, base_state, gr
         snapshot.write_text(json.dumps(live), encoding="utf-8")
         edited = run_step()
         assert edited.returncode == 1
-        assert "Fill in What:" in edited.stderr
+        assert "What:" in edited.stderr
         live["head"] = {"sha": "f" * 40}
         snapshot.write_text(json.dumps(live), encoding="utf-8")
         moved = run_step()

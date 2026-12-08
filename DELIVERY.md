@@ -191,21 +191,22 @@ See [service logging](docs/DATA_RETENTION.md#service-logging) and [service crede
 
 Use an imperative, specific title on one line with at most 70 characters. Leave out dates in `YYYY-MM-DD` form and status tags such as `[WIP]` and `Draft:`. Start the body with `Closes #n` when merging meets the issue's full Done-when, `Refs #n` for partial work, or `No issue: <public-safe reason>` for a small change without a public issue.
 
-Fill in `What:`, `Why:`, and `Test:` in the [PR template](.github/pull_request_template.md). Give `Changelog:` one user-facing release note or the value `none`. Once the checker is on the base branch, [the base-owned metadata check](ci/pr_format_check.py) in `ci-gate` reads the live PR, including on reruns and title or body edits. Put required values in the PR's prose so they are visible outside HTML comments and code examples. Dependabot and Renovate are exempt from the format check. The publishing App follows the same format as contributors.
+Fill in `What:`, `Why:`, and `Test:` in the [PR template](.github/pull_request_template.md). Give `Changelog:` one user-facing release note or the value `none`. Once the checker is on the base branch, [the base-owned metadata check](ci/pr_format_check.py) in `ci-gate` verifies the [pinned shared tools](ci/vendor/pr_metadata/SOURCE.md) from that base and reads the live PR, including on reruns and title or body edits. The release command uses the same parser. Put required values in the PR's prose so they are visible outside HTML comments and code examples. Dependabot and Renovate are exempt from the format check. The publishing App follows the same format as contributors.
 
 ## GitHub Releases
 
 - `public-switch-lock-tag` blocks creating, moving or deleting tags outside `v*`. `release-tags-create` lets only the project's App create `v*` tags. `release-tags-immutable` blocks everyone from moving or deleting them.
-- The App creates an annotated `vX.Y.Z` tag at the milestone's approved `main` commit. Generate and review the release notes from the installed project-delivery orchestration skill directory. Set `app_helper` to the installed App helper so the generator uses a read-only token scoped to this repo.
+- The App creates an annotated `vX.Y.Z` tag at the milestone's approved `main` commit. Generate and review the release notes from the repository root at the approved commit. Set `app_helper` to the installed App helper so the generator uses a read-only token scoped to this repo.
 
   ```bash
+  (cd ci/vendor/pr_metadata && sha256sum --check --strict SHA256SUMS) &&
   python -I "$app_helper" --org BalootX --repo balootx-platform \
     --permissions contents=read,issues=read,pull_requests=read \
-    python -I tools/release_notes.py --repo BalootX/balootx-platform \
+    python -I -B ci/vendor/pr_metadata/release_notes.py --repo BalootX/balootx-platform \
       --milestone "$version" --tag "$version" --prev-tag "$previous_tag" --output notes.md
   ```
 
-  Set `version` to the milestone title and its protected tag. Set `previous_tag` to the preceding released tag. For the first release, omit `--prev-tag` and verify the closed milestone issues and linked merged PRs against the approved commit. The shared tool uses those issues, the milestone goal, the compare range when available, and PR changelog lines to render Highlights, Added, Fixed, Breaking & Upgrade Notes, Security, and Milestone & Full Diff. Empty optional sections are omitted. The [GitHub category configuration](.github/release.yml) supplies corresponding labels for GitHub's generated notes. For a read-only dry run, use `--input release.json --output notes.md` with an offline snapshot.
+  Set `version` to the milestone title and its protected tag. Set `previous_tag` to the preceding released tag. For the first release, omit `--prev-tag` and verify the closed milestone issues and linked merged PRs against the approved commit. The shared tool uses those issues, the milestone goal, the compare range when available, and PR changelog lines to render Highlights, Added, Fixed, Breaking & Upgrade Notes, Security, and Milestone & Full Diff. Empty optional sections are omitted. The [GitHub category configuration](.github/release.yml) matches the shared tool's exact-label precedence and release exclusions. GitHub uses PR labels and authors for its generated notes. The release command also reads changelog text and linked issues. For a read-only dry run, use `--input release.json --output notes.md` with an offline snapshot.
 - Verify older entries against the landed changes. Publish one GitHub Release per milestone through the App with `gh release create "$version" --verify-tag --notes-file notes.md`. After cutting the release, limit its scope to safety, privacy or data-loss fixes. Create a release branch only for an urgent fix to an already released version and delete it after shipping the fix.
 
 ## Development and staging
