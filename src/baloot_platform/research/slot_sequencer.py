@@ -214,13 +214,19 @@ class PlanningFiles:
                 require(file_stamp(os.fstat(source.fileno())) == before, reason)
                 checked[path] = source, before, reason
 
-            def verify_snapshot():
+            def verify_snapshot(*, rehash_ledger=False):
                 for locator in self.paths:
                     self.resolve(locator)
                 require(
                     gate.ledger_location(args, locations) == ledger,
                     "PLANNING_INPUT_PATH_CHANGED",
                 )
+                ledger_digest = None
+                if rehash_ledger:
+                    ledger_source, _, reason = checked[ledger]
+                    ledger_source.seek(0)
+                    ledger_digest = file_digest(ledger_source, "sha256").hexdigest()
+                    require(ledger_digest == self.digests[ledger], reason)
                 for path, (source, stamp, reason) in checked.items():
                     require(
                         file_stamp(os.fstat(source.fileno()))
@@ -228,6 +234,7 @@ class PlanningFiles:
                         == stamp,
                         reason,
                     )
+                return ledger_digest
 
             verify_snapshot()
             yield verify_snapshot
@@ -763,18 +770,24 @@ def build_plan(args, gate, *, bound_inputs=None):
     return report, handoff
 
 
-def write_handoff(path, handoff, *, validation=None):
+def write_handoff(path, handoff, *, validation=None, directory_fd=None):
     payload = json.dumps(handoff, sort_keys=True, allow_nan=False).encode() + b"\n"
     with TemporaryDirectory(dir=path.parent) as staging:
         with NamedTemporaryFile(dir=staging, suffix=".json", delete=False) as temporary:
             scratch = Path(temporary.name)
             temporary.write(payload)
+            if directory_fd is not None:
+                temporary.flush()
+                os.fsync(temporary.fileno())
         if validation is not None:
             with validation():
                 require(scratch.read_bytes() == payload, "HANDOFF_READBACK_MISMATCH")
         # This is the only operation on the destination. A competing writer's
         # handoff makes the link fail without changing either file.
         os.link(scratch, path)
+        if directory_fd is not None:
+            os.fsync(directory_fd)
+    return sha256(payload).hexdigest()
 
 
 class Parser(argparse.ArgumentParser):

@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "timeZone": "UTC",
+  "windows": [
+    {"start": "09:00", "deadline": "09:30"},
+    {"start": "12:00", "deadline": "12:30"},
+    {"start": "15:00", "deadline": "15:30"},
+    {"start": "18:00", "deadline": "18:30"}
+  ]
+}
