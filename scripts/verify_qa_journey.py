@@ -6,7 +6,9 @@ import json
 from pathlib import Path
 from struct import unpack_from
 import sys
+from typing import BinaryIO
 from xml.etree import ElementTree
+from zlib import crc32
 
 
 GO_PACKAGE = "github.com/example/baloot-platform-sdk-go"
@@ -30,6 +32,7 @@ FOUNDRY_SCREENSHOT_PAIRS = {
 }
 FOUNDRY_SCREENSHOTS = set(FOUNDRY_SCREENSHOT_PAIRS) | set(FOUNDRY_SCREENSHOT_PAIRS.values())
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_MAX_INTEGER = (1 << 31) - 1
 
 
 def verify_go(receipt: Path) -> None:
@@ -56,20 +59,63 @@ def _passed_count(group: ElementTree.Element, count: int) -> bool:
     return group.get("tests") == str(count) and all(group.get(field) == "0" for field in ("skipped", "errors", "failures"))
 
 
+def _verify_png_chunks(image: BinaryIO, filename: str) -> None:
+    has_image_data = False
+    while True:
+        header = image.read(8)
+        if not header:
+            raise ValueError(f"Foundry screenshot is missing PNG IEND: {filename}")
+        if len(header) != 8:
+            raise ValueError(f"Foundry screenshot has a truncated PNG chunk header: {filename}")
+        length, chunk = unpack_from(">I4s", header)
+        if length > PNG_MAX_INTEGER:
+            raise ValueError(f"Foundry screenshot has an invalid PNG chunk length: {filename}")
+        if chunk == b"IHDR":
+            raise ValueError(f"Foundry screenshot has a repeated PNG IHDR: {filename}")
+
+        checksum = crc32(chunk)
+        remaining = length
+        while remaining:
+            block = image.read(min(remaining, 64 * 1024))
+            if not block:
+                raise ValueError(f"Foundry screenshot has a truncated PNG chunk: {filename}")
+            checksum = crc32(block, checksum)
+            remaining -= len(block)
+        stored_checksum = image.read(4)
+        if len(stored_checksum) != 4:
+            raise ValueError(f"Foundry screenshot has a truncated PNG chunk CRC: {filename}")
+        if stored_checksum != checksum.to_bytes(4, "big"):
+            raise ValueError(f"Foundry screenshot has an invalid PNG chunk CRC: {filename}")
+
+        if chunk == b"IEND":
+            if length != 0 or image.read(1):
+                raise ValueError(f"Foundry screenshot has an invalid PNG IEND: {filename}")
+            if not has_image_data:
+                raise ValueError(f"Foundry screenshot is missing PNG IDAT data: {filename}")
+            return
+        if chunk == b"IDAT" and length > 0:
+            has_image_data = True
+
+
 def _png_height(path: Path) -> int:
     with path.open("rb") as image:
         if image.read(len(PNG_SIGNATURE)) != PNG_SIGNATURE:
             raise ValueError(f"Foundry screenshot is not a PNG: {path.name}")
         # IHDR is the first chunk: 8 bytes of framing, 13 bytes of data and 4 bytes of CRC.
         header = image.read(25)
-    if len(header) != 25:
-        raise ValueError(f"Foundry screenshot is missing a complete PNG IHDR: {path.name}")
-    length, chunk, width, height = unpack_from(">I4sII", header)
-    if length != 13 or chunk != b"IHDR":
-        raise ValueError(f"Foundry screenshot has an invalid PNG IHDR: {path.name}")
-    if width == 0 or height == 0:
-        raise ValueError(f"Foundry screenshot must have non-zero PNG dimensions: {path.name}")
-    return height
+        if len(header) != 25:
+            raise ValueError(f"Foundry screenshot is missing a complete PNG IHDR: {path.name}")
+        length, chunk, width, height = unpack_from(">I4sII", header)
+        if length != 13 or chunk != b"IHDR":
+            raise ValueError(f"Foundry screenshot has an invalid PNG IHDR: {path.name}")
+        if header[-4:] != crc32(header[4:-4]).to_bytes(4, "big"):
+            raise ValueError(f"Foundry screenshot has an invalid PNG IHDR CRC: {path.name}")
+        if width == 0 or height == 0:
+            raise ValueError(f"Foundry screenshot must have non-zero PNG dimensions: {path.name}")
+        if max(width, height) > PNG_MAX_INTEGER:
+            raise ValueError(f"Foundry screenshot PNG dimensions exceed {PNG_MAX_INTEGER}: {path.name}")
+        _verify_png_chunks(image, path.name)
+        return height
 
 
 def verify_foundry(receipt: Path, screenshot_glob: str) -> None:

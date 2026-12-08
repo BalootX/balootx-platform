@@ -1899,15 +1899,21 @@ def test_go_qa_journey_requires_complete_uncached_test_and_package_results(tmp_p
             verifier.verify_go(receipt)
 
 
-def _qa_journey_png(width, height):
-    def chunk(kind, data):
-        return pack(">I", len(data)) + kind + data + pack(">I", crc32(kind + data))
+def _qa_journey_png_chunk(kind, data):
+    return pack(">I", len(data)) + kind + data + pack(">I", crc32(kind + data))
 
+
+def _qa_journey_png_header(width, height):
+    return b"\x89PNG\r\n\x1a\n" + _qa_journey_png_chunk(
+        b"IHDR", pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
+    )
+
+
+def _qa_journey_png(width, height):
     return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
-        + chunk(b"IDAT", compress(bytes((width + 1) * height)))
-        + chunk(b"IEND", b"")
+        _qa_journey_png_header(width, height)
+        + _qa_journey_png_chunk(b"IDAT", compress(bytes((width + 1) * height)))
+        + _qa_journey_png_chunk(b"IEND", b"")
     )
 
 
@@ -1986,6 +1992,53 @@ def test_foundry_qa_journey_requires_the_named_test_and_screenshot_set(tmp_path,
     else:
         with pytest.raises(ValueError, match=message):
             verifier.verify_foundry(receipt, screenshot_glob)
+
+
+@pytest.mark.parametrize("defect,message", [
+    ("header-only", "missing PNG IEND"),
+    ("bad-ihdr-length", "invalid PNG IHDR"),
+    ("bad-ihdr-crc", "invalid PNG IHDR CRC"),
+    ("missing-idat", "missing PNG IDAT data"),
+    ("empty-idat", "missing PNG IDAT data"),
+    ("missing-iend", "missing PNG IEND"),
+    ("oversized-width", "PNG dimensions exceed 2147483647"),
+    ("oversized-height", "PNG dimensions exceed 2147483647"),
+    ("oversized-chunk", "invalid PNG chunk length"),
+    ("truncated-chunk", "truncated PNG chunk"),
+    ("trailing-data", "invalid PNG IEND"),
+])
+def test_foundry_qa_journey_rejects_invalid_png_structure(tmp_path, defect, message):
+    header = _qa_journey_png_header(8, 8)
+    png = _qa_journey_png(8, 8)
+    idat = png[len(header):-12]
+    iend = png[-12:]
+    match defect:
+        case "header-only":
+            data = header
+        case "bad-ihdr-length":
+            data = png[:8] + pack(">I", 12) + png[12:]
+        case "bad-ihdr-crc":
+            data = header[:-1] + bytes([header[-1] ^ 1]) + idat + iend
+        case "missing-idat":
+            data = header + iend
+        case "empty-idat":
+            data = header + _qa_journey_png_chunk(b"IDAT", b"") + iend
+        case "missing-iend":
+            data = header + idat
+        case "oversized-width":
+            data = _qa_journey_png_header(1 << 31, 8) + idat + iend
+        case "oversized-height":
+            data = _qa_journey_png_header(8, 1 << 31) + idat + iend
+        case "oversized-chunk":
+            data = header + pack(">I", 1 << 31) + idat[4:] + iend
+        case "truncated-chunk":
+            data = header + idat[:9]
+        case "trailing-data":
+            data = png + b"synthetic tail"
+    path = tmp_path / "alternate-first-result-estimate-state.png"
+    path.write_bytes(data)
+    with pytest.raises(ValueError, match=message):
+        verify_qa_journey._png_height(path)
 
 
 def test_ci_check_names_have_single_producers(root):
