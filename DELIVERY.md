@@ -1,3 +1,5 @@
+Follows engineering standard r52.
+
 # BalootX delivery
 
 ## CI
@@ -28,6 +30,32 @@ Run Python commands from the repository root and npm commands from `src/baloot_p
 | Fast test | `python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py tests/test_package_resources.py` |
 | Build | Python `python -m pip wheel --no-deps .`; Foundry `npm run build` |
 | Local dev server | Build Foundry, set `BALOOT_HOST=127.0.0.1`, run `baloot-api`, open `/foundry` (see [UI verification](docs/UI_VERIFICATION.md)) |
+
+### Historical V17 evidence
+
+The retired **baseline builder** deterministically initialized the
+`numpy_multitask_linear_v17_baseline` model at version `17.0.0` with default
+seed `17001`. It wrote `numpy_multitask_linear_v17.npz` and a manifest that
+records the seed and the SHA-256 of the artifact bytes. The model was
+untrained and ineligible for promotion.
+
+```sh
+git show 4536821a3b64e4a4e9207bc9115f4d26a4bcb0d0:scripts/build_baseline_model_v17.py
+```
+
+The retired **self-play league runner** produced `release/selfplay-league-v17.json`
+by comparing lowest-legal and highest-legal action baselines on identical
+seeded boards. The report records per-board seeds, score margins, step counts
+and the league snapshot. Its strength claim was limited to baseline pipeline
+validation.
+
+```sh
+git show 4536821a3b64e4a4e9207bc9115f4d26a4bcb0d0:scripts/run_selfplay_league_v17.py
+```
+
+Use the matching historical verifier for archive evidence from
+[V17](scripts/verify_archive_v17.py), [V18](scripts/verify_archive_v18.py) or
+[V19](scripts/verify_archive_v19.py).
 
 ## Merging and releases
 
