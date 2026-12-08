@@ -128,6 +128,41 @@ def new_verdict(source_head: str = "", source_tree: str = "", image_id: str = ""
     }
 
 
+def public_main_head(policy: dict) -> str:
+    with TemporaryDirectory() as directory:
+        main, separator, ref = git(
+            Path(directory), "ls-remote", "--exit-code", policy["publicRemote"], policy["mainRef"],
+            timeout=policy["gitTimeoutSeconds"]["discovery"], outside_repository=True,
+        ).partition("\t")
+    if not separator or ref != policy["mainRef"] or not SOURCE_SHA.fullmatch(main):
+        raise ValueError("public main did not resolve to one commit")
+    return main
+
+
+def ensure_public_commit(checkout: Path, commit: str, policy: dict) -> None:
+    timeouts = policy["gitTimeoutSeconds"]
+    try:
+        git(checkout, "cat-file", "-e", f"{commit}^{{commit}}", timeout=timeouts["local"])
+    except ValueError:
+        git(
+            checkout, "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+            "--no-recurse-submodules", policy["publicRemote"], commit, timeout=timeouts["fetch"],
+        )
+
+
+def verify_public_authority(checkout: Path, main: str, *additional_paths: Path, timeout: int) -> None:
+    local_git = partial(git, checkout, timeout=timeout)
+    script = TRUSTED_ROOT / "scripts/render_kickoff.py"
+    for path in (script, POLICY, POLICY_SCHEMA, *additional_paths):
+        relative = path.relative_to(TRUSTED_ROOT).as_posix()
+        try:
+            expected = local_git("rev-parse", "--verify", f"{main}:{relative}")
+        except ValueError as exc:
+            raise ValueError(f"public main does not contain kickoff authority {relative}") from exc
+        if local_git("hash-object", "--no-filters", "--", str(path)) != expected:
+            raise ValueError(f"kickoff authority {relative} differs from public main; update the kickoff checkout")
+
+
 def verify_source_freshness(
     checkout: Path, source_head: str, source_tree: str, policy: dict, verdict: dict
 ) -> None:
@@ -138,28 +173,14 @@ def verify_source_freshness(
         raise RenderSourceTreeMismatch("render source requires a full tree ID")
     timeouts = policy["gitTimeoutSeconds"]
     paths = [".", *(f":(exclude,top,literal){path}" for path in policy["excludedPaths"])]
-    remote = policy["publicRemote"]
-    main_ref = policy["mainRef"]
     local_git = partial(git, checkout, timeout=timeouts["local"])
     if local_git("rev-parse", "--is-shallow-repository") != "false":
         raise ValueError("render kickoff requires a complete Git history")
     checked_at = utc_now().isoformat(timespec="seconds").replace("+00:00", "Z")
-    with TemporaryDirectory() as directory:
-        main, separator, ref = git(
-            Path(directory), "ls-remote", "--exit-code", remote, main_ref,
-            timeout=timeouts["discovery"], outside_repository=True,
-        ).partition("\t")
-    if not separator or ref != main_ref or not SOURCE_SHA.fullmatch(main):
-        raise ValueError("public main did not resolve to one commit")
+    main = public_main_head(policy)
     verdict["mainHead"] = main
     verdict["checkedAt"] = checked_at
-    try:
-        local_git("cat-file", "-e", f"{main}^{{commit}}")
-    except ValueError:
-        git(
-            checkout, "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
-            "--no-recurse-submodules", remote, main, timeout=timeouts["fetch"],
-        )
+    ensure_public_commit(checkout, main, policy)
 
     commit, tree = local_git(
         "rev-parse", f"{source_head}^{{commit}}", f"{source_head}^{{tree}}"
@@ -169,15 +190,7 @@ def verify_source_freshness(
     if tree != source_tree:
         raise RenderSourceTreeMismatch("render tree does not match the source commit")
 
-    script = TRUSTED_ROOT / "scripts/render_kickoff.py"
-    for path in (script, POLICY, POLICY_SCHEMA):
-        relative = path.relative_to(TRUSTED_ROOT).as_posix()
-        try:
-            expected = local_git("rev-parse", "--verify", f"{main}:{relative}")
-        except ValueError as exc:
-            raise ValueError(f"public main does not contain kickoff authority {relative}") from exc
-        if local_git("hash-object", "--no-filters", "--", str(path)) != expected:
-            raise ValueError(f"kickoff authority {relative} differs from public main; update the kickoff checkout")
+    verify_public_authority(checkout, main, timeout=timeouts["local"])
 
     if main != source_head:
         try:
