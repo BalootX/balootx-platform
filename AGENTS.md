@@ -27,6 +27,10 @@ BalootX combines a Saudi Baloot rules engine, the Foundry research dashboard, an
 
 **Current goal.** Turn legally replayable synthetic scenarios into verifiable, observer-safe explanations and media. Establish a two-day released buffer and a reliable four-post daily cadence.
 
+## Architecture and single sources
+
+Edit the owning source and regenerate copies. See the [authority map](docs/architecture/authority-map.json) and [rules engine](src/baloot_platform/core/engine.py).
+
 ## Commands
 
 In hosted CI, run `python -m pytest -q tests/test_package_resources.py` from the repository root for a focused check. See the [contributor commands](DELIVERY.md#contributor-commands) and [Foundry browser guide](docs/UI_VERIFICATION.md).
@@ -35,12 +39,12 @@ In hosted CI, run `python -m pytest -q tests/test_package_resources.py` from the
 
 | Limit | Reason and what to do | Enforcement |
 | --- | --- | --- |
-| Keep tests, lint, builds, scrubs and renders off the posting PC, including focused checks. | They can starve time-sensitive work. Use the [hosted profiles](DELIVERY.md#ci) or the [approved hosted QA journey](ci/TIMINGS.md#hosted-qa-journeys) for the affected check. | The [workflow](.github/workflows/ci.yml) runs focused preflight and the selected hosted jobs. Required `ci-gate` checks their results. |
-| Keep sensitive material out of public Git, fixtures and logs. | Publication can expose real people or operations. Keep credentials, personal and customer data, account and session details, private infrastructure and instructions, live captions and publication records private. Use synthetic fixtures and local test services, with deploy credentials in the target secret store. | Run the [pre-push privacy screen](#privacy-and-public-pushes). The [hosted commit screen](.github/workflows/commit-screen.yml) checks commit and PR opener identity. |
-| Derive public evidence from the permitted observer view. | Hidden hands, future actions and unrestricted solver evidence can invalidate a result or expose restricted information. Use the engine's observer projection and the [adjudication boundary](docs/ADJUDICATION_RESEARCH_BOUNDARY.md). | [Projection](tests/test_observer_information_projection.py) and [research observer-safety checks](tests/test_research_v4_observer_safety.py) reject out-of-scope evidence. |
-| Change rules and contracts at their owning source. | Parallel copies can disagree on legal play, proof or replay. The Python engine owns rules, transitions and replay. Use the [authority map](docs/architecture/authority-map.json) to find the owners of other contracts, then update their packaged and generated copies. | [Resource parity](tests/test_package_resources.py) and [OpenAPI drift](tests/test_openapi_drift.py) catch stale copies. |
-| Keep research candidates marked `NEVER_POST` out of publication. | A candidate may lack exact QA, account history, caption clearance or release approval. Use the [media release path](DELIVERY.md#media-release) to obtain those checks before release. | The [nightly seal and shadow-day regression checks](tests/test_nightly_candidates.py) bind candidate evidence and verify the hold on preparation outputs. |
-| Keep the Arabic UI operable and readable across its supported views. | Right-to-left layout and access are part of the product. Use the [design contract](DESIGN.md) and verify the changed flow in the running app. | The [Foundry accessibility spec](src/baloot_platform/service/foundry_dashboard/e2e/foundry_scenario_accessibility.spec.ts) exercises keyboard, focus, touch, reflow and WCAG 2.2 AA checks in CI. |
+| Keep tests, lint, builds, scrubs and renders off the posting PC. | They can starve posting. Use the [hosted profiles](DELIVERY.md#ci) or a [hosted QA journey](ci/TIMINGS.md#hosted-qa-journeys). | The [workflow](.github/workflows/ci.yml) checks focused preflight and selected jobs in `ci-gate`. |
+| Keep sensitive material out of public Git, fixtures and logs. | Protect credentials, personal and customer data, account and session details, private infrastructure and instructions, live captions and publication records. Use synthetic fixtures, local test services and the target secret store. | Run the [privacy screen](#privacy-and-public-pushes). The [hosted commit screen](.github/workflows/commit-screen.yml) checks commit and PR opener identity. |
+| Derive public evidence from the permitted observer view. | Hidden hands, future actions and unrestricted proof can expose information or invalidate results. Use the engine projection and [adjudication boundary](docs/ADJUDICATION_RESEARCH_BOUNDARY.md). | See the [safety-rule tests](#covered-safety-rules). |
+| Change rules and contracts at their [owning source](#architecture-and-single-sources). | Parallel copies can disagree on legal play, proof or replay. | [Resource parity](tests/test_package_resources.py) and [OpenAPI drift](tests/test_openapi_drift.py) catch stale copies. |
+| Keep research candidates marked `NEVER_POST` out of publication. | Use the [media release path](DELIVERY.md#media-release) for exact media QA, account history, caption clearance and release approval. | See the [safety-rule tests](#covered-safety-rules). |
+| Keep the Arabic UI operable and readable. | Right-to-left layout and access are part of the product. Follow [Design](DESIGN.md) and verify the flow in the app. | The [Foundry accessibility spec](src/baloot_platform/service/foundry_dashboard/e2e/foundry_scenario_accessibility.spec.ts) checks keyboard, focus, touch, reflow and WCAG 2.2 AA. |
 
 ## Coding rules
 
@@ -52,7 +56,18 @@ In hosted CI, run `python -m pytest -q tests/test_package_resources.py` from the
 
 ## Critical paths
 
-Use [Delivery's independent review procedure](DELIVERY.md#merge) for the [critical paths](ci/critical-paths.json). Those paths cover production, credentials, personal or customer data, uncovered safety rules, publication, hosts that hold real data, rules that open outside access, and repository protection, CI and release controls. DEV, CI and test host changes use passing tests and a ready rollback when none of the critical classes apply. The r8 clip release gate requires its independent review. Once every project safety rule has end-to-end coverage recorded here, covered rules merge on green CI. A new safety rule needs review until its test lands.
+Use [independent review](DELIVERY.md#merge) for [critical paths](ci/critical-paths.json) covering production, credentials, real data, publication, outside access, repository protection, CI and release gates, including the r8 clip gate. Non-critical DEV, CI and test host changes need passing tests and a ready rollback. Safety rules need review until every rule has recorded end-to-end coverage. New rules need review until their tests land.
+
+Owner approval governs spending, owner-granted access, production deployments, release dates, destructive operations on real data, public disclosure of private material and project closure. Merge non-critical changes on green [required CI](DELIVERY.md#merge).
+
+### Covered safety rules
+
+- Replay synthetic scenarios through legal actions and verify scores. [Fixture replay](tests/test_nightly_candidates.py)
+- Limit public evidence to visible hands and plays, and strip private proof. [Engine](tests/test_observer_information_projection.py), [research](tests/test_research_v4_observer_safety.py), [scenes](tests/test_scene_timeline.py)
+- Require trusted access before returning operator proof. [Audit route](tests/test_research_api_contract_closure.py)
+- Withhold challenge and blind-review answers until the governed disclosure step. [Challenge publication](tests/test_foundry_challenge_publication.py), [review clips](tests/test_v18_hitl_governance.py)
+- Keep sealed candidates and shadow-day outputs held for publication. [Pool seal, pickup and shadow day](tests/test_nightly_candidates.py)
+- Bind clip admission evidence to the exact media and approved inputs. [Layout](tests/test_research_notice.py), [media seal](tests/test_nightly_candidates.py), [gate handoff](tests/test_slot_sequencer.py)
 
 ## Data safety
 

@@ -1,11 +1,34 @@
 {
   "schemaVersion": 1,
   "reviewerAccountIds": [357558349],
+  "videoPresentationExclusions": {
+    "src/baloot_platform/video/cards.py": {
+      "reason": "Draws card faces, backs and shadows in memory from caller-provided card IDs and display settings.",
+      "sha256": "27362c718a4fe26cd23c8eade710ca212b252dc19a9205b3dcf49e22030e44b2",
+      "imports": [
+        "PIL",
+        "__future__",
+        "baloot_platform.core.cards",
+        "baloot_platform.core.enums",
+        "functools",
+        "pathlib"
+      ]
+    },
+    "src/baloot_platform/video/remotion/src/types.ts": {
+      "reason": "Declares Remotion props and data shapes at compile time.",
+      "sha256": "3bc8f0c3e6fce438787a00644bad9a323035d8590459b7bed0cae4697e82471a",
+      "imports": []
+    }
+  },
   "testCoveragePaths": [
     "tests/**",
     "native/tests/**",
     "native/CMakeLists.txt",
     "src/baloot_platform/service/foundry_dashboard/e2e/**",
+    "src/baloot_platform/video/remotion/scripts/test-playback-visibility.mjs",
+    "src/baloot_platform/video/remotion/tests/hook-layout.integration.mjs",
+    "src/baloot_platform/video/remotion/tests/transition-layout.fixture.tsx",
+    "src/baloot_platform/video/remotion/tests/transition-layout.integration.mjs",
     "**/conftest.py",
     "**/test_*.py",
     "**/*_test.py",
@@ -81,16 +104,22 @@
       "api/**"
     ],
     "making-anything-public": [
+      "scripts/generate_professional_video_prototypes.py",
+      "scripts/nightly_candidates.py",
       "scripts/pick_nightly_candidates.py",
       "scripts/build_nightly_shadow_day.py",
+      "scripts/render_remotion_plugin_parity.py",
       "scripts/render_research_notice.py",
+      "scripts/render_research_scenario_v4_goldens.py",
       "scripts/render_kickoff.py",
       "scripts/render-kickoff.json",
       "scripts/render-kickoff.schema.json",
+      "scripts/viewer_seat_proof.py",
       "src/baloot_platform/challenge/publication_service.py",
-      "src/baloot_platform/research/slot_sequencer.py",
-      "src/baloot_platform/video/captions.py",
-      "src/baloot_platform/video/render_projection.py"
+      "src/baloot_platform/core/exact_state_view.py",
+      "src/baloot_platform/research/render_service.py",
+      "src/baloot_platform/research/scenario_result.py",
+      "src/baloot_platform/research/slot_sequencer.py"
     ],
     "repo-settings-branch-protection-and-release-gates": [
       ".github/**",
@@ -105,6 +134,7 @@
       "scripts/run_heavy_pytest.py",
       "release/**",
       "scripts/check_release_readiness.py",
+      "scripts/render_release.py",
       "scripts/verify_release.py",
       "src/baloot_platform/release_scope.py",
       "src/baloot_platform/video/**"

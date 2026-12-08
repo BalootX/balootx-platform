@@ -1,6 +1,8 @@
 """Require an App-recorded review for critical paths and test coverage changes."""
 
 import ast
+from functools import partial
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,11 @@ import sys
 
 
 POLICY_PATH = "ci/critical-paths.json"
+VIDEO_DIRECTORY = "src/baloot_platform/video/"
+VIDEO_GLOB = VIDEO_DIRECTORY + "**"
+VIDEO_JS_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".tsx")
+VIDEO_PRESENTATION_SUFFIXES = frozenset((".py", *VIDEO_JS_SUFFIXES))
+PATH_GLOB = re.compile(r"[\w.*-]+(?:/[\w.*-]+)*", re.ASCII)
 SHA = r"[0-9a-f]{40}"
 VERDICT = re.compile(rf"VERDICT: (GO|NO_GO) ({SHA})")
 PYTEST_MODULE = re.compile(rb"tests/test_[a-zA-Z0-9_]+\.py")
@@ -44,19 +51,84 @@ def github(*args):
     return json.loads(subprocess.run(["gh", "api", *args], check=True, capture_output=True, timeout=30).stdout)
 
 
-def path_patterns(globs, name, commit):
+def path_patterns(globs, name, commit, *, video_exclusions=()):
     if not isinstance(globs, list) or not globs or any(
-        not isinstance(pattern, str) or not re.fullmatch(r"[\w.*-]+(?:/[\w.*-]+)*", pattern, re.ASCII)
+        not isinstance(pattern, str) or not PATH_GLOB.fullmatch(pattern)
         or {".", ".."} & set(pattern.split("/")) for pattern in globs
     ):
         raise ValueError(f"Invalid critical-path globs in {name} at {commit}")
+    excluded = "|".join(re.escape(path) for path in video_exclusions)
     return [
         re.compile(
-            re.escape(pattern).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*").replace(r"\*", "[^/]*"),
+            (rf"(?!(?:{excluded})\Z)" if excluded and pattern == VIDEO_GLOB else "")
+            + re.escape(pattern).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*").replace(r"\*", "[^/]*"),
             re.DOTALL,
         )
         for pattern in globs
     ]
+
+
+def video_presentation_exclusions(config, commit):
+    exclusions = config.get("videoPresentationExclusions", {})
+    if not isinstance(exclusions, dict):
+        raise ValueError(f"Invalid videoPresentationExclusions at {commit}")
+    for path, record in exclusions.items():
+        if (
+            not path.startswith(VIDEO_DIRECTORY) or not PATH_GLOB.fullmatch(path)
+            or "*" in path or {".", ".."} & set(path.split("/"))
+            or Path(path).suffix not in VIDEO_PRESENTATION_SUFFIXES
+            or not isinstance(record, dict) or record.keys() != {"reason", "sha256", "imports"}
+        ):
+            raise ValueError(f"Invalid video presentation exclusion {path!r} at {commit}")
+        reason, digest, imports = record["reason"], record["sha256"], record["imports"]
+        if not isinstance(reason, str) or not reason or reason != reason.strip() or len(reason.splitlines()) != 1:
+            raise ValueError(f"Invalid video presentation exclusion reason for {path!r} at {commit}")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError(f"Invalid video presentation exclusion SHA-256 for {path!r} at {commit}")
+        if not isinstance(imports, list) or any(
+            not isinstance(specifier, str) or not specifier or specifier != specifier.strip()
+            or len(specifier.splitlines()) != 1 or "\0" in specifier or specifier == "*"
+            for specifier in imports
+        ) or len(set(imports)) != len(imports):
+            raise ValueError(f"Invalid video presentation exclusion imports for {path!r} at {commit}")
+    return exclusions
+
+
+def read_pinned_video_source(read_git, commit, path, digest):
+    entry = read_git("ls-tree", "-z", commit, "--", path)
+    if not entry.startswith((b"100644 blob ", b"100755 blob ")):
+        raise ValueError(f"Video presentation exclusion must be a regular file: {path}")
+    content = read_git("cat-file", "blob", f"{commit}:{path}")
+    if sha256(content).hexdigest() != digest:
+        raise ValueError(f"Video presentation SHA-256 differs for {path}; update the reviewed pin in {POLICY_PATH}")
+    return content
+
+
+def check_pinned_python_imports(path, content, allowed):
+    imports = set()
+    for node in ast.walk(ast.parse(content, filename=path)):
+        if isinstance(node, ast.Import):
+            imports.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            prefix = "." * node.level
+            if node.module is None:
+                imports.update(prefix + alias.name for alias in node.names)
+            else:
+                imports.add(prefix + node.module)
+    if unlisted := imports.difference(allowed):
+        raise ValueError(f"{path} imports unlisted modules: {', '.join(sorted(unlisted))}")
+
+
+def check_video_presentation(root):
+    if not (root / ".git").exists():
+        raise ValueError("Video presentation pin check requires Git repository metadata (.git) at the checkout root")
+    read_git = partial(git, "-C", str(root))
+    commit = read_git("rev-parse", "--verify", "HEAD").decode("ascii").strip()
+    config = json.loads(read_git("cat-file", "blob", f"{commit}:{POLICY_PATH}"))
+    for path, record in video_presentation_exclusions(config, commit).items():
+        source = read_pinned_video_source(read_git, commit, path, record["sha256"])
+        if path.endswith(".py"):
+            check_pinned_python_imports(path, source, record["imports"])
 
 
 def policy(commit):
@@ -72,7 +144,14 @@ def policy(commit):
         raise ValueError(f"Missing critical-path classes at {commit}")
     if "" in classes:
         raise ValueError(f"Unnamed critical-path class at {commit}")
-    critical = [pattern for name, globs in classes.items() for pattern in path_patterns(globs, name, commit)]
+    exclusions = video_presentation_exclusions(config, commit)
+    critical = [
+        pattern
+        for name, globs in classes.items()
+        for pattern in path_patterns(globs, name, commit, video_exclusions=exclusions)
+    ]
+    if exclusions and not any(VIDEO_GLOB in globs for globs in classes.values()):
+        raise ValueError(f"Missing default critical video path at {commit}")
     if not any(".github/workflows/**" in globs for globs in classes.values()):
         raise ValueError(f"Missing critical workflow paths at {commit}")
     coverage = path_patterns(config["testCoveragePaths"], "testCoveragePaths", commit)
@@ -335,9 +414,12 @@ def check(event_name, event, repo, ref, candidate):
 
 if __name__ == "__main__":
     try:
-        check(
-            os.environ["GITHUB_EVENT_NAME"], json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()),
-            os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF"], os.environ["GITHUB_SHA"],
-        )
+        if sys.argv[1:] == ["--check-video-presentation"]:
+            check_video_presentation(Path.cwd())
+        else:
+            check(
+                os.environ["GITHUB_EVENT_NAME"], json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()),
+                os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF"], os.environ["GITHUB_SHA"],
+            )
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
         sys.exit(f"Critical review gate failed: {exc}")

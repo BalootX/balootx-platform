@@ -1174,6 +1174,7 @@ def review_history(tmp_path, monkeypatch, root):
     ("ci/critical-paths.json", None, False, (), False, "needs a VERDICT"),
     ("ci/critical_review.py", None, False, (), False, "needs a VERDICT"),
     ("ci/expected-pytest-skips.txt", None, False, (), False, "needs a VERDICT"),
+    ("src/baloot_platform/video/new_renderer.cjs", None, False, (), False, "needs a VERDICT"),
     ("README.md", None, False, (), False, None),
 ])
 def test_critical_review_on_pull_request(review_history, monkeypatch, path, followup, remove, records, other_verdict, error):
@@ -4179,3 +4180,211 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
         assert update["schedule"]["interval"] == "weekly"
         group, = update["groups"].values()
         assert group == {"patterns": ["*"], "update-types": ["minor", "patch"]}
+
+
+@pytest.fixture
+def video_review_patterns(root, monkeypatch):
+    policy_source = (root / critical_review.POLICY_PATH).read_bytes()
+    monkeypatch.setattr(critical_review, "git", lambda *_: policy_source)
+    _, critical, coverage = critical_review.policy("working tree")
+    return critical, coverage
+
+
+@pytest.fixture
+def video_presentation_history(tmp_path):
+    repo = tmp_path / "repository"
+    repo.mkdir()
+
+    def git(*args, data=None):
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], input=data, check=True, capture_output=True, timeout=10,
+        ).stdout
+
+    def commit(files):
+        for path, content in files.items():
+            blob = git("hash-object", "-w", "--stdin", "--no-filters", data=content).decode("ascii").strip()
+            git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+        git("-c", "user.name=CI review fixture", "-c", "user.email=ci-fixture@users.noreply.github.com",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "Store presentation source")
+        return git("rev-parse", "HEAD").decode("ascii").strip()
+
+    git("init", "-qb", "main")
+    policy = critical_review.POLICY_PATH
+    path = critical_review.VIDEO_DIRECTORY + "art.py"
+    source = b"from pathlib import Path\nshade = 1\n"
+    record = {
+        "reason": "Selects a presentation shade.",
+        "sha256": sha256(source).hexdigest(),
+        "imports": ["pathlib"],
+    }
+    config = {
+        "schemaVersion": 1,
+        "reviewerAccountIds": [1001],
+        "videoPresentationExclusions": {path: record},
+        "classes": {"review": [".github/workflows/**", "ci/**", critical_review.VIDEO_GLOB]},
+        "testCoveragePaths": ["tests/**"],
+    }
+    commit({policy: json.dumps(config).encode(), path: source})
+    return SimpleNamespace(repo=repo, git=git, commit=commit, config=config, path=path, source=source)
+
+
+def test_video_critical_review_defaults_to_all_paths_except_presentation_files(video_presentation_history, monkeypatch):
+    history = video_presentation_history
+    video = critical_review.VIDEO_DIRECTORY
+    new_path = video + "new/subdir/module.ts"
+    history.commit({new_path: b"export type Shape = string;\r\n"})
+    critical_review.check_video_presentation(history.repo)
+
+    monkeypatch.chdir(history.repo)
+    _, critical, _ = critical_review.policy("HEAD")
+    files = set(history.git("ls-tree", "-r", "--name-only", "-z", "HEAD", "--", video).split(b"\0")) - {b""}
+    assert files == {history.path.encode(), new_path.encode()}
+    assert critical_review.matching_paths(files, critical) == {new_path.encode()}
+    new_paths = {
+        f"{video}new/subdir/module{suffix}".encode()
+        for suffix in (*critical_review.VIDEO_PRESENTATION_SUFFIXES, ".jsx", ".md")
+    }
+    assert critical_review.matching_paths(new_paths, critical) == new_paths
+
+
+@pytest.mark.parametrize("change", ["content", "crlf-only"])
+def test_video_presentation_edit_requires_updating_critical_policy(video_presentation_history, change, monkeypatch):
+    history = video_presentation_history
+    old, new = (b"\n", b"\r\n") if change == "crlf-only" else (b"shade = 1", b"shade = 2")
+    edited = history.source.replace(old, new)
+    critical_review.check_video_presentation(history.repo)
+    history.commit({history.path: edited})
+
+    with pytest.raises(ValueError, match="SHA-256 differs"):
+        critical_review.check_video_presentation(history.repo)
+
+    history.config["videoPresentationExclusions"][history.path]["sha256"] = sha256(edited).hexdigest()
+    policy_path = critical_review.POLICY_PATH
+    history.commit({policy_path: json.dumps(history.config).encode()})
+    critical_review.check_video_presentation(history.repo)
+    monkeypatch.chdir(history.repo)
+    _, critical, _ = critical_review.policy("HEAD")
+    assert critical_review.matching_paths({policy_path.encode()}, critical) == {policy_path.encode()}
+
+
+def test_video_presentation_pin_check_requires_repository_metadata(root, video_presentation_history):
+    # The enclosing repository must not be mistaken for the extracted source.
+    archive = video_presentation_history.repo / "archive"
+    archive.mkdir()
+    result = subprocess.run(
+        [sys.executable, "-I", str(root / "ci/critical_review.py"), "--check-video-presentation"],
+        cwd=archive, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode != 0
+    assert "requires Git repository metadata (.git) at the checkout root" in result.stderr
+
+
+@pytest.mark.parametrize(("source", "specifier"), [
+    (b"from .render_plan import MultiAngleRenderPlanV1 as Plan", ".render_plan"),
+    (b"from .scenario_adapter import build_scenario_decision_scene_package as make_scene", ".scenario_adapter"),
+    (b"from . import render_plan", ".render_plan"),
+    (b"import pydoc as docs\ndocs.locate('example.module')", "pydoc"),
+    (b"import sys\nregistry = sys\nregistry.modules['example'] = None", "sys"),
+    (b"from importlib import __import__ as load", "importlib"),
+])
+def test_video_presentation_python_imports_must_be_listed(source, specifier):
+    path = critical_review.VIDEO_DIRECTORY + "art.py"
+    with pytest.raises(ValueError, match=f"imports unlisted modules: {re.escape(specifier)}"):
+        critical_review.check_pinned_python_imports(path, source, ["pathlib"])
+    critical_review.check_pinned_python_imports(path, source, [specifier])
+
+
+def test_video_presentation_parser_runs_in_required_hosted_lane(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    assert "preflight" in jobs["ci-gate"]["needs"]
+    assert any(
+        step.get("run") == "python -I ci/critical_review.py --check-video-presentation"
+        for step in jobs["preflight"]["steps"]
+    )
+    assert "remotion-checks" in jobs["ci-gate"]["needs"]
+    assert any(
+        step.get("run") == "node --test ci/video_presentation_imports.test.mjs"
+        and step["working-directory"] == "." for step in jobs["remotion-checks"]["steps"]
+    )
+    video = critical_review.VIDEO_DIRECTORY
+    for path in (critical_review.POLICY_PATH, "ci/video_presentation_imports.test.mjs", video + "remotion/src/types.ts"):
+        assert ci_scope.scoped_plan({path}) is None
+
+
+@pytest.mark.parametrize(("path", "reason"), [
+    ("scripts/render_release.py", "Outside the video tree"),
+    ("src/baloot_platform/video/remotion/**", "A wildcard"),
+    ("src/baloot_platform/video/../core/exact_state_view.py", "A parent path"),
+    ("src/baloot_platform/video/art.jsx", "An unsupported source format"),
+    ("src/baloot_platform/video/cards.py", ""),
+    ("src/baloot_platform/video/cards.py", "Two\nlines"),
+])
+def test_video_critical_review_rejects_invalid_presentation_exclusions(path, reason):
+    config = {"videoPresentationExclusions": {path: {"reason": reason, "sha256": "a" * 64, "imports": []}}}
+    with pytest.raises(ValueError, match="Invalid video presentation exclusion"):
+        critical_review.video_presentation_exclusions(config, "fixture")
+
+
+@pytest.mark.parametrize("fields", [
+    {"sha256": "invalid"},
+    {"imports": "pathlib"},
+    {"imports": ["*"]},
+    {"imports": ["pathlib", "pathlib"]},
+])
+def test_video_critical_review_rejects_invalid_pins_and_import_lists(fields):
+    path = critical_review.VIDEO_DIRECTORY + "art.py"
+    record = {"reason": "Selects a presentation shade.", "sha256": "a" * 64, "imports": [], **fields}
+    with pytest.raises(ValueError, match="Invalid video presentation exclusion"):
+        critical_review.video_presentation_exclusions({"videoPresentationExclusions": {path: record}}, "fixture")
+
+
+def test_video_critical_review_exclusions_are_exact_and_scoped():
+    path = critical_review.VIDEO_DIRECTORY + "art.py"
+    critical = critical_review.path_patterns(
+        [critical_review.VIDEO_GLOB, path], "fixture", "working tree", video_exclusions=[path],
+    )
+    assert not critical[0].fullmatch(path)
+    assert critical[0].fullmatch(path + ".js")
+    assert critical[1].fullmatch(path)
+
+
+def test_public_media_boundary_and_test_inputs_require_critical_review(root, video_review_patterns):
+    critical, coverage = video_review_patterns
+    authorities = {
+        b"scripts/generate_professional_video_prototypes.py",
+        b"scripts/nightly_candidates.py",
+        b"scripts/render_release.py",
+        b"scripts/render_remotion_plugin_parity.py",
+        b"scripts/render_research_scenario_v4_goldens.py",
+        b"scripts/viewer_seat_proof.py",
+        b"src/baloot_platform/core/exact_state_view.py",
+        b"src/baloot_platform/research/render_service.py",
+        b"src/baloot_platform/research/scenario_result.py",
+    }
+    video = critical_review.VIDEO_DIRECTORY
+    authorities.update(f"{video}{path}".encode() for path in (
+        "batch_executor.py",
+        "encoded_audio_diagnostics.py",
+        "hitl_review_v18.py",
+        "multi_angle_composer.py",
+        "remotion/scripts/render-flagship.mjs",
+        "remotion/scripts/render-prototypes.mjs",
+        "remotion/src/multi-angle-composition.tsx",
+        "remotion/src/root.tsx",
+        "remotion/src/style.css",
+        "render_plan.py",
+        "typography.py",
+        "visual_qa.py",
+    ))
+    regression_inputs = {f"{video}{path}".encode() for path in (
+        "remotion/scripts/test-playback-visibility.mjs",
+        "remotion/tests/hook-layout.integration.mjs",
+        "remotion/tests/transition-layout.fixture.tsx",
+        "remotion/tests/transition-layout.integration.mjs",
+    )}
+    paths = authorities | regression_inputs
+    assert all((root / path.decode()).is_file() for path in paths)
+    assert critical_review.matching_paths(paths, critical) == paths
+    assert critical_review.matching_paths(regression_inputs, coverage) == regression_inputs
+    new_and_policy = {f"{video}new/subdir/module.ts".encode(), critical_review.POLICY_PATH.encode()}
+    assert critical_review.matching_paths(new_and_policy, critical) == new_and_policy
