@@ -1,0 +1,465 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BalootX custody fixed command, wire version 1",
+  "description": "Validate a request sent to the fixed custody command. x-wire defines the exit status and stdout for each operation.",
+  "oneOf": [
+    {"$ref": "#/$defs/check_ready"},
+    {"$ref": "#/$defs/compare_and_append"},
+    {"$ref": "#/$defs/readback"},
+    {"$ref": "#/$defs/gate_invoke"},
+    {"$ref": "#/$defs/gate_readback"}
+  ],
+  "x-wire": {
+    "version": 1,
+    "command": "balootx-custody-writer",
+    "arguments": [],
+    "encoding": "ASCII JSON with sorted keys, compact separators, unique keys and no nonfinite numbers",
+    "stdin": "One request object, no trailing newline, followed by EOF.",
+    "stdout": "Empty or one canonical object with a final LF, as specified for the operation and exit code.",
+    "stderr": {"optional": true, "schema": {"$ref": "#/$defs/error"}},
+    "recovery": "Readbacks are evidence only. Exit 3 or transport loss requires explicit readback of the original identity.",
+    "operations": {
+      "check_ready": {
+        "request": {"$ref": "#/$defs/check_ready"},
+        "exitCodes": {
+          "0": {"meaning": "Ready for the specified intent and ledger preimage.", "stdout": {"$ref": "#/$defs/ready"}},
+          "2": {"meaning": "Readiness refused.", "stdout": null},
+          "3": {"meaning": "Command state unavailable.", "stdout": null}
+        }
+      },
+      "compare_and_append": {
+        "request": {"$ref": "#/$defs/compare_and_append"},
+        "exitCodes": {
+          "0": {"meaning": "New canonical write verified.", "stdout": {"$ref": "#/$defs/ledger_readback"}},
+          "10": {"meaning": "Existing canonical write verified.", "stdout": {"$ref": "#/$defs/ledger_readback"}},
+          "2": {"meaning": "Refused, including a mutation proven not applied.", "stdout": null},
+          "3": {"meaning": "Uncertain. Recover by explicit readback.", "stdout": null}
+        }
+      },
+      "readback": {
+        "request": {"$ref": "#/$defs/readback"},
+        "exitCodes": {
+          "10": {"meaning": "Existing canonical write verified.", "stdout": {"$ref": "#/$defs/ledger_readback"}},
+          "4": {
+            "meaning": "Verified absence of the original update. This is the only outcome mapped to a missing receipt.",
+            "stdout": {"$ref": "#/$defs/ledger_absence"}
+          },
+          "2": {"meaning": "Definitive refusal.", "stdout": null},
+          "3": {"meaning": "Uncertain.", "stdout": null}
+        }
+      },
+      "gate_invoke": {
+        "request": {"$ref": "#/$defs/gate_invoke"},
+        "exitCodes": {
+          "0": {"meaning": "Original verified gate admission.", "stdout": {"$ref": "#/$defs/gate_invoke_reply"}},
+          "10": {
+            "meaning": "Evidence-only duplicate or conflict readback.",
+            "stdout": {"$ref": "#/$defs/gate_invoke_reply"}
+          },
+          "2": {
+            "meaning": "Refused or held.",
+            "stdout": {"$ref": "#/$defs/gate_invoke_reply"},
+            "stdoutMayBeEmpty": true
+          },
+          "3": {
+            "meaning": "Uncertain. Recover by explicit gate readback.",
+            "stdout": {"$ref": "#/$defs/gate_invoke_reply"},
+            "stdoutMayBeEmpty": true
+          }
+        }
+      },
+      "gate_readback": {
+        "request": {"$ref": "#/$defs/gate_readback"},
+        "exitCodes": {
+          "10": {"meaning": "Evidence-only readback.", "stdout": {"$ref": "#/$defs/gate_readback_reply"}},
+          "4": {"meaning": "Verified absence.", "stdout": {"$ref": "#/$defs/gate_absence"}},
+          "2": {
+            "meaning": "Definitive refusal.",
+            "stdout": {"$ref": "#/$defs/gate_readback_reply"},
+            "stdoutMayBeEmpty": true
+          },
+          "3": {
+            "meaning": "Uncertain or pending.",
+            "stdout": {"$ref": "#/$defs/gate_readback_reply"},
+            "stdoutMayBeEmpty": true
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64},
+    "attempt_id": {"type": "string", "pattern": "^[0-9a-f]{32}$", "minLength": 32, "maxLength": 32},
+    "post_id": {"type": "string", "pattern": "^[0-9]{19}$", "minLength": 19, "maxLength": 19},
+    "packet_id": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{9}-[0-9]{2}$", "minLength": 17, "maxLength": 17},
+    "integer": {"type": "integer"},
+    "string": {"type": "string"},
+    "boolean": {"type": "boolean"},
+    "slot_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "minLength": 20,
+      "maxLength": 20,
+      "format": "date-time"
+    },
+    "studio_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}Z$",
+      "minLength": 27,
+      "maxLength": 27,
+      "format": "date-time"
+    },
+    "receipt_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?Z$",
+      "format": "date-time"
+    },
+    "press_count": {"type": "integer", "enum": [0, 1]},
+    "audit_name": {"type": "string", "pattern": "^[0-9a-f]{64}-[0-9a-f]{32}\\.json$", "minLength": 102, "maxLength": 102},
+    "audit_bytes": {"type": "string", "minLength": 1, "contentEncoding": "base64"},
+    "handoff": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "slot_utc": {"$ref": "#/$defs/slot_utc"},
+        "deadline_utc": {"$ref": "#/$defs/slot_utc"},
+        "account_binding_sha256": {"$ref": "#/$defs/sha256"},
+        "day_pack_sha256": {"$ref": "#/$defs/sha256"},
+        "packet_id": {"$ref": "#/$defs/packet_id"},
+        "clip_sha256": {"$ref": "#/$defs/sha256"},
+        "caption_sha256": {"$ref": "#/$defs/sha256"},
+        "gate_decision": {"const": "RELEASED"},
+        "gate_audit_row_id": {"$ref": "#/$defs/attempt_id"},
+        "gate_audit_sha256": {"$ref": "#/$defs/sha256"},
+        "approval_authority_sha256": {"$ref": "#/$defs/sha256"},
+        "intent_id": {"$ref": "#/$defs/sha256"}
+      },
+      "required": [
+        "schema_version",
+        "slot_utc",
+        "deadline_utc",
+        "account_binding_sha256",
+        "day_pack_sha256",
+        "packet_id",
+        "clip_sha256",
+        "caption_sha256",
+        "gate_decision",
+        "gate_audit_row_id",
+        "gate_audit_sha256",
+        "approval_authority_sha256",
+        "intent_id"
+      ],
+      "additionalProperties": false
+    },
+    "intent": {
+      "type": "object",
+      "properties": {
+        "handoff": {"$ref": "#/$defs/handoff"},
+        "grant_sha256": {"$ref": "#/$defs/sha256"},
+        "document_sha256": {"$ref": "#/$defs/sha256"},
+        "gate_invocation_sha256": {"$ref": "#/$defs/sha256"},
+        "ledger_preimage_sha256": {"$ref": "#/$defs/sha256"},
+        "permalink_prefix": {"type": "string", "pattern": "^https://.*/$"},
+        "created_at_utc": {"$ref": "#/$defs/receipt_utc"}
+      },
+      "required": [
+        "handoff",
+        "grant_sha256",
+        "document_sha256",
+        "gate_invocation_sha256",
+        "ledger_preimage_sha256",
+        "permalink_prefix",
+        "created_at_utc"
+      ],
+      "additionalProperties": false
+    },
+    "post": {
+      "type": "object",
+      "properties": {
+        "post_id": {"$ref": "#/$defs/post_id"},
+        "url": {"type": "string", "format": "uri"},
+        "account_binding_sha256": {"$ref": "#/$defs/sha256"},
+        "caption_sha256": {"$ref": "#/$defs/sha256"}
+      },
+      "required": ["post_id", "url", "account_binding_sha256", "caption_sha256"],
+      "additionalProperties": false
+    },
+    "dispatch_evidence": {
+      "type": "object",
+      "properties": {
+        "intent_sha256": {"$ref": "#/$defs/sha256"},
+        "evidence_sha256": {"$ref": "#/$defs/sha256"},
+        "native_presses": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/press_count"}]},
+        "native_press_pairs": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/press_count"}]},
+        "acknowledged": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/boolean"}]},
+        "started_at_utc": {"$ref": "#/$defs/receipt_utc"},
+        "observed_at_utc": {"$ref": "#/$defs/receipt_utc"},
+        "post": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/post"}]}
+      },
+      "required": [
+        "intent_sha256",
+        "evidence_sha256",
+        "native_presses",
+        "native_press_pairs",
+        "acknowledged",
+        "started_at_utc",
+        "observed_at_utc",
+        "post"
+      ],
+      "additionalProperties": false
+    },
+    "terminal": {
+      "type": "object",
+      "properties": {
+        "intent_id": {"$ref": "#/$defs/sha256"},
+        "handoff_sha256": {"$ref": "#/$defs/sha256"},
+        "gate_audit_row_id": {"$ref": "#/$defs/attempt_id"},
+        "gate_audit_sha256": {"$ref": "#/$defs/sha256"},
+        "intent_sha256": {"$ref": "#/$defs/sha256"},
+        "observed_at_utc": {"$ref": "#/$defs/receipt_utc"},
+        "status": {"enum": ["CONFIRMED", "NOT_POSTED", "UNKNOWN"]},
+        "reason": {"type": "string"},
+        "evidence": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/dispatch_evidence"}]}
+      },
+      "required": [
+        "intent_id",
+        "handoff_sha256",
+        "gate_audit_row_id",
+        "gate_audit_sha256",
+        "intent_sha256",
+        "observed_at_utc",
+        "status",
+        "reason",
+        "evidence"
+      ],
+      "additionalProperties": false
+    },
+    "reconciliation": {
+      "type": "object",
+      "properties": {
+        "unknown_sha256": {"$ref": "#/$defs/sha256"},
+        "observer_sha256": {"$ref": "#/$defs/sha256"},
+        "status": {"enum": ["CONFIRMED", "NOT_POSTED"]},
+        "observation": {"$ref": "#/$defs/dispatch_evidence"},
+        "recorded_at_utc": {"$ref": "#/$defs/receipt_utc"}
+      },
+      "required": ["unknown_sha256", "observer_sha256", "status", "observation", "recorded_at_utc"],
+      "additionalProperties": false
+    },
+    "ledger_update": {
+      "type": "object",
+      "properties": {
+        "intent": {"$ref": "#/$defs/intent"},
+        "terminal": {"$ref": "#/$defs/terminal"},
+        "reconciliation": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/reconciliation"}]}
+      },
+      "required": ["intent", "terminal", "reconciliation"],
+      "additionalProperties": false
+    },
+    "check_ready": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "operation": {"const": "check_ready"},
+        "intent_id": {"$ref": "#/$defs/sha256"},
+        "expected_ledger_sha256": {"$ref": "#/$defs/sha256"}
+      },
+      "required": ["schema_version", "operation", "intent_id", "expected_ledger_sha256"],
+      "additionalProperties": false
+    },
+    "compare_and_append": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "operation": {"const": "compare_and_append"},
+        "day_grant_sha256": {"$ref": "#/$defs/sha256"},
+        "update": {"$ref": "#/$defs/ledger_update"}
+      },
+      "required": ["schema_version", "operation", "day_grant_sha256", "update"],
+      "additionalProperties": false
+    },
+    "readback": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "operation": {"const": "readback"},
+        "update": {"$ref": "#/$defs/ledger_update"}
+      },
+      "required": ["schema_version", "operation", "update"],
+      "additionalProperties": false
+    },
+    "gate_invoke": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "operation": {"const": "gate_invoke"},
+        "intent_id": {"$ref": "#/$defs/sha256"},
+        "day_grant_sha256": {"$ref": "#/$defs/sha256"},
+        "day_pack_sha256": {"$ref": "#/$defs/sha256"},
+        "account_binding_sha256": {"$ref": "#/$defs/sha256"},
+        "slot_utc": {"$ref": "#/$defs/slot_utc"},
+        "packet_id": {"$ref": "#/$defs/packet_id"},
+        "expected_ledger_sha256": {"$ref": "#/$defs/sha256"},
+        "studio_post_id": {"$ref": "#/$defs/post_id"},
+        "studio_observed_at_utc": {"$ref": "#/$defs/studio_utc"}
+      },
+      "required": [
+        "schema_version",
+        "operation",
+        "intent_id",
+        "day_grant_sha256",
+        "day_pack_sha256",
+        "account_binding_sha256",
+        "slot_utc",
+        "packet_id",
+        "expected_ledger_sha256",
+        "studio_post_id",
+        "studio_observed_at_utc"
+      ],
+      "additionalProperties": false
+    },
+    "gate_readback": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "operation": {"const": "gate_readback"},
+        "intent_id": {"$ref": "#/$defs/sha256"},
+        "invocation_sha256": {"$ref": "#/$defs/sha256"}
+      },
+      "required": ["schema_version", "operation", "intent_id", "invocation_sha256"],
+      "additionalProperties": false
+    },
+    "ready": {
+      "type": "object",
+      "properties": {"ready": {"type": "boolean", "const": true}},
+      "required": ["ready"],
+      "additionalProperties": false
+    },
+    "ledger_absence": {
+      "type": "object",
+      "properties": {
+        "present": {"type": "boolean", "const": false},
+        "update_sha256": {"$ref": "#/$defs/sha256"}
+      },
+      "required": ["present", "update_sha256"],
+      "additionalProperties": false
+    },
+    "ledger_readback": {
+      "type": "object",
+      "properties": {"update_sha256": {"$ref": "#/$defs/sha256"}, "committed_ledger_sha256": {"$ref": "#/$defs/sha256"}},
+      "required": ["update_sha256", "committed_ledger_sha256"],
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "properties": {"code": {"type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$"}},
+      "required": ["code"],
+      "additionalProperties": false
+    },
+    "gate_decision": {
+      "type": "object",
+      "properties": {
+        "decision": {"enum": ["RELEASED", "NEVER_POST", "AUDIT_STATE_UNCERTAIN"]},
+        "reasons": {"type": "array", "items": {"type": "string"}},
+        "auditRow": {"type": "object"}
+      },
+      "required": ["decision", "reasons", "auditRow"],
+      "additionalProperties": false
+    },
+    "audit": {
+      "type": "object",
+      "properties": {
+        "attempt_id": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/attempt_id"}]},
+        "record_name": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/audit_name"}]},
+        "sha256": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/sha256"}]},
+        "record_count": {"type": "integer", "minimum": 0},
+        "pending_count": {"type": "integer", "minimum": 0},
+        "bytes_b64": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/audit_bytes"}]}
+      },
+      "required": ["attempt_id", "record_name", "sha256", "record_count", "pending_count", "bytes_b64"],
+      "additionalProperties": false
+    },
+    "timing": {
+      "type": "object",
+      "properties": {
+        "studio_observed_at_utc": {"$ref": "#/$defs/studio_utc"},
+        "tower_arrived_utc": {"$ref": "#/$defs/studio_utc"},
+        "tower_reserved_utc": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/studio_utc"}]},
+        "tower_launch_utc": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/studio_utc"}]},
+        "tower_child_exit_utc": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/studio_utc"}]},
+        "tower_audit_read_utc": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/studio_utc"}]},
+        "tower_response_utc": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/studio_utc"}]},
+        "tower_elapsed_us": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/integer"}]},
+        "tower_observation_age_us": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/integer"}]}
+      },
+      "required": ["studio_observed_at_utc", "tower_arrived_utc", "tower_response_utc"],
+      "additionalProperties": false
+    },
+    "gate_invoke_reply": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "operation": {"const": "gate_invoke"},
+        "invocation_sha256": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/sha256"}]},
+        "gate_exit_status": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/integer"}]},
+        "decision": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/gate_decision"}]},
+        "audit": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/audit"}]},
+        "hold_reason": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/string"}]},
+        "timing": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/timing"}]}
+      },
+      "required": [
+        "schema_version",
+        "operation",
+        "invocation_sha256",
+        "gate_exit_status",
+        "decision",
+        "audit",
+        "hold_reason",
+        "timing"
+      ],
+      "additionalProperties": false
+    },
+    "gate_absence": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "operation": {"const": "gate_readback"},
+        "invocation_sha256": {"$ref": "#/$defs/sha256"},
+        "gate_exit_status": {"type": "null"},
+        "decision": {"type": "null"},
+        "audit": {"type": "null"},
+        "hold_reason": {"const": "GATE_VERIFIED_ABSENT"},
+        "timing": {"type": "null"}
+      },
+      "required": [
+        "schema_version", "operation", "invocation_sha256", "gate_exit_status",
+        "decision", "audit", "hold_reason", "timing"
+      ],
+      "additionalProperties": false
+    },
+    "gate_readback_reply": {
+      "type": "object",
+      "properties": {
+        "schema_version": {"type": "integer", "const": 1},
+        "operation": {"const": "gate_readback"},
+        "invocation_sha256": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/sha256"}]},
+        "gate_exit_status": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/integer"}]},
+        "decision": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/gate_decision"}]},
+        "audit": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/audit"}]},
+        "hold_reason": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/string"}]},
+        "timing": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/timing"}]}
+      },
+      "required": [
+        "schema_version",
+        "operation",
+        "invocation_sha256",
+        "gate_exit_status",
+        "decision",
+        "audit",
+        "hold_reason",
+        "timing"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
