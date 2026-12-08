@@ -310,16 +310,21 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
         except OSError as error:
             observed["launcherIdentityError"] = type(error).__name__
         if failure is not None or fixture:
+            snapshot = None
             if fixture:
                 observed["fixture"] = trace_dir.name
-                cleanup_started = monotonic()
-                cleanup_deadline = cleanup_started + _FIXTURE_CLEANUP_SECONDS
-                cleanup = fixture.stop(process, cleanup_deadline)
-                for reader in (getattr(process, "stdout_thread", None), getattr(process, "stderr_thread", None)):
-                    if reader is not None:
-                        reader.join(max(0, cleanup_deadline - monotonic()))
-                cleanup["startedAt"] = cleanup_started
-                cleanup["finishedAt"] = monotonic()
+                try:
+                    if observed["timedOut"]:
+                        snapshot = fixture.snapshot()
+                finally:
+                    cleanup_started = monotonic()
+                    cleanup_deadline = cleanup_started + _FIXTURE_CLEANUP_SECONDS
+                    cleanup = fixture.stop(process, cleanup_deadline)
+                    for reader in (getattr(process, "stdout_thread", None), getattr(process, "stderr_thread", None)):
+                        if reader is not None:
+                            reader.join(max(0, cleanup_deadline - monotonic()))
+                    cleanup["startedAt"] = cleanup_started
+                    cleanup["finishedAt"] = monotonic()
             else:
                 cleanup = _clean_traced_launcher(process, trace_dir, observed["launcherCreated"])
             with process.observation_lock:
@@ -327,6 +332,9 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
                 observed["afterCleanupPipeErrors"] = process.pipe_errors.copy()
             if any(ended is None for ended in observed["afterCleanupPipeEof"].values()):
                 cleanup["errors"].append("both_pipe_eofs_not_observed_after_cleanup")
+            if snapshot is not None:
+                fixture.label_member_roles(snapshot, trace_dir)
+                cleanup.update(snapshot)
             observed["cleanup"] = cleanup
             if failure is not None and cleanup["errors"]:
                 failure.add_note("Diagnostic cleanup: " + ", ".join(cleanup["errors"]))

@@ -2,13 +2,24 @@
 
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
 from time import monotonic, sleep
 
 
 EXECUTABLE_LABELS = frozenset({"python.exe", "pythonw.exe", "python3.exe", "py.exe", "pyw.exe", "other"})
+_WIN32_LOOKUP_ERRORS = {
+    5: "access-denied",  # ERROR_ACCESS_DENIED
+    1067: "gone",  # ERROR_PROCESS_ABORTED
+    1168: "gone",  # ERROR_NOT_FOUND
+}
+UNRESOLVED_ERRORS = frozenset(_WIN32_LOOKUP_ERRORS.values()) | {"error"}
+
+
+def _executable_label(image):
+    basename = PureWindowsPath(image).name.casefold()
+    return basename if basename in EXECUTABLE_LABELS else "other"
 
 
 class LauncherFixtureJob:
@@ -16,9 +27,10 @@ class LauncherFixtureJob:
 
     def __init__(self):
         from ctypes import (
-            Structure, WinDLL, WinError, byref, c_int64, c_size_t, c_uint64, c_void_p, get_last_error, sizeof,
+            POINTER, Structure, WinDLL, WinError, byref, c_int, c_int64, c_size_t, c_uint64, c_void_p,
+            create_unicode_buffer, get_last_error, sizeof,
         )
-        from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR
+        from ctypes.wintypes import BOOL, DWORD, FILETIME, HANDLE, LONG, LPCWSTR, LPWSTR, ULONG
 
         class BasicLimits(Structure):
             _fields_ = [
@@ -34,8 +46,11 @@ class LauncherFixtureJob:
                 ("times", c_int64 * 4), ("page_faults", DWORD), ("total", DWORD), ("active", DWORD), ("terminated", DWORD),
             ]
 
-        class ProcessIdList(Structure):
-            _fields_ = [("assigned", DWORD), ("listed", DWORD), ("pids", c_size_t * 16)]
+        class ProcessBasicInformation(Structure):
+            _fields_ = [
+                ("exit_status", LONG), ("peb", c_void_p), ("affinity", c_size_t),
+                ("priority", LONG), ("pid", c_size_t), ("parent_pid", c_size_t),
+            ]
 
         kernel = WinDLL("kernel32", use_last_error=True)
 
@@ -56,12 +71,58 @@ class LauncherFixtureJob:
         configure = bind("SetInformationJobObject", BOOL, HANDLE, DWORD, c_void_p, DWORD)
         self._assign = bind("AssignProcessToJobObject", BOOL, HANDLE, HANDLE)
         self._terminate = bind("TerminateJobObject", BOOL, HANDLE, DWORD)
-        self._query = bind("QueryInformationJobObject", BOOL, HANDLE, DWORD, c_void_p, DWORD, c_void_p)
+        self._query = bind("QueryInformationJobObject", BOOL, HANDLE, c_int, c_void_p, DWORD, POINTER(DWORD))
         self._close = bind("CloseHandle", BOOL, HANDLE)
+        open_process = bind("OpenProcess", HANDLE, DWORD, BOOL, DWORD)
+        is_process_in_job = bind("IsProcessInJob", BOOL, HANDLE, HANDLE, POINTER(BOOL))
+        get_times = bind("GetProcessTimes", BOOL, HANDLE, *([POINTER(FILETIME)] * 4))
+        get_image = bind("QueryFullProcessImageNameW", BOOL, HANDLE, DWORD, LPWSTR, POINTER(DWORD))
+        ntdll = WinDLL("ntdll")
+        get_basic_info = ntdll.NtQueryInformationProcess
+        get_basic_info.argtypes = [HANDLE, c_int, c_void_p, ULONG, POINTER(ULONG)]
+        get_basic_info.restype = LONG
+        status_to_error = ntdll.RtlNtStatusToDosError
+        status_to_error.argtypes = [LONG]
+        status_to_error.restype = ULONG
+
+        def read_identity(pid):
+            handle = None
+            try:
+                handle = open_process(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+                try:
+                    in_job = BOOL()
+                    is_process_in_job(handle, self._handle, byref(in_job))
+                    if not in_job.value:
+                        return {"pid": pid, "status": "not-in-job"}
+
+                    created, exited, kernel_time, user_time = (FILETIME() for _ in range(4))
+                    get_times(handle, byref(created), byref(exited), byref(kernel_time), byref(user_time))
+                    basic = ProcessBasicInformation()
+                    status = get_basic_info(handle, 0, byref(basic), sizeof(basic), None)  # ProcessBasicInformation
+                    if status < 0:
+                        raise WinError(status_to_error(status))
+                    image = create_unicode_buffer(32768)
+                    length = DWORD(len(image))
+                    get_image(handle, 0, image, byref(length))
+                    return {
+                        "pid": pid,
+                        "status": "resolved",
+                        "parentPid": basic.parent_pid,
+                        "created": (created.dwHighDateTime << 32) | created.dwLowDateTime,
+                        "executable": _executable_label(image.value),
+                    }
+                finally:
+                    self._close(handle)
+            except OSError as error:
+                # OpenProcess can report an unavailable nonzero PID as ERROR_INVALID_PARAMETER.
+                reason = _WIN32_LOOKUP_ERRORS.get(error.winerror, "error")
+                if handle is None and pid > 0 and error.winerror == 87:
+                    reason = "gone"
+                return {"pid": pid, "status": "unresolved", "error": reason}
+
+        self._read_identity = read_identity
         self._accounting = BasicAccounting()
         self._read_accounting = (byref(self._accounting), sizeof(self._accounting), None)
-        self._processes = ProcessIdList()
-        self._read_processes = (byref(self._processes), sizeof(self._processes), None)
         self._assigned = False
         self._handle = create(None, None)
         limits = ExtendedLimits()
@@ -85,25 +146,78 @@ class LauncherFixtureJob:
 
     def _counts(self):
         self._query(self._handle, 1, *self._read_accounting)  # JobObjectBasicAccountingInformation
-        return {"total": self._accounting.total, "active": self._accounting.active}
+        return {
+            "total": self._accounting.total,
+            "active": self._accounting.active,
+            "terminated": self._accounting.terminated,
+        }
 
     def _member_pids(self):
-        self._query(self._handle, 3, *self._read_processes)  # JobObjectBasicProcessIdList
-        if self._processes.assigned != self._processes.listed or self._processes.listed > len(self._processes.pids):
-            raise ValueError("Incomplete fixture job member list")
-        return sorted(self._processes.pids[:self._processes.listed])
+        from ctypes import Structure, byref, c_size_t, sizeof
+        from ctypes.wintypes import DWORD
+
+        capacity = 16
+        for attempt in range(3):
+            class ProcessIdList(Structure):
+                _fields_ = [("assigned", DWORD), ("listed", DWORD), ("pids", c_size_t * capacity)]
+
+            processes = ProcessIdList()
+            try:
+                self._query(self._handle, 3, byref(processes), sizeof(processes), None)  # JobObjectBasicProcessIdList
+            except OSError as error:
+                if error.winerror != 234 or attempt == 2:  # ERROR_MORE_DATA
+                    raise
+                capacity = max(capacity * 2, processes.assigned)
+            else:
+                if processes.listed > capacity:
+                    raise ValueError("Fixture job member count exceeds the buffer")
+                return processes.assigned, sorted(processes.pids[:processes.listed])
+
+    def snapshot(self):
+        """Capture membership and look up identities before starting cleanup."""
+        started = monotonic()
+        outcome = {"snapshotStartedAt": started, "snapshotErrors": []}
+        # Accounting is informational. The PID list carries its own count from the same query.
+        try:
+            outcome["before"] = self._counts()
+        except OSError:
+            outcome["snapshotErrors"].append("accounting-query")
+        try:
+            assigned, pids = self._member_pids()
+        except (OSError, ValueError) as error:
+            outcome["snapshotErrors"].append(f"process-list:{type(error).__name__}")
+        else:
+            outcome["assignedProcessesBeforeStop"] = assigned
+            outcome["memberPidsBeforeStop"] = pids
+            outcome["memberIdentitiesBeforeStop"] = [self._read_identity(pid) for pid in pids]
+        outcome["snapshotSeconds"] = monotonic() - started
+        return outcome
+
+    @staticmethod
+    def label_member_roles(snapshot, directory):
+        # Read the scripts' reports after cleanup, outside both timed operations.
+        roles = {}
+        for role in ("launcher", "descendant"):
+            try:
+                report = json.loads((directory / f"role-{role}.json").read_bytes())
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                snapshot["snapshotErrors"].append(f"role-receipt-unreadable:{role}")
+                continue
+            pid = report.get("pid") if isinstance(report, dict) and report.get("role") == role else None
+            if type(pid) is not int or pid <= 0 or pid in roles:
+                snapshot["snapshotErrors"].append(f"role-receipt-invalid:{role}")
+                continue
+            roles[pid] = role
+        for row in snapshot.get("memberIdentitiesBeforeStop", ()):
+            row["role"] = roles.get(row["pid"], "unexpected")
 
     def stop(self, process, deadline):
         outcome = {"method": "fixture_job", "errors": []}
         try:
             if self._assigned:
-                try:
-                    outcome["before"] = self._counts()
-                    outcome["memberPidsBeforeStop"] = self._member_pids()
-                except (OSError, ValueError) as error:
-                    outcome["errors"].append(f"fixture_job_inventory:{type(error).__name__}")
-                finally:
-                    self._terminate(self._handle, 1)
+                self._terminate(self._handle, 1)
             elif process.poll() is None:
                 # An assignment failure leaves only the launcher at the unopened stdin gate.
                 process.kill()
@@ -135,12 +249,11 @@ def _record_role(directory, role, *, spawned_pid=None):
     length = module_filename(None, image, len(image))
     if not length or length >= len(image):
         raise WinError(get_last_error())
-    basename = Path(image.value).name.casefold()
     identity = {
         "role": role,
         "pid": os.getpid(),
         "parentPid": os.getppid(),
-        "executable": basename if basename in EXECUTABLE_LABELS else "other",
+        "executable": _executable_label(image.value),
     }
     if spawned_pid is not None:
         identity["spawnedPid"] = spawned_pid
