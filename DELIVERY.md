@@ -1,4 +1,4 @@
-Follows engineering standard r51.
+Follows engineering standard r53.
 
 # BalootX delivery
 
@@ -235,6 +235,39 @@ The [viewer-seat workflow](.github/workflows/viewer-seat-proof.yml) can run the 
 - Qualify the route with one scheduled or approved manual server run that exits zero and reports `qaStatus: PASS` in `shadow-day.json`. Record its exit status, both `NEVER_POST` outputs and the verified `SHA256SUMS.txt`. Exact media QA and the approved clip release gate still control publication.
 - The clip gate keeps its audit rows in a private evidence store. Each row records the gate and ledger hashes.
 - Require independent media QA, [engine-interest and viewer-seat proof](docs/RESEARCH_SCENARIO_V4.md#engine-interest-v1), the [approved clip presentation](DESIGN.md#rendered-clips), caption policy and a current per-platform publication history. Hold a failing or unverified clip and record the reason.
+
+### Scheduled shadow slot preparation
+
+The [UTC schedule](scripts/nightly-shadow-schedule.json) in the deployed Git revision owns each start and deadline. Use the dated sealed pick, its pool, the matching `PASS` shadow day and the SHA-256 digests from their trusted handoffs. Keep the inputs read-only.
+
+```sh
+python -B -m scripts.build_nightly_shadow_day \
+  --prepare-slot "$SLOT_UTC" \
+  --day-index "$DAY_INDEX" --pick "$PICK" \
+  --shadow-day "$SHADOW_DAY" --shadow-seal-sha "$SHADOW_SEAL_SHA" \
+  --reference "$REFERENCE" --reference-sha "$REFERENCE_SHA" \
+  --ledger "$LEDGER" --caption-pool "$CAPTION_POOL" \
+  --gate "$GATE" --policy "$POLICY" --locations "$LOCATIONS" \
+  --locations-sha "$LOCATIONS_SHA" --output "$SLOT_RECORDS" \
+  --slot-authority "$SLOT_AUTHORITY"
+```
+
+Use the same two private directories across runs. The preparation process owns `SLOT_AUTHORITY` with mode `0700`. Record consumers have access only to `SLOT_RECORDS`.
+
+A clip must pass at least one sealed combination for the exact slot and pass the current canonical history screen. A verified TikTok post with no explicit slot occupies the slot if its verified post time falls between the scheduled start and the deadline, exclusive of the deadline. A range that crosses either boundary leaves occupancy uncertain.
+
+The first invocation for a slot syncs its admission with the deployed schedule digest, the boot ID and the deadline projected onto Linux `CLOCK_BOOTTIME`, which counts suspend time. Live preparation and reuse require both that deadline and a fresh bounded UTC sample to be before the cutoff. Every possible elapsed time within the clock brackets must agree within the schedule's bound. An uncertain clock comparison or a changed boot holds live preparation. Each live check verifies fresh canonical history under the sealed pick's locations identity and resolved locator.
+
+The command syncs the receipt, binding and completion frame before recording a verified result in `SLOT_AUTHORITY`. The writer and live reuse recheck the cutoff after closing their directories. A `PREPARED` response gives the boot identity, boot deadline and UTC cutoff in `expiry`. Pass the original JSON response to the acceptance command on standard input before consuming the handoff. Acceptance checks the protected admission and live cutoffs again, including responses delayed in transit.
+
+```sh
+python -B -m scripts.build_nightly_shadow_day --accept-prepared \
+  --output "$SLOT_RECORDS" --slot-authority "$SLOT_AUTHORITY"
+```
+
+`PREPARED` binds the exact clip digest, slot, branch and evidence. `SKIP` records the no-post reason. `UNKNOWN` covers unverified inputs or history and an exceeded live deadline. A repeated invocation validates and reads the existing record for that UTC slot, including an `UNKNOWN`. JSON logs identify the run and slot. `PREPARED` and `SKIP` exit zero. `UNKNOWN` and failures to write a record exit nonzero.
+
+Every record carries `NEVER_POST`, `submissionAttempts: 0` and `gateStatus: STANDING_ADMISSION_AT_HANDOFF`. The operator handoff runs standing admission with the slot-bound release packet, independent media QA approval and fresh Studio predecessor evidence.
 
 ### Manual render kickoff
 
