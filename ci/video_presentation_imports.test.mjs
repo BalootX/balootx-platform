@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 
@@ -45,10 +45,12 @@ function checkImports(path, source, allowed) {
 }
 
 test("presentation files use only reviewed JavaScript and TypeScript imports", () => {
-  const policy = JSON.parse(readFileSync(new URL("ci/critical-paths.json", root), "utf8"));
+  const git = (...args) => execFileSync("git", args, {cwd: root, encoding: "utf8", timeout: 10000});
+  const commit = git("rev-parse", "--verify", "HEAD").trim();
+  const policy = JSON.parse(git("cat-file", "blob", commit + ":ci/critical-paths.json"));
   for (const [path, {imports}] of Object.entries(policy.videoPresentationExclusions)) {
     if (!path.endsWith(".py")) {
-      checkImports(path, readFileSync(new URL(path, root), "utf8"), imports);
+      checkImports(path, git("cat-file", "blob", commit + ":" + path), imports);
     }
   }
 });

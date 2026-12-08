@@ -4209,31 +4209,40 @@ def test_video_critical_review_defaults_to_all_paths_except_presentation_files(r
     assert critical_review.matching_paths({critical_review.POLICY_PATH.encode()}, critical)
 
 
-def test_video_presentation_files_match_reviewed_pins_and_python_imports(root):
-    config = json.loads((root / critical_review.POLICY_PATH).read_bytes())
-    for path, record in critical_review.video_presentation_exclusions(config, "working tree").items():
-        source = critical_review.read_pinned_video_source(root, path, record["sha256"])
+def test_video_presentation_files_match_reviewed_pins_and_python_imports():
+    commit = critical_review.git("rev-parse", "--verify", "HEAD").decode("ascii").strip()
+    config = json.loads(critical_review.git("cat-file", "blob", f"{commit}:{critical_review.POLICY_PATH}"))
+    for path, record in critical_review.video_presentation_exclusions(config, commit).items():
+        source = critical_review.read_pinned_video_source(commit, path, record["sha256"])
         if path.endswith(".py"):
             critical_review.check_pinned_python_imports(path, source, record["imports"])
 
 
-def test_video_presentation_edit_requires_updating_critical_policy(tmp_path, video_review_patterns):
-    critical, _ = video_review_patterns
+@pytest.mark.parametrize("edited", [b"shade = 2\n", b"shade = 1\r\n"], ids=["content", "crlf-only"])
+def test_video_presentation_edit_requires_updating_critical_policy(tmp_path, review_history, edited):
+    git = critical_review.git
+    _, critical, _ = critical_review.policy("HEAD")
     path = critical_review.VIDEO_DIRECTORY + "art.py"
-    original, edited = b"shade = 1\n", b"shade = 2\n"
+    original = b"shade = 1\n"
     record = {"reason": "Selects a presentation shade.", "sha256": sha256(original).hexdigest(), "imports": []}
     config = {"videoPresentationExclusions": {path: record}}
     reviewed = critical_review.video_presentation_exclusions(config, "fixture")[path]
-    local = tmp_path / path
-    local.parent.mkdir(parents=True)
-    local.write_bytes(original.replace(b"\n", b"\r\n"))
-    assert critical_review.read_pinned_video_source(tmp_path, path, reviewed["sha256"]) == original
 
-    local.write_bytes(edited)
+    def commit_blob(content):
+        source = tmp_path / "source"
+        source.write_bytes(content)
+        # Store the fixture as-is so Git cannot normalize away the CRLF edit.
+        blob = git("hash-object", "-w", "--no-filters", str(source)).decode("ascii").strip()
+        git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+        git("commit", "-qm", "Store presentation source")
+        return git("rev-parse", "HEAD").decode("ascii").strip()
+
+    before, after = commit_blob(original), commit_blob(edited)
+    assert critical_review.read_pinned_video_source(before, path, reviewed["sha256"]) == original
     with pytest.raises(ValueError, match="SHA-256 differs"):
-        critical_review.read_pinned_video_source(tmp_path, path, reviewed["sha256"])
+        critical_review.read_pinned_video_source(after, path, reviewed["sha256"])
     reviewed["sha256"] = sha256(edited).hexdigest()
-    assert critical_review.read_pinned_video_source(tmp_path, path, reviewed["sha256"]) == edited
+    assert critical_review.read_pinned_video_source(after, path, reviewed["sha256"]) == edited
     policy_path = critical_review.POLICY_PATH.encode()
     assert critical_review.matching_paths({policy_path}, critical) == {policy_path}
 

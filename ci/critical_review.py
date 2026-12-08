@@ -93,12 +93,11 @@ def video_presentation_exclusions(config, commit):
     return exclusions
 
 
-def read_pinned_video_source(root, path, digest):
-    source = root / path
-    if source.is_symlink() or not source.is_file():
+def read_pinned_video_source(commit, path, digest):
+    entry = git("ls-tree", "-z", commit, "--", path)
+    if not entry.startswith((b"100644 blob ", b"100755 blob ")):
         raise ValueError(f"Video presentation exclusion must be a regular file: {path}")
-    # Match Git's LF text normalization for the pinned source formats.
-    content = source.read_bytes().replace(b"\r\n", b"\n")
+    content = git("cat-file", "blob", f"{commit}:{path}")
     if sha256(content).hexdigest() != digest:
         raise ValueError(f"Video presentation SHA-256 differs for {path}; update the reviewed pin in {POLICY_PATH}")
     return content
