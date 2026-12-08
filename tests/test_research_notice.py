@@ -1,5 +1,7 @@
 from datetime import UTC, datetime, timedelta
 import json
+import os
+from pathlib import Path
 import runpy
 import subprocess
 import sys
@@ -9,6 +11,7 @@ from types import SimpleNamespace
 from PIL import Image
 import pytest
 
+from baloot_platform.video import media_validation
 from scripts import remotion_image_parity, render_kickoff, render_research_notice as notice
 
 
@@ -65,6 +68,58 @@ def _fake_qualification(video, bundle_sha, files, table_bytes):
         "bundleSha256": bundle_sha, "rendererVideoSha256": video_sha, "videoSha256": video_sha,
         "tableSha256": table_sha, "evidenceSha256": files["layoutGeometry"]["sha256"],
     }
+
+
+def test_release_layout_cutover_and_rollback(tmp_path, monkeypatch, approved_layout_bytes):
+    pin_name = "approved-layout-pin.json"
+    successor_pin = media_validation._APPROVED_LAYOUT_PIN_PATH
+    if base_dir := os.environ.get("BALOOT_LAYOUT_BASE_DIR"):
+        legacy_pin = Path(base_dir) / pin_name
+        legacy_table = (Path(base_dir) / "approved-layout-adjacencies.json").read_bytes()
+    else:
+        # A byte-only change must also fail closed. CI supplies the exact base blobs on a table change.
+        legacy_table = approved_layout_bytes + b"\n"
+        legacy_table_file = tmp_path / "legacy-table.json"
+        legacy_table_file.write_bytes(legacy_table)
+        legacy_pin = tmp_path / pin_name
+        legacy_pin.write_text(
+            json.dumps({"schemaVersion": 1, "tableSha256": notice._sha256(legacy_table_file)}),
+            encoding="utf-8",
+        )
+
+    pins = {"legacy": legacy_pin, "successor": successor_pin}
+    fixtures = {}
+    for producer, table in (("legacy", legacy_table), ("successor", approved_layout_bytes)):
+        directory = tmp_path / producer
+        directory.mkdir()
+        video = directory / "final.mp4"
+        video.write_bytes(f"synthetic {producer} MP4".encode())
+        for phase in ("hook", "question", "reveal"):
+            (directory / f"{phase}.png").write_bytes(f"synthetic {producer} {phase}".encode())
+        files = {}
+        geometry = _fake_qualification(video, "synthetic-bundle", files, table)
+        monkeypatch.setattr(media_validation, "_APPROVED_LAYOUT_PIN_PATH", pins[producer])
+        assert geometry["tableSha256"] == media_validation.approved_layout_table_sha256()
+        print(json.dumps({"producer": producer, "disposition": "NEVER_POST", "files": files, "layout": geometry}))
+        fixtures[producer] = ({"files": files, "layoutGeometry": geometry}, video)
+
+    cells = (
+        ("legacy", "legacy", "passed"),
+        ("successor", "successor", "passed"),
+        ("legacy", "successor", "refused"),
+        ("successor", "legacy", "refused"),
+        ("legacy", "legacy", "rollback-passed"),
+    )
+    for producer, receiver, expected in cells:
+        monkeypatch.setattr(media_validation, "_APPROVED_LAYOUT_PIN_PATH", pins[receiver])
+        manifest, video = fixtures[producer]
+        if expected == "refused":
+            with pytest.raises(ValueError, match="release requires the approved layout table SHA-256"):
+                notice._release_layout(manifest, video, "synthetic-bundle")
+        else:
+            geometry, _ = notice._release_layout(manifest, video, "synthetic-bundle")
+            assert geometry == manifest["layoutGeometry"]
+        print(json.dumps({"producer": producer, "receiver": receiver, "result": expected}))
 
 
 def test_notice_writes_governed_artifacts_after_provenance_check(tmp_path, monkeypatch, approved_layout_bytes):
@@ -782,7 +837,10 @@ def test_release_layout_rejects_mismatched_receipt_pins(tmp_path, approved_layou
     table_bytes = approved_layout_bytes
     if change == "widened-table":
         altered = json.loads(table_bytes)
-        altered["rows"][0]["observedMaxWidth"] = 200
+        altered["rows"].append({
+            "phase": "hook", "pair": ["promptPill:0", "broadcastHud:0"],
+            "observedMaxWidth": 200, "observedMaxHeight": 5, "marginEachAxis": 2,
+        })
         table_bytes = json.dumps(altered).encode("utf-8")
     geometry = _fake_qualification(video, "bundle-sha", files, table_bytes)
     manifest = {"files": files, "layoutGeometry": geometry}
