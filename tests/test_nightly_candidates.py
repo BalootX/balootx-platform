@@ -252,8 +252,8 @@ def github_comparison(source, main, source_tree):
         "merge_base_commit": {"sha": source},
         "commits": [{"sha": main}],
         "files": [
-            {"status": "modified", "filename": "docs/RESEARCH_SCENARIO_V4.md"},
-            {"status": "added", "filename": "scripts/nightly_candidates.py.notes"},
+            {"status": "added", "filename": "docs/pickup-copy-edit.md"},
+            {"status": "added", "filename": "requirements-docker.txt.notes"},
         ],
     }
 
@@ -1667,6 +1667,7 @@ def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nig
     ("native/tests/native_tests.cpp", "NOT_CURRENT_MAIN"),
     ("src/.gitattributes", "NOT_CURRENT_MAIN"),
     ("assets/audio/voice_packs/ar_sa_baloot_v2_smooth/manifest.json", "NOT_CURRENT_MAIN"),
+    ("tests/test_research_scenario_v4.py", "NOT_CURRENT_MAIN"),
     ("path-policy", "NOT_CURRENT_MAIN"),
     ("renamed-away", "NOT_CURRENT_MAIN"),
     ("behind", "NOT_MAIN_ANCESTOR"),
@@ -1684,6 +1685,7 @@ def test_public_pickup_holds_without_a_complete_safe_comparison(tmp_path, monkey
     elif case in {
         ".gitattributes", "native/tests/native_tests.cpp", "src/.gitattributes",
         "assets/audio/voice_packs/ar_sa_baloot_v2_smooth/manifest.json",
+        "tests/test_research_scenario_v4.py",
     }:
         status = {"native/tests/native_tests.cpp": "removed", "src/.gitattributes": "added"}
         comparison["files"] = [{"status": status.get(case, "modified"), "filename": case}]

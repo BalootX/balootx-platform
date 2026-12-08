@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ast
+from fnmatch import fnmatchcase
+from glob import escape as escape_glob
 from importlib.util import resolve_name
 import json
 import os
@@ -142,67 +144,20 @@ def test_runtime_and_build_directories_are_not_tracked(root: Path) -> None:
     assert not [path for path in tracked if path.startswith(forbidden)]
 
 
-def _receipt_citation_values(nodes):
-    # Match research receipt fields and the tables that populate them.
-    fields = {"documentation", "tests", "influence_proof", "owning_test"}
-    for node in nodes:
-        if isinstance(node, ast.Dict):
-            for key, value in zip(node.keys, node.values):
-                if isinstance(key, ast.Constant) and key.value in fields:
-                    yield value
-        elif isinstance(node, ast.keyword) and node.arg in fields:
-            yield node.value
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Subscript):
-                    if isinstance(target.slice, ast.Constant) and target.slice.value in fields:
-                        yield node.value
-                elif isinstance(target, ast.Name):
-                    if target.id in {"_DOCS", "_TEST_OWNERS", "documentation"}:
-                        yield node.value
-                    elif target.id == "tests" and isinstance(node.value, ast.DictComp):
-                        yield node.value
-        elif isinstance(node, ast.Call) and (
-            isinstance(node.func, ast.Name)
-            and node.func.id == "ScenarioPredicateLoweringRegistrationV2"
-            and len(node.args) == 5
-        ):
-            yield node.args[4]  # owning_test in the lowering registration
-
-
-def _file_input_expressions(nodes):
-    bindings = {}
-    pending = set()
-    for node in nodes:
-        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
-            targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
-            for target in targets:
-                if isinstance(target, ast.Name) and node.value is not None:
-                    bindings.setdefault(target.id, set()).add(node.value)
-        elif isinstance(node, ast.Call):
-            function = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
-            if function in {"Path", "open", "joinpath", "import_module", "__import__"}:
-                pending.update(node.args)
-                pending.update(keyword.value for keyword in node.keywords)
-            if isinstance(node.func, ast.Attribute) and function in {
-                "open", "read_bytes", "read_text",
-            }:
-                pending.add(node.func.value)
-        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-            pending.add(node)
-
-    # Follow all assignments to a name so that aliases and conditional values
-    # retain any citation they could pass to a file operation.
-    inputs = set()
-    while pending:
-        node = pending.pop()
-        if node in inputs:
-            continue
-        inputs.add(node)
-        pending.update(ast.iter_child_nodes(node))
-        if isinstance(node, ast.Name):
-            pending.update(bindings.get(node.id, ()))
-    return inputs
+def _python_path_pattern(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return escape_glob(node.value)
+    if isinstance(node, ast.JoinedStr):
+        # The operands supply the names for a separator-only interpolation.
+        # Their literals are visited separately.
+        if any(isinstance(part, ast.Constant) and part.value.strip("/") for part in node.values):
+            pattern = "".join(_python_path_pattern(part) or "*" for part in node.values)
+            return re.sub(r"\*{2,}", "*", pattern)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        left = _python_path_pattern(node.left)
+        right = _python_path_pattern(node.right)
+        return posixpath.join(left, right or "*") if left else right
+    return None
 
 
 def _python_checkout_references(path, source, modules):
@@ -210,10 +165,8 @@ def _python_checkout_references(path, source, modules):
     package = module.removesuffix(".__init__") if path.endswith("/__init__.py") else module.rpartition(".")[0]
     imports = set()
     references = set()
-    nodes = tuple(ast.walk(ast.parse(source, filename=path)))
-    citations = {child for value in _receipt_citation_values(nodes) for child in ast.walk(value)}
-    citation_only = citations - _file_input_expressions(nodes) if citations else set()
-    for node in nodes:
+    patterns = set()
+    for node in ast.walk(ast.parse(source, filename=path)):
         if isinstance(node, ast.Import):
             imports.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -223,8 +176,8 @@ def _python_checkout_references(path, source, modules):
             imports.add(imported)
             imports.update(f"{imported}.{alias.name}" for alias in node.names)
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if node not in citation_only and re.fullmatch(r"[\w./-]+", node.value):
-                references.add(node.value)
+            # A literal can reach a read through a container, alias or call.
+            references.add(node.value)
         elif isinstance(node, ast.Call) and node.args:
             target = node.args[0]
             if not isinstance(target, ast.Constant) or not isinstance(target.value, str):
@@ -232,26 +185,10 @@ def _python_checkout_references(path, source, modules):
             function = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
             if function in {"__import__", "import_module"}:
                 imports.add(resolve_name(target.value, package))
-            elif function in {"Path", "open", "joinpath"}:
-                references.add(target.value)
-        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-            # Follow resource paths composed as root / "configs" / "name.yaml".
-            parts = []
-            current = node
-            if isinstance(node.right, ast.JoinedStr):
-                parts.append("".join(
-                    part.value if isinstance(part, ast.Constant) else "*"
-                    for part in node.right.values
-                ))
-                current = node.left
-            while (
-                isinstance(current, ast.BinOp) and isinstance(current.op, ast.Div)
-                and isinstance(current.right, ast.Constant) and isinstance(current.right.value, str)
-            ):
-                parts.append(current.right.value)
-                current = current.left
-            if parts and (len(parts) > 1 or "*" not in parts[0]):
-                references.add("/".join(reversed(parts)))
+        elif isinstance(node, (ast.JoinedStr, ast.BinOp)):
+            pattern = _python_path_pattern(node)
+            if pattern is not None:
+                patterns.add(pattern)
 
     imported_files = set()
     for name in imports:
@@ -259,7 +196,7 @@ def _python_checkout_references(path, source, modules):
             if name in modules:
                 imported_files.add(modules[name])
             name = name.rpartition(".")[0]
-    return references, imported_files
+    return references, patterns, imported_files
 
 
 def _renderer_checkout_paths(source, working_directory):
@@ -300,8 +237,15 @@ def _nightly_checkout_inputs(root, tracked):
         if parent != PurePosixPath(".")
     }
     checkout_paths = tracked | directories
+    files_by_suffix = {}
+    for file in tracked:
+        parts = file.split("/")
+        for start in range(len(parts)):
+            files_by_suffix.setdefault("/".join(parts[start:]), set()).add(file)
     renderer_workdirs = set()
-    pending = {".github/workflows/nightly-candidates.yml"}
+    expanded_patterns = set()
+    workflows = {".github/workflows/nightly-candidates.yml"}
+    pending = workflows.copy()
     inputs = {path for path in tracked if posixpath.basename(path) == ".gitattributes"}
     while pending:
         path = pending.pop()
@@ -315,7 +259,7 @@ def _nightly_checkout_inputs(root, tracked):
         suffix = Path(name).suffix
         # Follow source references and asset manifests. Other data files are leaves.
         if not (
-            path.startswith((".github/workflows/", "assets/"))
+            (path in workflows or path.startswith("assets/"))
             and suffix in {".yml", ".yaml", ".json"}
             or name in {"CMakeLists.txt", "pyproject.toml"}
             or path == "configs/bundle.yaml"
@@ -326,11 +270,15 @@ def _nightly_checkout_inputs(root, tracked):
         source = (root / path).read_text(encoding="utf-8")
         references = set(re.findall(r"[\w./-]+", source))
         bases = ("", parent)
-        if path.startswith(".github/workflows/"):
+        if path in workflows:
             jobs = yaml.safe_load(source)["jobs"]
             for job in jobs.values():
                 if job.get("uses", "").startswith("./"):
-                    pending.add(job["uses"].removeprefix("./"))
+                    workflow = job["uses"].removeprefix("./")
+                    if workflow not in workflows:
+                        workflows.add(workflow)
+                        inputs.discard(workflow)
+                        pending.add(workflow)
                 for step in job.get("steps", ()):
                     run = step.get("run", "")
                     for directory in re.findall(r"\bcmake -S ([\w./-]+)", run):
@@ -372,9 +320,31 @@ def _nightly_checkout_inputs(root, tracked):
             references = {components["analysis"], components["belief"]}
             bases = (parent,)
         elif suffix == ".py":
-            references, imports = _python_checkout_references(path, source, modules)
+            references, patterns, imports = _python_checkout_references(path, source, modules)
             pending.update(imports)
+            # A literal filename may be joined to a directory supplied at runtime.
+            for reference in references:
+                pending.update(files_by_suffix.get(posixpath.normpath(reference.lstrip("/")), ()))
             bases += ("src/baloot_platform",)
+            for pattern in patterns:
+                variants = (pattern, pattern[2:]) if pattern.startswith("*/") else (pattern,)
+                for base in bases:
+                    for variant in variants:
+                        candidate = posixpath.normpath(posixpath.join(base, variant.lstrip("/")))
+                        if (
+                            candidate in expanded_patterns or candidate in {".", ".."}
+                            or candidate.startswith("../") or "\0" in candidate
+                        ):
+                            continue
+                        expanded_patterns.add(candidate)
+                        filename = posixpath.basename(variant)
+                        if "*" in filename and "/" in variant and filename.strip("*"):
+                            # An interpolated component can itself contain directories.
+                            pending.update(file for file in tracked if fnmatchcase(file, candidate))
+                        else:
+                            pending.update(
+                                tracked.intersection(file.relative_to(root).as_posix() for file in root.glob(candidate))
+                            )
         elif suffix in {".mjs", ".js", ".ts", ".tsx"}:
             for working_directory in renderer_workdirs:
                 if path.startswith(f"{working_directory}/"):
@@ -385,12 +355,6 @@ def _nightly_checkout_inputs(root, tracked):
                 candidate = posixpath.normpath(posixpath.join(base, reference.lstrip("/")))
                 if candidate in tracked:
                     pending.add(candidate)
-                elif "*" in candidate and not candidate.startswith("../"):
-                    pending.update(
-                        checkout_paths.intersection(
-                            file.relative_to(root).as_posix() for file in root.glob(candidate)
-                        )
-                    )
                 if name == "CMakeLists.txt":
                     subproject = f"{candidate}/CMakeLists.txt"
                     if subproject in tracked:
@@ -439,7 +403,55 @@ await fs.cp(path.join(checkout, "overlays"), output, {recursive: true});
     assert {"inputs/media", "inputs/media/audio/track.txt", "overlays", "overlays/overlay.txt"} <= inputs
 
 
-def test_nightly_pickup_walk_distinguishes_test_citations_from_file_inputs(tmp_path):
+@pytest.mark.parametrize(("read_source", "runtime_file"), [
+    pytest.param(
+        """runtime_receipt = {"tests": ["tests/test_runtime.py"]}
+filename = runtime_receipt["tests"][0]
+Path(filename).read_text()
+""",
+        "tests/test_runtime.py",
+        id="receipt-constructor",
+    ),
+    pytest.param(
+        """receipt = {}
+receipt["tests"] = ["tests/test_runtime.py"]
+Path(receipt["tests"][0]).read_text()
+""",
+        "tests/test_runtime.py",
+        id="indexed-assignment",
+    ),
+    pytest.param(
+        """receipt = {}
+alias = receipt
+receipt["tests"] = ["tests/test_runtime.py"]
+paths = alias["tests"]
+filename = paths[0]
+Path(filename).read_text()
+""",
+        "tests/test_runtime.py",
+        id="field-through-alias",
+    ),
+    pytest.param(
+        """stem = "runtime"
+receipt = {}
+receipt["tests"] = [f"tests/test_{stem}.py"]
+alias = receipt
+filename = alias["tests"][0]
+Path(filename).read_text()
+""",
+        "tests/test_runtime.py",
+        id="formatted-aliased-field",
+    ),
+    pytest.param(
+        """stem = "fixtures/nested"
+receipt = {"tests": [f"tests/{stem}.py"]}
+Path(receipt["tests"][0]).read_text()
+""",
+        "tests/fixtures/nested.py",
+        id="formatted-subdirectory",
+    ),
+])
+def test_nightly_pickup_walk_keeps_paths_when_reads_are_indirect(tmp_path, read_source, runtime_file):
     files = {
         ".github/workflows/nightly-candidates.yml": """
 jobs:
@@ -450,17 +462,14 @@ jobs:
         "scripts/proof.py": """
 from pathlib import Path
 
-evidence = {"tests": ["tests/test_cited.py"]}
-runtime_receipt = {"tests": ["tests/test_runtime.py"]}
-filename = runtime_receipt["tests"][0]
-Path(filename).read_text()
+record_receipt({"tests": ["tests/test_cited.py"]})
 Path("tests/test_direct.py").read_text()
 (Path.cwd() / "tests" / "test_joined.py").read_text()
-""",
+""" + read_source,
         "tests/test_cited.py": 'PROFILE = "configs/cited.yaml"\n',
         "tests/test_direct.py": 'PROFILE = "configs/direct.yaml"\n',
         "tests/test_joined.py": 'PROFILE = "configs/joined.yaml"\n',
-        "tests/test_runtime.py": 'PROFILE = "configs/runtime.yaml"\n',
+        runtime_file: 'PROFILE = "configs/runtime.yaml"\n',
         "configs/cited.yaml": "enabled: true\n",
         "configs/direct.yaml": "enabled: true\n",
         "configs/joined.yaml": "enabled: true\n",
@@ -475,11 +484,11 @@ Path("tests/test_direct.py").read_text()
     assert {
         "tests/test_direct.py", "tests/test_joined.py", "configs/direct.yaml", "configs/joined.yaml",
     } <= inputs
-    assert inputs.isdisjoint({"tests/test_cited.py", "configs/cited.yaml"})
+    assert {"tests/test_cited.py", "configs/cited.yaml"} <= inputs
     assert "configs/runtime.yaml" in inputs
-    paths = sorted(set(files) - {"tests/test_runtime.py"})
-    assert _uncovered_nightly_inputs(inputs, paths) == ["tests/test_runtime.py"]
-    assert not _uncovered_nightly_inputs(inputs, [*paths, "tests/test_runtime.py"])
+    paths = sorted(set(files) - {runtime_file})
+    assert _uncovered_nightly_inputs(inputs, paths) == [runtime_file]
+    assert not _uncovered_nightly_inputs(inputs, [*paths, runtime_file])
 
 
 def test_workspace_root_is_the_repository_root(root: Path) -> None:
