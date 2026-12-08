@@ -1,4 +1,4 @@
-"""Check that GitHub runs contain execution evidence for the named pytest node."""
+"""Validate a quarantine policy and the linked pytest outcomes."""
 
 from datetime import UTC, date, datetime
 from hashlib import sha256
@@ -12,7 +12,11 @@ import subprocess
 import sys
 from zipfile import BadZipFile, ZipFile
 
-RUN = re.compile(r"https://github\.com/(?P<repo>[\w.-]+/[\w.-]+)/actions/runs/(?P<id>[1-9][0-9]*)", re.ASCII)
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ci import flaky_quarantine
+
 _FILE_ARTIFACT = re.compile(r"python-(?:fast-run-[0-9.]+-[1-9][0-9]*|affected-results-[0-9.]+)")
 _NODE_ARTIFACT = re.compile(r"python-(?:backend-run|heavy)-[0-9.]+-[1-9][0-9]*")
 _NODE_RECEIPT = re.compile(r"execution(?:-[1-9][0-9]*)?\.json")
@@ -27,7 +31,7 @@ def api(path: str, *, binary: bool = False):
     return response if binary else json.loads(response)
 
 
-def _require_execution(archive: bytes, name: str, node: str) -> None:
+def _require_execution(archive: bytes, name: str, node: str, outcome: str, signature: dict) -> None:
     node_file = Path(node.split("::", 1)[0]).stem + ".execution.json"
     with ZipFile(BytesIO(archive)) as bundle:
         if _FILE_ARTIFACT.fullmatch(name):
@@ -38,17 +42,16 @@ def _require_execution(archive: bytes, name: str, node: str) -> None:
             raise ValueError("expected a Python CI receipt artifact")
         if not receipts or sum(info.file_size for info in receipts) > _MAX_RECEIPT_BYTES:
             raise ValueError("missing or oversized execution receipts")
-        observed = 0
+        calls = []
         for info in receipts:
             receipt = json.loads(bundle.read(info))
             if node not in receipt["collected"]:
                 continue
-            observed += sum(
-                phase["phase"] == "call" and phase["outcome"] in {"passed", "failed", "quarantined"}
-                for phase in receipt["reports"].get(node, ())
-            )
-        if observed != 1:
-            raise ValueError("expected one executed pytest call for the named node")
+            calls.extend(phase for phase in receipt["reports"].get(node, ()) if phase["phase"] == "call")
+        if len(calls) != 1 or calls[0]["outcome"] != outcome or calls[0].get("xfail"):
+            raise ValueError(f"expected one {outcome} pytest call for the named node")
+        if outcome == "failed" and calls[0].get("failureSignature") != signature:
+            raise ValueError("failed pytest call does not match reason.signature")
 
 
 def verify(entries: dict, repo: str) -> None:
@@ -56,7 +59,7 @@ def verify(entries: dict, repo: str) -> None:
         try:
             for outcome in ("passed", "failed"):
                 reason = row["reason"]
-                reference = RUN.fullmatch(reason[outcome + "Run"])
+                reference = flaky_quarantine.RUN.fullmatch(reason[outcome + "Run"])
                 artifact_id = reason[outcome + "Artifact"]
                 if (not reference or reference["repo"].casefold() != repo.casefold()
                         or type(artifact_id) is not int or artifact_id < 1):
@@ -76,7 +79,7 @@ def verify(entries: dict, repo: str) -> None:
                 data = api(f"{path}/zip", binary=True)
                 if len(data) != size or artifact["digest"] != "sha256:" + sha256(data).hexdigest():
                     raise ValueError(f"artifact {artifact_id} has the wrong size or digest")
-                _require_execution(data, artifact["name"], node)
+                _require_execution(data, artifact["name"], node, outcome, reason["signature"])
         except (BadZipFile, KeyError, TypeError, AttributeError, ValueError) as exc:
             raise ValueError(f"{node}: {exc}") from exc
 
@@ -88,9 +91,10 @@ def expiry_summary(entries: dict, today: date) -> str:
     )
 
 
-def main(config: Path) -> None:
-    entries = {row["nodeid"]: row for row in json.loads(config.read_bytes())["tests"]}
-    if expiry := expiry_summary(entries, datetime.now(UTC).date()):
+def main(checkout: Path) -> None:
+    today = datetime.now(UTC).date()
+    entries = flaky_quarantine.load(checkout=checkout, today=today)
+    if expiry := expiry_summary(entries, today):
         print(expiry, end="")
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
             summary.write(expiry)

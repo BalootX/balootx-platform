@@ -1574,15 +1574,19 @@ jobs:
             fi
           fi
           [[ "$POLICY_BASE" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
-          git cat-file blob "$GITHUB_SHA:ci/flaky-quarantine.json" > "$RUNNER_TEMP/quarantine.json"
+          trusted=$(mktemp -d "$RUNNER_TEMP/quarantine.XXXXXX")
+          mkdir "$trusted/ci"
+          git cat-file blob "$GITHUB_SHA:ci/flaky-quarantine.json" > "$trusted/ci/flaky-quarantine.json"
           checker=ci/flaky_quarantine_evidence.py
           base_checker=$(git ls-tree --name-only "$POLICY_BASE" -- "$checker")
           if [[ -z "$base_checker" ]]; then
             # Bootstrap requires an empty list until the checker lands on main.
-            printf '{\n  "schemaVersion": 1,\n  "tests": []\n}\n' | cmp - "$RUNNER_TEMP/quarantine.json"
+            printf '{\n  "schemaVersion": 1,\n  "tests": []\n}\n' | cmp - "$trusted/ci/flaky-quarantine.json"
           else
-            git cat-file blob "$POLICY_BASE:$checker" > "$RUNNER_TEMP/quarantine-evidence.py"
-            python3 -I -B "$RUNNER_TEMP/quarantine-evidence.py" "$RUNNER_TEMP/quarantine.json"
+            for file in "$checker" ci/flaky_quarantine.py AGENTS.md ci/expected-pytest-skips.txt; do
+              git cat-file blob "$POLICY_BASE:$file" > "$trusted/$file"
+            done
+            python3 -I -S -B "$trusted/$checker" "$GITHUB_WORKSPACE"
           fi
       - id: validate-results
         env:

@@ -1,13 +1,14 @@
 """Validate the CI quarantine and identify the exact call failures it covers."""
 
+import ast
 from datetime import UTC, date, datetime, timedelta
+from functools import lru_cache
 from hashlib import sha256
+import inspect
 import json
 from pathlib import Path
 import re
 from types import TracebackType
-
-from ci.flaky_quarantine_evidence import RUN
 
 ROOT = Path(__file__).resolve().parents[1]
 POLICY = "ci/flaky-quarantine.json"
@@ -22,11 +23,12 @@ _TEST_NODE = re.compile(
 )
 _REPO = r"https://github\.com/(?P<repo>[\w.-]+/[\w.-]+)"
 ISSUE = re.compile(rf"{_REPO}/issues/(?P<id>[1-9][0-9]*)", re.ASCII)
+RUN = re.compile(rf"{_REPO}/actions/runs/(?P<id>[1-9][0-9]*)", re.ASCII)
 _PROTECTED_NAME = re.compile(
     r"(?:^|[^a-z0-9])(?:auth|authz|authenticat[a-z]*|authoriz[a-z]*|unauth[a-z]*|"
     r"permissions?|privacy|private|sensitive|secrets?|credentials?|redact[a-z]*|"
     r"migrat[a-z]*|concurren[a-z]*|leases?|lock(?:s|ed|ing)?|fenc[a-z]*|reclaim[a-z]*|"
-    r"stale[-_]writes?|optimistic|readers?|writers?|races?|idempoten[a-z]*|rls|"
+    r"stale[-_]writes?|etags?|optimistic|readers?|writers?|races?|idempoten[a-z]*|rls|"
     r"safety|observer[a-z]*|publish[a-z]*|publication|never_post|tenant[a-z]*|"
     r"access|roles?|commit_screen|release_readiness|release_completeness)(?:$|[^a-z0-9])",
     re.IGNORECASE,
@@ -83,14 +85,15 @@ def _valid_reason(reason: dict) -> bool:
         and isinstance(signature["exception"], str) and re.fullmatch(r"(?:[\w]+\.)+[\w]+", signature["exception"])
         and isinstance(signature["messageSha256"], str) and re.fullmatch(r"[0-9a-f]{64}", signature["messageSha256"])
         and isinstance(signature["frames"], list) and signature["frames"]
-        and all(isinstance(frame, str) and re.fullmatch(r"[A-Za-z0-9_.\-/]+\.py::[\w.<>]+", frame)
+        and all(isinstance(frame, str) and re.fullmatch(r"[A-Za-z0-9_.\-/]+\.py::[\w.<>]+#[0-9a-f]{64}", frame)
                 for frame in signature["frames"])
     )
 
 
-def load(root: Path = ROOT, *, today: date | None = None) -> dict:
+def load(root: Path = ROOT, *, checkout: Path | None = None, today: date | None = None) -> dict:
     """Return validated entries, including expired ones so CI still schedules them."""
     today = today if today is not None else datetime.now(UTC).date()
+    checkout = root if checkout is None else checkout
     try:
         document = json.loads((root / POLICY).read_bytes(), object_pairs_hook=_unique_object)
         if (not isinstance(document, dict) or set(document) != {"schemaVersion", "tests"}
@@ -111,7 +114,7 @@ def load(root: Path = ROOT, *, today: date | None = None) -> dict:
                 raise ValueError("expected nodeid, bug, reason, added and expires")
             node = row["nodeid"]
             match = _TEST_NODE.fullmatch(node) if isinstance(node, str) else None
-            if not match or not (root / match["path"]).is_file() or node in entries:
+            if not match or not (checkout / match["path"]).is_file() or node in entries:
                 raise ValueError("expected a unique, exact repository pytest node ID")
             if (node in excluded or match["path"] in protected or _CI_TEST.fullmatch(match["path"])
                     or _PROTECTED_NAME.search(node.split("[", 1)[0])):
@@ -131,6 +134,51 @@ def load(root: Path = ROOT, *, today: date | None = None) -> dict:
     return entries
 
 
+@lru_cache(maxsize=16)
+def _source_tree(source: bytes) -> ast.AST:
+    return ast.parse(source)
+
+
+def _bounds(node):
+    return (node.lineno, node.col_offset), (node.end_lineno, node.end_col_offset)
+
+
+def _statement_digest(path: Path, frame: TracebackType) -> str | None:
+    position = inspect.getframeinfo(frame, context=0).positions
+    if position is None or None in position:
+        return None
+    start = position.lineno, position.col_offset
+    end = position.end_lineno, position.end_col_offset
+
+    def encloses(node):
+        if getattr(node, "end_lineno", None) is None:
+            return False
+        opening, closing = _bounds(node)
+        return opening <= start <= end <= closing
+
+    def innermost(node):
+        opening, closing = _bounds(node)
+        return opening[0], opening[1], -closing[0], -closing[1]
+
+    tree = _source_tree(path.read_bytes())
+    scopes = (node for node in ast.walk(tree)
+              if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and encloses(node))
+    scope = max(scopes, key=innermost, default=tree)
+    statements = [node for node in ast.walk(scope) if isinstance(node, ast.stmt)]
+    statement = max((node for node in statements if encloses(node)), key=innermost, default=None)
+    if statement is None:
+        return None
+
+    # The AST removes formatting and line numbers. The occurrence distinguishes
+    # repeated statements, and the position within the AST distinguishes inline calls.
+    syntax = ast.dump(statement)
+    occurrence = sum(type(node) is type(statement) and _bounds(node)[0] < _bounds(statement)[0]
+                     and ast.dump(node) == syntax for node in statements)
+    index, _ = max(((i, node) for i, node in enumerate(ast.walk(statement)) if encloses(node)),
+                   key=lambda item: (innermost(item[1]), item[0]))
+    return sha256(json.dumps([syntax, occurrence, index]).encode("utf-8")).hexdigest()
+
+
 def failure_signature(error: BaseException, node: str, traceback: TracebackType | None,
                       root: Path) -> dict | None:
     message = " ".join(str(error).split())
@@ -146,7 +194,13 @@ def failure_signature(error: BaseException, node: str, traceback: TracebackType 
             relative = path.relative_to(root).as_posix()
             if (not relative.startswith((".venv/", "venv/"))
                     and (frames or (relative == test_file and code.co_qualname == test_name))):
-                frames.append(f"{relative}::{code.co_qualname}")
+                try:
+                    statement = _statement_digest(path, traceback)
+                except (OSError, SyntaxError, ValueError):
+                    return None
+                if statement is None:
+                    return None
+                frames.append(f"{relative}::{code.co_qualname}#{statement}")
         traceback = traceback.tb_next
     if not frames:
         return None
