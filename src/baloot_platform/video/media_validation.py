@@ -34,6 +34,7 @@ REMOTION_RENDERER_VERSION = "21.10.7"
 APPROVED_LAYOUT_TABLE = "scripts/approved-layout-adjacencies.json"
 APPROVED_LAYOUT_PIN = "scripts/approved-layout-pin.json"
 _APPROVED_LAYOUT_PIN_PATH = Path(__file__).with_name("remotion") / APPROVED_LAYOUT_PIN
+_RENDERER_SOURCE_PREFIX = Path("src/baloot_platform")
 RELEASE_TARGET_LUFS = -19.4
 MAXIMUM_LOUDNESS_DEVIATION_LUFS = 1.5
 MAXIMUM_TRUE_PEAK_DBTP = -1.5
@@ -75,16 +76,23 @@ def approved_layout_table_sha256() -> str:
     return pin
 
 
-def renderer_source_files(root: Path) -> tuple[Path, ...]:
-    package = root / "src/baloot_platform/video/remotion"
+def _renderer_package_root(root: Path | None) -> Path:
+    if root is None:
+        return Path(__file__).resolve().parents[1]
+    return root / _RENDERER_SOURCE_PREFIX
+
+
+def _renderer_source_files(package_root: Path) -> tuple[Path, ...]:
+    video = package_root / "video"
+    package = video / "remotion"
     values = [
-        root / "src/baloot_platform/filesystem.py",
-        root / "src/baloot_platform/video/media_validation.py",
-        root / "src/baloot_platform/video/media_probe.py",
-        root / "src/baloot_platform/video/encoded_audio_diagnostics.py",
-        root / "src/baloot_platform/video/audio_postprocess.py",
-        root / "src/baloot_platform/video/remotion_renderer.py",
-        root / "src/baloot_platform/video/render_bundle.py",
+        package_root / "filesystem.py",
+        video / "media_validation.py",
+        video / "media_probe.py",
+        video / "encoded_audio_diagnostics.py",
+        video / "audio_postprocess.py",
+        video / "remotion_renderer.py",
+        video / "render_bundle.py",
         package / "package.json",
         package / "package-lock.json",
         package / "tsconfig.json",
@@ -100,23 +108,27 @@ def renderer_source_files(root: Path) -> tuple[Path, ...]:
     missing = [path for path in values if not path.is_file()]
     if missing:
         raise RuntimeError(f"renderer source is incomplete: {missing}")
-    return tuple(
-        sorted(set(values), key=lambda item: item.relative_to(root).as_posix())
-    )
+    return tuple(sorted(set(values), key=lambda item: item.as_posix()))
 
 
-def renderer_source_sha256(root: Path) -> str:
+def renderer_source_files(root: Path | None = None) -> tuple[Path, ...]:
+    return _renderer_source_files(_renderer_package_root(root))
+
+
+def renderer_source_sha256(root: Path | None = None) -> str:
+    package_root = _renderer_package_root(root)
     digest = hashlib.sha256()
-    for path in renderer_source_files(root):
-        relative = path.relative_to(root).as_posix().encode("utf-8")
-        digest.update(relative)
+    for path in _renderer_source_files(package_root):
+        # Keep repository-relative labels in the v1 fingerprint after installation.
+        relative = (_RENDERER_SOURCE_PREFIX / path.relative_to(package_root)).as_posix()
+        digest.update(relative.encode("utf-8"))
         digest.update(b"\0")
         digest.update(path.read_bytes())
         digest.update(b"\0")
     return digest.hexdigest()
 
 
-def validate_renderer_identity(renderer: Mapping[str, Any], *, root: Path) -> None:
+def validate_renderer_identity(renderer: Mapping[str, Any], *, root: Path | None = None) -> None:
     expected = {
         "plugin": "remotion_professional",
         "contractVersion": 1,

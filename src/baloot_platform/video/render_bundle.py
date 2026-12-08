@@ -1348,11 +1348,8 @@ class RenderBundleV1:
             except (TypeError, ValueError):
                 return False
         try:
-            repository_root = Path(__file__).resolve().parents[3]
-            validate_renderer_identity(
-                value.get("renderer") or {}, root=repository_root
-            )
-        except (RuntimeError, TypeError, ValueError):
+            validate_renderer_identity(value.get("renderer") or {})
+        except (OSError, RuntimeError, TypeError, ValueError):
             return False
         scenes = value.get("scenes")
         timeline = value.get("timeline")
