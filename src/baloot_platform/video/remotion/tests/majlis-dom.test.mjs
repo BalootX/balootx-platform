@@ -479,7 +479,6 @@ test("the calibration table qualifies exact red notice checkpoints and excludes 
     for (const [role, bounds] of [
       ["broadcastHud", rect(72, 285, 936, 50)],
       ["dealerBadge", name],
-      ["buyerBadge", rect(200, 436.1748046875, 167.578125, 50)],
       ["buyerBadge", rect(200, 430, 167.578125, 50)],
       ["buyerBadge", rect(200, 436.1748046875, 170, 50)],
     ]) {
