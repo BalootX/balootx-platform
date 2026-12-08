@@ -7,6 +7,7 @@ import {openBrowser, renderStill, selectComposition} from "@remotion/renderer";
 import {canonical, checkLayoutGeometry, layoutFrames, loadLayoutTable, pngHash, propsSha256, sha256} from "../scripts/layout-gate.mjs";
 import {parseValidatedRenderBundle} from "../scripts/render-options.mjs";
 import {createRenderOutput, writeRenderEvidence} from "../scripts/render-output.mjs";
+import {playbackMotionTiming} from "../src/playback-timing.mjs";
 
 const [inputPath, output] = process.argv.slice(2);
 const repository = fileURLToPath(new URL("../../../../../", import.meta.url));
@@ -57,7 +58,13 @@ const serveUrl = await bundle({
 const chromiumOptions = {enableMultiProcessOnLinux: true};
 const browser = await openBrowser("chrome", {chromiumOptions});
 
-function assertSafeArea(geometry, {bounds, essential}, fixture) {
+const gap = (a, b) => Math.max(b.left - a.right, a.left - b.right, b.top - a.bottom, a.top - b.bottom);
+const visible = ({items}) => items.filter(item => item.visible);
+const layer = (fixture, stage, id) => fixture.scenes.find(scene => scene.stage === stage)
+  .layers.find(item => item.id === id).content;
+const seatRing = ["north", "west", "south", "east"];
+
+function assertSafeArea(geometry, {bounds, essential}, fixture, {phase, fourthToPlay}) {
   const {width, height} = fixture.render;
   const {top_px, right_px, bottom_px, left_px} = fixture.presentation.safe_areas;
   const [notice] = geometry.roles.researchNotice.items;
@@ -65,16 +72,31 @@ function assertSafeArea(geometry, {bounds, essential}, fixture) {
     [left_px, top_px, width - right_px, top_px + table.noticeHeightPx]);
   const hud = geometry.roles.broadcastHud.items[0];
   assert.ok(hud.top > notice.bottom, "the score plaque clears the notice");
+  assert.equal(bounds.table.length, 1, "the table is measured");
   assert.ok(bounds.table[0].top > bounds.namePills[0].bottom, "the north pill clears the table");
+  assert.equal(bounds.reveal.length, Number(phase === "reveal"), "the answer panel is measured on reveal");
   const boxes = [...Object.values(geometry.roles).flatMap(({items}) => items),
-    ...Object.values(essential).flat()].filter(({visible}) => visible);
+    ...Object.values(essential).flat(), ...Object.values(bounds).flat()].filter(box => box.visible);
   for (const {left, top, right, bottom} of boxes) {
-    assert.ok(left >= left_px && top >= top_px && right <= width - right_px && bottom <= height - bottom_px,
+    assert.ok(right > left && bottom > top
+      && left >= left_px && top >= top_px && right <= width - right_px && bottom <= height - bottom_px,
       `content outside configured insets: ${JSON.stringify({left, top, right, bottom})}`);
   }
-  const gap = (a, b) => Math.max(b.left - a.right, a.left - b.right, b.top - a.bottom, a.top - b.bottom);
-  for (const badge of bounds.reveal) {
-    for (const pill of bounds.namePills) assert.ok(gap(badge, pill) >= 12, "answer badge clears each name pill by 12 px");
+  const [panel] = bounds.reveal;
+  if (fourthToPlay) {
+    assert.equal(bounds.played.length, 3, "the viewer's three opponents have visible played cards at reveal");
+    assert.equal(bounds.viewerPill.length, 1, "the viewer pill is measured during answer-only reveal");
+  }
+  const [viewerPill] = bounds.viewerPill;
+  if (viewerPill) assert.equal(viewerPill.bottom, panel.bottom, "rendered pill and answer panel share the lane bottom");
+  if (panel) {
+    for (const pill of bounds.namePills) assert.ok(gap(panel, pill) >= 12, "answer badge clears each name pill by 12 px");
+    for (const item of [...bounds.played, ...bounds.seatElements]) {
+      assert.ok(gap(panel, item) > 0, `answer panel touches a played card or seat element: ${JSON.stringify(item)}`);
+    }
+  }
+  for (const card of bounds.eastPurchaseCard) {
+    assert.ok(card.top > bounds.eastPill[0].bottom, "rendered east purchase card clears the east pill");
   }
   for (const card of bounds.hand) {
     for (const item of [...bounds.prompt, ...bounds.reveal, ...bounds.namePills]) {
@@ -87,6 +109,43 @@ function assertSafeArea(geometry, {bounds, essential}, fixture) {
     bottom: Math.min(...boxes.map(box => height - bottom_px - box.bottom)),
     left: Math.min(...boxes.map(box => box.left - left_px)),
   };
+}
+
+function checkNonDecisionLayout(geometry, expected, {bounds}) {
+  assert.equal(geometry.measurementMethod, "DOM.getBoundingClientRect");
+  assert.equal(geometry.coordinateSpace, "composition_pixels");
+  for (const key of ["phase", "frame", "width", "height", "binding"]) assert.deepEqual(geometry[key], expected[key]);
+  const counts = {promptPill: 0, namePills: 4, buyerBadge: Number(expected.buyerVisible),
+    dealerBadge: 1, choiceBox: 0, researchNotice: 1, broadcastHud: 1};
+  const items = Object.entries(counts).flatMap(([role, count]) => {
+    const group = geometry.roles[role];
+    assert.equal(group.matchedCount, group.items.length, `${role} measurements are complete`);
+    const rows = visible(group);
+    assert.equal(rows.length, count, `${role} is measured during ${geometry.phase}`);
+    return rows;
+  });
+  if (expected.phase === "setup") {
+    assert.ok(!expected.bidding || bounds.setupCallouts.length > 0, "setup measures a visible bid");
+    items.push(...bounds.setupCallouts.map((box, index) => ({...box, id: `setupCallouts:${index}`})));
+  }
+  const intersections = items.flatMap((first, index) => items.slice(index + 1)
+    .filter(second => gap(first, second) < 0)
+    .map(second => ({first: first.id, second: second.id})));
+  return {status: "passed", measuredVisibleCount: items.length, intersections};
+}
+
+function assertCardFlight({bounds, trickState}, {cardId, seat, progress}) {
+  assert.equal(trickState.clipOverflow, "hidden", "the table clip edge is measured");
+  assert.equal(trickState.collectionProgress, 0, "entry is sampled before trick collection");
+  assert.ok(Math.abs(trickState.playProgress - progress) < 1e-6, "the intended flight progress is rendered");
+  assert.equal(trickState.cardIds.at(-1), String(cardId), `${seat} entry card identity`);
+  const card = bounds.played.at(-1);
+  const [clip] = bounds.table;
+  const margins = {top: card.top - clip.top, right: clip.right - card.right,
+    bottom: clip.bottom - card.bottom, left: card.left - clip.left};
+  const minimum = Math.min(...Object.values(margins));
+  assert.ok(minimum >= 33, `${seat} at ${progress}: full card clears the clip by 33 px, measured ${JSON.stringify(margins)}`);
+  return {seat, progress, margins, minimum};
 }
 
 async function measure(name, frames, {motionFrame, fixture = bundleData, fixtureBytes = bytes} = {}) {
@@ -124,16 +183,20 @@ async function measure(name, frames, {motionFrame, fixture = bundleData, fixture
         if (checkpoint.expectedCountdown !== undefined) {
           assert.equal(row.countdownText, checkpoint.expectedCountdown, `rendered countdown at frame ${frame}`);
         }
-        if (fixture.exportPreset === "decision_clip" || phase === "question" || phase === "reveal") {
-          row.validation = checkLayoutGeometry(geometry, {...checkpoint, width, height, playDecision: decisionKind === "play", binding}, table);
-        }
+        const expected = {...checkpoint, width, height, playDecision: decisionKind === "play", binding};
+        row.validation = checkpoint.buyerVisible === undefined
+          ? checkLayoutGeometry(geometry, expected, table)
+          : checkNonDecisionLayout(geometry, expected, row.safeAreaGeometry);
         if (motionFrame === undefined) {
-          assert.deepEqual(row.validation.intersections ?? [], [], "the layout uses no overlap allowances");
-          row.minimumInsetsClearancePx = assertSafeArea(geometry, row.safeAreaGeometry, fixture);
+          assert.deepEqual(row.validation.intersections, [], "the layout uses no overlap allowances");
+          row.minimumInsetsClearancePx = assertSafeArea(geometry, row.safeAreaGeometry, fixture, checkpoint);
+          const {played, reveal} = row.safeAreaGeometry.bounds;
+          if (reveal.length && played.length) row.minimumPanelToPlayedGapPx = Math.min(...played.map(card => gap(reveal[0], card)));
+          if (checkpoint.flight) row.cardFlightClearancePx = assertCardFlight(row.safeAreaGeometry, checkpoint.flight);
         }
         row.validation = {...row.validation, status: "passed"};
       } catch (error) {
-        row.validation = error.validation ?? {status: "failed", error: String(error)};
+        row.validation = error.validation ?? {...row.validation, status: "failed", error: String(error)};
       }
       console.log(`${name} ${phase} frame ${frame} (${checkpoint.samples.join(", ")}): ${row.validation.status}`);
     }
@@ -143,9 +206,68 @@ async function measure(name, frames, {motionFrame, fixture = bundleData, fixture
   return report.items;
 }
 
+const playsFrom = fixture => {
+  const lifecycle = layer(fixture, "continuation", "public-lifecycle");
+  return lifecycle.plays ?? lifecycle.completedTricks.flatMap(trick => trick.plays);
+};
+
+function flightCheckpoints(fixture) {
+  const replay = fixture.timeline.segments.find(segment => segment.stage === "replay");
+  const pause = layer(fixture, "context", "public-lifecycle").pauseBeforePlayIndex;
+  const replayCount = pause - Number(fixture.timeline.segments.some(segment => segment.stage === "context"));
+  assert.ok(replayCount >= 4, "the replay samples four different seats");
+  const interval = replay.durationFrames / replayCount;
+  const {flightFrames, collectionStart} = playbackMotionTiming(interval, fixture.presentation.motion);
+  const plays = playsFrom(fixture).slice(0, 4);
+  assert.equal(new Set(plays.map(({seat}) => seat)).size, 4, "one flight per seat");
+  const visualSeat = seat => seatRing[(seatRing.indexOf(seat) - seatRing.indexOf(fixture.observerSeat) + 6) % 4];
+  return plays.flatMap(({seat, card}, index) => {
+    const start = replay.startFrame + index * interval;
+    const checkpoints = [0, 0.5, 0.9, 1].map(target => {
+      // Round intermediate samples toward the start so 90% stays in flight.
+      const targetFrame = start + flightFrames * target;
+      const frame = target === 0 || target === 1 ? Math.ceil(targetFrame) : Math.floor(targetFrame);
+      const progress = Math.min(1, (frame - start) / flightFrames);
+      assert.ok(frame <= start + collectionStart, "entry ends before trick collection");
+      return {phase: "replay", frame, samples: [`flight-${target * 100}%`], buyerVisible: true,
+        flight: {seat: visualSeat(seat), cardId: card.id, progress}};
+    });
+    assert.equal(new Set(checkpoints.map(({frame}) => frame)).size, checkpoints.length, "four distinct flight samples per seat");
+    return checkpoints;
+  });
+}
+
+async function measureFourthToPlay(name, template, longName) {
+  // Replay the synthetic opening trick up to the fourth play and make that
+  // player the viewer so the reveal has a played card at all three other seats.
+  const {bundleSha256: _, ...fixture} = structuredClone(template);
+  const plays = playsFrom(fixture);
+  const {seat, card} = plays[3];
+  fixture.observerSeat = seat;
+  fixture.audioCues = [];
+  fixture.identity.players = Object.fromEntries(seatRing.map((key, index) =>
+    [key, longName ? ["Alexandria Example", "Constantine Example", "Maximilian Example", "Elizabeth Example"][index] : "A"]));
+  fixture.scenes.forEach(scene => { scene.observer = seat; });
+  const publicLifecycle = layer(fixture, "context", "public-lifecycle");
+  publicLifecycle.pauseBeforePlayIndex = 3;
+  layer(fixture, "context", "observer-lifecycle").initialHandCards = plays.filter(play => play.seat === seat).map(play => play.card);
+  layer(fixture, "question", "decision-prompt").actingSeat = seat;
+  Object.assign(layer(fixture, "reveal", "analysis"), {
+    selectedAction: card.code,
+    recommendedAction: {card},
+  });
+  const serialized = JSON.stringify({...fixture, bundleSha256: sha256(JSON.stringify(canonical(fixture)))});
+  await writeRenderEvidence(path.join(output, `${name}-bundle.json`), serialized);
+  const reveal = layoutFrames(fixture).find(({phase}) => phase === "reveal");
+  const rows = await measure(name, [{...reveal, samples: ["fourth-to-play"], fourthToPlay: true}], {
+    fixture: parseValidatedRenderBundle(Buffer.from(serialized)), fixtureBytes: serialized,
+  });
+  assert.equal(rows[0].validation.status, "passed", `${name} geometry failed; see ${name}-layout-evidence.json`);
+}
+
 try {
   const decisionFrames = [...checkpoints.values()].sort((first, second) => first.frame - second.frame);
-  const decisionRows = await measure("decision-clip", decisionFrames);
+  const decisionRows = await measure("decision-clip", [...decisionFrames, ...flightCheckpoints(bundleData)]);
   const oldFrames = steady.map(({frame}) => checkpoints.get(frame));
   const measured = await measure(
     "moving-overlap", [...oldFrames, checkpoints.get(overlapFrame)], {motionFrame: overlapFrame},
@@ -168,14 +290,26 @@ try {
   const serialized = JSON.stringify({...flagship, bundleSha256: sha256(JSON.stringify(canonical(flagship)))});
   await writeRenderEvidence(path.join(output, "flagship-bundle.json"), serialized);
   const flagshipFrames = layoutFrames(flagship).map(checkpoint => ({...checkpoint, samples: ["steady"]}));
+  flagshipFrames.find(({phase}) => phase === "hook").buyerVisible = false;
   const setup = flagship.timeline.segments.find(({stage}) => stage === "setup");
-  if (setup) flagshipFrames.push({phase: "setup", frame: setup.startFrame + setup.durationFrames - 1, samples: ["after-purchase"]});
-  const flagshipRows = await measure("hooked-flagship", flagshipFrames, {
+  assert.ok(setup, "flagship includes setup");
+  const {bidHistory, escalationHistory = []} = layer(flagship, "context", "public-lifecycle");
+  assert.ok(bidHistory.length, "flagship includes a bidding action");
+  const firstBidMidpoint = setup.startFrame + Math.floor(setup.durationFrames / (2 * (bidHistory.length + 1 + escalationHistory.length)));
+  flagshipFrames.push(
+    {phase: "setup", frame: firstBidMidpoint, samples: ["before-purchase"], buyerVisible: false, bidding: true},
+    {phase: "setup", frame: setup.startFrame + setup.durationFrames - 1, samples: ["after-purchase"], buyerVisible: true},
+  );
+  const flagshipRows = await measure("hooked-flagship", [...flagshipFrames, ...flightCheckpoints(flagship)], {
     fixture: parseValidatedRenderBundle(Buffer.from(serialized)), fixtureBytes: serialized,
   });
   assert.deepEqual(flagshipRows.filter(({validation}) => validation.status !== "passed"), [],
     "flagship geometry failed; see hooked-flagship-layout-evidence.json");
   assert.ok(flagshipRows.some(row => row.safeAreaGeometry.bounds.hand.length === 8), "flagship exercises the full hand");
+  for (const [preset, fixture] of [["decision-clip", bundleData], ["hooked-flagship", flagship]]) {
+    await measureFourthToPlay(`${preset}-short-name`, fixture, false);
+    await measureFourthToPlay(`${preset}-long-name`, fixture, true);
+  }
 } finally {
   await browser.close({silent: true});
 }
