@@ -77,7 +77,7 @@ def test_oidc_v1_callback_matches_registry_predecessor(root, monkeypatch, caplog
     def json_response(payload, status=200):
         return httpx.Response(status, stream=httpx.ByteStream(json.dumps(payload).encode()))
 
-    def journey(service_module, routes_module, *, legacy_http=False, callback_diagnostics=False):
+    def journey(service_module, routes_module, *, legacy_http=False, callback_diagnostics=False, request_logging=True):
         provider = service_module.OidcProviderConfig(
             "demo", issuer, issuer + "/authorize", issuer + "/token", "fixture-client",
             "https://app.example/callback", allowed_algorithms=("EdDSA",),
@@ -107,7 +107,8 @@ def test_oidc_v1_callback_matches_registry_predecessor(root, monkeypatch, caplog
             })
 
         app = FastAPI()
-        app.add_middleware(RequestLoggingMiddleware)
+        if request_logging:
+            app.add_middleware(RequestLoggingMiddleware)
 
         def finish(*_args, **_kwargs):
             if stage == "persistence":
@@ -141,15 +142,22 @@ def test_oidc_v1_callback_matches_registry_predecessor(root, monkeypatch, caplog
                 body = {"providerId": "demo", "state": started.json()["state"], "code": stage}
                 path = "/api/v1/security/oidc:callback"
                 first_record = len(caplog.records)
+                client_request_id = "a" * 32
                 with capture_service_events():
-                    response = browser.post(path, json=body)
+                    response = browser.post(path, json=body, headers={"x-request-id": client_request_id})
                 records = [record for record in caplog.records[first_record:] if record.name == EVENT_LOGGER.name
                            and json.loads(record.getMessage())["event"].startswith("oidc.")]
                 expected = []
                 if stage in expected_events:
                     event, error_type = expected_events[stage]
-                    expected = [{"event": event, "request_id": response.headers["x-request-id"],
-                                 "error_type": error_type}]
+                    record, = records
+                    request_id = json.loads(record.getMessage())["request_id"]
+                    assert re.fullmatch(r"[0-9a-f]{32}", request_id) and request_id != client_request_id
+                    if request_logging:
+                        assert response.headers["x-request-id"] == request_id
+                    else:
+                        assert "x-request-id" not in response.headers
+                    expected = [{"event": event, "request_id": request_id, "error_type": error_type}]
                 assert [json.loads(record.getMessage()) for record in records] == expected
                 assert all(record.exc_info is None and record.stack_info is None for record in records)
                 observations.append((response.status_code, response.text if response.status_code == 500 else response.json()))
@@ -178,9 +186,10 @@ def test_oidc_v1_callback_matches_registry_predecessor(root, monkeypatch, caplog
         (400, {"detail": "OIDC issuer discovery failed"}),
         *shared,
     ]
-    assert journey(oidc, security, callback_diagnostics=True) == predecessor(
-        "BALOOT_TEST_OIDC_TRANSPORT_PREDECESSOR_REF",
-    ) == [(400, restart), (400, restart), (400, restart), *shared]
+    transport_responses = [(400, restart), (400, restart), (400, restart), *shared]
+    assert predecessor("BALOOT_TEST_OIDC_TRANSPORT_PREDECESSOR_REF") == transport_responses
+    assert journey(oidc, security, callback_diagnostics=True) == transport_responses
+    assert journey(oidc, security, callback_diagnostics=True, request_logging=False) == transport_responses
 
 
 @pytest.mark.parametrize("history", ["current-main", "pre-receipt", "original-receipts", "corrected-pre-receipt"])
