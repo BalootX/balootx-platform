@@ -171,6 +171,7 @@ class BalootClient:
         response.raise_for_status()
 
     def friends(self) -> dict[str, Any]:
+        """Deprecated. Use friends_page() and follow nextCursor for additional pages."""
         return self._get("/api/v1/friends")
 
     def friends_page(self, *, cursor: str | None = None, limit: int | None = None) -> IdentityPage:

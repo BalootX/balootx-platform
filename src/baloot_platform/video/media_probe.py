@@ -12,6 +12,7 @@ from typing import Any, Literal, Mapping, overload
 MEASUREMENT_MP4_MARKER = "balootx-layout-measurement-never-post"
 FFMPEG_RUNTIME_PROFILE = "scripts/ffmpeg-runtime.json"
 _FFMPEG_RUNTIME_PATH = Path(__file__).with_name("remotion") / FFMPEG_RUNTIME_PROFILE
+_AUDIO_STREAM_FIELDS = "index,codec_name,sample_rate,channels,channel_layout"
 
 
 def _ffmpeg_thread_count() -> str:
@@ -77,15 +78,24 @@ def run_media_command(
         return subprocess.Popen(arguments, **kwargs)
     return subprocess.run(arguments, **kwargs)
 
-def probe_media(path: Path, *, ffprobe: Path) -> dict[str, Any]:
+
+def audio_stream_identity(stream: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "index": stream.get("index"),
+        "codec": stream.get("codec_name"),
+        "sampleRate": int(stream.get("sample_rate") or 0),
+        "channels": int(stream.get("channels") or 0),
+        "channelLayout": stream.get("channel_layout"),
+    }
+
+
+def _read_probe(path: Path, *, ffprobe: Path, options: list[str]) -> dict[str, Any]:
     process = run_media_command(
         [
             str(ffprobe),
             "-v",
             "error",
-            "-count_frames",
-            "-show_entries",
-            "stream=index,codec_type,codec_name,width,height,r_frame_rate,pix_fmt,color_space,color_primaries,color_transfer,sample_rate,channels,nb_read_frames:format=duration:format_tags=comment",
+            *options,
             "-of",
             "json",
             str(path),
@@ -97,9 +107,22 @@ def probe_media(path: Path, *, ffprobe: Path) -> dict[str, Any]:
         timeout=120,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
+    if process.stderr.strip():
+        raise ValueError("ffprobe reported errors reading governed media")
     raw = json.loads(process.stdout)
-    if raw["format"].get("tags", {}).get("comment") == MEASUREMENT_MP4_MARKER:
+    if not isinstance(raw, dict):
+        raise ValueError("ffprobe did not return governed media fields")
+    if raw.get("format", {}).get("tags", {}).get("comment") == MEASUREMENT_MP4_MARKER:
         raise ValueError("layout measurement MP4 is permanently NEVER_POST")
+    return raw
+
+
+def probe_media(path: Path, *, ffprobe: Path) -> dict[str, Any]:
+    raw = _read_probe(path, ffprobe=ffprobe, options=[
+        "-count_frames", "-show_entries",
+        f"stream={_AUDIO_STREAM_FIELDS},codec_type,width,height,r_frame_rate,pix_fmt,"
+        "color_space,color_primaries,color_transfer,nb_read_frames:format=duration:format_tags=comment",
+    ])
     video = next(
         (item for item in raw.get("streams", ()) if item.get("codec_type") == "video"),
         None,
@@ -123,14 +146,48 @@ def probe_media(path: Path, *, ffprobe: Path) -> dict[str, Any]:
             "colorTransfer": video.get("color_transfer"),
             "decodedFrames": int(video.get("nb_read_frames") or 0),
         },
-        "audio": None
-        if audio is None
-        else {
-            "codec": audio.get("codec_name"),
-            "sampleRate": int(audio.get("sample_rate") or 0),
-            "channels": int(audio.get("channels") or 0),
-        },
+        "audio": audio_stream_identity(audio) if audio is not None else None,
     }
+
+
+def _first_audio_stream(path: Path, *, ffprobe: Path, count_packets: bool) -> dict[str, Any]:
+    fields = _AUDIO_STREAM_FIELDS
+    options = ["-select_streams", "a:0"]
+    if count_packets:
+        options.append("-count_packets")
+        fields += ",nb_frames,nb_read_packets,duration_ts,time_base"
+    options.extend(("-show_entries", f"stream={fields}:format_tags=comment"))
+    raw = _read_probe(path, ffprobe=ffprobe, options=options)
+    streams = raw.get("streams", [])
+    if len(streams) != 1:
+        raise ValueError("encoded loudness requires a first audio stream")
+    return streams[0]
+
+
+def probe_first_audio_stream(path: Path, *, ffprobe: Path) -> dict[str, Any]:
+    return audio_stream_identity(_first_audio_stream(path, ffprobe=ffprobe, count_packets=False))
+
+
+def probe_first_audio_packets(path: Path, *, ffprobe: Path) -> tuple[dict[str, Any], int, int]:
+    stream = _first_audio_stream(path, ffprobe=ffprobe, count_packets=True)
+    audio = audio_stream_identity(stream)
+    try:
+        packets = int(stream["nb_frames"])
+        packets_read = int(stream["nb_read_packets"])
+        duration = stream["duration_ts"]
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("encoded loudness requires complete audio packet and duration evidence") from None
+    # Ordinary MP4 sample tables account for every AAC packet, including priming.
+    if (
+        packets < 1
+        or packets_read != packets
+        or type(duration) is not int
+        or duration <= 0
+        or stream.get("time_base") != f"1/{audio['sampleRate']}"
+    ):
+        raise ValueError("encoded loudness requires complete audio packet and duration evidence")
+    return audio, packets, duration
+
 
 def validate_media_probe(
     probe: Mapping[str, Any],

@@ -3,8 +3,10 @@
 import argparse
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from hashlib import sha256
 import json
+from math import fsum
 import os
 from pathlib import Path
 import random
@@ -30,6 +32,7 @@ from baloot_platform.core.enums import Contract, Seat
 from baloot_platform.core.rules import RuleBook
 from baloot_platform.filesystem import atomic_write_text
 from baloot_platform.research.calibration.score import (
+    engine_interest_base_meets_floor_v1,
     engine_interest_rank_key_v1,
     engine_interest_v1,
 )
@@ -37,17 +40,25 @@ from baloot_platform.research.exact_state import (
     ExactStateNormalizerV1,
     NormalizedExactStateV1,
 )
-from baloot_platform.research.lesson_tags import classify_public_mechanism_v1
+from baloot_platform.research.lesson_tags import PublicPlayMechanism, classify_public_mechanism_v1
 from baloot_platform.research.proof_service import UnifiedScenarioProofServiceV1
 from baloot_platform.research.scenario_contracts import (
     ScenarioProofRequestV1,
     canonical_sha256,
 )
+from baloot_platform.video.encoded_audio_diagnostics import retain_meter_refusal
 from baloot_platform.video.media_validation import (
+    EncodedLoudnessError,
     approved_layout_table_sha256,
     media_tool,
     run_media_command,
+    stable_mp4,
+    validate_audio_finishing,
+    validate_media_loudness,
+    verify_snapshot_audio_stream,
+    verify_snapshot_loudness,
 )
+from baloot_platform.video.render_bundle import RenderBundleV1
 
 from scripts import render_research_notice as notice
 from scripts import viewer_seat_proof as viewer
@@ -58,9 +69,16 @@ REMOTION = notice.ROOT / "src/baloot_platform/video/remotion"
 PLAY_INDICES = range(20, 28)
 MINIMUM_POOL_SIZE = 14
 MINIMUM_MECHANISMS = 3
+MINIMUM_NON_DOMINANT_SUPPLY = 6
 COMPLEMENTARY_SHARD = 1
-COMPLEMENTARY_MECHANISM = "VOID_OFF_SUIT_DISCARD"
+COMPLEMENTARY_MECHANISM = PublicPlayMechanism.VOID_OFF_SUIT_DISCARD.value
+COMPLEMENTARY_MECHANISMS = {
+    COMPLEMENTARY_SHARD: COMPLEMENTARY_MECHANISM,
+    2: PublicPlayMechanism.TRUMP_RUFF.value,
+    3: PublicPlayMechanism.FOLLOW_SUIT_UNDERPLAY.value,
+}
 COMPLEMENTARY_BUDGET_DIVISOR = 4
+PROVISIONAL_FILL_RESERVE_SHARE = 0.72
 CANDIDATE_ID = re.compile(r"candidate-[0-9a-f]{16}-[0-9]+")
 SYNTHETIC_IDENTITY = notice.ROOT / "examples/synthetic-clip-identity.json"
 PUBLICATION_PENDING = {"V_history_unavailable", "publication_qa_unverified"}
@@ -81,6 +99,29 @@ class DeferredCandidate:
     fixture: dict
     round_win: dict[str, int]
     variety: dict
+
+
+@dataclass(frozen=True, slots=True)
+class ScoredCandidate:
+    row: dict
+    final: dict
+    bundle: RenderBundleV1 | None = None
+    hook_passed: bool = False
+
+
+def candidate_base_score(card):
+    return fsum(value for name, value in card["parts"].items() if name != "V")
+
+
+def nonlead_score_target(target):
+    return (target + 1) // 2 if target >= 3 else target // 2
+
+
+def supplies_score_qualified_nonlead(mechanism, card):
+    return (
+        mechanism != PublicPlayMechanism.LEAD
+        and engine_interest_base_meets_floor_v1(card)
+    )
 
 
 def budget_seconds():
@@ -112,6 +153,13 @@ def search_deadline(seconds):
         signal.signal(signal.SIGALRM, previous)
 
 
+def check_shard_time(deadline):
+    now = time.monotonic()
+    if deadline is not None and now >= deadline:
+        stop_search()
+    return now
+
+
 def write_json(path, value):
     atomic_write_text(path, viewer.receipt_bytes(value).decode("utf-8"))
     return file_receipt(path)
@@ -119,6 +167,41 @@ def write_json(path, value):
 
 def file_receipt(path):
     return {"file": path.name, "sha256": notice._sha256(path)}
+
+
+def verified_candidate_media(directory, row):
+    video = directory / "candidate.mp4"
+    path = directory / "media.json"
+    video_receipt = row.get("video")
+    if (
+        not video.is_file()
+        or not isinstance(video_receipt, dict)
+        or set(video_receipt) != {"file", "sha256"}
+        or video_receipt["file"] != video.name
+        or not path.is_file()
+    ):
+        raise Rejected("qualified_media_binding_mismatch")
+    raw = path.read_bytes()
+    if row.get("mediaPreflight") != {"file": path.name, "sha256": sha256(raw).hexdigest()}:
+        raise Rejected("qualified_media_binding_mismatch")
+    media = json.loads(raw)
+    video_sha256 = video_receipt["sha256"]
+    if (
+        not isinstance(media, dict)
+        or media.get("status") != "passed"
+        or media.get("fullDecode") != "passed"
+        or media.get("videoSha256") != video_sha256
+    ):
+        raise Rejected("qualified_media_binding_mismatch")
+    with stable_mp4(video) as snapshot:
+        measured = verify_snapshot_loudness(
+            snapshot, repository_root=notice.ROOT, media_probe=media.get("mediaProbe"), video_sha256=video_sha256,
+        )
+        validate_media_loudness(
+            media, video_sha256=snapshot.sha256, video_size=snapshot.size,
+            audio=measured["audioStream"], measured=measured,
+        )
+    return media
 
 
 def synthetic_identity():
@@ -390,31 +473,31 @@ def render_candidate(bundle, renderer, scratch, ffmpeg):
         output_dir=scratch,
         basename="candidate",
         playback_evidence=True,
+        diagnose_encoded_audio=True,
     )
     manifest = json.loads(artifacts.manifest.read_bytes())
     layout, evidence_files = notice._release_layout(
         manifest, artifacts.video, bundle.bundle_sha256
     )
-    run_media_command(
-        [
-            str(ffmpeg),
-            "-v",
-            "error",
-            "-xerror",
-            "-i",
-            str(artifacts.video),
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0",
-            "-f",
-            "null",
-            "-",
-        ],
-        check=True,
-        capture_output=True,
-        timeout=120,
-    )
+    audio_finishing = manifest.get("audioFinishing")
+    with stable_mp4(artifacts.video) as video:
+        audio = verify_snapshot_audio_stream(
+            video, repository_root=notice.ROOT, media_probe=manifest.get("mediaProbe"),
+            video_sha256=layout["videoSha256"],
+        )
+        validate_audio_finishing(
+            audio_finishing, video_sha256=video.sha256, video_size=video.size,
+            bundle_sha256=bundle.bundle_sha256, audio=audio,
+        )
+        run_media_command(
+            [
+                str(ffmpeg), "-v", "error", "-xerror", "-i", str(video.path),
+                "-map", "0:v:0", "-map", f"0:{audio['index']}", "-f", "null", "-",
+            ],
+            check=True,
+            capture_output=True,
+            timeout=120,
+        )
     return (
         artifacts.video,
         evidence_files,
@@ -425,7 +508,8 @@ def render_candidate(bundle, renderer, scratch, ffmpeg):
             "fullDecode": "passed",
             "layoutGeometry": layout,
             "mediaProbe": manifest["mediaProbe"],
-            "loudness": manifest["audioFinishing"]["loudness"],
+            "audioFinishing": audio_finishing,
+            "loudness": audio_finishing["loudness"],
             "qrValidation": manifest["qrValidation"]["passed"],
             "playbackCheckpoints": len(manifest["playbackEvidence"]),
         },
@@ -446,102 +530,161 @@ def qualify(
     library,
     ffmpeg,
     preferred_mechanism=None,
-    cached: DeferredCandidate | None = None,
-) -> bool | DeferredCandidate:
+    prefer_score_qualified_nonlead=False,
+    deadline=None,
+    priority_cutoff=None,
+    cached: DeferredCandidate | ScoredCandidate | None = None,
+) -> bool | DeferredCandidate | ScoredCandidate:
     stage = "input"
-    try:
-        if cached is None:
-            exact = ExactStateNormalizerV1(engine.rules).normalize(prefix)
-            row["exactStateId"] = exact.exact_state_id
-            if not 2 <= len(engine.legal_actions(exact.round_state)) <= 4:
-                raise Rejected("G1_clarity")
-            fixture, round_win = winning_fixture(
-                exact, prefix, proof_service, canonical_sha256(profile), row["id"]
-            )
-            variety = variety_inputs(exact, fixture["expected"]["selectedAction"], engine.rules)
-            row["provedMechanism"] = variety["mechanism"]
-            if preferred_mechanism is not None and row["provedMechanism"] != preferred_mechanism:
-                row.update(status="deferred", stage="mechanism", reasons=["preferred_mechanism_differs"])
-                return DeferredCandidate(row, exact, fixture, round_win, variety)
-        else:
-            exact, fixture = cached.exact, cached.fixture
-            round_win, variety = cached.round_win, cached.variety
-        fixture_path = directory / "fixture.json"
-        row["fixture"] = write_json(fixture_path, fixture)
 
-        stage = "viewer_proof"
-        proof = viewer.prove_fixture(
-            fixture_path.read_bytes(),
-            fixture_sha=row["fixture"]["sha256"],
-            source_sha=source,
-            maximum_allocations=4096,
-            maximum_nodes=2_000_000,
-            cp_work=1,
-            backend="native",
-            native_library=library,
-        )
-        row["viewerProof"] = write_json(directory / "viewer-proof.json", proof)
-        inputs = exact_viewer_inputs(proof, rules_sha=engine.rules.sha256)
-
-        stage = "input"
-        final = notice.engine_round_result(engine.rules, fixture_path)
-        points = final["roundScore"]["awardedPoints"]
-        stage = "score"
-        card, measurements = candidate_score(
-            exact,
-            proof,
-            inputs,
-            row["viewerProof"]["sha256"],
-            round_win,
-            abs(points[0] - points[1]),
-            engine,
-            solver,
-            profile,
-        )
-        row["scorecard"] = card
-        row["scoreInputs"] = {
-            **measurements,
-            **variety,
-        }
-        failures = [
-            reason
-            for reason in card["gateReasons"]
-            if reason not in PUBLICATION_PENDING
-        ]
-        if failures:
-            row.update(status="rejected", stage=stage, reasons=failures)
+    def defer_for_fill(completed_stage):
+        now = check_shard_time(deadline)
+        if priority_cutoff is None or now < priority_cutoff:
             return False
-
-        stage = "input"
-        bundle = notice.build_notice_bundle(
-            engine.rules, profile, fixture=fixture_path, golden=row["id"]
+        row.update(
+            status="deferred", stage=completed_stage, reasons=["provisional_fill_due"]
         )
-        notice.validate_notice_bundle(bundle, final, fixture=fixture_path)
-        check_names(bundle.value["identity"])
-        bundle_file = directory / "bundle.json"
-        row["bundle"] = write_json(bundle_file, bundle.to_dict())
+        return True
 
-        stage = "hook_layout"
-        hook = directory / "hook"
-        try:
-            check_hook(bundle_file, bundle.bundle_sha256, hook)
-        finally:
-            evidence = hook / "hook-layout-evidence.json"
-            if evidence.is_file():
-                row["hookLayout"] = {
-                    "directory": hook.name,
-                    "files": [
-                        file_receipt(path)
-                        for path in sorted(hook.iterdir())
-                        if path.is_file()
-                    ],
-                }
+    try:
+        check_shard_time(deadline)
+        fixture_path = directory / "fixture.json"
+        if isinstance(cached, ScoredCandidate):
+            scored = cached
+        else:
+            if cached is None:
+                exact = ExactStateNormalizerV1(engine.rules).normalize(prefix)
+                row["exactStateId"] = exact.exact_state_id
+                if not 2 <= len(engine.legal_actions(exact.round_state)) <= 4:
+                    raise Rejected("G1_clarity")
+                fixture, round_win = winning_fixture(
+                    exact,
+                    prefix,
+                    proof_service,
+                    canonical_sha256(profile),
+                    row["id"],
+                )
+                variety = variety_inputs(
+                    exact, fixture["expected"]["selectedAction"], engine.rules
+                )
+                row["provedMechanism"] = variety["mechanism"]
+                if (
+                    preferred_mechanism is not None
+                    and row["provedMechanism"] != preferred_mechanism
+                ):
+                    row.update(
+                        status="deferred",
+                        stage="mechanism",
+                        reasons=["preferred_mechanism_differs"],
+                    )
+                    return DeferredCandidate(
+                        row, exact, fixture, round_win, variety
+                    )
+            else:
+                exact, fixture = cached.exact, cached.fixture
+                round_win, variety = cached.round_win, cached.variety
+            row["fixture"] = write_json(fixture_path, fixture)
+
+            stage = "viewer_proof"
+            check_shard_time(deadline)
+            proof = viewer.prove_fixture(
+                fixture_path.read_bytes(),
+                fixture_sha=row["fixture"]["sha256"],
+                source_sha=source,
+                maximum_allocations=4096,
+                maximum_nodes=2_000_000,
+                cp_work=1,
+                backend="native",
+                native_library=library,
+            )
+            row["viewerProof"] = write_json(directory / "viewer-proof.json", proof)
+            inputs = exact_viewer_inputs(proof, rules_sha=engine.rules.sha256)
+
+            stage = "input"
+            check_shard_time(deadline)
+            final = notice.engine_round_result(engine.rules, fixture_path)
+            points = final["roundScore"]["awardedPoints"]
+            stage = "score"
+            check_shard_time(deadline)
+            card, measurements = candidate_score(
+                exact,
+                proof,
+                inputs,
+                row["viewerProof"]["sha256"],
+                round_win,
+                abs(points[0] - points[1]),
+                engine,
+                solver,
+                profile,
+            )
+            row["scorecard"] = card
+            row["scoreInputs"] = {
+                **measurements,
+                **variety,
+            }
+            failures = [
+                reason
+                for reason in card["gateReasons"]
+                if reason not in PUBLICATION_PENDING
+            ]
+            if failures:
+                row.update(status="rejected", stage=stage, reasons=failures)
+                return False
+            scored = ScoredCandidate(row, final)
+
+        stage = "score"
+        check_shard_time(deadline)
+        if prefer_score_qualified_nonlead and not supplies_score_qualified_nonlead(
+            row["provedMechanism"], row["scorecard"]
+        ):
+            row.update(
+                status="deferred",
+                stage=stage,
+                reasons=["score_qualified_nonlead_preferred"],
+            )
+            return scored
+
+        bundle_file = directory / "bundle.json"
+        bundle = scored.bundle
+        if bundle is None:
+            if defer_for_fill("score"):
+                return scored
+            stage = "input"
+            bundle = notice.build_notice_bundle(
+                engine.rules, profile, fixture=fixture_path, golden=row["id"]
+            )
+            notice.validate_notice_bundle(bundle, scored.final, fixture=fixture_path)
+            check_names(bundle.value["identity"])
+            row["bundle"] = write_json(bundle_file, bundle.to_dict())
+            scored = replace(scored, bundle=bundle)
+
+        if not scored.hook_passed:
+            if defer_for_fill("input"):
+                return scored
+            stage = "hook_layout"
+            hook = directory / "hook"
+            try:
+                check_hook(bundle_file, bundle.bundle_sha256, hook)
+            finally:
+                evidence = hook / "hook-layout-evidence.json"
+                if evidence.is_file():
+                    row["hookLayout"] = {
+                        "directory": hook.name,
+                        "files": [
+                            file_receipt(path)
+                            for path in sorted(hook.iterdir())
+                            if path.is_file()
+                        ],
+                    }
 
         stage = "media_preflight"
         with TemporaryDirectory() as scratch:
+            if defer_for_fill("hook_layout"):
+                return replace(scored, hook_passed=True)
             video, evidence_files, media = render_candidate(
                 bundle, renderer, Path(scratch), ffmpeg
             )
+            check_shard_time(deadline)
             for path in evidence_files:
                 shutil.copyfile(path, directory / path.name)
             row["fullLayout"] = [
@@ -549,14 +692,35 @@ def qualify(
             ]
             row["mediaPreflight"] = write_json(directory / "media.json", media)
             row["video"] = file_receipt(shutil.move(video, directory / video.name))
+        check_shard_time(deadline)
         row.update(
             status="passed", stage=stage, reasons=["candidate_preflights_passed"]
         )
         return True
-    except SearchBudgetExhausted:
+    except SearchBudgetExhausted as error:
         (directory / "candidate.mp4").unlink(missing_ok=True)
-        row.update(status="rejected", stage=stage, reasons=["time_budget"])
+        row.pop("video", None)
+        # An alarm may interrupt diagnostic collection after the meter has already refused.
+        cause = error.__context__
+        while cause is not None and not isinstance(cause, EncodedLoudnessError):
+            cause = cause.__context__
+        if cause is not None:
+            row.update(status="rejected", stage=stage, reasons=[cause.code])
+            if stage == "media_preflight":
+                row["encodedAudioRejection"] = retain_meter_refusal(
+                    cause,
+                    bundle_sha256=bundle.bundle_sha256,
+                )
+        else:
+            row.update(status="rejected", stage=stage, reasons=["time_budget"])
         raise
+    except EncodedLoudnessError as error:
+        row.update(status="rejected", stage=stage, reasons=[error.code])
+        if stage == "media_preflight":
+            row["encodedAudioRejection"] = retain_meter_refusal(
+                error, bundle_sha256=bundle.bundle_sha256
+            )
+        return False
     except (
         ValueError,
         KeyError,
@@ -664,9 +828,50 @@ def search(
 ):
     rng = random.Random(f"{index['runId']}:{index['shard']}")
     counts = index["mechanismCounts"] = {
-        name: Counter() for name in ("hinted", "proved", "rejected")
+        name: Counter()
+        for name in (
+            "hinted",
+            "proved",
+            "rejected",
+            "qualified",
+            "qualifiedWithoutVariety",
+        )
     }
-    mechanisms = set()
+    qualified_counts = counts["qualified"]
+    base_counts = counts["qualifiedWithoutVariety"]
+    qualified = index["qualified"]
+    target = index["target"]
+    score_target = nonlead_score_target(target)
+    retained_limit = min(index["roundBudget"], target + bool(score_target))
+    total_budget = max(0.0, deadline - time.monotonic())
+
+    def fill_start():
+        needed = max(0, target - len(qualified))
+        if not needed or not target:
+            return deadline
+        return deadline - (
+            total_budget * PROVISIONAL_FILL_RESERVE_SHARE * needed / target
+        )
+
+    def score_supply_short():
+        return (
+            sum(
+                count
+                for mechanism, count in base_counts.items()
+                if mechanism != PublicPlayMechanism.LEAD
+            )
+            < score_target
+        )
+
+    def prioritizing_score_supply():
+        return score_supply_short() and (
+            len(qualified) >= target or time.monotonic() < fill_start()
+        )
+
+    def done():
+        return len(qualified) >= retained_limit or (
+            len(qualified) >= target and not score_supply_short()
+        )
 
     def deals():
         for trial in range(index["roundBudget"]):
@@ -676,7 +881,16 @@ def search(
             contract = (Contract.SUN, Contract.HOKUM)[trial % 2]
             yield seed, contract, synthetic_prefixes(engine, seed, contract)
 
-    def attempt(seed, contract, prefix, hints, *, preferred_mechanism=None, cached=None):
+    def attempt(
+        seed=None,
+        contract=None,
+        prefix=None,
+        hints=(),
+        *,
+        preferred_mechanism=None,
+        prefer_score_qualified_nonlead=False,
+        cached=None,
+    ):
         if time.monotonic() >= deadline:
             stop_search()
         if cached is None:
@@ -710,6 +924,13 @@ def search(
                 library=library,
                 ffmpeg=ffmpeg,
                 preferred_mechanism=preferred_mechanism,
+                prefer_score_qualified_nonlead=prefer_score_qualified_nonlead,
+                deadline=deadline,
+                priority_cutoff=(
+                    fill_start()
+                    if prefer_score_qualified_nonlead and len(qualified) < target
+                    else None
+                ),
                 cached=cached,
             )
         finally:
@@ -717,17 +938,21 @@ def search(
             if cached is None and mechanism is not None:
                 counts["proved"][mechanism] += 1
             if result is False:
-                # A mismatch remains eligible for fill and counts only on its final outcome.
+                # Deferred rows count only when their final attempt has an outcome.
                 counts["rejected"][mechanism or "UNPROVED"] += 1
         if result is True:
-            mechanisms.add(row["scoreInputs"]["mechanism"])
-            index["qualified"].append(row["id"])
+            mechanism = row["scoreInputs"]["mechanism"]
+            qualified_counts[mechanism] += 1
+            if engine_interest_base_meets_floor_v1(row["scorecard"]):
+                base_counts[mechanism] += 1
+            qualified.append(row["id"])
         write_json(index_path, index)
         return result
 
     remaining = deals()
-    deferred = []
-    if index["shard"] == COMPLEMENTARY_SHARD:
+    complementary_fallbacks = []
+    complementary_mechanism = COMPLEMENTARY_MECHANISMS.get(index["shard"])
+    if complementary_mechanism is not None:
         # Bound priority within the same deal stream and leave most of the budget for fill.
         now = time.monotonic()
         priority_deadline = now + (deadline - now) / COMPLEMENTARY_BUDGET_DIVISOR
@@ -737,37 +962,186 @@ def search(
             seed, contract, prefixes = next(remaining)
             fallback = []
             for prefix, hints in prefixes:
-                if COMPLEMENTARY_MECHANISM not in hints or time.monotonic() >= priority_deadline:
+                if (
+                    complementary_mechanism not in hints
+                    or time.monotonic() >= priority_deadline
+                ):
                     fallback.append((prefix, hints, None))
                     continue
                 result = attempt(
-                    seed, contract, prefix, hints, preferred_mechanism=COMPLEMENTARY_MECHANISM
+                    seed,
+                    contract,
+                    prefix,
+                    hints,
+                    preferred_mechanism=complementary_mechanism,
+                    prefer_score_qualified_nonlead=score_supply_short(),
                 )
                 if result is True:
                     break
-                if isinstance(result, DeferredCandidate):
+                if isinstance(result, (DeferredCandidate, ScoredCandidate)):
                     fallback.append((prefix, hints, result))
             else:
-                deferred.append((seed, contract, fallback))
+                complementary_fallbacks.append((seed, contract, fallback))
                 continue
             break
 
+    provisional_deals = []
+
+    def has_lead_buffer():
+        if qualified_counts[PublicPlayMechanism.LEAD] > 0:
+            return True
+        return any(
+            candidate.row["provedMechanism"] == PublicPlayMechanism.LEAD
+            and engine_interest_base_meets_floor_v1(candidate.row["scorecard"])
+            for deal in provisional_deals
+            for candidate in deal
+        )
+
+    def supply_key(prefix_and_hints, *, prefer_nonlead):
+        _, hints = prefix_and_hints
+        total = len(qualified)
+        return min(
+            (
+                (
+                    prefer_nonlead and hint == PublicPlayMechanism.LEAD,
+                    qualified_counts[hint],
+                    base_counts[hint],
+                    hint == PublicPlayMechanism.LEAD,
+                )
+                for hint in hints
+            ),
+            default=(True, total, total, True),
+        )
+
     def fill_order():
-        yield from deferred
+        yield from complementary_fallbacks
         for seed, contract, prefixes in remaining:
-            if 0 < len(mechanisms) < MINIMUM_MECHANISMS:
-                # Only new deals use the usual within-deal preference.
-                prefixes = sorted(prefixes, key=lambda item: item[1] <= mechanisms)
+            if qualified_counts or provisional_deals:
+                # Keep looking for alternatives throughout fill. Prioritize non-LEAD
+                # while score-qualified non-LEAD supply is short, then favor less
+                # supplied mechanisms and fewer V=0-capable clips.
+                prefer_nonlead = prioritizing_score_supply()
+                prefixes = sorted(
+                    prefixes,
+                    key=lambda item: supply_key(item, prefer_nonlead=prefer_nonlead),
+                )
             yield seed, contract, ((prefix, hints, None) for prefix, hints in prefixes)
 
-    if len(index["qualified"]) == index["target"]:
+    def eligible_for_fill(candidate):
+        return len(qualified) < target or supplies_score_qualified_nonlead(
+            candidate.row["provedMechanism"], candidate.row["scorecard"]
+        )
+
+    def provisional_rank_key(candidate):
+        mechanism = candidate.row["provedMechanism"]
+        card = candidate.row["scorecard"]
+        base = candidate_base_score(card)
+        is_lead = mechanism == PublicPlayMechanism.LEAD
+        if supplies_score_qualified_nonlead(mechanism, card):
+            tier = 0
+            supply = (qualified_counts[mechanism], base_counts[mechanism])
+        elif not is_lead and qualified_counts[mechanism] == 0:
+            tier = 1
+            supply = (0, 0)
+        elif (
+            is_lead
+            and qualified_counts[mechanism] == 0
+            and engine_interest_base_meets_floor_v1(card)
+        ):
+            tier = 2
+            supply = (0, 0)
+        elif not is_lead:
+            tier = 3
+            supply = (qualified_counts[mechanism], base_counts[mechanism])
+        else:
+            tier = 4
+            supply = (qualified_counts[mechanism], 0)
+        return (tier, supply, -base)
+
+    def fill_deal(candidates):
+        ordered = sorted(
+            (
+                (provisional_rank_key(candidate), position, candidate)
+                for position, candidate in enumerate(candidates)
+                if eligible_for_fill(candidate)
+            ),
+            key=lambda item: (item[0], item[1]),
+        )
+        return any(attempt(cached=candidate) is True for _, _, candidate in ordered)
+
+    def fill_provisionals(*, until_ready=False):
+        while provisional_deals and not done():
+            if until_ready and prioritizing_score_supply():
+                break
+            best_index = None
+            best_key = None
+            for deal_index, candidates in enumerate(provisional_deals):
+                for position, candidate in enumerate(candidates):
+                    if not eligible_for_fill(candidate):
+                        continue
+                    key = (provisional_rank_key(candidate), deal_index, position)
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_index = deal_index
+            if best_index is None:
+                provisional_deals.clear()
+                break
+            fill_deal(provisional_deals.pop(best_index))
+
+    if done():
         return
     for seed, contract, prefixes in fill_order():
+        provisional = []
         for prefix, hints, cached in prefixes:
-            if attempt(seed, contract, prefix, hints, cached=cached):
+            prefer_nonlead = prioritizing_score_supply()
+            if not prefer_nonlead:
+                fill_provisionals(until_ready=True)
+                if done():
+                    return
+                if fill_deal(provisional):
+                    break
+                provisional.clear()
+                # Backfill may have filled the raw target while supply is short.
+                prefer_nonlead = prioritizing_score_supply()
+            if (
+                (
+                    len(qualified) >= target
+                    or (
+                        prefer_nonlead
+                        and len(qualified) + len(provisional_deals) >= target
+                        and has_lead_buffer()
+                    )
+                )
+                and hints == {PublicPlayMechanism.LEAD}
+            ):
+                continue
+            result = attempt(
+                seed,
+                contract,
+                prefix,
+                hints,
+                cached=cached,
+                prefer_score_qualified_nonlead=prefer_nonlead,
+            )
+            if result is True:
                 break
-        if len(index["qualified"]) == index["target"]:
-            break
+            if isinstance(result, ScoredCandidate) and eligible_for_fill(result):
+                provisional.append(result)
+        else:
+            if provisional:
+                if any(
+                    candidate.row.get("reasons") == ["provisional_fill_due"]
+                    for candidate in provisional
+                ):
+                    fill_provisionals()
+                    if not done():
+                        fill_deal(provisional)
+                else:
+                    provisional_deals.append(provisional)
+        fill_provisionals(until_ready=True)
+        if done():
+            return
+    fill_provisionals()
 
 
 def seal_pool(shards, output, *, source, tree, run_id):
@@ -792,7 +1166,14 @@ def seal_pool(shards, output, *, source, tree, run_id):
                 or row["status"] != "passed"
             ):
                 raise Rejected("invalid_qualified_candidate")
-            rows[key] = (shard / key, row)
+            directory = shard / key
+            try:
+                verified_candidate_media(directory, row)
+            except EncodedLoudnessError as exc:
+                raise Rejected(f"qualified_media_evidence_invalid {key} {exc.code}") from exc
+            except (OSError, ValueError) as exc:
+                raise Rejected(f"qualified_media_evidence_invalid {key}") from exc
+            rows[key] = (directory, row)
 
     seen = {
         field: {}
@@ -822,24 +1203,36 @@ def seal_pool(shards, output, *, source, tree, run_id):
             for field, owners in seen.items():
                 owners[measurements[field]] = key
 
-    mechanisms = {row["scoreInputs"]["mechanism"] for _, row in admitted.values()}
+    mechanisms = Counter(row["scoreInputs"]["mechanism"] for _, row in admitted.values())
+    non_dominant_supply = len(admitted) - max(mechanisms.values(), default=0)
+    score_qualified_nonlead = sum(
+        supplies_score_qualified_nonlead(
+            row["scoreInputs"]["mechanism"], row["scorecard"]
+        )
+        for _, row in admitted.values()
+    )
+    nonlead_mechanisms = sum(
+        1 for mechanism in mechanisms if mechanism != PublicPlayMechanism.LEAD
+    )
     print(
         f"pool_admission_counts qualified={len(rows)} admitted={len(admitted)} "
-        f"excluded={len(exclusions)} mechanisms={len(mechanisms)}"
+        f"excluded={len(exclusions)} mechanisms={len(mechanisms)} "
+        f"non_dominant_supply={non_dominant_supply} "
+        f"score_qualified_nonlead={score_qualified_nonlead} "
+        f"nonlead_mechanisms={nonlead_mechanisms}"
     )
     failures = []
     if len(admitted) < MINIMUM_POOL_SIZE:
         failures.append("pool_size_below_minimum")
     if len(mechanisms) < MINIMUM_MECHANISMS:
         failures.append("pool_mechanisms_below_minimum")
+    if non_dominant_supply < MINIMUM_NON_DOMINANT_SUPPLY:
+        failures.append("pool_non_dominant_supply_below_minimum")
     if failures:
         raise Rejected(", ".join(failures))
 
     output.mkdir(parents=True, exist_ok=False)
-    for key, (directory, row) in admitted.items():
-        video = directory / "candidate.mp4"
-        if row["video"] != file_receipt(video):
-            raise Rejected("qualified_media_binding_mismatch")
+    for key, (directory, _) in admitted.items():
         shutil.copytree(directory, output / key)
     write_json(
         output / "candidate-index.json",
@@ -857,12 +1250,19 @@ def seal_pool(shards, output, *, source, tree, run_id):
         },
     )
     seal = output / "SHA256SUMS.txt"
+    members = {
+        path.relative_to(output).as_posix(): notice._sha256(path)
+        for path in sorted(output.rglob("*"))
+        if path.is_file()
+    }
+    for key, (_, row) in admitted.items():
+        if (
+            members.get(f"{key}/candidate.mp4") != row["video"]["sha256"]
+            or members.get(f"{key}/media.json") != row["mediaPreflight"]["sha256"]
+        ):
+            raise Rejected(f"qualified_media_binding_mismatch {key}")
     seal.write_text(
-        "".join(
-            f"{notice._sha256(path)}  {path.relative_to(output).as_posix()}\n"
-            for path in sorted(output.rglob("*"))
-            if path.is_file()
-        ),
+        "".join(f"{digest}  {relative}\n" for relative, digest in members.items()),
         encoding="utf-8",
         newline="\n",
     )
