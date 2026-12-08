@@ -2,12 +2,14 @@
 
 import argparse
 import base64
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import subprocess
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlunsplit
+from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,7 +17,8 @@ WORKFLOW = ".github/workflows/ci.yml"
 POLICY = "ci/commit-identities.json"
 BRANCH = "main"
 SLOT_INPUT = "scheduled-slot"
-RESOLVE_JOB = "resolve-scheduled-slot"
+RESERVATION_INPUT = "scheduled-reservation"
+SLOT_REFS = "refs/ci-slots"
 ADMISSION_JOB = "scheduled-slot"
 GRACE = timedelta(minutes=30)
 
@@ -35,8 +38,40 @@ def slot_title(slot):
     return f"{Path(WORKFLOW).name} @ {timestamp(slot)}"
 
 
-def reservation_step(slot):
-    return f"Reserve full-suite slot {timestamp(slot)}"
+def slot_ref(slot):
+    return f"{SLOT_REFS}/{slot.strftime('%Y%m%dT%H%M%SZ')}"
+
+
+def is_sha(value):
+    return isinstance(value, str) and len(value) == 40 and all(char in "0123456789abcdef" for char in value)
+
+
+@dataclass(frozen=True)
+class Claim:
+    slot: str
+    head: str
+    created_at: str
+    nonce: str
+    run_id: int | None = None
+    attempt: int | None = None
+
+    def __post_init__(self):
+        parse_timestamp(self.slot)
+        parse_timestamp(self.created_at)
+        if (not is_sha(self.head) or not isinstance(self.nonce, str) or len(self.nonce) != 32
+                or any(char not in "0123456789abcdef" for char in self.nonce)):
+            raise ValueError("invalid scheduled slot reservation identity")
+        if (self.run_id, self.attempt) != (None, None) and any(
+            type(value) is not int or value <= 0 for value in (self.run_id, self.attempt)
+        ):
+            raise ValueError("invalid scheduled slot owning run or attempt")
+
+    def message(self):
+        return json.dumps({"version": 1, **asdict(self)}, sort_keys=True)
+
+
+def new_claim(slot, head, now, run_id=None, attempt=None):
+    return Claim(timestamp(slot), head, timestamp(now), uuid4().hex, run_id, attempt)
 
 
 def indented_block(lines, key, indent):
@@ -95,41 +130,24 @@ def matches_slot(run, slot, times, app_id):
             and run["display_title"] == slot_title(slot) and run["actor"]["id"] == app_id)
 
 
-def slot_state(api, slot, times, app_id, *, current_run=None):
-    pending = None
-    for run in api.runs(slot):
-        run_id = run["id"]
-        if run_id == current_run or not matches_slot(run, slot, times, app_id):
-            continue
-        state = api.admission(run, slot)
-        if state == "admitted":
-            return "exists", run_id
-        if state == "running" and current_run is not None:
-            # Actions may expose a delayed conclusion after releasing the concurrency group.
-            raise RuntimeError(f"GitHub has not finalized admission for run {run_id} in {slot_title(slot)}")
-        if state in ("pending", "running"):
-            pending = run_id
-    return ("pending", pending) if pending is not None else ("missing", None)
-
-
-def check_slot(api, slot, now, times, app_id, *, dispatch=False):
-    """Check one due slot and read it again immediately before an App dispatch."""
+def check_slot(api, slot, now, head, *, dispatch=False):
+    """Reserve one due slot atomically before dispatching through the App."""
     if now < slot + GRACE:
         return "waiting", None
-    observation = slot_state(api, slot, times, app_id)
-    if observation[0] != "missing" or not dispatch:
-        return observation
-    observation = slot_state(api, slot, times, app_id)
-    if observation[0] != "missing":
-        return observation
-    try:
-        return "dispatched", api.dispatch(slot)
-    except RuntimeError:
-        # A lost response can follow a successful write. Reconcile without posting again.
-        observation = slot_state(api, slot, times, app_id)
-        if observation[0] == "missing":
-            raise
-        return observation
+    existing = api.claim(slot)
+    if existing is not None:
+        sha, claim = existing
+        if not can_release(api, claim, now):
+            return ("pending", None) if claim.run_id is None else ("exists", claim.run_id)
+        if dispatch and not api.replace_claim(slot, sha):
+            return "contended", None
+    if not dispatch:
+        return "missing", None
+    sha = api.create_claim(slot, new_claim(slot, head, now))
+    if sha is None:
+        return "contended", None
+    # A lost response leaves this one dispatch ticket live until it is claimed or expires.
+    return "dispatched", api.dispatch(slot, sha)
 
 
 def resolve_slot(run, times, app_id, requested_slot=""):
@@ -141,9 +159,17 @@ def resolve_slot(run, times, app_id, requested_slot=""):
     return slot
 
 
-def admit_run(api, slot, run_id, times, app_id):
-    # Each contender reads the completed reservation while holding the same Actions job group.
-    return slot_state(api, slot, times, app_id, current_run=run_id)[0] != "exists"
+def admit_run(api, slot, head, now, run_id, attempt, ticket=""):
+    if not ticket:
+        return api.create_claim(slot, new_claim(slot, head, now, run_id, attempt))
+    existing = api.claim(slot)
+    if existing is None or existing[0] != ticket or existing[1].run_id is not None:
+        return None
+    claim = existing[1]
+    if can_release(api, claim, now):
+        return None
+    owner = Claim(claim.slot, head, claim.created_at, claim.nonce, run_id, attempt)
+    return api.replace_claim(slot, ticket, owner)
 
 
 def complete_rows(pages, key):
@@ -153,26 +179,28 @@ def complete_rows(pages, key):
     return rows
 
 
-def admission_state(run, jobs, slot):
-    reservation = reservation_step(slot)
-    for job in jobs:
-        if job["name"] == ADMISSION_JOB and job["status"] == "completed" and job["conclusion"] == "success":
-            if any(step["name"] == reservation and step["conclusion"] == "success" for step in job["steps"]):
-                return "admitted"
-    if run["status"] == "completed":
-        return "closed"
-    current_jobs = {job["name"]: job for job in jobs if job["run_attempt"] == run["run_attempt"]}
-    admission = current_jobs.get(ADMISSION_JOB)
-    if admission is not None:
-        status = admission["status"]
-        if status == "completed":
-            return "closed"
-        if status == "in_progress":
-            return "running"
-    resolution = current_jobs.get(RESOLVE_JOB)
-    if resolution and resolution["status"] == "completed" and resolution["conclusion"] != "success":
-        return "closed"
-    return "pending"
+def can_release(api, claim, now):
+    if claim.run_id is None:
+        return now >= parse_timestamp(claim.created_at) + GRACE
+    run = api.attempt(claim)
+    if (run["id"], run["run_attempt"], run["head_sha"], run["head_branch"], run["path"]) != (
+        claim.run_id, claim.attempt, claim.head, BRANCH, WORKFLOW,
+    ):
+        raise RuntimeError("GitHub run differs from the scheduled slot owner")
+    if run["status"] != "completed" or run["conclusion"] not in ("failure", "cancelled", "timed_out", "startup_failure"):
+        return False
+    jobs = {job["name"]: job for job in api.attempt_jobs(claim)}
+    admission = jobs.get(ADMISSION_JOB, {})
+    if admission.get("status") != "completed":
+        return False
+    entry_jobs = ("plan", "preflight")
+    if any(name in jobs and (jobs[name]["steps"] or jobs[name]["conclusion"] not in ("skipped", "cancelled"))
+           for name in entry_jobs):
+        return False
+    if admission.get("conclusion") in ("failure", "cancelled", "timed_out", "startup_failure"):
+        return True
+    # A successful admission is reusable only with affirmative evidence that neither suite entry job started.
+    return all(name in jobs and jobs[name]["status"] == "completed" for name in entry_jobs)
 
 
 def gh(*args, payload=None):
@@ -187,6 +215,7 @@ class GitHub:
     def __init__(self, repository):
         self.repository = repository
         self.workflow = f"actions/workflows/{Path(WORKFLOW).name}"
+        self.remote = urlunsplit(("https", "github.com", f"/{repository}.git", "", ""))
 
     def read(self, path, *options, **params):
         query = f"?{urlencode(params)}" if params else ""
@@ -195,26 +224,95 @@ class GitHub:
     def file(self, path, ref):
         return base64.b64decode(self.read(f"contents/{path}", ref=ref)["content"]).decode()
 
-    def runs(self, slot):
-        pages = self.read(
-            f"{self.workflow}/runs", "--paginate", "--slurp",
-            branch=BRANCH, created=f">={timestamp(slot)}", per_page=100,
-        )
-        return complete_rows(pages, "workflow_runs")
+    def attempt(self, claim):
+        return self.read(f"actions/runs/{claim.run_id}/attempts/{claim.attempt}")
 
-    def admission(self, run, slot):
+    def attempt_jobs(self, claim):
         pages = self.read(
-            f"actions/runs/{run['id']}/jobs", "--paginate", "--slurp", filter="all", per_page=100,
+            f"actions/runs/{claim.run_id}/attempts/{claim.attempt}/jobs", "--paginate", "--slurp", per_page=100,
         )
-        return admission_state(run, complete_rows(pages, "jobs"), slot)
+        return complete_rows(pages, "jobs")
 
-    def dispatch(self, slot):
+    def request(self, method, path, payload=None):
+        args = ["gh", "api", "--hostname", "github.com", "--include", "-X", method, f"repos/{self.repository}/{path}"]
+        if payload is not None:
+            args.extend(("--input", "-"))
+        result = subprocess.run(args, input=json.dumps(payload) if payload is not None else None,
+                                capture_output=True, text=True, timeout=20)
+        headers, separator, body = result.stdout.partition("\n\n")
+        if not separator or not headers.startswith("HTTP/"):
+            raise RuntimeError(f"GitHub did not provide an HTTP response for {method} {path}")
+        return int(headers.split()[1]), json.loads(body)
+
+    def claim(self, slot):
+        ref = slot_ref(slot)
+        status, response = self.request("GET", f"git/ref/{ref.removeprefix('refs/')}")
+        if status == 404:
+            return None
+        if status != 200 or response["ref"] != ref or response["object"]["type"] != "commit":
+            raise RuntimeError(f"GitHub did not return a commit reservation for {slot_title(slot)}")
+        sha = response["object"]["sha"]
+        if not is_sha(sha):
+            raise RuntimeError(f"GitHub returned an invalid reservation SHA for {slot_title(slot)}")
+        record = json.loads(self.read(f"git/commits/{sha}")["message"])
+        if record.pop("version") != 1 or record["slot"] != timestamp(slot):
+            raise ValueError(f"unrecognized reservation for {slot_title(slot)}")
+        return sha, Claim(**record)
+
+    def create_claim(self, slot, claim):
+        tree = self.read(f"git/commits/{claim.head}")["tree"]["sha"]
+        author = reservation_author()
+        status, commit = self.request("POST", "git/commits", {
+            "message": claim.message(), "tree": tree, "parents": [claim.head], "author": author,
+        })
+        if status != 201 or not is_sha(commit.get("sha")):
+            raise RuntimeError(f"GitHub did not create the reservation commit for {slot_title(slot)}")
+        sha = commit["sha"]
+        status, response = self.request("POST", "git/refs", {"ref": slot_ref(slot), "sha": sha})
+        if status == 201 and response["object"]["sha"] == sha:
+            return sha
+        if status == 422 and response.get("message") == "Reference already exists":
+            return None
+        if status in (409, 422) and self.claim(slot) is not None:
+            return None
+        raise RuntimeError(f"GitHub did not confirm the reservation for {slot_title(slot)} (HTTP {status})")
+
+    def replace_claim(self, slot, expected, owner=None):
+        """Compare and exchange the reservation ref. An empty new SHA deletes it."""
+        ref = slot_ref(slot)
+        git = ["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
+        new_sha = ""
+        try:
+            if owner is not None:
+                author = reservation_author()
+                subprocess.run([*git, "fetch", "--no-tags", "--no-write-fetch-head", "--depth=1", self.remote, ref],
+                               capture_output=True, timeout=20, check=True)
+                new_sha = subprocess.check_output(
+                    [*git, "-c", f"user.name={author['name']}", "-c", f"user.email={author['email']}",
+                     "commit-tree", f"{owner.head}^{{tree}}", "-p", expected, "-m", owner.message()],
+                    text=True, stderr=subprocess.PIPE, timeout=10,
+                ).strip()
+                if not is_sha(new_sha):
+                    raise RuntimeError("Git did not create the slot owner commit")
+            # The lease is scoped to this slot ref and never updates a branch or a tag.
+            subprocess.run([*git, "push", f"--force-with-lease={ref}:{expected}", self.remote, f"{new_sha}:{ref}"],
+                           capture_output=True, timeout=20, check=True)
+        except subprocess.SubprocessError:
+            seen = self.claim(slot)
+            current = seen[0] if seen is not None else ""
+            if current == expected:
+                raise RuntimeError(f"GitHub did not update {slot_title(slot)}") from None
+            if current != new_sha:
+                return False
+        return new_sha or True
+
+    def dispatch(self, slot, ticket):
         try:
             response = gh(
                 "api", "--hostname", "github.com", "-X", "POST", "--input", "-",
                 "-H", "X-GitHub-Api-Version: 2026-03-10",
                 f"repos/{self.repository}/{self.workflow}/dispatches",
-                payload={"ref": BRANCH, "inputs": {SLOT_INPUT: timestamp(slot)}},
+                payload={"ref": BRANCH, "inputs": {SLOT_INPUT: timestamp(slot), RESERVATION_INPUT: ticket}},
             )
             run_id = response["workflow_run_id"]
             if type(run_id) is not int or run_id <= 0:
@@ -231,11 +329,22 @@ def app_id(policy):
     return value
 
 
+def reservation_author():
+    policy = (ROOT / POLICY).read_text()
+    prefix = f"{app_id(policy)}+"
+    identities = [row for row in json.loads(policy)["identities"] if row["use"] == "all" and row["email"].startswith(prefix)]
+    if len(identities) != 1:
+        raise ValueError("the scheduled App needs one commit identity")
+    return {key: identities[0][key] for key in ("name", "email")}
+
+
 def resolve(api):
     if os.environ["GITHUB_REF"] != f"refs/heads/{BRANCH}" or os.environ["GITHUB_REF_PROTECTED"] != "true":
         raise ValueError("scheduled CI requires protected main")
     if os.environ["OTHER_DISPATCH_MODE"] == "true":
         raise ValueError("scheduled-slot cannot be combined with another dispatch mode")
+    if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and not is_sha(os.environ["SCHEDULED_RESERVATION"]):
+        raise ValueError("scheduled-slot dispatch requires a reservation ticket")
     run = api.read(f"actions/runs/{os.environ['GITHUB_RUN_ID']}")
     if (run["path"], run["head_branch"], run["head_sha"], run["event"]) != (
         WORKFLOW, BRANCH, os.environ["GITHUB_SHA"], os.environ["GITHUB_EVENT_NAME"],
@@ -255,39 +364,47 @@ def output_slot(slot):
 
 def guard(api):
     slot = parse_timestamp(os.environ["CI_SLOT"])
-    times = schedule_times((ROOT / WORKFLOW).read_text())
-    publisher = app_id((ROOT / POLICY).read_text())
-    if admit_run(api, slot, int(os.environ["GITHUB_RUN_ID"]), times, publisher):
-        output_slot(slot)
-    else:
-        print(f"Full suite skipped because {slot_title(slot)} already has an admitted run.")
+    run_id, attempt = current_attempt()
+    reservation = admit_run(
+        api, slot, os.environ["GITHUB_SHA"], datetime.now(timezone.utc), run_id, attempt,
+        os.environ["SCHEDULED_RESERVATION"],
+    )
+    if not reservation:
+        print(f"Full suite skipped because this run did not reserve {slot_title(slot)}.")
+        return
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+        print(f"reservation={reservation}", file=output)
+        print(f"slot={timestamp(slot)}", file=output)
+    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+        print(f"Full suite slot `{slot_title(slot)}` reserved by run `{run_id}` attempt `{attempt}`.", file=summary)
+
+
+def current_attempt():
+    return int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
+
+
+def release(api):
+    slot = parse_timestamp(os.environ["CI_SLOT"])
+    expected = os.environ["CI_RESERVATION"]
+    existing = api.claim(slot)
+    if existing is None or existing[0] != expected:
+        return
+    claim = existing[1]
+    if (claim.run_id, claim.attempt) != current_attempt():
+        raise RuntimeError("reservation belongs to a different Actions attempt")
+    api.replace_claim(slot, expected)
 
 
 def report_slot(api, dispatch):
     branch = api.read(f"branches/{BRANCH}")
     if branch["protected"] is not True:
         raise ValueError("the fallback requires protected main")
-    times = schedule_times(api.file(WORKFLOW, branch["commit"]["sha"]))
-    publisher = app_id((ROOT / POLICY).read_text())
+    head = branch["commit"]["sha"]
+    times = schedule_times(api.file(WORKFLOW, head))
     now = datetime.now(timezone.utc)
     slot = latest_slot(now - GRACE, times)
-    outcome, run_id = check_slot(api, slot, now, times, publisher, dispatch=dispatch)
+    outcome, run_id = check_slot(api, slot, now, head, dispatch=dispatch)
     print(json.dumps({"slot": slot_title(slot), "outcome": outcome, "runId": run_id}))
-
-
-def dispatch_with_lock(api):
-    import fcntl
-
-    git_dir = subprocess.check_output(
-        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True, timeout=10,
-    ).strip()
-    with (Path(git_dir) / "ci-scheduled-slot.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(json.dumps({"outcome": "another checker is running"}))
-            return
-        report_slot(api, dispatch=True)
 
 
 def main():
@@ -297,6 +414,7 @@ def main():
     mode.add_argument("--dry-run", action="store_true", help="report the slot decision without a write (default)")
     mode.add_argument("--resolve", action="store_true", help="attribute the workflow run to a UTC slot")
     mode.add_argument("--guard", action="store_true", help="decide admission while holding the slot group")
+    mode.add_argument("--release", action="store_true", help="release an admission that failed before the suite")
     args = parser.parse_args()
     if not os.environ.get("GH_TOKEN"):
         parser.error("run the checker through the project App helper to provide GH_TOKEN")
@@ -306,10 +424,10 @@ def main():
         resolve(api)
     elif args.guard:
         guard(api)
-    elif args.dispatch:
-        dispatch_with_lock(api)
+    elif args.release:
+        release(api)
     else:
-        report_slot(api, dispatch=False)
+        report_slot(api, dispatch=args.dispatch)
 
 
 if __name__ == "__main__":

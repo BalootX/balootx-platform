@@ -9,6 +9,9 @@ on:
       scheduled-slot:
         description: UTC full-suite slot reserved for the project App
         type: string
+      scheduled-reservation:
+        description: Ref reservation ticket reserved for the project App
+        type: string
       viewer-seat-proof:
         description: Run the viewer-seat proof cohort
         type: boolean
@@ -47,6 +50,7 @@ env:
   CMAKE_BUILD_PARALLEL_LEVEL: '4'
   PYTHONPATH: src
   SCHEDULED_SLOT_INPUT: ${{ inputs.scheduled-slot }}
+  SCHEDULED_RESERVATION: ${{ inputs.scheduled-reservation }}
 
 # Give protected main and merge groups their own four slot positions.
 jobs:
@@ -81,9 +85,9 @@ jobs:
       queue: max
     permissions:
       actions: read
-      contents: read
+      contents: write
     outputs:
-      slot: ${{ steps.reserve.outputs.slot }}
+      slot: ${{ steps.admit.outputs.slot }}
     steps:
       - *checkout
       - id: admit
@@ -91,19 +95,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CI_SLOT: ${{ needs.resolve-scheduled-slot.outputs.slot }}
         run: python3 -I ci/scheduled_slot_fallback.py --guard
-      - id: reserve
-        name: Reserve full-suite slot ${{ needs.resolve-scheduled-slot.outputs.slot }}
-        if: steps.admit.outputs.slot
+      - name: Release the slot if admission stops before the suite
+        if: ${{ (failure() || cancelled()) && steps.admit.outputs.reservation }}
         env:
+          GH_TOKEN: ${{ github.token }}
           CI_SLOT: ${{ steps.admit.outputs.slot }}
-        run: |
-          printf 'slot=%s\n' "$CI_SLOT" >> "$GITHUB_OUTPUT"
-          printf 'Full suite slot `ci.yml @ %s`\n' "$CI_SLOT" >> "$GITHUB_STEP_SUMMARY"
+          CI_RESERVATION: ${{ steps.admit.outputs.reservation }}
+        run: python3 -I ci/scheduled_slot_fallback.py --release
 
   plan:
     needs: scheduled-slot
     if: &full-lane >-
-      ${{ !cancelled() && (needs.scheduled-slot.outputs.slot || (github.event_name != 'schedule' && !inputs.scheduled-slot)) &&
+      ${{ !cancelled() && ((needs.scheduled-slot.result == 'success' && needs.scheduled-slot.outputs.slot) ||
+          (github.event_name != 'schedule' && !inputs.scheduled-slot)) &&
           !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
     concurrency: &hosted-slot-1
@@ -1581,7 +1585,8 @@ jobs:
     name: *ci-gate-name
     needs: [resolve-scheduled-slot, scheduled-slot, plan, preflight, commit-screen, dependency-review, python-version-smoke, docker-constraints, identity-postgres, postgres-configuration, foundry, sdks, python-affected, python-wheelhouse, ffmpeg-packages, native-build, native-sanitizers, python-windows, python-fast-run, python-backend-run, python-heavy, python-coverage, media-inputs, remotion-checks, remotion-image-parity, media-render, media-release-smoke]
     if: >-
-      ${{ always() && (needs.scheduled-slot.outputs.slot || (github.event_name != 'schedule' && !inputs.scheduled-slot)) &&
+      ${{ always() && ((needs.scheduled-slot.result == 'success' && needs.scheduled-slot.outputs.slot) ||
+          (github.event_name != 'schedule' && !inputs.scheduled-slot)) &&
           !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-2

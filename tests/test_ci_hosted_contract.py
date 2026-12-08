@@ -949,7 +949,8 @@ def test_hosted_ci_contract(root):
     )
     assert jobs["plan"]["needs"] == jobs["preflight"]["needs"] == "scheduled-slot"
     assert jobs["plan"]["if"] == jobs["preflight"]["if"]
-    eligible = "(needs.scheduled-slot.outputs.slot || (github.event_name != 'schedule' && !inputs.scheduled-slot))"
+    eligible = ("((needs.scheduled-slot.result == 'success' && needs.scheduled-slot.outputs.slot) || "
+                "(github.event_name != 'schedule' && !inputs.scheduled-slot))")
     full_inputs = "!inputs.viewer-seat-proof && " + NO_QA_JOURNEY
     assert " ".join(jobs["plan"]["if"].split()) == "${{ !cancelled() && " + eligible + " && " + full_inputs + " }}"
     assert jobs["plan"]["steps"][0]["with"]["fetch-depth"] == 2
