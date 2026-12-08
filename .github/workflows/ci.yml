@@ -22,7 +22,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
   merge_group:
     types: [checks_requested]
     branches: [main]
@@ -112,7 +112,7 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install 'pytest>=8.3' 'PyYAML>=6.0' 'ruff>=0.11' 'jsonschema>=4.23'
       - run: |
-          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py
+          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci
           python -m compileall -q src scripts sdk/python
           python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py \
             tests/test_package_resources.py::test_generated_package_resources_match_authoritative_files
@@ -1535,6 +1535,51 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Check PR context budget and format from the verified base
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          [[ "$PR_BASE" =~ ^[0-9a-f]{40}$ && "$PR_HEAD" =~ ^[0-9a-f]{40}$ && "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $PR_BASE $PR_HEAD" ]]
+          budget_base=$(mktemp -d "$RUNNER_TEMP/context-budget.XXXXXX")
+          git archive "$PR_BASE" -- ci | tar -x -C "$budget_base"
+          live_pr="$budget_base/live-pr.json"
+          timeout 30s gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$live_pr"
+          if ! jq -e --arg base "$PR_BASE" --arg head "$PR_HEAD" --argjson number "$PR_NUMBER" '
+            .number == $number and .state == "open" and .base.sha == $base and .head.sha == $head and
+            (.labels | type == "array" and all(.[]; (.name | type == "string" and length > 0)))
+          ' "$live_pr" >/dev/null; then
+            echo '::error::Live PR labels are unavailable or do not match the checked PR head and base.'
+            exit 1
+          fi
+          pr_metadata="$budget_base/ci/vendor/pr_metadata"
+          if [[ ! -e "$budget_base/ci/context_budget.py" &&
+                ! -e "$budget_base/ci/agent-context-budget.json" &&
+                ! -e "$budget_base/ci/pr_format_check.py" &&
+                ! -e "$pr_metadata" ]]; then
+            # The PR introducing the gate can install it with its measured files unchanged.
+            if ! git diff --quiet --no-ext-diff "$PR_BASE" HEAD -- AGENTS.md CLAUDE.md; then
+              echo '::error::The agent context budget must be installed on the base before changing the measured files.'
+              exit 1
+            fi
+          else
+            if [[ ! -f "$budget_base/ci/context_budget.py" ||
+                  ! -f "$budget_base/ci/agent-context-budget.json" ||
+                  ! -f "$budget_base/ci/pr_format_check.py" ||
+                  ! -f "$pr_metadata/SHA256SUMS" ]]; then
+              echo '::error::The verified base has an incomplete PR admission check installation.'
+              exit 1
+            fi
+            (cd "$pr_metadata" && sha256sum --check --strict SHA256SUMS)
+            PYTHONPATH="$budget_base" python3 -s -P -B -m ci.context_budget "$live_pr"
+            jq '{pull_request: .}' "$live_pr" > "$budget_base/pr-format-input.json"
+            python3 -I -B "$budget_base/ci/pr_format_check.py" --event "$budget_base/pr-format-input.json"
+          fi
       - name: Require an independent verdict on critical changes
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         shell: bash
@@ -1565,7 +1610,6 @@ jobs:
           path: ${{ runner.temp }}/nightly-full-result.json
           if-no-files-found: error
           retention-days: 7
-
   dev-runtime:
     needs: [ci-gate]
     # Override implicit success() so expected upstream skips do not suppress a green gate.

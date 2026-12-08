@@ -1,0 +1,32 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+    authors:
+      - dependabot[bot]
+      - renovate[bot]
+  categories:
+    - title: Security
+      labels:
+        - security
+        - vulnerability
+        - cve
+    - title: Breaking & Upgrade Notes
+      labels:
+        - breaking
+        - breaking-change
+        - breaking change
+        - migration
+        - upgrade
+        - deprecation
+    - title: Fixed
+      labels:
+        - bug
+        - fix
+        - bugfix
+        - defect
+        - regression
+        - hotfix
+    - title: Added
+      labels:
+        - "*"

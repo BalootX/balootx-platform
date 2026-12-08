@@ -103,7 +103,7 @@ def scoped_plan(paths: set[str]) -> dict | None:
     changed_tests = set()
     tests = set()
     for path in paths:
-        if path in {"README.md", "SECURITY.md"} or (path.startswith("docs/") and path.endswith(".md")):
+        if path == "SECURITY.md" or (path.startswith("docs/") and path.endswith(".md")):
             documents.add(path)
         elif path.startswith(FOUNDRY) and path.endswith((".ts", ".tsx", ".css")):
             foundry = True

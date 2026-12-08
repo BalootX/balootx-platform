@@ -25,13 +25,11 @@ Use the next exact-head run to recalculate this table. Compare job durations, qu
 
 Report scoped PR timings by change type. A docs-only run exercises the smoke path, while SDK and Foundry runs exercise their named producers and the Python 3.12 and 3.13 affected-test jobs. Record the full fallback separately because workflow changes select it.
 
-Each PR has one CI concurrency group. A new run for that PR supersedes the previous run. Main pushes, workflow dispatches and merge-group runs each use a distinct run-ID group with cancellation disabled. Track cancelled runs and their runner minutes separately from completed PR gate timings.
+Each PR has one CI concurrency group. A new run for that PR supersedes the previous run. Main pushes and workflow dispatches use distinct run-ID groups with cancellation disabled. Track cancelled runs and their runner minutes separately from completed PR gate timings.
 
 CI builds the committed Dockerfile's full `video-worker` target on main pushes and on PRs that change worker inputs, including Foundry UI changes copied with `src`. It verifies that the built image's recorded SHA-256 and installed Remotion production dependencies match the checkout's lockfile. Main pushes populate the BuildKit cache, and PRs can restore it.
 
 The worker build uses the digest in [the BuildKit image declaration](Dockerfile.buildkit). The Python base image digest also selects the Debian archive snapshot recorded by that image. Dockerfile Python installs use [the exact constraints](../requirements-docker.txt), and worker parity checks the installed Python versions alongside Remotion. The existing Docker and pip Dependabot updates cover these inputs. When a Python dependency changes its requirements, refresh the affected constraints together so the hosted build can verify the result.
-
-For the main merge queue, GitHub requests checks on the temporary merge-group ref. CI verifies the checkout against the event's head SHA and runs the same full producer and Python shard profile as a main push. The gate reports on that SHA. PRs keep scoped feedback, and main pushes keep the full post-merge run. Merge groups can restore caches. Only main pushes save them.
 
 ## Hosted QA journeys
 
@@ -49,5 +47,3 @@ Each `qa-journey-<choice>-results` artifact retains the dispatched commit and tr
 Each `media-render` shard requires a `media-stage-logs-<shard>-attempt-<attempt>` artifact. Its `status.json` binds the workflow stages and child receipts to the checkout commit and tree, Actions run and attempt, and shard. It records failed, cancelled and never-started stages, and retains stage logs and child receipts. A cancelled job can retain partial logs when the runner reaches finalization. If GitHub stops the runner before upload, use the Actions cancellation record and treat diagnostics as unavailable.
 
 The [public producer admission preflight](../DELIVERY.md#manual-render-kickoff) runs the checksum and installed dependency comparisons inside the selected worker. Use the deployed launcher's source-bound admission record to qualify that worker.
-
-CODEOWNERS protects the CI control plane, including the gate, plan, coverage guard, launchers, and their startup and import paths. Media and release verifiers are product checks reviewed with the product. Existing ownership of verifier scripts governs review of changes to those files.
