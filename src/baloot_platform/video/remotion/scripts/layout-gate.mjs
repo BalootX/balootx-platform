@@ -4,7 +4,8 @@ import {readFile} from "node:fs/promises";
 
 const phases = ["hook", "question", "reveal"];
 const adjacencyRoles = ["promptPill", "namePills", "buyerBadge", "dealerBadge", "choiceBox"];
-const roles = [...adjacencyRoles, "researchNotice", "broadcastHud"];
+const overlapRoles = [...adjacencyRoles, "researchNotice", "broadcastHud"];
+const roles = [...overlapRoles, "answerBadge", "cards", "callouts"];
 const pairKey = (phase, pair) => [phase, ...[...pair].sort()].join("|");
 const positive = value => Number.isFinite(value) && value > 0;
 const roleId = /^(promptPill|namePills|buyerBadge|dealerBadge|choiceBox):(0|[1-9]\d*)$/;
@@ -99,8 +100,20 @@ export function pngHash(bytes, width, height) {
   return sha256(bytes);
 }
 
+function safeAreaBounds({presentation, width, height}, fail) {
+  const {profile, left_px, top_px, right_px, bottom_px} = presentation?.safe_areas ?? {};
+  if (typeof profile !== "string" || !profile.trim()
+      || ![left_px, top_px, right_px, bottom_px].every(value => Number.isSafeInteger(value) && value >= 0)
+      || ![width, height].every(value => Number.isSafeInteger(value) && value > 0)
+      || left_px + right_px >= width || top_px + bottom_px >= height) {
+    fail("invalid presentation.safe_areas: expected a profile and nonnegative pixel insets with a positive content area");
+  }
+  return {profile, left: left_px, top: top_px, right: width - right_px, bottom: height - bottom_px};
+}
+
 export function checkLayoutGeometry(row, expected, table) {
-  const fail = reason => { throw new Error(`layout gate ${expected.phase}: ${reason}`); };
+  const checkpoint = `layout gate ${expected.phase} frame ${expected.frame}`;
+  const fail = reason => { throw new Error(`${checkpoint}: ${reason}`); };
   if (!phases.includes(expected.phase) || row?.schemaVersion !== 1
       || row.measurementMethod !== "DOM.getBoundingClientRect" || row.coordinateSpace !== "composition_pixels") {
     fail("actual DOM measurement missing");
@@ -115,11 +128,14 @@ export function checkLayoutGeometry(row, expected, table) {
   if (!measure && table.tableSha256 !== approvedLayoutTableSha256()) fail("approved layout table SHA-256 mismatch");
   if (!Number.isFinite(row.rootRect?.left) || !Number.isFinite(row.rootRect?.top)
       || !positive(row.rootRect?.width) || !positive(row.rootRect?.height)) fail("root is unmeasured");
+  const safeArea = safeAreaBounds(expected, fail);
   if (!row.roles || Object.keys(row.roles).length !== roles.length) fail("role measurements missing");
   const reveal = expected.phase === "reveal";
   const required = {promptPill: reveal ? 0 : 1, namePills: reveal ? 4 : 3, buyerBadge: 1, dealerBadge: 1,
-    choiceBox: reveal || !expected.playDecision ? 1 : 0, researchNotice: 1, broadcastHud: 1};
-  const visible = [];
+    choiceBox: reveal || !expected.playDecision ? 1 : 0, researchNotice: 1, broadcastHud: 1, answerBadge: reveal ? 1 : 0};
+  let measuredVisibleCount = 0;
+  const overlapItems = [];
+  const safeAreaViolations = [];
   for (const role of roles) {
     const group = row.roles[role];
     if (!Array.isArray(group?.items) || group.matchedCount !== group.items.length) fail(`${role} is unmeasured`);
@@ -128,19 +144,28 @@ export function checkLayoutGeometry(row, expected, table) {
       if (item?.id !== `${role}:${index}` || typeof item.visible !== "boolean"
           || ![item.left, item.top, item.right, item.bottom].every(Number.isFinite)) fail(`${role} invalid rectangle`);
       if (!item.visible) continue;
-      if (item.right <= item.left || item.bottom <= item.top || item.left < 0 || item.top < 0
-          || item.right > expected.width || item.bottom > expected.height) fail(`${item.id} invalid or outside frame`);
+      if (item.right <= item.left || item.bottom <= item.top) fail(`${item.id} invalid rectangle`);
+      const overflow = Object.fromEntries(Object.entries({
+        top: safeArea.top - item.top,
+        right: item.right - safeArea.right,
+        bottom: item.bottom - safeArea.bottom,
+        left: safeArea.left - item.left,
+      }).filter(([, pixels]) => pixels > 0));
+      if (Object.keys(overflow).length) safeAreaViolations.push({id: item.id, overflow});
       if (!measure && role === "researchNotice" && Math.abs(item.bottom - item.top - table.noticeHeightPx) > 0.01) {
         fail("notice band height differs from calibration");
       }
-      visible.push(item);
+      measuredVisibleCount++;
+      if (overlapRoles.includes(role)) overlapItems.push(item);
       count++;
     }
-    if (count !== required[role]) fail(`${role} expected ${required[role]} visible, measured ${count}`);
+    if (required[role] !== undefined && count !== required[role]) {
+      fail(`${role} expected ${required[role]} visible, measured ${count}`);
+    }
   }
   const intersections = [], designedAdjacencies = [], disallowedIntersections = [];
-  for (const [index, first] of visible.entries()) {
-    for (const second of visible.slice(index + 1)) {
+  for (const [index, first] of overlapItems.entries()) {
+    for (const second of overlapItems.slice(index + 1)) {
       const width = Math.min(first.right, second.right) - Math.max(first.left, second.left);
       const height = Math.min(first.bottom, second.bottom) - Math.max(first.top, second.top);
       if (width <= 0 || height <= 0) continue;
@@ -154,11 +179,20 @@ export function checkLayoutGeometry(row, expected, table) {
       }
     }
   }
-  const status = measure ? "measured" : disallowedIntersections.length ? "failed" : "passed";
-  const validation = {status, tableSha256: table.tableSha256, measuredVisibleCount: visible.length,
-    intersections, designedAdjacencies, disallowedIntersections};
-  if (status === "failed") {
-    const error = new Error(`layout gate ${expected.phase}: uncalibrated intersections ${JSON.stringify(disallowedIntersections)}`);
+  const failed = safeAreaViolations.length > 0 || (!measure && disallowedIntersections.length > 0);
+  const status = failed ? "failed" : measure ? "measured" : "passed";
+  const validation = {status, tableSha256: table.tableSha256, measuredVisibleCount,
+    intersections, designedAdjacencies, disallowedIntersections, safeAreaViolations};
+  if (failed) {
+    let reason = `uncalibrated intersections ${JSON.stringify(disallowedIntersections)}`;
+    if (safeAreaViolations.length) {
+      const details = safeAreaViolations.map(({id, overflow}) => {
+        const edges = Object.entries(overflow).map(([edge, pixels]) => `${edge} ${pixels}px`);
+        return `${id} (${edges.join(", ")})`;
+      });
+      reason = `${safeArea.profile} safe area overflow: ${details.join(", ")}`;
+    }
+    const error = new Error(`${checkpoint}: ${reason}`);
     error.validation = validation;
     throw error;
   }

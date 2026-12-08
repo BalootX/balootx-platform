@@ -92,7 +92,8 @@ async function measure(name, frames, motionFrame) {
         if (checkpoint.expectedCountdown !== undefined) {
           assert.equal(row.countdownText, checkpoint.expectedCountdown, `rendered countdown at frame ${frame}`);
         }
-        row.validation = checkLayoutGeometry(geometry, {...checkpoint, width, height, playDecision: decisionKind === "play", binding}, table);
+        row.validation = checkLayoutGeometry(geometry, {...checkpoint, width, height, playDecision: decisionKind === "play",
+          binding, presentation: bundleData.presentation}, table);
       } catch (error) {
         row.validation = error.validation ?? {status: "failed", error: String(error)};
       }

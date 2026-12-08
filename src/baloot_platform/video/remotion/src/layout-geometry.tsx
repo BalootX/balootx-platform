@@ -10,6 +10,9 @@ const selectors = {
   choiceBox: ".reveal-reason .pick, .decision-choices",
   researchNotice: ".rhead.research-notice",
   broadcastHud: ".broadcast-hud",
+  answerBadge: ".reveal-reason .reason",
+  cards: "img.card",
+  callouts: ".call, .ptray-label, .project-badge",
 };
 
 function visibleBounds(element: Element, root: Element) {
