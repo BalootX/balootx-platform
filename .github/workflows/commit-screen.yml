@@ -16,7 +16,9 @@ jobs:
   screen:
     runs-on: ubuntu-24.04
     concurrency:
-      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}1
+      # Keep branch pushes and each admission path independent of the heavy CI queues.
+      group: >-
+        balootx-commit-screen-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.event_name }}
       queue: max
     timeout-minutes: 5
     steps:
