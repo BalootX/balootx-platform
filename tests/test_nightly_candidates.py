@@ -245,10 +245,24 @@ def sample(rules, tmp_path_factory):
     )
 
 
+def github_comparison(source, main, source_tree):
+    return {
+        "status": "ahead", "behind_by": 0, "ahead_by": 1, "total_commits": 1,
+        "base_commit": {"sha": source, "commit": {"tree": {"sha": source_tree}}},
+        "merge_base_commit": {"sha": source},
+        "commits": [{"sha": main}],
+        "files": [
+            {"status": "modified", "filename": "docs/RESEARCH_SCENARIO_V4.md"},
+            {"status": "added", "filename": "scripts/nightly_candidates.py.notes"},
+        ],
+    }
+
+
 @pytest.mark.parametrize(("override", "change", "error"), [
     ({}, None, None),
     ({"head_branch": "topic"}, None, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
-    ({"head_sha": "b" * 40}, None, "PUBLIC_POOL_NOT_CURRENT_MAIN"),
+    ({"head_sha": "topic"}, None, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
+    ({"head_sha": "b" * 40}, "diverged", "PUBLIC_POOL_NOT_MAIN_ANCESTOR"),
     ({"triggering_actor": None}, None, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
     ({"triggering_actor": {"id": 17, "type": "User"}}, None, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
     ({"triggering_actor": {"id": 18, "type": "Bot"}}, None, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
@@ -262,7 +276,9 @@ def sample(rules, tmp_path_factory):
     ({}, "missing-actor-config", "PUBLIC_POOL_DISPATCH_ACTOR_UNCONFIGURED"),
     ({}, "missing-attempt-on-readback", "PUBLIC_POOL_DISPATCH_ATTEMPT_INVALID"),
     ({}, "new-attempt", "PUBLIC_POOL_DISPATCH_CHANGED"),
+    ({}, "changed-head-on-readback", "PUBLIC_POOL_DISPATCH_CHANGED"),
     ({}, "main-moved", "PUBLIC_POOL_NOT_CURRENT_MAIN"),
+    ({}, "main-moved-docs", None),
 ])
 def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override, change, error):
     main = "a" * 40
@@ -271,7 +287,11 @@ def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override,
     policy = {**render_kickoff.load_policy(), "nightlyDispatchActorId": 17}
     if change == "missing-actor-config":
         del policy["nightlyDispatchActorId"]
-    after_download = change in {"missing-attempt-on-readback", "new-attempt", "main-moved"}
+    after_download = change in {
+        "missing-attempt-on-readback", "new-attempt", "changed-head-on-readback",
+        "main-moved", "main-moved-docs", "diverged",
+    }
+    observed_main = "c" * 40 if change in {"main-moved", "main-moved-docs"} else main
     run = {
         "id": 42,
         "run_attempt": 1,
@@ -291,6 +311,16 @@ def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override,
     def gh(*args, **kwargs):
         calls.append(args)
         if args[0] == "api":
+            if len(calls) == 4:
+                head = run["head_sha"]
+                assert args == ("api", "--hostname", "github.com",
+                                f"repos/{picker.PUBLIC_REPO}/compare/{head}...{observed_main}")
+                comparison = github_comparison(head, observed_main, tree)
+                if change == "main-moved":
+                    comparison["files"] = [{"status": "modified", "filename": "scripts/nightly_candidates.py"}]
+                elif change == "diverged":
+                    comparison.update(status="diverged", behind_by=1, merge_base_commit={"sha": "d" * 40})
+                return json.dumps(comparison).encode()
             assert args == ("api", "--hostname", "github.com", f"repos/{picker.PUBLIC_REPO}/actions/runs/42")
             snapshot = dict(run)
             if len(calls) == 3:
@@ -298,6 +328,8 @@ def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override,
                     del snapshot["run_attempt"]
                 elif change == "new-attempt":
                     snapshot["run_attempt"] += 1
+                elif change == "changed-head-on-readback":
+                    snapshot["head_sha"] = "d" * 40
             return json.dumps(snapshot).encode()
         assert error is None or after_download
         assert args[:8] == (
@@ -313,10 +345,7 @@ def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override,
     )
     monkeypatch.setattr(picker, "gh", gh)
     monkeypatch.setattr(render_kickoff, "load_policy", lambda: policy)
-    monkeypatch.setattr(
-        render_kickoff, "public_main_head",
-        lambda _: "c" * 40 if change == "main-moved" and len(calls) == 3 else main,
-    )
+    monkeypatch.setattr(render_kickoff, "public_main_head", lambda _: observed_main)
     monkeypatch.setattr(render_kickoff, "git", lambda *_args, **_kwargs: tree)
     if error:
         with pytest.raises(picker.PlanError, match=error):
@@ -329,10 +358,13 @@ def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override,
         assert picker.main() == 0
         assert (output / "pool" / picker.SEAL).is_file()
         source = json.loads((output / picker.PUBLIC_SOURCE).read_bytes())
-        assert source["runId"] == 42 and source["mainHead"] == main and source["mainTree"] == tree
-    assert [call[0] for call in calls] == (
-        ["api", "run", "api"] if error is None or after_download else ["api"]
-    )
+        assert source["runId"] == 42 and source["mainHead"] == observed_main and source["mainTree"] == tree
+        if change == "main-moved-docs":
+            assert (source["sourceCommit"], source["sourceTree"]) == (main, tree)
+    expected = ["api", "run", "api"] if error is None or after_download else ["api"]
+    if change in {"main-moved", "main-moved-docs", "diverged"}:
+        expected.append("api")
+    assert [call[0] for call in calls] == expected
 
 
 @pytest.mark.parametrize("args", [
@@ -1550,11 +1582,15 @@ def nightly_pick(tmp_path, monkeypatch, capsys, sealed_nightly_pool):
     )
 
 
-@pytest.mark.parametrize("case", ["match", "tree-mismatch", "expired", "stale-code", "stale-policy", "missing-main"])
+@pytest.mark.parametrize("case", [
+    "match", "unrelated-main-change", "unrelated-main-source-tree-mismatch", "tree-mismatch", "expired",
+    "stale-code", "stale-policy", "missing-main",
+])
 def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nightly_pick, case):
     index = json.loads((nightly_pick.artifact / picker.INDEX).read_bytes())
-    main = index["sourceCommit"]
-    tree = index["sourceTree"]
+    source, source_tree = index["sourceCommit"], index["sourceTree"]
+    main_moved = case.startswith("unrelated-main-")
+    main, tree = ("c" * 40, "d" * 40) if main_moved else (source, source_tree)
     now = datetime(2026, 1, 1, tzinfo=UTC)
 
     def download(repo, output, observed_at):
@@ -1564,6 +1600,13 @@ def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nig
 
     monkeypatch.setattr(picker, "download_pool", download)
     monkeypatch.setattr(render_kickoff, "public_main_head", lambda policy: main)
+
+    def compare(*args):
+        assert main_moved
+        assert args == ("api", "--hostname", picker.PUBLIC_HOST, f"repos/{picker.PUBLIC_REPO}/compare/{source}...{main}")
+        return json.dumps(github_comparison(source, main, source_tree)).encode()
+
+    monkeypatch.setattr(picker, "gh", compare)
 
     def git(checkout, command, *args, **kwargs):
         assert command in ("rev-parse", "hash-object")
@@ -1586,6 +1629,12 @@ def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nig
     record = handover / picker.PUBLIC_SOURCE
     body = json.loads(record.read_bytes())
     assert body["mainHead"] == main and body["mainTree"] == tree
+    if main_moved:
+        assert body["schemaVersion"] == 2
+        assert (body["sourceCommit"], body["sourceTree"]) == (source, source_tree)
+    if case == "unrelated-main-source-tree-mismatch":
+        body["sourceTree"] = tree
+        record.write_text(json.dumps(body), encoding="utf-8")
     if case == "tree-mismatch":
         body["mainTree"] = "f" * 40
         record.write_text(json.dumps(body), encoding="utf-8")
@@ -1601,14 +1650,73 @@ def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nig
     monkeypatch.setattr(render_kickoff, "git", unexpected_network)
     monkeypatch.setattr(render_kickoff, "public_main_head", unexpected_network)
     monkeypatch.setattr(picker, "download_pool", unexpected_network)
+    monkeypatch.setattr(picker, "gh", unexpected_network)
     status, message = nightly_pick.pick(verify_source=True, public_bundle=handover)
-    if case == "match":
+    if case in ("match", "unrelated-main-change"):
         assert (status, message) == (0, "NIGHTLY_PICK_READY")
         assert json.loads(nightly_pick.handoff.read_bytes())["status"] == "NEVER_POST"
     else:
-        reason = "MISMATCH" if case == "tree-mismatch" else "STALE"
+        reason = "MISMATCH" if case.endswith("tree-mismatch") else "STALE"
         assert (status, message) == (1, f"NIGHTLY_PICK_HELD PUBLIC_POOL_SOURCE_{reason}")
         assert not nightly_pick.handoff.exists()
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("producer", "NOT_CURRENT_MAIN"),
+    ("path-policy", "NOT_CURRENT_MAIN"),
+    ("renamed-away", "NOT_CURRENT_MAIN"),
+    ("behind", "NOT_MAIN_ANCESTOR"),
+    ("file-limit", "COMPARE_TRUNCATED"),
+    ("missing-files", "COMPARE_TRUNCATED"),
+    ("commit-limit", "COMPARE_TRUNCATED"),
+    ("bad-response", "COMPARE_UNAVAILABLE"),
+    ("api-error", "COMPARE_UNAVAILABLE"),
+])
+def test_public_pickup_holds_without_a_complete_safe_comparison(tmp_path, monkeypatch, capsys, case, reason):
+    source, main, tree = ("a" * 40, "b" * 40, "c" * 40)
+    comparison = github_comparison(source, main, tree)
+    if case == "producer":
+        comparison["files"] = [{"status": "modified", "filename": "src/baloot_platform/core/rules.py"}]
+    elif case == "path-policy":
+        comparison["files"] = [{"status": "modified", "filename": "scripts/render-kickoff.json"}]
+    elif case == "renamed-away":
+        comparison["files"] = [{
+            "status": "renamed", "filename": "docs/old-render-script.md",
+            "previous_filename": "src/baloot_platform/video/remotion/scripts/render-decision-clip.mjs",
+        }]
+    elif case == "behind":
+        comparison.update(status="behind", behind_by=1, merge_base_commit={"sha": main})
+    elif case == "file-limit":
+        comparison["files"] = [
+            {"status": "modified", "filename": f"docs/{i}.md"} for i in range(300)
+        ]
+    elif case == "missing-files":
+        del comparison["files"]
+    elif case == "commit-limit":
+        comparison.update(ahead_by=251, total_commits=251)
+    elif case == "bad-response":
+        comparison["files"] = [{"status": "renamed", "filename": "docs/new.md"}]
+
+    def download(_repo, pool, _now):
+        pool.mkdir()
+        (pool / picker.SEAL).write_bytes(b"synthetic seal")
+        return {"headSha": source, "databaseId": 42, "createdAt": "2025-12-31T23:50:00Z"}
+
+    def gh(*args):
+        assert args == ("api", "--hostname", picker.PUBLIC_HOST, f"repos/{picker.PUBLIC_REPO}/compare/{source}...{main}")
+        if case == "api-error":
+            raise subprocess.CalledProcessError(1, "gh")
+        return json.dumps(comparison).encode()
+
+    monkeypatch.setattr(picker, "download_pool", download)
+    monkeypatch.setattr(picker, "gh", gh)
+    monkeypatch.setattr(render_kickoff, "public_main_head", lambda _: main)
+    monkeypatch.setattr(render_kickoff, "git", lambda *_args, **_kwargs: tree)
+    output = tmp_path / "handoff"
+    monkeypatch.setattr(sys, "argv", ["pick", "--fetch-public-pool", str(output)])
+    assert picker.main() == 1
+    assert not output.exists()
+    assert capsys.readouterr().out.strip() == f"PUBLIC_POOL_HELD PUBLIC_POOL_{reason}"
 
 
 def test_public_pickup_rejects_a_different_repository(tmp_path, monkeypatch, capsys):

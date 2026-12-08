@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "additionalProperties": false,
-  "required": ["publicRemote", "mainRef", "maxReceiptAgeSeconds", "gitTimeoutSeconds", "excludedPaths"],
+  "required": ["publicRemote", "mainRef", "maxReceiptAgeSeconds", "gitTimeoutSeconds", "excludedPaths", "nightlyPoolPaths"],
   "properties": {
     "publicRemote": {
       "type": "string",
@@ -40,7 +40,14 @@
         "fetch": {"type": "integer", "minimum": 1}
       }
     },
-    "excludedPaths": {
+    "excludedPaths": {"$ref": "#/$defs/repositoryPaths"},
+    "nightlyPoolPaths": {
+      "$ref": "#/$defs/repositoryPaths",
+      "contains": {"const": "scripts/render-kickoff.json"}
+    }
+  },
+  "$defs": {
+    "repositoryPaths": {
       "type": "array",
       "uniqueItems": true,
       "items": {

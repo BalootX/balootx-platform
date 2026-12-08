@@ -136,3 +136,23 @@ When the private picker cannot alternate mechanisms or keep distinct reserves,
 `NIGHTLY_PICK_HOLD_COUNTS` reports aggregate input, history, score and eligible
 counts. Its one-based stop slot is null when all picks completed and the
 reserve check failed. Only recognized public mechanism labels appear by name.
+
+#### Public pool pickup
+
+For a successful scheduled run or an approved dispatch, the pool's producing
+commit must equal the observed protected `main` head or be its ancestor. For
+different commits, pickup uses GitHub Compare on the two pinned SHAs. Every
+changed path, including both sides of a rename, is checked against
+`nightlyPoolPaths`. Each entry matches an exact file or the contents of a
+directory. [Pickup policy](../scripts/render-kickoff.json)
+
+Pickup holds with `PUBLIC_POOL_NOT_CURRENT_MAIN` for a producing-path change,
+`PUBLIC_POOL_NOT_MAIN_ANCESTOR` for a non-ancestor, `PUBLIC_POOL_COMPARE_TRUNCATED`
+for incomplete or capped commit or file results, and
+`PUBLIC_POOL_COMPARE_UNAVAILABLE` for a failed or invalid comparison.
+
+`public-source.json` records the run, observed main commit and tree, and pool
+seal digest. When main has advanced, version 2 also records the producing commit
+and tree from GitHub Compare. The offline picker checks the sealed pool against
+the producing commit and tree and accepts existing records for pools produced
+at the observed main head. The 36-hour pool limit applies to both record forms.
