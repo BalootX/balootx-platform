@@ -159,12 +159,15 @@ class GateReplySchema:
 
 
 def _verified_audit(value: dict) -> bytes | None:
-    if any(type(value[key]) is not int or value[key] < 0 for key in ("record_count", "pending_count")):
+    records, pending = value["record_count"], value["pending_count"]
+    if any(type(count) is not int or count < 0 for count in (records, pending)):
         raise ValueError("invalid gate audit counts")
     if value["bytes_b64"] is None:
         if any(value[key] is not None for key in ("attempt_id", "record_name", "sha256")):
             raise ValueError("invalid absent gate audit metadata")
         return None
+    if records != 1 or pending != 0:
+        raise ValueError("gate audit requires one committed record and no pending records")
     raw = b64decode(value["bytes_b64"], validate=True)
     audit = _decode_command_line(raw)
     digest = sha256(raw).hexdigest()
@@ -173,8 +176,6 @@ def _verified_audit(value: dict) -> bytes | None:
         type(attempt) is not str or not re.fullmatch(r"[0-9a-f]{32}", attempt)
         or audit.get("auditAttemptId") != attempt
         or value["record_name"] != f"{digest}-{attempt}.json" or value["sha256"] != digest
-        or type(value["record_count"]) is not int or value["record_count"] != 1
-        or type(value["pending_count"]) is not int or value["pending_count"] != 0
     ):
         raise ValueError("gate audit receipt readback mismatch")
     return raw
