@@ -310,6 +310,12 @@ class _Admission(_Record):
     before_submit_at: UTCInstant | None = None
 
 
+class _CheckpointInProgress(_Record):
+    checkpoint: Checkpoint
+    handoff_sha256: Sha256
+    started_at: UTCInstant
+
+
 class HealthState(_Record):
     schema_version: VersionOne = 1
     revision: Annotated[int, Field(ge=0)]
@@ -318,6 +324,7 @@ class HealthState(_Record):
     clearances: tuple[_Clearance, ...] = ()
     admission: _Admission | None = None
     needs_recovery: bool = False
+    in_progress: _CheckpointInProgress | None = None
 
 
 @dataclass(frozen=True)
@@ -767,6 +774,7 @@ def _new_hold(
         active_hold=_ActiveHold(hold=hold, retry_at=now),
         clearances=clearances,
         admission=None,
+        in_progress=None,
     )
 
 
@@ -798,6 +806,7 @@ def check_account_health(
         recovered = (
             current is None
             or current.needs_recovery
+            or current.in_progress is not None
             or any(
                 grant.hold.account_sha256 != account
                 or not _acknowledged(
@@ -849,6 +858,17 @@ def check_account_health(
             ):
                 return HealthDecision(checkpoint, active.hold, active.alert_status)
 
+        # A failure writing the result cannot restore the clearance that
+        # preceded an observation. Witness the checkpoint before the read.
+        current = _save(
+            transaction,
+            current,
+            in_progress=_CheckpointInProgress(
+                checkpoint=checkpoint,
+                handoff_sha256=health_handoff_sha256(handoff),
+                started_at=_require_utc(clock()),
+            ),
+        )
         findings = _read(
             handoff, checkpoint, binding, policy, observe, clock, current.admission
         )
@@ -886,6 +906,7 @@ def check_account_health(
                 active_hold=None,
                 clearances=clearances,
                 admission=admission,
+                in_progress=None,
             )
             if checkpoint != Checkpoint.BEFORE_SUBMIT:
                 return HealthDecision(checkpoint)
@@ -919,6 +940,8 @@ def check_account_health(
             active = current.active_hold
             assert active is not None
             current = _deliver(transaction, current, active, policy, alert, clock)
+        elif current.in_progress is not None:
+            current = _save(transaction, current, in_progress=None)
         active = current.active_hold
         assert active is not None
         return HealthDecision(checkpoint, active.hold, active.alert_status)

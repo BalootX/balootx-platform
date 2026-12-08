@@ -8,6 +8,7 @@ import hmac
 import os
 from pathlib import Path
 import stat
+import tempfile
 from threading import Lock
 
 from hypothesis import given, settings, strategies as st
@@ -642,12 +643,14 @@ def test_unwitnessed_hold_never_falls_back_to_clear_admission(tmp_path, monkeypa
     flow = Scenario(tmp_path)
 
     def stage():
-        flow.markers("sample-c")
-
         def interrupt():
             raise OSError("fixture interrupted before hold witness")
 
-        monkeypatch.setattr(flow.witness, "before_commit", interrupt)
+        def warning(snapshot):
+            monkeypatch.setattr(flow.witness, "before_commit", interrupt)
+            return flow.apply_markers(snapshot, ("sample-c",))
+
+        flow.adjust = warning
 
     with pytest.raises(DurabilityError):
         flow.launch_if_clear(before_submit=stage)
@@ -658,6 +661,55 @@ def test_unwitnessed_hold_never_falls_back_to_clear_admission(tmp_path, monkeypa
     flow.assert_hold(result, Reason.STATE_UNVERIFIED)
     assert result.hold.required_role == Role.OWNER
     assert not flow.reads
+
+
+@pytest.mark.parametrize("operation", ["write", "fsync"])
+def test_unwitnessed_hold_write_failure_requires_owner_recovery(
+    tmp_path, monkeypatch, operation
+):
+    flow = Scenario(tmp_path)
+    open_temporary = tempfile.NamedTemporaryFile
+
+    def fail(*_args):
+        raise OSError("fixture interruption before staging")
+
+    with monkeypatch.context() as crash:
+
+        @contextmanager
+        def fail_temp_write(**options):
+            with open_temporary(**options) as stream:
+                crash.setattr(stream, "write", fail)
+                yield stream
+
+        def warning(snapshot):
+            pending = flow.load().in_progress
+            assert pending.checkpoint == Checkpoint.BEFORE_SUBMIT
+            assert pending.handoff_sha256 == health_handoff_sha256(flow.handoff)
+            if operation == "write":
+                crash.setattr(tempfile, "NamedTemporaryFile", fail_temp_write)
+            else:
+                crash.setattr(os, "fsync", fail)
+            return flow.apply_markers(snapshot, ("sample-c",))
+
+        def stage():
+            flow.adjust = warning
+
+        with pytest.raises(DurabilityError):
+            flow.launch_if_clear(before_submit=stage)
+
+    assert flow.load().in_progress.checkpoint == Checkpoint.BEFORE_SUBMIT
+    assert not flow.path.with_suffix(".pending").exists()
+    assert not flow.alerts and not flow.launches
+
+    flow.store = FileHealthStore(tmp_path, flow.witness)
+    flow.adjust = lambda snapshot: snapshot
+    flow.reads.clear()
+    result = flow.launch_if_clear()
+    flow.assert_hold(result, Reason.STATE_UNVERIFIED)
+    assert result.hold.required_role == Role.OWNER
+    assert not flow.reads
+    assert flow.check(ack=flow.sign(result.hold, Role.MASTER)).hold == result.hold
+    assert not flow.reads and not flow.launches
 
 
 def test_alert_readback_can_miss_the_deadline(tmp_path):
@@ -843,9 +895,13 @@ def test_persisting_ready_state_cannot_extend_slot(tmp_path):
     flow = Scenario(tmp_path)
 
     def stage():
-        flow.witness.on_commit = lambda: setattr(
-            flow, "now", SLOT + timedelta(seconds=120)
-        )
+        def ready(snapshot):
+            flow.witness.on_commit = lambda: setattr(
+                flow, "now", SLOT + timedelta(seconds=120)
+            )
+            return snapshot
+
+        flow.adjust = ready
 
     flow.assert_hold(flow.launch_if_clear(before_submit=stage), Reason.SLOW)
 
