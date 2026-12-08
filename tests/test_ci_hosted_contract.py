@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tomllib
 from types import SimpleNamespace
+from urllib.parse import unquote
 from xml.etree import ElementTree
 
 import pytest
@@ -4209,69 +4210,69 @@ VIDEO_BOUNDARY_SOURCE = re.compile(
     """,
     re.VERBOSE,
 )
-VIDEO_JS_TARGET_SUFFIXES = (*critical_review.VIDEO_JS_SUFFIXES, ".jsx", ".mts", ".cts", ".json")
-VIDEO_MODULE_SPECIFIER = re.compile(
-    rf"""(?P<quote>["'\x60])(?P<path>(?:\.\.?/|/?{re.escape(critical_review.VIDEO_DIRECTORY)})[^"'\x60\s]+)(?P=quote)"""
+VIDEO_JS_TARGET_SUFFIXES = (*critical_review.VIDEO_JS_SUFFIXES, ".jsx", ".mts", ".cts", ".d.ts", ".json")
+# TypeScript can resolve an emitted JavaScript extension to its source or declaration.
+VIDEO_TS_SOURCE_SUFFIXES = {
+    ".js": (".ts", ".tsx", ".d.ts", ".jsx"),
+    ".jsx": (".tsx", ".d.ts"),
+    ".mjs": (".mts", ".d.mts"),
+    ".cjs": (".cts", ".d.cts"),
+}
+VIDEO_JS_DYNAMIC = re.compile(
+    r"\b(?:require|eval|Function|createRequire)\b|\bimport\s*(?:\(|\.\s*meta\b)"
 )
-VIDEO_JS_MODULE_LOAD = re.compile(
-    rf"(?P<call>\b(?:import|require)\s*\()|(?P<static>\b(?:import|from)\s*(?:{source_literals.QUOTED}))"
-    rf"|{source_literals.QUOTED}"
+VIDEO_JS_SPECIFIER = re.compile(
+    rf"\b(?:import|from)\s*(?P<specifier>{source_literals.QUOTED})|{source_literals.QUOTED}"
 )
-VIDEO_JS_LITERAL_ARG = re.compile(r"""\s*(?P<quote>["'\x60])[^"'\x60\\$\r\n]+(?P=quote)\s*[,)]""")
 VIDEO_POLICY_TYPE = re.compile(
     r"(?m)^[ \t]*(?:(?:export\s+)?type\s+\w+\s*=\s*\{\s*)?"
     r"(?:publicationEligible\s*\??:\s*boolean"
     r"|publicationPolicy\s*\??:\s*Record<\s*string\s*,\s*unknown\s*>)"
     r"(?=\s*(?:;|\}\s*;))"
 )
-PYTHON_MODULE_LOADERS = {"importlib": "import_module", "builtins": "__import__"}
+VIDEO_PYTHON_DYNAMIC = frozenset(("importlib", "__import__", "exec", "eval", "compile", "runpy", "pkgutil"))
 
 
-def _call_argument(call, name, position):
-    positional = call.args[position] if position < len(call.args) else None
-    return next((keyword.value for keyword in call.keywords if keyword.arg == name), positional)
+def _reject_python_dynamic_loading(path, nodes):
+    sys_names = {"sys", *(
+        node.asname for node in nodes if isinstance(node, ast.alias) and node.name == "sys" and node.asname
+    )}
+    for node in nodes:
+        mechanism = None
+        match node:
+            case ast.alias(name=name) | ast.ImportFrom(module=name):
+                if name:
+                    mechanism = name.split(".", 1)[0]
+            case ast.Name(id=name) | ast.Attribute(attr=name) | ast.Constant(value=str() as name):
+                mechanism = name
+        if mechanism in VIDEO_PYTHON_DYNAMIC:
+            raise ValueError(f"{path}:{node.lineno} uses dynamic loading: {mechanism}")
+
+        # The registry supports dynamic lookup and can be mutated through an alias.
+        match node:
+            case ast.ImportFrom(module="sys", names=names):
+                uses_registry = any(alias.name in {"modules", "*"} for alias in names)
+            case ast.Attribute(value=ast.Name(id=name), attr="modules"):
+                uses_registry = name in sys_names
+            case ast.Call(func=ast.Name(id=accessor), args=[ast.Name(id=name), ast.Constant(value="modules"), *_]):
+                uses_registry = name in sys_names and accessor in {"getattr", "setattr", "delattr"}
+            case _:
+                uses_registry = False
+        if uses_registry:
+            raise ValueError(f"{path}:{node.lineno} uses dynamic loading: sys.modules")
 
 
 def _python_import_modules(path, source):
     package = ".".join(path.relative_to("src").parts[:-1])
     nodes = tuple(ast.walk(ast.parse(source, filename=path.as_posix())))
-    loaders = {"__import__": "__import__"}
+    _reject_python_dynamic_loading(path, nodes)
     for node in nodes:
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                yield alias.name
-                binding = alias.name.split(".", 1)[0] if alias.asname is None else alias.name
-                if method := PYTHON_MODULE_LOADERS.get(binding):
-                    loaders[f"{alias.asname or binding}.{method}"] = method
+            yield from (alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             module = resolve_name("." * node.level + (node.module or ""), package)
             yield module
-            for alias in node.names:
-                yield f"{module}.{alias.name}"
-                if alias.name == PYTHON_MODULE_LOADERS.get(module):
-                    loaders[alias.asname or alias.name] = alias.name
-
-    for node in nodes:
-        if not isinstance(node, ast.Call) or not isinstance(node.func, (ast.Name, ast.Attribute)):
-            continue
-        method = loaders.get(ast.unparse(node.func))
-        if method is None:
-            continue
-        argument = _call_argument(node, "name", 0)
-        if not isinstance(argument, ast.Constant) or not isinstance(argument.value, str):
-            raise ValueError(f"{path}:{node.lineno} needs a literal module name")
-        module, target_package = argument.value, package
-        if method == "import_module" and module.startswith("."):
-            target = _call_argument(node, "package", 1)
-            if isinstance(target, ast.Constant) and isinstance(target.value, str):
-                target_package = target.value
-            elif not isinstance(target, ast.Name) or target.id != "__package__":
-                raise ValueError(f"{path}:{node.lineno} needs a known package for {module}")
-        if method == "__import__" and (level := _call_argument(node, "level", 4)) is not None:
-            if not isinstance(level, ast.Constant) or type(level.value) is not int or level.value < 0:
-                raise ValueError(f"{path}:{node.lineno} needs a literal import level")
-            module = "." * level.value + module
-        yield resolve_name(module, target_package)
+            yield from (f"{module}.{alias.name}" for alias in node.names)
 
 
 def _video_import_paths(path, source):
@@ -4282,22 +4283,33 @@ def _video_import_paths(path, source):
             yield stem / "__init__.py"
         return
 
-    for match in VIDEO_JS_MODULE_LOAD.finditer(source):
-        if match["call"] and not VIDEO_JS_LITERAL_ARG.match(source, match.end()):
-            raise ValueError(f"{path} needs a literal import() or require() target")
-        if match["static"] and "\\" in match["static"]:
+    # Inspect template expressions and property references as well as direct calls.
+    if match := VIDEO_JS_DYNAMIC.search(source):
+        raise ValueError(f"{path} uses dynamic loading: {match[0]}")
+    for match in VIDEO_JS_SPECIFIER.finditer(source):
+        literal = match["specifier"]
+        if literal is None:
+            continue
+        if literal.startswith("\x60") or "\\" in literal:
             raise ValueError(f"{path} needs a literal module path without escapes")
-
-    # JS binding syntax does not change the local module specifier.
-    for match in VIDEO_MODULE_SPECIFIER.finditer(source):
-        specifier = match["path"]
-        target = Path(posixpath.normpath(
-            posixpath.join(path.parent.as_posix(), specifier) if specifier.startswith(".") else specifier.lstrip("/")
-        ))
+        specifier = literal[1:-1]
+        if specifier.startswith("#"):
+            raise ValueError(f"{path} needs a literal module path without package aliases")
+        # Node treats queries and fragments as URL metadata, including for local files.
+        specifier = unquote(re.split(r"[?#]", specifier, maxsplit=1)[0])
+        if specifier in {".", ".."} or specifier.startswith(("./", "../")):
+            specifier = posixpath.join(path.parent.as_posix(), specifier)
+        elif specifier.startswith(("/src/", "src/")):
+            specifier = specifier.lstrip("/")
+        elif specifier.startswith(("/", "file:")):
+            raise ValueError(f"{path} needs a repository-relative module path")
+        else:
+            continue
+        target = Path(posixpath.normpath(specifier))
         yield target
-        if target.suffix in VIDEO_JS_TARGET_SUFFIXES:
-            yield from (target.with_suffix(suffix) for suffix in VIDEO_JS_TARGET_SUFFIXES)
-        elif not target.suffix:
+        yield from (target.with_suffix(suffix) for suffix in VIDEO_TS_SOURCE_SUFFIXES.get(target.suffix, ()))
+        if not target.suffix:
+            yield target / "package.json"
             for suffix in VIDEO_JS_TARGET_SUFFIXES:
                 yield target.with_suffix(suffix)
                 yield target / f"index{suffix}"
@@ -4463,9 +4475,8 @@ def video_source(tmp_path):
     ("transpiled.ts", "import { mayPublish } from './policy.js';"),
     ("namespace.tsx", "import * as rules from './policy';"),
     ("default.mjs", "import allowed from './policy';"),
+    ("effect.js", "import './policy';"),
     ("rooted.ts", "import { mayPublish } from '/src/baloot_platform/video/policy.ts';"),
-    ("dynamic.mjs", "const rules = await import('./policy.ts');"),
-    ("require.cjs", "const { mayPublish } = require('./policy.ts');"),
     ("reexport.js", "export { mayPublish as allowed } from './policy';"),
     ("barrel.mjs", "export * from './policy';"),
 ])
@@ -4478,17 +4489,34 @@ def test_video_presentation_guard_rejects_protected_js_imports(
     assert _video_boundary_reference(tmp_path, excluded, critical) == f"{excluded} imports critical video path {protected}"
 
 
+@pytest.mark.parametrize(("specifier", "target"), [
+    ("./render-options.mjs?variant", "render-options.mjs"),
+    ("./render-options.mjs#variant", "render-options.mjs"),
+    ("./nested/../render-options.mjs?variant#clip", "render-options.mjs"),
+    ("../scripts/render-options.mjs?variant", "render-options.mjs"),
+    ("./%72ender-options.mjs?variant", "render-options.mjs"),
+    ("./policy?variant", "policy.ts"),
+    ("./policy#clip", "policy/index.ts"),
+    ("./policy.js?variant", "policy.ts"),
+    (".", "index.ts"),
+])
+def test_video_presentation_guard_normalizes_static_js_imports(
+    tmp_path, video_source, video_review_patterns, specifier, target,
+):
+    critical, _ = video_review_patterns
+    protected = video_source(f"remotion/scripts/{target}", "export const readValidatedRenderBundle = () => null;")
+    excluded = video_source(
+        "remotion/scripts/art.mjs", f"import {{ readValidatedRenderBundle }} from '{specifier}';",
+    )
+    assert _video_boundary_reference(tmp_path, excluded, critical) == f"{excluded} imports critical video path {protected}"
+
+
 @pytest.mark.parametrize(("source", "module"), [
     ("from .render_plan import MultiAngleRenderPlanV1 as Plan", "render_plan"),
     ("from .scenario_adapter import build_scenario_decision_scene_package as make_scene", "scenario_adapter"),
     ("import baloot_platform.video.render_plan as plan", "render_plan"),
     ("from baloot_platform.video.scenario_adapter import build_scenario_decision_scene_package", "scenario_adapter"),
     ("from . import render_plan", "render_plan"),
-    ("import importlib as lib\nlib.import_module('baloot_platform.video.render_plan')", "render_plan"),
-    ("from importlib import import_module as load\nload('.scenario_adapter', __package__)", "scenario_adapter"),
-    ("import importlib.util\nimportlib.import_module(name='baloot_platform.video.render_plan')", "render_plan"),
-    ("from builtins import __import__ as load\nload('baloot_platform.video.render_plan')", "render_plan"),
-    ("__import__('scenario_adapter', globals(), locals(), level=1)", "scenario_adapter"),
 ])
 def test_video_presentation_guard_rejects_protected_python_imports(
     tmp_path, video_source, video_review_patterns, source, module,
@@ -4510,15 +4538,48 @@ def test_video_presentation_guard_allows_importing_excluded_modules(tmp_path, vi
 
 
 @pytest.mark.parametrize(("name", "source"), [
+    ("art.py", "from importlib import __import__ as load\nload('baloot_platform.video.render_plan')"),
+    ("art.py", "import importlib.util as tools\nloader = tools.spec_from_file_location"),
     ("art.py", "from importlib import import_module as load\nload(module_name)"),
+    ("art.py", "from builtins import __import__ as load\nload('math')"),
+    ("art.py", "__import__('math')"),
+    ("art.py", "exec(code)"),
+    ("art.py", "evaluate = eval"),
+    ("art.py", "builtins.compile(source, name, mode)"),
+    ("art.py", "import runpy as runner"),
+    ("art.py", "from pkgutil import resolve_name"),
+    ("art.py", "import sys as runtime\nruntime.modules['item'] = module"),
+    ("art.py", "from sys import modules as cache\ncache.update(patch)"),
+    ("art.py", "import sys\ngetattr(sys, 'modules').clear()"),
+    ("art.mjs", "const renderer = await import('./policy.mjs');"),
     ("art.mjs", "const renderer = await import(moduleName);"),
+    ("art.cjs", "const renderer = require('node:path');"),
     ("art.cjs", "const renderer = require('./' + moduleName);"),
+    ("art.js", "const load = require;"),
+    ("art.js", "const load = new Function(source);"),
+    ("art.ts", "const load = globalThis['eval'];"),
+    ("art.mjs", "import { createRequire as makeLoader } from 'node:module';"),
+    ("art.mjs", "const path = import.meta.resolve('./policy.mjs');"),
+    ("art.mjs", "const path = import.meta['resolve']('./policy.mjs');"),
+])
+def test_video_presentation_guard_rejects_dynamic_loading(
+    tmp_path, video_source, video_review_patterns, name, source,
+):
+    critical, _ = video_review_patterns
+    excluded = video_source(name, source)
+    with pytest.raises(ValueError, match="uses dynamic loading"):
+        _video_boundary_reference(tmp_path, excluded, critical)
+
+
+@pytest.mark.parametrize(("name", "source"), [
     ("art.ts", r"import renderer from '\x2e/render';"),
+    ("art.mjs", "import renderer from '#renderer';"),
+    ("art.mjs", "import renderer from 'file:///video/renderer.mjs';"),
 ])
 def test_video_presentation_guard_requires_static_import_targets(
     tmp_path, video_source, video_review_patterns, name, source,
 ):
     critical, _ = video_review_patterns
     excluded = video_source(name, source)
-    with pytest.raises(ValueError, match="needs a literal"):
+    with pytest.raises(ValueError, match="needs a (?:literal|repository-relative) module path"):
         _video_boundary_reference(tmp_path, excluded, critical)
