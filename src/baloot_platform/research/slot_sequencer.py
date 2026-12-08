@@ -181,7 +181,7 @@ class PlanningFiles:
             raise PlanError("GATE_LOCATIONS_CHANGED_DURING_PLANNING") from error
         require(locations == inputs.locations, "PLANNING_INPUT_PATH_CHANGED")
         require(
-            gate.ledger_location(args, locations) == ledger,
+            self.resolve(args.ledger) == gate.ledger_location(args, locations) == ledger,
             "PLANNING_INPUT_PATH_CHANGED",
         )
         require(
@@ -215,12 +215,12 @@ class PlanningFiles:
                 checked[path] = source, before, reason
 
             def verify_snapshot():
+                for locator in self.paths:
+                    self.resolve(locator)
                 require(
                     gate.ledger_location(args, locations) == ledger,
                     "PLANNING_INPUT_PATH_CHANGED",
                 )
-                for locator in self.paths:
-                    self.resolve(locator)
                 for path, (source, stamp, reason) in checked.items():
                     require(
                         file_stamp(os.fstat(source.fileno()))
@@ -230,7 +230,7 @@ class PlanningFiles:
                     )
 
             verify_snapshot()
-            yield
+            yield verify_snapshot
             verify_snapshot()
 
 
@@ -762,18 +762,29 @@ def build_plan(args, gate, *, bound_inputs=None):
     return report, handoff
 
 
-def write_handoff(path, handoff, *, validation=None):
+def write_handoff(path, handoff, *, validation=None, validate_through_link=False):
     payload = json.dumps(handoff, sort_keys=True, allow_nan=False).encode() + b"\n"
     with TemporaryDirectory(dir=path.parent) as staging:
         with NamedTemporaryFile(dir=staging, suffix=".json", delete=False) as temporary:
             scratch = Path(temporary.name)
             temporary.write(payload)
+        linked = False
         if validation is not None:
-            with validation():
-                require(
-                    scratch.read_bytes() == payload,
-                    "HANDOFF_READBACK_MISMATCH",
-                )
+            validated = False
+            try:
+                with validation() as verify_snapshot:
+                    require(scratch.read_bytes() == payload, "HANDOFF_READBACK_MISMATCH")
+                    if validate_through_link:
+                        # The caller holds the output lock through validation and recovery.
+                        verify_snapshot()
+                        os.link(scratch, path)
+                        linked = True
+                validated = True
+            finally:
+                if linked and not validated:
+                    path.unlink()
+        if linked:
+            return
         # This is the only operation on the destination. A competing writer's
         # handoff makes the link fail without changing either file.
         os.link(scratch, path)

@@ -1,11 +1,13 @@
 """Build and verify a private research-only shadow day from a nightly pick."""
 
 import argparse
-from datetime import UTC, datetime
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -13,6 +15,7 @@ from uuid import uuid4
 
 from baloot_platform.research.slot_sequencer import (
     PlanError,
+    PlanningFiles,
     SLOT_COUNT,
     pinned_bytes,
     require,
@@ -25,6 +28,7 @@ from baloot_platform.video.render_bundle import (
 )
 
 from scripts.nightly_candidates import (
+    CANDIDATE_ID,
     Rejected,
     check_names,
     file_receipt,
@@ -45,6 +49,14 @@ from scripts.pick_nightly_candidates import (
 
 COMBINATIONS = "SLOT-COMBINATION-CHECKS.json"
 SHADOW_DAY = "shadow-day.json"
+DAY_INPUTS = ("pick", "ledger", "reference", "reference_sha", "gate", "policy", "caption_pool")
+SLOT_INPUTS = (*DAY_INPUTS, "shadow_day", "shadow_seal_sha", "locations", "locations_sha")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+SLOT_EVIDENCE_DIGESTS = {
+    "pickSha256", "poolSealSha256", "referenceSha256", "shadowSealSha256", "shadowDaySha256",
+    "slotCombinationChecksSha256", "ledgerSha256", "captionPoolSha256", "gateSha256",
+    "policySha256", "locationsSha256",
+}
 
 
 def utc_text(stamp):
@@ -349,15 +361,21 @@ def verified_shadow(directory, seal_sha):
     return day, checks, paths
 
 
-def slot_decision(args, slot, deadline):
+def slot_decision(args, slot, deadline, gate, bound_inputs):
     slots = read_slots(args.reference, args.reference_sha)
     require(slot in slots, "SLOT_NOT_IN_REFERENCE")
+    slot_index = slots.index(slot)
+    stamp = datetime.fromisoformat(slot)
+    window_end = (
+        datetime.fromisoformat(slots[slot_index + 1]) if slot_index + 1 < len(slots)
+        else stamp.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    )
+    require(deadline <= window_end, "DEADLINE_OUTSIDE_SLOT_WINDOW")
     day, checks, paths = verified_shadow(args.shadow_day, args.shadow_seal_sha)
     pick = json.loads(
         pinned_bytes(args.pick, day["pickSha256"], "SHADOW_PICK_DIGEST_MISMATCH")
     )
-    gate, bound_inputs = load_nightly_gate(args)
-    inputs, private_path, gate_binding = nightly_gate_inputs(gate, args.ledger, bound_inputs)
+    inputs, private_path, gate_binding = bound_inputs
     _, index, candidates = verify_handoff(
         args.pick, pick, day["ledgerSha256"], gate.CAPTION_POOL_SHA,
         day_indices=(args.day_index,), gate_binding=gate_binding,
@@ -381,7 +399,7 @@ def slot_decision(args, slot, deadline):
 
     observed = datetime.now(UTC)
     require(observed < deadline, "SLOT_PREPARATION_DEADLINE_EXCEEDED")
-    ledger_bytes = args.ledger.read_bytes()
+    ledger_bytes = inputs.read(inputs.ledger_path)
     ledger_sha = sha256(ledger_bytes).hexdigest()
     ledger = gate.parse(ledger_bytes)
     live = history(gate, ledger, observed, inputs)
@@ -399,19 +417,32 @@ def slot_decision(args, slot, deadline):
     }
     captions = approved_captions(gate, inputs, args.caption_pool, private_path)
     clip = select_live_clip(
-        gate, live, ledger["records"], candidates, captions, slot,
-        primaries[slots.index(slot)], reserves,
+        gate, live, ledger["records"], candidates, captions, stamp, deadline,
+        primaries[slot_index], reserves,
     )
-    pinned_bytes(args.ledger, ledger_sha, "LEDGER_CHANGED_DURING_PREPARATION")
     return {**clip, "evidence": evidence, "historyObservedAtUtc": utc_text(observed)}
 
 
-def select_live_clip(gate, live, records, candidates, captions, slot, primary, reserves):
-    if any(
-        row["platform"] == "TikTok" and row.get("slotUtc")
-        and utc_text(datetime.fromisoformat(row["slotUtc"])) == slot
-        for row in live[0]
-    ):
+def slot_occupied(gate, chronology, slot, deadline):
+    ambiguous = False
+    for earliest, latest, row in chronology:
+        if row["platform"] != "TikTok":
+            continue
+        if row.get("slotUtc") is not None:
+            assigned_slot = datetime.fromisoformat(row["slotUtc"])
+            require(assigned_slot.tzinfo == UTC, "SLOT_HISTORY_ATTRIBUTION_AMBIGUOUS")
+            if assigned_slot == slot:
+                return True
+        elif row["status"] == gate.CONFIRMED:
+            if slot <= earliest and latest < deadline:
+                return True
+            ambiguous |= earliest < deadline and slot <= latest
+    require(not ambiguous, "SLOT_HISTORY_ATTRIBUTION_AMBIGUOUS")
+    return False
+
+
+def select_live_clip(gate, live, records, candidates, captions, slot, deadline, primary, reserves):
+    if slot_occupied(gate, live[4], slot, deadline):
         return {"outcome": "SKIP", "branch": "NO_POST", "reason": "SLOT_ALREADY_POSTED"}
     seen = candidates_in_ledger(records, candidates, (primary, *reserves))
     outcomes = screen_slot(gate, live, candidates, captions, primary, reserves)
@@ -428,6 +459,66 @@ def select_live_clip(gate, live, records, candidates, captions, slot, primary, r
     return {"outcome": "SKIP", "branch": "NO_POST", "reason": "NO_POLICY_C_ELIGIBLE_CLIP"}
 
 
+def matches(pattern, value):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def utc_stamp(value):
+    stamp = datetime.fromisoformat(value)
+    require(stamp.tzinfo == UTC, "INVALID_UTC_SLOT_DEADLINE")
+    return stamp
+
+
+def existing_slot_record(destination, common):
+    reason = "INVALID_EXISTING_SLOT_RECORD"
+    require(destination.is_file() and not destination.is_symlink(), reason)
+    try:
+        record = json.loads(destination.read_bytes())
+        require(
+            isinstance(record, dict)
+            and all(type(record.get(key)) is type(value) and record[key] == value
+                    for key, value in common.items())
+            and matches(r"[0-9a-f]{32}", record.get("runId"))
+            and utc_stamp(record.get("slotUtc")) < utc_stamp(record.get("deadlineUtc"))
+            and utc_stamp(record.get("slotUtc")) <= utc_stamp(record.get("recordedAtUtc")),
+            reason,
+        )
+        outcome = record.get("outcome")
+        fields = common.keys() | {"outcome", "runId", "deadlineUtc", "recordedAtUtc"}
+        if outcome == "UNKNOWN":
+            require(record.keys() == fields | {"reason"}
+                    and matches(r"[A-Z][A-Z0-9_]*", record.get("reason")), reason)
+            return record
+        evidence = record.get("evidence")
+        require(
+            isinstance(evidence, dict) and evidence.keys() == SLOT_EVIDENCE_DIGESTS
+            and all(matches(SHA256, digest) for digest in evidence.values())
+            and utc_stamp(record.get("slotUtc")) <= utc_stamp(record.get("historyObservedAtUtc"))
+            <= utc_stamp(record.get("recordedAtUtc")) < utc_stamp(record.get("deadlineUtc")),
+            reason,
+        )
+        fields |= {"branch", "evidence", "historyObservedAtUtc"}
+        if outcome == "PREPARED":
+            require(
+                record.keys() == fields | {"clipId", "clipSha256", "captionSha256"}
+                and record.get("branch") in ("PRIMARY", "RESERVE")
+                and matches(CANDIDATE_ID, record.get("clipId"))
+                and matches(SHA256, record.get("clipSha256"))
+                and matches(SHA256, record.get("captionSha256")),
+                reason,
+            )
+        else:
+            require(
+                outcome == "SKIP" and record.keys() == fields | {"reason"}
+                and record.get("branch") == "NO_POST"
+                and matches(r"[A-Z][A-Z0-9_]*", record.get("reason")),
+                reason,
+            )
+    except (ValueError, TypeError, OSError, RecursionError, PlanError) as error:
+        raise PlanError(reason) from error
+    return record
+
+
 def write_slot_record(args, destination, slot, deadline, run_id):
     record = {
         "schemaVersion": 1,
@@ -439,32 +530,50 @@ def write_slot_record(args, destination, slot, deadline, run_id):
         "deduplicationKey": slot,
         "slotUtc": slot,
     }
-    if destination.exists():
-        prior = json.loads(destination.read_bytes())
-        require(
-            isinstance(prior, dict)
-            and all(prior.get(key) == value for key, value in record.items())
-            and prior.get("outcome") in {"PREPARED", "SKIP", "UNKNOWN"},
-            "INVALID_EXISTING_SLOT_RECORD",
-        )
-        return prior, True
-    require(datetime.now(UTC) >= datetime.fromisoformat(slot), "SLOT_NOT_DUE")
+    if destination.exists() or destination.is_symlink():
+        return existing_slot_record(destination, record), True
+    require(datetime.now(UTC) >= utc_stamp(slot), "SLOT_NOT_DUE")
+    record.update(runId=run_id, deadlineUtc=utc_text(deadline))
+
+    def receipt(decision):
+        return {**record, **decision, "recordedAtUtc": utc_text(datetime.now(UTC))}
+
     try:
         require(datetime.now(UTC) < deadline, "SLOT_PREPARATION_DEADLINE_EXCEEDED")
-        decision = slot_decision(args, slot, deadline)
-        require(datetime.now(UTC) < deadline, "SLOT_PREPARATION_DEADLINE_EXCEEDED")
+        require(
+            not args.extra_arguments and all(getattr(args, key) for key in SLOT_INPUTS)
+            and all(matches(SHA256, value) for value in (
+                args.reference_sha, args.shadow_seal_sha, args.locations_sha,
+            )),
+            "MISSING_OR_INVALID_SLOT_EVIDENCE_ARGUMENTS",
+        )
+        args.day_index = checked_day_index(args.day_index)
+        files = PlanningFiles()
+        for key in ("gate", "policy", "locations", "caption_pool"):
+            setattr(args, key, files.resolve(getattr(args, key)))
+        gate, bound_inputs = load_nightly_gate(args, input_files=files)
+        decision = slot_decision(args, slot, deadline, gate, bound_inputs)
+        handoff = receipt(decision)
+
+        @contextmanager
+        def validate():
+            ledger_pin = {"canonicalLedgerSha256": decision["evidence"]["ledgerSha256"]}
+            with files.verify(args, gate, bound_inputs, ledger_pin) as verify_snapshot:
+                def before_link():
+                    require(datetime.now(UTC) < deadline, "SLOT_PREPARATION_DEADLINE_EXCEEDED")
+                    verify_snapshot()
+
+                yield before_link
+
+        write_handoff(destination, handoff, validation=validate, validate_through_link=True)
+        return handoff, False
     except PlanError as error:
         decision = {"outcome": "UNKNOWN", "reason": error.reason.split()[0]}
     except (Rejected, ValueError, OSError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):
         decision = {"outcome": "UNKNOWN", "reason": "INPUT_OR_HISTORY_UNVERIFIED"}
-    record.update(
-        decision,
-        runId=run_id,
-        deadlineUtc=utc_text(deadline),
-        recordedAtUtc=utc_text(datetime.now(UTC)),
-    )
-    write_handoff(destination, record)
-    return record, False
+    handoff = receipt(decision)
+    write_handoff(destination, handoff)
+    return handoff, False
 
 
 def run_slot(args):
@@ -478,10 +587,11 @@ def run_slot(args):
         "submissionAttempts": 0,
     }
     try:
-        stamp = datetime.fromisoformat(args.prepare_slot)
-        deadline = datetime.fromisoformat(args.deadline_utc)
+        require(args.prepare_slot and args.deadline_utc and args.output, "INVALID_UTC_SLOT_DESTINATION")
+        stamp = utc_stamp(args.prepare_slot)
+        deadline = utc_stamp(args.deadline_utc)
         require(
-            stamp.tzinfo == deadline.tzinfo == UTC and stamp < deadline,
+            stamp < deadline,
             "INVALID_UTC_SLOT_DEADLINE",
         )
         slot = event["slotUtc"] = utc_text(stamp)
@@ -642,37 +752,40 @@ def build_day(
     return blockers
 
 
+def checked_day_index(value):
+    try:
+        index = int(value)
+    except (TypeError, ValueError) as error:
+        raise PlanError("INVALID_SHADOW_DAY_INDEX") from error
+    require(index in (0, 1), "INVALID_SHADOW_DAY_INDEX")
+    return index
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for key in (
-        "pick",
-        "ledger",
-        "reference",
-        "output",
-        "gate",
-        "policy",
-        "caption-pool",
-    ):
-        parser.add_argument(f"--{key}", type=Path, required=True)
-    parser.add_argument("--reference-sha", required=True)
-    parser.add_argument("--locations", type=Path)
-    parser.add_argument("--locations-sha")
-    parser.add_argument("--day-index", type=int, choices=(0, 1), default=0)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    for key in SLOT_INPUTS:
+        parser.add_argument("--" + key.replace("_", "-"), nargs="?", const="")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--day-index", default=0, nargs="?")
     parser.add_argument("--prepare-slot", metavar="SLOT_UTC")
     parser.add_argument("--deadline-utc")
-    parser.add_argument("--shadow-day", type=Path)
-    parser.add_argument("--shadow-seal-sha")
-    args = parser.parse_args()
-    if (args.locations is None) != (args.locations_sha is None):
-        parser.error("--locations and --locations-sha must be used together")
-    slot_args = (args.prepare_slot, args.deadline_utc, args.shadow_day, args.shadow_seal_sha)
-    if any(value is not None for value in slot_args):
-        if not all(slot_args) or args.locations is None:
-            parser.error(
-                "slot preparation requires --prepare-slot, --deadline-utc, --shadow-day, "
-                "--shadow-seal-sha and the offline gate locations"
-            )
+    args, args_extras = parser.parse_known_args()
+    for key in SLOT_INPUTS:
+        if getattr(args, key) and not key.endswith("_sha"):
+            setattr(args, key, Path(getattr(args, key)))
+    if any(value is not None for value in (
+        args.prepare_slot, args.deadline_utc, args.shadow_day, args.shadow_seal_sha,
+    )):
+        args.extra_arguments = bool(args_extras)
         return run_slot(args)
+    if args_extras or not args.output or not all(getattr(args, key) for key in DAY_INPUTS):
+        parser.error("shadow-day build requires its evidence inputs and --output")
+    if "" in (args.locations, args.locations_sha) or (args.locations is None) != (args.locations_sha is None):
+        parser.error("--locations and --locations-sha must be used together")
+    try:
+        args.day_index = checked_day_index(args.day_index)
+    except PlanError:
+        parser.error("--day-index must be 0 or 1")
     try:
         gate, bound_inputs = load_nightly_gate(args)
         blockers = build_day(
