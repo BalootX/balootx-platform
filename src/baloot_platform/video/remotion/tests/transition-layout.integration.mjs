@@ -4,14 +4,15 @@ import path from "node:path";
 import {fileURLToPath} from "node:url";
 import {bundle} from "@remotion/bundler";
 import {openBrowser, renderStill, selectComposition} from "@remotion/renderer";
-import {checkLayoutGeometry, layoutFrames, loadLayoutTable, pngHash, propsSha256, sha256} from "../scripts/layout-gate.mjs";
-import {parseValidatedRenderBundle} from "../scripts/render-options.mjs";
+import {checkLayoutGeometry, loadLayoutTable, pngHash, propsSha256, sha256} from "../scripts/layout-gate.mjs";
+import {readDecisionClipCheckpoints} from "../scripts/render-options.mjs";
 import {createRenderOutput, writeRenderEvidence} from "../scripts/render-output.mjs";
 
 const [inputPath, output] = process.argv.slice(2);
 const repository = fileURLToPath(new URL("../../../../../", import.meta.url));
 const bytes = await readFile(inputPath);
-const bundleData = parseValidatedRenderBundle(bytes);
+const {canonical: steady, stills} = readDecisionClipCheckpoints(bytes, "playback");
+const bundleData = JSON.parse(bytes.toString("utf8"));
 const table = await loadLayoutTable();
 const {width, height, fps} = bundleData.render;
 const {decisionKind, selectedAction} = bundleData.scenes.find(({stage}) => stage === "reveal")
@@ -20,7 +21,6 @@ assert.equal(bundleData.exportPreset, "decision_clip");
 assert.equal(decisionKind, "play");
 assert.ok(selectedAction, "fixture requires a proved reveal action");
 
-const steady = layoutFrames(bundleData);
 const checkpoints = new Map(steady.map(row => [row.frame, {...row, samples: ["steady"]}]));
 function addFrame(phase, frame, sample, expectedCountdown) {
   if (!checkpoints.has(frame)) checkpoints.set(frame, {phase, frame, samples: []});
@@ -46,9 +46,9 @@ assert.ok(overlapFrame !== undefined, "fixture requires a question countdown cha
 assert.ok(steady.every(({frame}) => Math.abs(frame - overlapFrame) >= fps / 2),
   "steady samples must fall outside the fixture's motion");
 for (const phase of ["setup", "replay", "outcome"]) {
-  const segment = bundleData.timeline.segments.find(({stage}) => stage === phase);
-  assert.ok(segment, `fixture must contain ${phase}`);
-  addFrame(phase, segment.startFrame + Math.floor(segment.durationFrames / 2), "additional-checkpoint");
+  const still = stills.find(([, , stage]) => stage === phase);
+  assert.ok(still, `fixture must schedule ${phase}`);
+  addFrame(phase, still[1], "additional-checkpoint");
 }
 
 const layoutBinding = {

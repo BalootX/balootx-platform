@@ -79,19 +79,6 @@ export async function loadLayoutTable({measure = false, file, expectedSha256} = 
   return {bytes, tableSha256, noticeHeightPx: table.noticeHeightPx, allowances, forbidden};
 }
 
-export function layoutFrames(bundle) {
-  return phases.map(phase => {
-    const segment = bundle.timeline.segments.find(row => row.stage === phase);
-    if (!segment || !Number.isSafeInteger(segment.startFrame) || segment.startFrame < 0
-        || !Number.isSafeInteger(segment.durationFrames) || segment.durationFrames < 1) {
-      throw new Error(`layout gate missing or invalid ${phase} segment`);
-    }
-    return {phase, frame: segment.startFrame + (phase === "hook"
-      ? Math.min(bundle.render.fps, segment.durationFrames - 1)
-      : Math.floor(segment.durationFrames / 2))};
-  });
-}
-
 export function pngHash(bytes, width, height) {
   if (bytes.length < 24 || !bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
       || bytes.toString("ascii", 12, 16) !== "IHDR" || bytes.readUInt32BE(16) !== width || bytes.readUInt32BE(20) !== height) {

@@ -3,7 +3,7 @@ import {spawnSync} from "node:child_process";
 import {copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import path from "node:path";
-import {canonical, layoutFrames, loadLayoutTable, sha256} from "../scripts/layout-gate.mjs";
+import {canonical, loadLayoutTable, sha256} from "../scripts/layout-gate.mjs";
 
 // The hosted media job supplies the generated public prototype. The cases are
 // synthetic display states using its assets, Arabic copy and house typography.
@@ -65,7 +65,8 @@ try {
     assert.equal(report.items.length, 1);
     const [item] = report.items;
     assert.equal(item.phase, "hook");
-    assert.equal(item.frame, layoutFrames(fixture)[0].frame);
+    const hook = fixture.timeline.segments.find(({stage}) => stage === "hook");
+    assert.equal(item.frame, hook.startFrame + Math.min(fixture.render.fps, hook.durationFrames - 1));
     const frame = path.join(output, "layout-hook.png");
     assert.equal(item.pngSha256, sha256(readFileSync(frame)));
     assert.equal(item.validation.status, reject ? "failed" : "passed");

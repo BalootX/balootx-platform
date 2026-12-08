@@ -76,7 +76,7 @@ def approved_layout_table_sha256() -> str:
 
 
 def additional_layout_checkpoints(evidence: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
-    rows = evidence.get("additionalCheckpoints", [])
+    rows = evidence.get("additionalCheckpoints")
     if not isinstance(rows, list):
         raise ValueError("invalid additional layout checkpoints")
     checkpoints = {}

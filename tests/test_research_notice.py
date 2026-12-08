@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from PIL import Image
 import pytest
 
+from baloot_platform.video.remotion_renderer import decision_clip_checkpoints
 from scripts import remotion_image_parity, render_kickoff, render_research_notice as notice
 
 
@@ -43,19 +44,56 @@ def test_public_notice_profile_rejects_unapproved_changes(section, key, value, e
         notice.validate_approved_v4_public_profile(profile)
 
 
-def _fake_qualification(video, bundle_sha, files, table_bytes):
+def _notice_layout_bundle():
+    return {
+        "bundleSha256": "bundle-sha",
+        "timeline": {"segments": [
+            {"stage": stage, "durationFrames": 30, "startFrame": index * 30}
+            for index, stage in enumerate(notice.STAGES)
+        ]},
+        "render": {"fps": 30},
+        "presentation": {"majlis": {"research_notice": True}},
+        "scenes": [{"stage": "continuation", "layers": [{
+            "id": "public-lifecycle", "content": {"pauseBeforePlayIndex": 16, "plays": [{}] * 32},
+        }]}],
+    }
+
+
+def _fake_qualification(video, bundle, files, table_bytes):
     output = video.parent
     table = output / "layout-table.json"
     table.write_bytes(table_bytes)
     table_sha = notice._sha256(table)
     video_sha = notice._sha256(video)
+    bundle_sha = bundle["bundleSha256"]
+    plan = decision_clip_checkpoints(bundle, playback_evidence=True)
+    binding = {"mode": "qualification", "bundleSha256": bundle_sha, "tableSha256": table_sha}
+
+    def checkpoint(phase, frame, key, name):
+        png = output / name
+        if not png.exists():
+            png.write_bytes(phase.encode())
+        digest = notice._sha256(png)
+        files[key] = {"name": name, "sha256": digest}
+        return {"phase": phase, "frame": frame, "source": name, "pngSha256": digest, "binding": binding,
+                "validation": {"status": "passed", "tableSha256": table_sha}}
+
+    canonical = [
+        checkpoint(row["phase"], row["frame"], f"layout:{row['phase']}", f"{row['phase']}.png")
+        for row in plan["canonical"]
+    ]
+    canonical_frames = {row["frame"] for row in canonical}
+    additional = [
+        checkpoint(phase, frame, f"layout:frame-{frame}", f"layout-frame-{frame}.png")
+        for _, frame, phase, _ in plan["stills"] if frame not in canonical_frames
+    ]
     (output / "layout-evidence.json").write_text(json.dumps({
+        "schemaVersion": plan["layoutReceiptVersion"],
         "status": "passed", "videoSha256": video_sha,
-        "binding": {"mode": "qualification", "bundleSha256": bundle_sha, "tableSha256": table_sha},
+        "binding": binding, "items": canonical, "additionalCheckpoints": additional,
     }), encoding="utf-8")
-    phases = ("hook", "question", "reveal")
+    phases = [row["phase"] for row in canonical]
     names = {
-        **{f"layout:{phase}": f"{phase}.png" for phase in phases},
         "layoutTable": "layout-table.json",
         "layoutGeometry": "layout-evidence.json",
     }
@@ -88,13 +126,7 @@ def test_notice_writes_governed_artifacts_after_provenance_check(tmp_path, monke
     )
     bundle = SimpleNamespace(
         value={
-            "timeline": {
-                "segments": [
-                    {"stage": stage, "durationFrames": 30, "startFrame": index * 30}
-                    for index, stage in enumerate(notice.STAGES)
-                ]
-            },
-            "render": {"fps": 30},
+            **_notice_layout_bundle(),
             "localizations": {"video.notice.sentence": "sentence"},
             "identity": {"players": {"north": "N", "east": "E", "south": "S", "west": "W"}},
             "source": {"decisionReference": "fixture:1"},
@@ -139,7 +171,7 @@ def test_notice_writes_governed_artifacts_after_provenance_check(tmp_path, monke
             manifest.write_text(
                 json.dumps({
                     "files": files, "playbackEvidence": evidence,
-                    "layoutGeometry": _fake_qualification(video, bundle.bundle_sha256, files, approved_layout_bytes),
+                    "layoutGeometry": _fake_qualification(video, bundle.value, files, approved_layout_bytes),
                 }),
                 encoding="utf-8",
             )
@@ -625,13 +657,7 @@ def test_notice_selected_main_reaches_gates_with_selected_fixture(
 
     bundle = SimpleNamespace(
         value={
-            "timeline": {
-                "segments": [
-                    {"stage": stage, "durationFrames": 30, "startFrame": index * 30}
-                    for index, stage in enumerate(notice.STAGES)
-                ]
-            },
-            "render": {"fps": 30},
+            **_notice_layout_bundle(),
             "localizations": {"video.notice.sentence": "sentence"},
             "identity": {
                 "gameSerial": selection["identifier"],
@@ -693,7 +719,7 @@ def test_notice_selected_main_reaches_gates_with_selected_fixture(
                     "identity": bundle.value["identity"],
                     "files": files,
                     "playbackEvidence": evidence,
-                    "layoutGeometry": _fake_qualification(video, bundle.bundle_sha256, files, approved_layout_bytes),
+                    "layoutGeometry": _fake_qualification(video, bundle.value, files, approved_layout_bytes),
                 }),
                 encoding="utf-8",
             )
@@ -757,10 +783,10 @@ def test_notice_selected_main_reaches_gates_with_selected_fixture(
     video = output / "clip.mp4"
     measurement = {**manifest, "layoutGeometry": {**manifest["layoutGeometry"], "mode": "measurement"}}
     with pytest.raises(ValueError, match="permanently NEVER_POST"):
-        notice._release_layout(measurement, video, bundle.bundle_sha256)
+        notice._release_layout(measurement, video, bundle.value)
     (output / "layout-table.json").write_bytes(b"{ }\n")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        notice._release_layout(manifest, video, bundle.bundle_sha256)
+        notice._release_layout(manifest, video, bundle.value)
 
 
 @pytest.mark.parametrize(
@@ -784,10 +810,11 @@ def test_release_layout_rejects_mismatched_receipt_pins(tmp_path, approved_layou
         altered = json.loads(table_bytes)
         altered["rows"][0]["observedMaxWidth"] = 200
         table_bytes = json.dumps(altered).encode("utf-8")
-    geometry = _fake_qualification(video, "bundle-sha", files, table_bytes)
+    bundle = _notice_layout_bundle()
+    geometry = _fake_qualification(video, bundle, files, table_bytes)
     manifest = {"files": files, "layoutGeometry": geometry}
     if change != "widened-table":
-        notice._release_layout(manifest, video, "bundle-sha")
+        notice._release_layout(manifest, video, bundle)
     if change == "final-video":
         video.write_bytes(b"different final MP4")
     elif change == "table-file":
@@ -805,7 +832,7 @@ def test_release_layout_rejects_mismatched_receipt_pins(tmp_path, approved_layou
         files["layoutGeometry"]["sha256"] = geometry["evidenceSha256"] = notice._sha256(path)
 
     with pytest.raises(ValueError, match=error):
-        notice._release_layout(manifest, video, "bundle-sha")
+        notice._release_layout(manifest, video, bundle)
 
 
 def test_release_layout_retains_and_verifies_additional_checkpoint(tmp_path, approved_layout_bytes):
@@ -814,25 +841,26 @@ def test_release_layout_retains_and_verifies_additional_checkpoint(tmp_path, app
     for phase in ("hook", "question", "reveal"):
         (tmp_path / f"{phase}.png").write_bytes(phase.encode())
     files = {}
-    geometry = _fake_qualification(video, "bundle-sha", files, approved_layout_bytes)
+    bundle = _notice_layout_bundle()
+    geometry = _fake_qualification(video, bundle, files, approved_layout_bytes)
     receipt = tmp_path / files["layoutGeometry"]["name"]
     evidence = json.loads(receipt.read_bytes())
-    setup = tmp_path / "layout-frame-40.png"
-    setup.write_bytes(b"setup still")
-    png_sha = notice._sha256(setup)
-    evidence["additionalCheckpoints"] = [{
-        "phase": "setup", "frame": 40, "source": setup.name, "pngSha256": png_sha,
-        "binding": evidence["binding"],
-        "validation": {"status": "passed", "tableSha256": geometry["tableSha256"]},
-    }]
-    receipt.write_text(json.dumps(evidence), encoding="utf-8")
-    files["layoutGeometry"]["sha256"] = geometry["evidenceSha256"] = notice._sha256(receipt)
+    setup_row = next(row for row in evidence["additionalCheckpoints"] if row["phase"] == "setup")
+    setup = tmp_path / setup_row["source"]
     manifest = {"files": files, "layoutGeometry": geometry}
+    setup_key = f"layout:frame-{setup_row['frame']}"
+    setup_file = files.pop(setup_key)
     with pytest.raises(ValueError, match="checkpoint evidence does not match"):
-        notice._release_layout(manifest, video, "bundle-sha")
-    files["layout:frame-40"] = {"name": setup.name, "sha256": png_sha}
-    _, paths = notice._release_layout(manifest, video, "bundle-sha")
+        notice._release_layout(manifest, video, bundle)
+    files[setup_key] = setup_file
+    _, paths = notice._release_layout(manifest, video, bundle)
     assert setup in paths
     setup.write_bytes(b"changed setup still")
     with pytest.raises(ValueError, match="checkpoint binding mismatch"):
-        notice._release_layout(manifest, video, "bundle-sha")
+        notice._release_layout(manifest, video, bundle)
+
+    evidence["additionalCheckpoints"].remove(setup_row)
+    receipt.write_text(json.dumps(evidence), encoding="utf-8")
+    files["layoutGeometry"]["sha256"] = geometry["evidenceSha256"] = notice._sha256(receipt)
+    with pytest.raises(ValueError, match="checkpoint coverage is incomplete"):
+        notice._release_layout(manifest, video, bundle)

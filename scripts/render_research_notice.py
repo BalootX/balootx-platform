@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+from typing import Any, Mapping
 
 import yaml
 from PIL import Image, ImageDraw, ImageFont
@@ -27,13 +28,13 @@ from baloot_platform.core.rules import RuleBook
 from baloot_platform.research.exact_state import ExactStateNormalizerV1
 from baloot_platform.research.scenario_contracts import canonical_sha256
 from baloot_platform.video.media_validation import (
-    additional_layout_checkpoints,
     approved_layout_table_sha256,
     verified_layout_checkpoint,
 )
 from baloot_platform.video.remotion_renderer import (
     RemotionProfessionalRenderer,
     _json_write,
+    qualified_layout_checkpoints,
 )
 from baloot_platform.video.render_bundle import (
     APPROVED_V4_NO_NOTICE,
@@ -422,7 +423,7 @@ def _record_deal_manifest(
     return manifest
 
 
-def _release_layout(manifest: dict, video: Path, bundle_sha256: str) -> tuple[dict, list[Path]]:
+def _release_layout(manifest: dict, video: Path, bundle: Mapping[str, Any]) -> tuple[dict, list[Path]]:
     geometry = manifest.get("layoutGeometry") or {}
     if geometry.get("mode") == "measurement" or geometry.get("disposition") == "NEVER_POST":
         raise ValueError("layout measurement MP4 is permanently NEVER_POST")
@@ -434,17 +435,13 @@ def _release_layout(manifest: dict, video: Path, bundle_sha256: str) -> tuple[di
         geometry.get("status") != "passed"
         or geometry.get("mode") != "qualification"
         or geometry.get("phases") != dict.fromkeys(("hook", "question", "reveal"), "passed")
-        or geometry.get("bundleSha256") != bundle_sha256
+        or geometry.get("bundleSha256") != bundle["bundleSha256"]
         or geometry.get("videoSha256") != video_sha256
     ):
         raise ValueError("passed layoutGeometry bound to the exact MP4 and bundle is required")
     files = manifest["files"]
     paths = []
-    for key, pin in (
-        ("layoutTable", approved_sha256),
-        ("layoutGeometry", geometry["evidenceSha256"]),
-        *((f"layout:{phase}", files.get(f"layout:{phase}", {}).get("sha256")) for phase in geometry["phases"]),
-    ):
+    for key, pin in (("layoutTable", approved_sha256), ("layoutGeometry", geometry["evidenceSha256"])):
         name = files.get(key, {}).get("name", "")
         if not name or Path(name).name != name:
             raise ValueError("release layout evidence file is missing or invalid")
@@ -464,12 +461,12 @@ def _release_layout(manifest: dict, video: Path, bundle_sha256: str) -> tuple[di
     if (
         evidence.get("status") != "passed"
         or binding.get("mode") != "qualification"
-        or binding.get("bundleSha256") != bundle_sha256
+        or binding.get("bundleSha256") != bundle["bundleSha256"]
         or binding.get("tableSha256") != approved_sha256
         or evidence.get("videoSha256") != geometry["rendererVideoSha256"]
     ):
         raise ValueError("release layout checkpoint evidence does not match the qualification receipt")
-    for key, row in additional_layout_checkpoints(evidence).items():
+    for key, row in qualified_layout_checkpoints(evidence, bundle, playback_evidence=True).items():
         file = files.get(key, {})
         if file.get("name") != row.get("source") or file.get("sha256") != row.get("pngSha256"):
             raise ValueError("release layout checkpoint evidence does not match the qualification receipt")
@@ -574,7 +571,7 @@ def main(
         basename=basename, playback_evidence=True,
     )
     manifest = _record_deal_manifest(artifacts.manifest, selection, bundle, profile)
-    layout, layout_files = _release_layout(manifest, artifacts.video, bundle.bundle_sha256)
+    layout, layout_files = _release_layout(manifest, artifacts.video, bundle.value)
     rows = {row["checkpointPhase"]: row for row in manifest["playbackEvidence"]}
     segments = {row["stage"]: row for row in bundle.value["timeline"]["segments"]}
     # Thumbnail: the validated renderStill of the first, paused decision frame.

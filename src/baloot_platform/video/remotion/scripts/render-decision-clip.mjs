@@ -4,9 +4,9 @@ import process from "node:process";
 import {bundle} from "@remotion/bundler";
 import {openBrowser, renderMedia, renderStill, selectComposition} from "@remotion/renderer";
 import {bt709FfmpegOverride} from "./ffmpeg-profile.mjs";
-import {governedH264Options, parseValidatedRenderBundle} from "./render-options.mjs";
+import {governedH264Options, readDecisionClipCheckpoints} from "./render-options.mjs";
 import {createRenderOutput, writeRenderEvidence} from "./render-output.mjs";
-import {checkLayoutGeometry, fileSha256, layoutFrames, layoutMeasurementMarker, loadLayoutTable, pngHash, propsSha256, sha256} from "./layout-gate.mjs";
+import {checkLayoutGeometry, fileSha256, layoutMeasurementMarker, loadLayoutTable, pngHash, propsSha256, sha256} from "./layout-gate.mjs";
 
 const rendererRoot = process.cwd();
 const repositoryRoot = path.resolve(rendererRoot, "../../../..");
@@ -26,7 +26,8 @@ const stillsOnly = process.env.BALOOTX_STILLS_ONLY === "1";
 const playbackEvidence = !layoutOnly && process.env.BALOOTX_PLAYBACK_EVIDENCE === "1";
 const chromiumOptions = process.platform === "linux" ? {enableMultiProcessOnLinux: true} : undefined;
 const inputBytes = await readFile(inputPath);
-const bundleData = parseValidatedRenderBundle(inputBytes);
+const plan = readDecisionClipCheckpoints(inputBytes, layoutOnly ? "layout" : playbackEvidence ? "playback" : "full");
+const bundleData = JSON.parse(inputBytes.toString("utf8"));
 const qualifyLayout = bundleData.presentation?.majlis?.research_notice === true;
 if (measure && (!qualifyLayout || stillsOnly)) throw new Error("layout measurement requires a red notice MP4");
 if (hookOnly && (!qualifyLayout || bundleData.exportPreset !== "decision_clip")) {
@@ -37,7 +38,7 @@ const table = qualifyLayout ? await loadLayoutTable({
   file: process.env.BALOOTX_LAYOUT_TABLE,
   expectedSha256: process.env.BALOOTX_LAYOUT_TABLE_SHA256,
 }) : null;
-const geometryFrames = table ? layoutFrames(bundleData).filter(({phase}) => !hookOnly || phase === "hook") : [];
+const geometryFrames = table ? plan.canonical.filter(({phase}) => !hookOnly || phase === "hook") : [];
 const layoutBinding = table && {
   mode: measure ? "measurement" : "qualification",
   bundleFileSha256: sha256(inputBytes),
@@ -45,7 +46,8 @@ const layoutBinding = table && {
   tableSha256: table.tableSha256,
 };
 const layoutEvidence = table && {
-  schemaVersion: 1, status: "running", binding: {...layoutBinding, propsSha256: propsSha256(bundleData)}, items: [],
+  schemaVersion: layoutOnly ? 1 : plan.layoutReceiptVersion,
+  status: "running", binding: {...layoutBinding, propsSha256: propsSha256(bundleData)}, items: [],
   ...(!layoutOnly ? {additionalCheckpoints: []} : {}),
   ...(measure ? {disposition: "NEVER_POST", postingAuthorized: false} : {}),
   ...(hookOnly ? {scope: "hook", postingAuthorized: false} : {}),
@@ -102,59 +104,9 @@ const serveUrl = await bundle({
 const browser = await openBrowser("chrome", {chromiumOptions});
 try {
 const composition = await selectComposition({serveUrl, id: "ProfessionalDecisionClip", inputProps, chromiumOptions, puppeteerInstance: browser});
-const middleFrame = stage => segment(stage).startFrame + Math.floor(segment(stage).durationFrames / 2);
-const continuationScene = bundleData.scenes.find(scene => scene.stage === "continuation");
-const lifecycle = continuationScene?.layers.find(layer => layer.id === "public-lifecycle")?.content;
-const allPlays = lifecycle?.plays ?? lifecycle?.completedTricks?.flatMap(trick => trick.plays ?? []) ?? [];
-const pause = lifecycle?.pauseBeforePlayIndex;
-if (playbackEvidence && (allPlays.length !== 32 || !Number.isInteger(pause) || pause < 1 || pause >= 32)) {
-  throw new Error("decision-clip playback checks require a complete trace and an interior play decision");
-}
-const completeReplay = timeline.segments.some(row => row.stage === "replay");
-const replayCheckpoints = () => {
-  // Mirrors _complete_replay_checkpoints in remotion_renderer.py.
-  const half = Math.floor(pause / 2);
-  const sample = Math.max(1, half - (half % 4 === 0 ? 1 : 0));
-  const setupActions = (lifecycle?.bidHistory?.length ?? 0) + 1 + (lifecycle?.escalationHistory?.length ?? 0);
-  const [hook, setup, replay] = ["hook", "setup", "replay"].map(segment);
-  const toRoundEnd = timeline.segments.some(row => row.stage === "outcome");
-  const tail = toRoundEnd ? [
-    // First remaining play landed (the answer), then the round's final score.
-    ["06-continuation", segment("continuation").startFrame + Math.min(segment("continuation").durationFrames - 1,
-      Math.ceil(segment("continuation").durationFrames / (32 - pause)) - 1), "continuation", pause + 1],
-    ["07-outcome", middleFrame("outcome"), "outcome", 32],
-  ] : [
-    ["06-hold", segment("hold").startFrame + segment("hold").durationFrames - 1, "hold", pause + 1],
-  ];
-  return [
-    ["01-hook", hook.startFrame + Math.min(bundleData.render.fps, hook.durationFrames - 1), "hook", pause],
-    ["02-setup", setup.startFrame + Math.floor(setup.durationFrames / (2 * Math.max(1, setupActions))), "setup", 0],
-    ["03-replay", replay.startFrame + Math.ceil((sample * replay.durationFrames) / pause) - 1, "replay", sample],
-    ["04-decision", middleFrame("question"), "question", pause],
-    ["05-reveal", middleFrame("reveal"), "reveal", pause],
-    ...tail,
-  ];
-};
-const continuation = completeReplay || layoutOnly ? undefined : segment("continuation");
-const firstContinuationFrame = continuation ? continuation.startFrame + Math.min(continuation.durationFrames - 1,
-  Math.max(0, Math.ceil(continuation.durationFrames / Math.max(1, allPlays.length - pause)) - 1)) : 0;
 const layoutStills = geometryFrames.map(({phase, frame}) => [`layout-${phase}`, frame, phase]);
-const checkpoints = layoutOnly ? layoutStills : completeReplay ? replayCheckpoints() : [
-  ["01-hook", 0],
-  ["02-rewind", middleFrame("rewind")],
-  ["03-context", segment("context").startFrame + segment("context").durationFrames - 1, "context", pause],
-  ["04-decision", middleFrame("question"), "question", pause],
-  ["05-reveal", middleFrame("reveal"), "reveal", pause],
-  ["06-continuation", playbackEvidence ? firstContinuationFrame : middleFrame("continuation"), "continuation", pause + 1],
-  ...(playbackEvidence ? [["07-continuation-end", continuation.startFrame + continuation.durationFrames - 1, "continuation_end", 32]] : []),
-  ...(playbackEvidence && timeline.segments.some(row => row.stage === "outcome")
-    ? [["08-outcome", middleFrame("outcome"), "outcome", 32]] : []),
-];
+const checkpoints = layoutOnly ? layoutStills : plan.stills;
 const evidence = [];
-if (!layoutOnly) {
-  checkpoints.push(...layoutStills.filter(([, frame]) =>
-    !checkpoints.some(([, existingFrame]) => frame === existingFrame)));
-}
 for (const [name, frame, phase, completedPlayCount] of checkpoints) {
   let renderedDom;
   let geometry;
@@ -164,7 +116,7 @@ for (const [name, frame, phase, completedPlayCount] of checkpoints) {
       && frame < segment.startFrame + segment.durationFrames)?.stage,
   };
   if (geometryFrame && !geometryFrame.phase) throw new Error(`layout gate frame ${frame}: missing timeline phase`);
-  const capturePlayback = playbackEvidence && phase && completedPlayCount !== undefined;
+  const capturePlayback = playbackEvidence && phase && Number.isInteger(completedPlayCount);
   const stillProps = {
     ...inputProps,
     ...(capturePlayback || geometryFrame ? {capturePlaybackDom: true} : {}),
@@ -209,7 +161,10 @@ for (const [name, frame, phase, completedPlayCount] of checkpoints) {
   }
 }
 if (table) {
-  if (layoutEvidence.items.length !== geometryFrames.length) throw new Error("layout checkpoints missing");
+  if (layoutEvidence.items.length !== geometryFrames.length
+      || (!layoutOnly && layoutEvidence.items.length + layoutEvidence.additionalCheckpoints.length !== checkpoints.length)) {
+    throw new Error("layout checkpoints missing");
+  }
   layoutEvidence.items = geometryFrames.map(({phase}) => layoutEvidence.items.find(row => row.phase === phase));
   layoutEvidence.status = "stills_passed";
   await saveLayout();
