@@ -11,6 +11,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from ci.critical_review import pull_request_merge
+from ci import flaky_quarantine
 from scripts.run_heavy_pytest import HEAVY_SHARDS, validate_union
 from scripts.run_isolated_pytest import fast_files, node_sharded_files, validate_shards
 
@@ -121,6 +122,7 @@ def scoped_plan(paths: set[str]) -> dict | None:
     if has_repository_reference(documents, changed_tests):
         return None
     tests.update(changed_tests)
+    tests.update(node.split("::", 1)[0] for node in flaky_quarantine.load(ROOT))
     if tests:
         history = json.loads((ROOT / HISTORY).read_bytes())
         seconds = history["shardSeconds"]

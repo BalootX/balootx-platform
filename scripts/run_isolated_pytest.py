@@ -83,6 +83,14 @@ def job_seconds_remaining(fallback: int) -> int:
     return max(0, int(int(deadline) - time.time()))
 
 
+def quarantined_call(node: str, event: dict) -> bool:
+    if event["outcome"] != "quarantined":
+        return False
+    from ci import flaky_quarantine
+
+    return os.environ.get(flaky_quarantine.ENABLED) == "1" and flaky_quarantine.allows_call_failure(node, event)
+
+
 def validate_execution(execution: dict, expected_skips: dict | None = None, *, expected_deselections=()) -> dict:
     if (execution["exitstatus"] not in (0, 1) or execution["collectionIssues"]
             or sorted(execution["deselected"]) != sorted(expected_deselections)):
@@ -105,7 +113,7 @@ def validate_execution(execution: dict, expected_skips: dict | None = None, *, e
             if outcome == "skipped":
                 if phase not in {"setup", "call"} or expected_skips.get(node) != (phase, event.get("skipReason")):
                     raise ValueError(f"unexpected pytest skip in {phase}: {node}: {event.get('skipReason')}")
-            elif outcome != "passed":
+            elif outcome != "passed" and not quarantined_call(node, event):
                 if not is_known(node, event):
                     raise ValueError(f"incomplete or failed test phases: {node}")
                 known.append(node)

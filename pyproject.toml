@@ -61,7 +61,10 @@ where = ["src"]
 addopts = "-q"
 testpaths = ["tests"]
 pythonpath = ["src"]
-markers = ["real_clock: test intentionally exercises wall-clock, timeout, CPU, or cancellation behavior"]
+markers = [
+  "real_clock: test intentionally exercises wall-clock, timeout, CPU, or cancellation behavior",
+  "quarantine_protected: test enforces a rule that must always block CI",
+]
 
 [tool.setuptools.package-data]
 "baloot_platform.video" = [

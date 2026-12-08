@@ -1,4 +1,4 @@
-Follows engineering standard r51.
+Follows engineering standard r53.
 
 # BalootX delivery
 
@@ -80,7 +80,15 @@ The main ruleset's CodeQL rule evaluates each PR at admission and blocks new hig
 
 The concurrency key uses the PR number to keep same-named branches from different forks in separate groups. A new run supersedes only the same PR's older run. Every other CI run has its own group.
 
-Fix failed checks at the source and link the reproduction, log, trace or measurement that identifies the cause in the issue or PR. Do not rerun failures, widen deadlines or skip tests to get CI green. Keep real defects out of quarantine lists and known-failure entries. Keep authorization, privacy, migration and concurrency tests. Removing a test that only detects change requires two weeks of evidence. Follow the [test data and service rules](AGENTS.md#data-safety). Pin actions by full commit SHA, keep workflow defaults read-only, and grant writes only to jobs that need them. Keep secrets off fork runs and untrusted code off privileged triggers. A new `tests/test_*.py` file needs both `seconds` and `shardSeconds` entries in [.github/python-test-durations.json](.github/python-test-durations.json).
+Fix failed checks at the source and link the reproduction, log, trace or measurement that identifies the cause in the issue or PR. Do not rerun failures, widen deadlines or skip tests to get CI green. Fix or revert real defects. Use the quarantine only for proven flakes. Keep authorization, privacy, migration and concurrency tests. Removing a test that only detects change requires two weeks of evidence. Follow the [test data and service rules](AGENTS.md#data-safety). Pin actions by full commit SHA, keep workflow defaults read-only, and grant writes only to jobs that need them. Keep secrets off fork runs and untrusted code off privileged triggers. A new `tests/test_*.py` file needs both `seconds` and `shardSeconds` entries in [.github/python-test-durations.json](.github/python-test-durations.json).
+
+### Flaky-test quarantine
+
+Record a proven pytest flake in [ci/flaky-quarantine.json](ci/flaky-quarantine.json) under the [engineering standard’s CI/CD rule](AGENTS.md#links). Use the exact `nodeid`, a `bug` link to a High Bug issue with an owner and due date, and the UTC `added` and `expires` dates. The `reason` records a `summary`, the `commit` SHA, and the `passedRun` and `failedRun` links for that commit. The reviewer verifies the Bug and run evidence. The validator requires the expiry to be 14 days after addition and caps the list at ten entries.
+
+Regular CI keeps each listed file in its PR plan or full profile. The job summary reports the outcome and Bug link. Active call failures keep their traceback and phase receipt and stop blocking. Setup and teardown failures still block. At midnight UTC on `expires`, the node’s failures block again automatically. Delivery’s daily check removes or escalates expired entries.
+
+The validator protects the Python enforcement files linked from [Project limits](AGENTS.md#project-limits), CI control tests, and paths or node names matching the protected categories in the [validator](ci/flaky_quarantine.py). Mark a test that covers authorization, privacy, migration, concurrency or a project safety rule with `@pytest.mark.quarantine_protected` when its name and path do not identify that coverage. Pytest refuses entries for marked nodes at collection.
 
 ### Main fast guard
 
@@ -98,7 +106,7 @@ G4.1 qualifies the GitHub default CodeQL setup using two independent provider re
 
 Before and after signing, CI verifies that protected main still points to the scheduled SHA and that the latest records in both CodeQL streams agree across the read of open high and critical alerts. The runtime must verify its attestation against the scheduled source, workflow and run attempt. The verified signing certificate must identify a GitHub-hosted runner. Drift, incomplete or ambiguous provider evidence, or an open high or critical alert holds promotion. The `tier3-lkgr-runtime` artifact records the final alert observation alongside the rollup, provider job and artifact evidence, and archive and attestation digests. Qualify receipt by DEV when the environment resumes.
 
-BalootX QA files a Kind Bug issue titled `Nightly full suite red: <date>` the same day for red, missing or partial results, with the run link when available. Treat flaky failures as High-priority bugs and fix or revert them. The retired producer and pickup receipts are historical. Record the first actual scheduled result and cadence evidence on [#109](https://github.com/BalootX/balootx-platform/issues/109). [Retired pickup record](https://github.com/BalootX/balootx-platform/issues/140#issuecomment-7282722080)
+BalootX QA files a Kind Bug issue titled `Nightly full suite red: <date>` the same day for red, missing or partial results, with the run link when available. Route proven flakes through the [quarantine](#flaky-test-quarantine) while fixing their cause. The retired producer and pickup receipts are historical. Record the first actual scheduled result and cadence evidence on [#109](https://github.com/BalootX/balootx-platform/issues/109). [Retired pickup record](https://github.com/BalootX/balootx-platform/issues/140#issuecomment-7282722080)
 
 ### Test coverage
 

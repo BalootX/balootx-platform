@@ -16,7 +16,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.run_isolated_pytest import (
-    clear_outputs, isolated_environment, job_seconds_remaining, node_sharded_files, resource_snapshot,
+    clear_outputs, isolated_environment, job_seconds_remaining, node_sharded_files, quarantined_call, resource_snapshot,
 )
 
 HEAVY_SHARDS = 2
@@ -38,9 +38,10 @@ def pytest_collectreport(report):
 
 
 def pytest_runtest_logreport(report):
-    event = {"phase": report.when, "outcome": report.outcome,
+    outcome = "quarantined" if getattr(report, "quarantined_failure", False) else report.outcome
+    event = {"phase": report.when, "outcome": outcome,
              "xfail": hasattr(report, "wasxfail"), "seconds": report.duration}
-    if report.outcome == "failed":
+    if outcome in {"failed", "quarantined"}:
         event["longrepr"] = str(report.longrepr)
     elif report.outcome == "skipped" and isinstance(report.longrepr, tuple):
         event["skipReason"] = report.longrepr[2].removeprefix("Skipped: ")
@@ -80,7 +81,8 @@ def validate_execution(selected: list[str], execution: dict) -> None:
     for node in selected:
         phases = execution["reports"][node]
         if ([event["phase"] for event in phases] != ["setup", "call", "teardown"] or
-                any(event["outcome"] != "passed" or event["xfail"] for event in phases)):
+                any((event["outcome"] != "passed" or event["xfail"])
+                    and not quarantined_call(node, event) for event in phases)):
             raise ValueError(f"node did not pass exactly once without skipping: {node}")
 
 

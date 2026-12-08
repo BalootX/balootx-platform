@@ -7,6 +7,9 @@ on:
 permissions:
   contents: read
 
+env:
+  BALOOT_CI_FLAKY_QUARANTINE: '1'
+
 concurrency:
   group: main-fast-guard
   cancel-in-progress: true
