@@ -460,8 +460,7 @@ test("the calibration table qualifies exact red notice checkpoints and excludes 
   const measurementTable = await loadLayoutTable({measure: true, ...override});
   assert.equal(measurementTable.tableSha256, override.expectedSha256);
   const isolated = await isolateLayoutGate(t);
-  const calibrated = {...widened, rows: widened.rows.map(row => ({...row, observedMaxWidth: 167.578125}))};
-  const repinnedBytes = Buffer.from(JSON.stringify(calibrated));
+  const repinnedBytes = Buffer.concat([table.bytes, Buffer.from("\n")]);
   writeFileSync(isolated.table, repinnedBytes);
   writeFileSync(isolated.pin, JSON.stringify({schemaVersion: 1, tableSha256: sha256(repinnedBytes)}));
   const repinnedTable = await isolated.gate.loadLayoutTable();
@@ -521,6 +520,10 @@ test("the calibration table qualifies exact red notice checkpoints and excludes 
     const repinnedBinding = {...binding, tableSha256: repinnedTable.tableSha256};
     const touching = structuredClone(row);
     Object.assign(touching.roles.buyerBadge.items[0], rect(200, 436.1748046875, 167.578125, 50));
+    const approvedContact = checkLayoutGeometry(touching, expected, table);
+    assert.equal(approvedContact.status, "passed");
+    assert.equal(approvedContact.tableSha256, sha256(table.bytes));
+    assert.deepEqual(approvedContact.designedAdjacencies.map(({width, height}) => [width, height]), [[167.578125, 3.8251953125]]);
     const contact = isolated.gate.checkLayoutGeometry(
       {...touching, binding: repinnedBinding}, {...expected, binding: repinnedBinding}, repinnedTable,
     );

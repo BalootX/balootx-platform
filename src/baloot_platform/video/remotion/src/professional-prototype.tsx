@@ -370,9 +370,9 @@ const destinationTransform: Record<Seat, string> = {
   east: "translate(19%, -49%) rotate(7deg)",
   south: "translate(-50%, -9%) rotate(1deg)",
 };
-// Keep entering cards inside the rug and out of the side-seat lanes.
+// Leave at least 33 px to the rug edge even at entry on the shorter notice layout.
 const entryOffset: Record<Seat, [number, number]> = {
-  north: [0, -64],
+  north: [0, -54],
   west: [-44, 0],
   east: [44, 0],
   south: [0, 60],

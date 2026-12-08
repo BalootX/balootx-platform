@@ -137,8 +137,9 @@ function checkNonDecisionLayout(geometry, expected, {bounds}) {
 function assertCardFlight({bounds, trickState}, {cardId, seat, progress}) {
   assert.equal(trickState.clipOverflow, "hidden", "the table clip edge is measured");
   assert.equal(trickState.collectionProgress, 0, "entry is sampled before trick collection");
-  assert.ok(Math.abs(trickState.playProgress - progress) < 1e-6, "the intended flight progress is rendered");
+  assert.equal(trickState.playProgress, progress, `${seat} renders the intended flight progress`);
   assert.equal(trickState.cardIds.at(-1), String(cardId), `${seat} entry card identity`);
+  assert.equal(bounds.played.length, trickState.cardIds.length, `${seat} entering card is visible and measured`);
   const card = bounds.played.at(-1);
   const [clip] = bounds.table;
   const margins = {top: card.top - clip.top, right: clip.right - card.right,
@@ -211,12 +212,18 @@ const playsFrom = fixture => {
   return lifecycle.plays ?? lifecycle.completedTricks.flatMap(trick => trick.plays);
 };
 
-function flightCheckpoints(fixture) {
+function flightReplay(fixture) {
   const replay = fixture.timeline.segments.find(segment => segment.stage === "replay");
   const pause = layer(fixture, "context", "public-lifecycle").pauseBeforePlayIndex;
   const replayCount = pause - Number(fixture.timeline.segments.some(segment => segment.stage === "context"));
   assert.ok(replayCount >= 4, "the replay samples four different seats");
+  return {replay, replayCount};
+}
+
+function flightCheckpoints(fixture) {
+  const {replay, replayCount} = flightReplay(fixture);
   const interval = replay.durationFrames / replayCount;
+  assert.ok(Number.isInteger(interval), "each entry must start on a renderable frame at progress 0");
   const {flightFrames, collectionStart} = playbackMotionTiming(interval, fixture.presentation.motion);
   const plays = playsFrom(fixture).slice(0, 4);
   assert.equal(new Set(plays.map(({seat}) => seat)).size, 4, "one flight per seat");
@@ -225,9 +232,9 @@ function flightCheckpoints(fixture) {
     const start = replay.startFrame + index * interval;
     const checkpoints = [0, 0.5, 0.9, 1].map(target => {
       // Round intermediate samples toward the start so 90% stays in flight.
-      const targetFrame = start + flightFrames * target;
-      const frame = target === 0 || target === 1 ? Math.ceil(targetFrame) : Math.floor(targetFrame);
-      const progress = Math.min(1, (frame - start) / flightFrames);
+      const elapsed = Math.floor(flightFrames * target);
+      const frame = start + elapsed;
+      const progress = elapsed / flightFrames;
       assert.ok(frame <= start + collectionStart, "entry ends before trick collection");
       return {phase: "replay", frame, samples: [`flight-${target * 100}%`], buyerVisible: true,
         flight: {seat: visualSeat(seat), cardId: card.id, progress}};
@@ -235,6 +242,22 @@ function flightCheckpoints(fixture) {
     assert.equal(new Set(checkpoints.map(({frame}) => frame)).size, checkpoints.length, "four distinct flight samples per seat");
     return checkpoints;
   });
+}
+
+function alignFlagshipFlightFrames(fixture) {
+  const {replay, replayCount} = flightReplay(fixture);
+  const question = fixture.timeline.segments.find(({stage}) => stage === "question");
+  // Move only the replay/question boundary in this fixture so every card starts at progress 0.
+  const replayFrames = Math.round(replay.durationFrames / replayCount) * replayCount;
+  const shift = replayFrames - replay.durationFrames;
+  replay.durationFrames = replayFrames;
+  replay.durationTime.numerator = replayFrames;
+  question.startFrame += shift;
+  question.startTime.numerator = question.startFrame;
+  question.durationFrames -= shift;
+  question.durationTime.numerator = question.durationFrames;
+  const {timelineSha256: _, ...timeline} = fixture.timeline;
+  fixture.timeline.timelineSha256 = sha256(JSON.stringify(canonical(timeline)));
 }
 
 async function measureFourthToPlay(name, template, longName) {
@@ -287,6 +310,7 @@ try {
   const prototype = await readFile(path.join(repository, "outputs/professional-video-prototypes/render-bundle-hooked_flagship.json"));
   const {bundleSha256: _, ...flagship} = parseValidatedRenderBundle(prototype);
   flagship.presentation.majlis.research_notice = true;
+  alignFlagshipFlightFrames(flagship);
   const serialized = JSON.stringify({...flagship, bundleSha256: sha256(JSON.stringify(canonical(flagship)))});
   await writeRenderEvidence(path.join(output, "flagship-bundle.json"), serialized);
   const flagshipFrames = layoutFrames(flagship).map(checkpoint => ({...checkpoint, samples: ["steady"]}));
