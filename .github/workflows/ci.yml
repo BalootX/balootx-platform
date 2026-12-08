@@ -251,10 +251,10 @@ jobs:
           python -m pytest -s tests/test_v8_identity_sakka.py -k identity_pagination_large_lists_and_plans
 
   foundry:
-    needs: plan
+    needs: [plan, python-wheelhouse]
     outputs:
       dev-artifact-id: ${{ steps.dev-foundry-upload.outputs.artifact-id }}
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.foundry == 'true' }}
+    if: needs.plan.outputs.foundry == 'true'
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-3
     timeout-minutes: 10
@@ -271,25 +271,36 @@ jobs:
         id: playwright-output
         run: printf 'path=%s/foundry-playwright-output\n' "$RUNNER_TEMP" >> "$GITHUB_OUTPUT"
       - *py313
-      - if: needs.plan.outputs.full == 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-${{ runner.arch }}-pip-3.13-${{ hashFiles('pyproject.toml') }}
-      - if: needs.plan.outputs.full == 'true'
-        name: Install the full Foundry Python runtime
-        working-directory: .
+      - name: Require the Python wheelhouse artifact ID
+        env:
+          WHEELHOUSE_ARTIFACT_ID: ${{ needs.python-wheelhouse.outputs.foundry-wheels-id }}
         shell: bash
         run: |
+          if ! [[ "$WHEELHOUSE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo '::error::Expected a numeric Python wheelhouse artifact ID.'
+            exit 1
+          fi
+      - uses: &download-artifact actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.python-wheelhouse.outputs.foundry-wheels-id }}
+          path: &wheelhouse-path ${{ runner.temp }}/wheelhouse
+          digest-mismatch: error
+      - name: Install Foundry Python from the run-local wheels
+        working-directory: .
+        shell: bash
+        run: &install-ci-wheels |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          runtime="$RUNNER_TEMP/foundry-venv"
+          runtime="$RUNNER_TEMP/ci-venv"
           python -P -m venv "$runtime"
-          "$runtime/bin/python" -I -m pip install '.[dev,grpc,security]'
+          # Ignore checkout metadata on PYTHONPATH and install the complete wheel set as-is.
+          "$runtime/bin/python" -I -m pip install --no-index --no-deps "$RUNNER_TEMP"/wheelhouse/*.whl
+          "$runtime/bin/python" -I -m pip check
+          "$runtime/bin/python" -I -c 'from importlib.metadata import version; print(version("baloot-platform"))'
+      - name: Activate the Foundry Python runtime
+        run: |
+          runtime="$RUNNER_TEMP/ci-venv"
           printf '%s\n' "$runtime/bin" >> "$GITHUB_PATH"
           printf 'VIRTUAL_ENV=%s\n' "$runtime" >> "$GITHUB_ENV"
-      - if: needs.plan.outputs.full == 'false'
-        working-directory: .
-        run: python -m pip install -e '.[dev,grpc,security]'
       - &node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -502,12 +513,14 @@ jobs:
 
   python-wheelhouse:
     needs: plan
-    if: needs.plan.outputs.full == 'true'
+    if: needs.plan.outputs.foundry == 'true'
     runs-on: ubuntu-24.04
     concurrency: &hosted-matrix
       group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}
       queue: max
     timeout-minutes: 10
+    outputs:
+      foundry-wheels-id: ${{ steps.foundry-wheels.outputs.artifact-id }}
     strategy:
       fail-fast: false
       matrix:
@@ -523,25 +536,41 @@ jobs:
         with: &pip-cache
           path: ~/.cache/pip
           key: ${{ runner.os }}-${{ runner.arch }}-pip-${{ matrix.python }}-${{ hashFiles('pyproject.toml') }}
-      - name: Build wheels and install the run-local Python runtime
+      - name: Build wheels from the exact checkout
         shell: bash
         run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python -P -m pip wheel --wheel-dir "$RUNNER_TEMP/wheelhouse" '.[dev,grpc,security]'
-          python -P -m venv "$RUNNER_TEMP/ci-venv"
-          # Setuptools leaves source metadata on PYTHONPATH during the wheel build.
-          "$RUNNER_TEMP/ci-venv/bin/python" -I -m pip install --no-index "$RUNNER_TEMP"/wheelhouse/*.whl
-          "$RUNNER_TEMP/ci-venv/bin/python" -I -c 'from importlib.metadata import version; print(version("baloot-platform"))'
-          tar -C "$RUNNER_TEMP" -cf - ci-venv | gzip -1 > "$RUNNER_TEMP/python-runtime.tar.gz"
+      - name: Install the run-local Python runtime
+        if: needs.plan.outputs.full == 'true'
+        shell: bash
+        run: *install-ci-wheels
       - name: Verify OR-Tools in the installed runtime
+        if: needs.plan.outputs.full == 'true'
         run: |
           "$RUNNER_TEMP/ci-venv/bin/python" -I -c 'from ortools.sat.python import cp_model; cp_model.CpModel()'
+      - name: Archive the installed Python runtime
+        if: needs.plan.outputs.full == 'true'
+        shell: bash
+        run: tar -C "$RUNNER_TEMP" -cf - ci-venv | gzip -1 > "$RUNNER_TEMP/python-runtime.tar.gz"
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: *pip-cache
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: needs.plan.outputs.full == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-runtime-${{ matrix.python }}
           path: ${{ runner.temp }}/python-runtime.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - name: Retain the wheelhouse for Foundry
+        id: foundry-wheels
+        if: needs.plan.outputs.foundry == 'true' && matrix.python == '3.13'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-wheels-${{ matrix.python }}-${{ github.run_attempt }}
+          path: *wheelhouse-path
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
@@ -783,7 +812,7 @@ jobs:
           sudo env DEBIAN_FRONTEND=noninteractive dpkg --skip-same-version --install "${packages[@]}"
           ffmpeg -version
           ffprobe -version
-      - uses: &download-artifact actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: *download-artifact
         with:
           name: python-runtime-${{ matrix.python }}
           path: ${{ runner.temp }}
