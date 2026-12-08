@@ -13,15 +13,27 @@ from jsonschema import Draft202012Validator
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def settings() -> dict:
-    config = json.loads((ROOT / ".github/ci-settings.json").read_bytes())
-    schema = json.loads((ROOT / "ci/ci-settings.schema.json").read_bytes())
+def load_config(path: str, schema_path: str) -> dict:
+    config = json.loads((ROOT / path).read_bytes())
+    schema = json.loads((ROOT / schema_path).read_bytes())
     Draft202012Validator.check_schema(schema)
     Draft202012Validator(schema).validate(config)
     return config
 
 
-def check_lane(config: dict, pulls: list[dict], number: int) -> None:
+def settings() -> dict:
+    config = load_config(".github/ci-settings.json", "ci/ci-settings.schema.json")
+    task_names = [row["name"] for row in config.get("tasks", [])]
+    if len(task_names) != len(set(task_names)):
+        raise ValueError("CI setting tasks must have unique names.")
+    return config
+
+
+def limits() -> dict:
+    return load_config("ci/hosted-limits.json", "ci/hosted-limits.schema.json")
+
+
+def check_lane(config: dict, limit: int, pulls: list[dict], number: int) -> None:
     allowed = {f"lane:{lane}" for lane in config["lanes"]}
     by_number = {
         pr["number"]: [label["name"] for label in pr["labels"] if label["name"].startswith("lane:")]
@@ -34,7 +46,6 @@ def check_lane(config: dict, pulls: list[dict], number: int) -> None:
         raise ValueError(f"PR #{number} requires exactly one configured lane label.")
     counts = Counter(label for labels in by_number.values() for label in set(labels) & allowed)
     lane = labels[0]
-    limit = config["open_pr_limit"]
     if counts[lane] > limit:
         raise ValueError(f"{lane} has {counts[lane]} open PRs including drafts. Its limit is {limit}.")
 
@@ -44,6 +55,7 @@ def main() -> None:
     parser.add_argument("--pr", type=int)
     args = parser.parse_args()
     config = settings()
+    limit = limits()["open_pr_limit"]
     if args.pr is not None:
         repo = os.environ["GITHUB_REPOSITORY"]
         output = subprocess.check_output(
@@ -51,7 +63,7 @@ def main() -> None:
             timeout=30,
         )
         pulls = [pr for page in json.loads(output) for pr in page]
-        check_lane(config, pulls, args.pr)
+        check_lane(config, limit, pulls, args.pr)
 
 
 if __name__ == "__main__":

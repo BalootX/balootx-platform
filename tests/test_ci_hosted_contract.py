@@ -4022,7 +4022,7 @@ def test_hosted_workflows_give_main_and_merge_groups_four_separate_slots(root):
     assert used_slots == set(range(1, 5))
     for family in ("producer", "media"):
         assert mapping[family][:8] == [1, 2, 3, 4] * 2 and set(mapping[family][8:]) == {4}
-    config = json.loads((root / ".github/ci-settings.json").read_bytes())
+    config = pr_hygiene.limits()
     steps = yaml.safe_load((workflow_dir / "ci.yml").read_bytes())["jobs"]["plan"]["steps"]
     pr_slots = int(next(step["env"]["PR_HOSTED_SLOT_COUNT"] for step in steps if step.get("id") == "plan"))
     screen_groups = ("push", "main", "pull_request", "merge_group")
@@ -4303,7 +4303,7 @@ def test_one_run_fits_the_project_hosted_pool(root):
             best = max(best, width(jobs[name], is_pr) + peak(index + 1, chosen | {name}, names, is_pr))
         return best
     full = jobs.keys() - {"python-affected", "viewer-seat-proof", "qa-journey"}
-    pool = json.loads((root / ".github/ci-settings.json").read_bytes())["pool"]
+    pool = pr_hygiene.limits()["pool"]
     assert peak(0, frozenset(), sorted(full), True) <= pool
     assert peak(0, frozenset(), sorted(full - {"dependency-review", "python-version-smoke"}), False) <= pool
 
@@ -4323,11 +4323,12 @@ def test_hygiene_counts_drafts_and_requires_one_configured_lane(labels, other_pr
     ]
     pulls = [current, *drafts, {"number": 99, "labels": [{"name": "lane:qa"}]}]
     config = pr_hygiene.settings()
+    limit = pr_hygiene.limits()["open_pr_limit"]
     if error is None:
-        pr_hygiene.check_lane(config, pulls, 1)
+        pr_hygiene.check_lane(config, limit, pulls, 1)
     else:
         with pytest.raises(ValueError, match=error):
-            pr_hygiene.check_lane(config, pulls, 1)
+            pr_hygiene.check_lane(config, limit, pulls, 1)
 
 
 def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):

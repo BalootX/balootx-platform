@@ -5,6 +5,8 @@
     "hostedCICapacityAndLanes": {
       "owner": ".github/ci-settings.json",
       "schema": "ci/ci-settings.schema.json",
+      "repositoryLimits": "ci/hosted-limits.json",
+      "repositoryLimitsSchema": "ci/hosted-limits.schema.json",
       "validation": "ci/pr_hygiene.py",
       "criticalPaths": "ci/critical-paths.json"
     },
