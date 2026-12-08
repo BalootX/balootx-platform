@@ -1,6 +1,7 @@
 """Require an App-recorded review for critical paths and test coverage changes."""
 
 import ast
+from functools import partial
 from hashlib import sha256
 import json
 import os
@@ -93,11 +94,11 @@ def video_presentation_exclusions(config, commit):
     return exclusions
 
 
-def read_pinned_video_source(commit, path, digest):
-    entry = git("ls-tree", "-z", commit, "--", path)
+def read_pinned_video_source(read_git, commit, path, digest):
+    entry = read_git("ls-tree", "-z", commit, "--", path)
     if not entry.startswith((b"100644 blob ", b"100755 blob ")):
         raise ValueError(f"Video presentation exclusion must be a regular file: {path}")
-    content = git("cat-file", "blob", f"{commit}:{path}")
+    content = read_git("cat-file", "blob", f"{commit}:{path}")
     if sha256(content).hexdigest() != digest:
         raise ValueError(f"Video presentation SHA-256 differs for {path}; update the reviewed pin in {POLICY_PATH}")
     return content
@@ -116,6 +117,18 @@ def check_pinned_python_imports(path, content, allowed):
                 imports.add(prefix + node.module)
     if unlisted := imports.difference(allowed):
         raise ValueError(f"{path} imports unlisted modules: {', '.join(sorted(unlisted))}")
+
+
+def check_video_presentation(root):
+    if not (root / ".git").exists():
+        raise ValueError("Video presentation pin check requires Git repository metadata (.git) at the checkout root")
+    read_git = partial(git, "-C", str(root))
+    commit = read_git("rev-parse", "--verify", "HEAD").decode("ascii").strip()
+    config = json.loads(read_git("cat-file", "blob", f"{commit}:{POLICY_PATH}"))
+    for path, record in video_presentation_exclusions(config, commit).items():
+        source = read_pinned_video_source(read_git, commit, path, record["sha256"])
+        if path.endswith(".py"):
+            check_pinned_python_imports(path, source, record["imports"])
 
 
 def policy(commit):
@@ -401,9 +414,12 @@ def check(event_name, event, repo, ref, candidate):
 
 if __name__ == "__main__":
     try:
-        check(
-            os.environ["GITHUB_EVENT_NAME"], json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()),
-            os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF"], os.environ["GITHUB_SHA"],
-        )
+        if sys.argv[1:] == ["--check-video-presentation"]:
+            check_video_presentation(Path.cwd())
+        else:
+            check(
+                os.environ["GITHUB_EVENT_NAME"], json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()),
+                os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF"], os.environ["GITHUB_SHA"],
+            )
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
         sys.exit(f"Critical review gate failed: {exc}")

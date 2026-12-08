@@ -4190,61 +4190,93 @@ def video_review_patterns(root, monkeypatch):
     return critical, coverage
 
 
-def test_video_critical_review_defaults_to_all_paths_except_presentation_files(root, video_review_patterns):
-    config = json.loads((root / critical_review.POLICY_PATH).read_bytes())
-    exclusions = critical_review.video_presentation_exclusions(config, "working tree")
-    critical, _ = video_review_patterns
-    files = set(subprocess.check_output(
-        ["git", "ls-files", "-z", "--", critical_review.VIDEO_DIRECTORY], cwd=root, timeout=10,
-    ).split(b"\0")) - {b""}
-    exempt = {name.encode() for name in exclusions}
-    assert exempt and exempt <= files
-    assert critical_review.matching_paths(files, critical) == files - exempt
+@pytest.fixture
+def video_presentation_history(tmp_path):
+    repo = tmp_path / "repository"
+    repo.mkdir()
+
+    def git(*args, data=None):
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], input=data, check=True, capture_output=True, timeout=10,
+        ).stdout
+
+    def commit(files):
+        for path, content in files.items():
+            blob = git("hash-object", "-w", "--stdin", "--no-filters", data=content).decode("ascii").strip()
+            git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
+        git("-c", "user.name=CI review fixture", "-c", "user.email=ci-fixture@users.noreply.github.com",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "Store presentation source")
+        return git("rev-parse", "HEAD").decode("ascii").strip()
+
+    git("init", "-qb", "main")
+    policy = critical_review.POLICY_PATH
+    path = critical_review.VIDEO_DIRECTORY + "art.py"
+    source = b"from pathlib import Path\nshade = 1\n"
+    record = {
+        "reason": "Selects a presentation shade.",
+        "sha256": sha256(source).hexdigest(),
+        "imports": ["pathlib"],
+    }
+    config = {
+        "schemaVersion": 1,
+        "reviewerAccountIds": [1001],
+        "videoPresentationExclusions": {path: record},
+        "classes": {"review": [".github/workflows/**", "ci/**", critical_review.VIDEO_GLOB]},
+        "testCoveragePaths": ["tests/**"],
+    }
+    commit({policy: json.dumps(config).encode(), path: source})
+    return SimpleNamespace(repo=repo, git=git, commit=commit, config=config, path=path, source=source)
+
+
+def test_video_critical_review_defaults_to_all_paths_except_presentation_files(video_presentation_history, monkeypatch):
+    history = video_presentation_history
+    video = critical_review.VIDEO_DIRECTORY
+    new_path = video + "new/subdir/module.ts"
+    history.commit({new_path: b"export type Shape = string;\r\n"})
+    critical_review.check_video_presentation(history.repo)
+
+    monkeypatch.chdir(history.repo)
+    _, critical, _ = critical_review.policy("HEAD")
+    files = set(history.git("ls-tree", "-r", "--name-only", "-z", "HEAD", "--", video).split(b"\0")) - {b""}
+    assert files == {history.path.encode(), new_path.encode()}
+    assert critical_review.matching_paths(files, critical) == {new_path.encode()}
     new_paths = {
-        f"{critical_review.VIDEO_DIRECTORY}new/subdir/module{suffix}".encode()
+        f"{video}new/subdir/module{suffix}".encode()
         for suffix in (*critical_review.VIDEO_PRESENTATION_SUFFIXES, ".jsx", ".md")
     }
     assert critical_review.matching_paths(new_paths, critical) == new_paths
 
-    assert critical_review.matching_paths({critical_review.POLICY_PATH.encode()}, critical)
 
+@pytest.mark.parametrize("change", ["content", "crlf-only"])
+def test_video_presentation_edit_requires_updating_critical_policy(video_presentation_history, change, monkeypatch):
+    history = video_presentation_history
+    old, new = (b"\n", b"\r\n") if change == "crlf-only" else (b"shade = 1", b"shade = 2")
+    edited = history.source.replace(old, new)
+    critical_review.check_video_presentation(history.repo)
+    history.commit({history.path: edited})
 
-def test_video_presentation_files_match_reviewed_pins_and_python_imports():
-    commit = critical_review.git("rev-parse", "--verify", "HEAD").decode("ascii").strip()
-    config = json.loads(critical_review.git("cat-file", "blob", f"{commit}:{critical_review.POLICY_PATH}"))
-    for path, record in critical_review.video_presentation_exclusions(config, commit).items():
-        source = critical_review.read_pinned_video_source(commit, path, record["sha256"])
-        if path.endswith(".py"):
-            critical_review.check_pinned_python_imports(path, source, record["imports"])
-
-
-@pytest.mark.parametrize("edited", [b"shade = 2\n", b"shade = 1\r\n"], ids=["content", "crlf-only"])
-def test_video_presentation_edit_requires_updating_critical_policy(tmp_path, review_history, edited):
-    git = critical_review.git
-    _, critical, _ = critical_review.policy("HEAD")
-    path = critical_review.VIDEO_DIRECTORY + "art.py"
-    original = b"shade = 1\n"
-    record = {"reason": "Selects a presentation shade.", "sha256": sha256(original).hexdigest(), "imports": []}
-    config = {"videoPresentationExclusions": {path: record}}
-    reviewed = critical_review.video_presentation_exclusions(config, "fixture")[path]
-
-    def commit_blob(content):
-        source = tmp_path / "source"
-        source.write_bytes(content)
-        # Store the fixture as-is so Git cannot normalize away the CRLF edit.
-        blob = git("hash-object", "-w", "--no-filters", str(source)).decode("ascii").strip()
-        git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}")
-        git("commit", "-qm", "Store presentation source")
-        return git("rev-parse", "HEAD").decode("ascii").strip()
-
-    before, after = commit_blob(original), commit_blob(edited)
-    assert critical_review.read_pinned_video_source(before, path, reviewed["sha256"]) == original
     with pytest.raises(ValueError, match="SHA-256 differs"):
-        critical_review.read_pinned_video_source(after, path, reviewed["sha256"])
-    reviewed["sha256"] = sha256(edited).hexdigest()
-    assert critical_review.read_pinned_video_source(after, path, reviewed["sha256"]) == edited
-    policy_path = critical_review.POLICY_PATH.encode()
-    assert critical_review.matching_paths({policy_path}, critical) == {policy_path}
+        critical_review.check_video_presentation(history.repo)
+
+    history.config["videoPresentationExclusions"][history.path]["sha256"] = sha256(edited).hexdigest()
+    policy_path = critical_review.POLICY_PATH
+    history.commit({policy_path: json.dumps(history.config).encode()})
+    critical_review.check_video_presentation(history.repo)
+    monkeypatch.chdir(history.repo)
+    _, critical, _ = critical_review.policy("HEAD")
+    assert critical_review.matching_paths({policy_path.encode()}, critical) == {policy_path.encode()}
+
+
+def test_video_presentation_pin_check_requires_repository_metadata(root, video_presentation_history):
+    # The enclosing repository must not be mistaken for the extracted source.
+    archive = video_presentation_history.repo / "archive"
+    archive.mkdir()
+    result = subprocess.run(
+        [sys.executable, "-I", str(root / "ci/critical_review.py"), "--check-video-presentation"],
+        cwd=archive, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode != 0
+    assert "requires Git repository metadata (.git) at the checkout root" in result.stderr
 
 
 @pytest.mark.parametrize(("source", "specifier"), [
@@ -4264,6 +4296,11 @@ def test_video_presentation_python_imports_must_be_listed(source, specifier):
 
 def test_video_presentation_parser_runs_in_required_hosted_lane(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    assert "preflight" in jobs["ci-gate"]["needs"]
+    assert any(
+        step.get("run") == "python -I ci/critical_review.py --check-video-presentation"
+        for step in jobs["preflight"]["steps"]
+    )
     assert "remotion-checks" in jobs["ci-gate"]["needs"]
     assert any(
         step.get("run") == "node --test ci/video_presentation_imports.test.mjs"
@@ -4349,3 +4386,5 @@ def test_public_media_boundary_and_test_inputs_require_critical_review(root, vid
     assert all((root / path.decode()).is_file() for path in paths)
     assert critical_review.matching_paths(paths, critical) == paths
     assert critical_review.matching_paths(regression_inputs, coverage) == regression_inputs
+    new_and_policy = {f"{video}new/subdir/module.ts".encode(), critical_review.POLICY_PATH.encode()}
+    assert critical_review.matching_paths(new_and_policy, critical) == new_and_policy
