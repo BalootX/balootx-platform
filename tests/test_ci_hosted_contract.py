@@ -851,6 +851,11 @@ def test_commit_screen_workflow_contract(root):
     assert shared["permissions"] == {"contents": "read"}
     assert set(shared["jobs"]) == {"screen"}
     job = shared["jobs"]["screen"]
+    assert job["concurrency"] == {
+        "group": "balootx-commit-screen-${{ github.event_name == 'push' && "
+        "github.ref == 'refs/heads/main' && 'main' || github.event_name }}",
+        "queue": "max",
+    }
     assert "permissions" not in job and job["timeout-minutes"] > 0
     assert not job.get("continue-on-error")
     assert job["steps"][0]["with"] == {"fetch-depth": 0, "persist-credentials": False}
@@ -3962,14 +3967,13 @@ def test_hosted_workflows_give_main_and_merge_groups_four_separate_slots(root):
         "${{ github.event_name == 'merge_group' && 'merge-' || "
         "github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}"
     )
-    protected_workflows = {"ci.yml", "commit-screen.yml"}
     used_slots = set()
 
     for workflow in workflows:
-        if workflow.name == "main-fast.yml":
+        if workflow.name in {"commit-screen.yml", "main-fast.yml"}:
             continue
         prefix = "balootx-hosted-"
-        if workflow.name in protected_workflows:
+        if workflow.name == "ci.yml":
             prefix += protected_namespace
         jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
         for job_id, job in jobs.items():

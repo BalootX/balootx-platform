@@ -84,7 +84,7 @@ Fix failed checks at the source and link the reproduction, log, trace or measure
 
 ### Main fast guard
 
-[The main fast guard](.github/workflows/main-fast.yml) runs on every push to protected `main`. One job builds and installs the Python wheel, verifies its packaged configuration and requires the selected integration nodes to pass. The other type-checks and builds Foundry from its lockfile. A newer push cancels the superseded fast guard. First verify that a main push uses only the dedicated main slots for legacy full CI and its commit screens, while a concurrent PR uses the standard slots. Legacy full CI writes the existing dependency caches until scheduled Tier 3 takes over the full profile.
+[The main fast guard](.github/workflows/main-fast.yml) runs on every push to protected `main`. One job builds and installs the Python wheel, verifies its packaged configuration and requires the selected integration nodes to pass. The other type-checks and builds Foundry from its lockfile. A newer push cancels the superseded fast guard. Legacy full CI and commit screening each reserve separate capacity for main pushes. See the [queue timing notes](ci/TIMINGS.md#commit-screening-queues). Legacy full CI writes the existing dependency caches until scheduled Tier 3 takes over the full profile.
 
 ### Nightly full suite
 
