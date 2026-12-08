@@ -57,7 +57,7 @@ const serveUrl = await bundle({
 const chromiumOptions = {enableMultiProcessOnLinux: true};
 const browser = await openBrowser("chrome", {chromiumOptions});
 
-function assertSafeArea(geometry, extra, fixture) {
+function assertSafeArea(geometry, {bounds, essential}, fixture) {
   const {width, height} = fixture.render;
   const {top_px, right_px, bottom_px, left_px} = fixture.presentation.safe_areas;
   const [notice] = geometry.roles.researchNotice.items;
@@ -65,22 +65,28 @@ function assertSafeArea(geometry, extra, fixture) {
     [left_px, top_px, width - right_px, top_px + table.noticeHeightPx]);
   const hud = geometry.roles.broadcastHud.items[0];
   assert.ok(hud.top > notice.bottom, "the score plaque clears the notice");
-  assert.ok(extra.table[0].top > extra.namePills[0].bottom, "the north pill clears the table");
-  const boxes = [...Object.values(geometry.roles).flatMap(({items}) => items.filter(({visible}) => visible)),
-    ...Object.values(extra).flat()];
+  assert.ok(bounds.table[0].top > bounds.namePills[0].bottom, "the north pill clears the table");
+  const boxes = [...Object.values(geometry.roles).flatMap(({items}) => items),
+    ...Object.values(essential).flat()].filter(({visible}) => visible);
   for (const {left, top, right, bottom} of boxes) {
     assert.ok(left >= left_px && top >= top_px && right <= width - right_px && bottom <= height - bottom_px,
       `content outside configured insets: ${JSON.stringify({left, top, right, bottom})}`);
   }
   const gap = (a, b) => Math.max(b.left - a.right, a.left - b.right, b.top - a.bottom, a.top - b.bottom);
-  for (const badge of extra.reveal) {
-    for (const pill of extra.namePills) assert.ok(gap(badge, pill) >= 12, "answer badge clears each name pill by 12 px");
+  for (const badge of bounds.reveal) {
+    for (const pill of bounds.namePills) assert.ok(gap(badge, pill) >= 12, "answer badge clears each name pill by 12 px");
   }
-  for (const card of extra.hand) {
-    for (const item of [...extra.prompt, ...extra.reveal, ...extra.namePills]) {
+  for (const card of bounds.hand) {
+    for (const item of [...bounds.prompt, ...bounds.reveal, ...bounds.namePills]) {
       assert.ok(gap(card, item) >= 0, "hand cards clear the visible text and viewer controls");
     }
   }
+  return {
+    top: Math.min(...boxes.map(box => box.top - top_px)),
+    right: Math.min(...boxes.map(box => width - right_px - box.right)),
+    bottom: Math.min(...boxes.map(box => height - bottom_px - box.bottom)),
+    left: Math.min(...boxes.map(box => box.left - left_px)),
+  };
 }
 
 async function measure(name, frames, {motionFrame, fixture = bundleData, fixtureBytes = bytes} = {}) {
@@ -123,7 +129,7 @@ async function measure(name, frames, {motionFrame, fixture = bundleData, fixture
         }
         if (motionFrame === undefined) {
           assert.deepEqual(row.validation.intersections ?? [], [], "the layout uses no overlap allowances");
-          assertSafeArea(geometry, row.safeAreaGeometry, fixture);
+          row.minimumInsetsClearancePx = assertSafeArea(geometry, row.safeAreaGeometry, fixture);
         }
         row.validation = {...row.validation, status: "passed"};
       } catch (error) {
@@ -169,7 +175,7 @@ try {
   });
   assert.deepEqual(flagshipRows.filter(({validation}) => validation.status !== "passed"), [],
     "flagship geometry failed; see hooked-flagship-layout-evidence.json");
-  assert.ok(flagshipRows.some(row => row.safeAreaGeometry.hand.length === 8), "flagship exercises the full hand");
+  assert.ok(flagshipRows.some(row => row.safeAreaGeometry.bounds.hand.length === 8), "flagship exercises the full hand");
 } finally {
   await browser.close({silent: true});
 }

@@ -1,5 +1,6 @@
 import React from "react";
 import {Artifact, cancelRender, Composition, continueRender, delayRender, getInputProps, registerRoot, useCurrentFrame} from "remotion";
+import {visibleBounds} from "../src/layout-geometry";
 import {ProfessionalDecisionClip} from "../src/professional-decision-clip";
 
 type FixtureProps = React.ComponentProps<typeof ProfessionalDecisionClip> & {
@@ -17,8 +18,10 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
     setCountdown(document.querySelector(".decision-prompt .timer > span")?.textContent ?? null);
     const capture = async () => {
       await document.fonts.ready;
-      const canvas = document.querySelector(".canvas")?.getBoundingClientRect();
-      if (!canvas || !canvas.width || !canvas.height) throw new Error("synthetic clip canvas is unmeasured");
+      const root = document.querySelector(".canvas");
+      if (!root) throw new Error("synthetic clip canvas is missing");
+      const canvas = root.getBoundingClientRect();
+      if (!canvas.width || !canvas.height) throw new Error("synthetic clip canvas is unmeasured");
       const scaleX = width / canvas.width;
       const scaleY = height / canvas.height;
       const selectors = {
@@ -28,15 +31,22 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
         reveal: ".reason.is-answer-only",
         namePills: ".seat-dock .seat, .viewer-identity .seat",
       };
-      setSafeAreaGeometry(JSON.stringify(Object.fromEntries(Object.entries(selectors).map(([key, selector]) => [
-        key, Array.from(document.querySelectorAll(selector), element => {
-          const {left, top, right, bottom} = element.getBoundingClientRect();
-          return {
-            left: (left - canvas.left) * scaleX, top: (top - canvas.top) * scaleY,
-            right: (right - canvas.left) * scaleX, bottom: (bottom - canvas.top) * scaleY,
-          };
-        }),
-      ]))));
+      const measure = (selector: string, includeDescendants = false) =>
+        Array.from(root.querySelectorAll(selector), element => {
+          const {visible, left, top, right, bottom} = visibleBounds(element, root, includeDescendants);
+          return {visible, left: (left - canvas.left) * scaleX, top: (top - canvas.top) * scaleY,
+            right: (right - canvas.left) * scaleX, bottom: (bottom - canvas.top) * scaleY};
+        });
+      const bounds = Object.fromEntries(Object.entries(selectors).map(([key, selector]) => [
+        key, measure(selector).filter(({visible}) => visible),
+      ]));
+      // Keep the additional essential roles beside the existing gate evidence.
+      const essential = {
+        answerBadge: measure(".reveal-reason .reason"),
+        cards: measure("img.card"),
+        callouts: measure(".call, .ptray-label, .project-badge", true),
+      };
+      setSafeAreaGeometry(JSON.stringify({bounds, essential}));
     };
     void capture().catch(cancelRender);
   }, [frame, width, height]);
