@@ -25,6 +25,10 @@ CONTENT_POLICY_PATH = "ci/commit-content.json"
 CONTENT_SCHEMA_PATH = "ci/commit-content.schema.json"
 PR_WORKFLOW = ".github/workflows/commit-privacy-pr.yml"
 CI_WORKFLOW = ".github/workflows/ci.yml"
+ADMISSION_REPO = "BalootX/balootx-platform"
+ADMISSION_ORIGIN = f"https://github.com/{ADMISSION_REPO}.git"
+ADMISSION_BASE_REF = "refs/heads/main"
+VERDICT_PATH = "ci/critical_review.py"
 SHA = re.compile(r"[0-9a-f]{40}")
 ZERO = "0" * 40
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -545,41 +549,81 @@ def workflow_tree(endpoint, ref):
     return ref
 
 
-def require_live_review(repo, number, pr):
+def admission_git(directory, *args):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+    return subprocess.run(["git", "--no-replace-objects", "-C", str(directory), *args], env=env,
+                          check=True, capture_output=True, timeout=30).stdout
+
+
+@contextmanager
+def protected_admission_source():
+    """Resolve both programs from protected main before handing off to the App helper."""
+    with TemporaryDirectory(prefix="privacy-admission-") as scratch:
+        directory = Path(scratch)
+        admission_git(directory, "init", "--quiet", "--bare", "--template=", "objects.git")
+        objects = directory / "objects.git"
+        admission_git(objects, "remote", "add", "origin", ADMISSION_ORIGIN)
+        admission_git(objects, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--depth=1", "origin",
+                      f"{ADMISSION_BASE_REF}:{ADMISSION_BASE_REF}")
+        base = commit_sha(admission_git(objects, "rev-parse", ADMISSION_BASE_REF).decode("ascii").strip())
+        evaluator = admission_git(objects, "show", f"{base}:ci/commit_screen.py")
+        if Path(__file__).read_bytes() != evaluator:
+            raise ScreenError("The admission program differs from protected main.")
+        (directory / "commit_screen.py").write_bytes(evaluator)
+        (directory / "critical_review.py").write_bytes(admission_git(objects, "show", f"{base}:{VERDICT_PATH}"))
+        yield directory
+
+
+def require_live_review(repo, number, pr, directory):
     """Apply the protected verdict policy to the exact merge preview before squash."""
     base, head = pr["base"]["sha"], pr["head"]["sha"]
     merge_ref = f"refs/pull/{number}/merge"
-    with TemporaryDirectory(prefix="privacy-review-") as scratch:
-        def read_git(*args):
-            return subprocess.run(["git", "--no-replace-objects", "-C", scratch, *args],
-                                  check=True, capture_output=True, timeout=30).stdout
+    objects = directory / "objects.git"
 
+    def read_git(*args):
         try:
-            read_git("init", "--quiet", "--bare", "--template=")
-            read_git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", f"https://github.com/{repo}.git", merge_ref)
-            merge, first, second = read_git("rev-list", "--parents", "-n", "1", "FETCH_HEAD").decode("ascii").split()
-            if (first, second) != (base, head):
+            return admission_git(objects, *args)
+        except subprocess.SubprocessError as exc:
+            if args[0] == "fetch" and SHA.fullmatch(args[-1]):
+                raise ScreenError("The earlier reviewed commit is unavailable from the admission remote.") from exc
+            raise
+
+    try:
+        protected_base = read_git("rev-parse", ADMISSION_BASE_REF).decode("ascii").strip()
+        if pr["base"]["ref"] != ADMISSION_BASE_REF.removeprefix("refs/heads/") or base != protected_base:
+            raise ScreenError("The PR base differs from the protected main snapshot. Prepare admission again.")
+        evaluator = (directory / "critical_review.py").read_bytes()
+        if evaluator != read_git("show", f"{protected_base}:{VERDICT_PATH}"):
+            raise ScreenError("The verdict evaluator differs from protected main.")
+        read_git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--depth=2", "origin", merge_ref)
+        merge, first, second = read_git("rev-list", "--parents", "-n", "1", "FETCH_HEAD").decode("ascii").split()
+        if (first, second) != (base, head):
+            raise ValueError
+        read_git("update-ref", "--no-deref", "HEAD", commit_sha(merge))
+        scope = {"__name__": "base_critical_review"}
+        exec(compile(evaluator, VERDICT_PATH, "exec"), scope)
+        scope.update(git=read_git, github=lambda *args: json.loads(github_bytes(*args)))
+        comments = None
+        workflow_path = ".github/workflows"
+        workflows_changed = read_git("rev-parse", f"{base}:{workflow_path}") != read_git("rev-parse", f"{head}:{workflow_path}")
+        if workflows_changed:
+            pages = scope["github"]("--paginate", "--slurp", f"repos/{repo}/issues/{number}/comments?per_page=100")
+            if not pages or any(not isinstance(page, list) for page in pages):
                 raise ValueError
-            read_git("update-ref", "--no-deref", "HEAD", commit_sha(merge))
-            path = "ci/critical_review.py"
-            scope = {"__name__": "base_critical_review"}
-            exec(compile(read_git("show", f"{base}:{path}"), path, "exec"), scope)
-            scope["git"] = read_git
-            comments = None
-            if read_git("rev-parse", f"{base}:.github/workflows") != read_git("rev-parse", f"{head}:.github/workflows"):
-                pages = json.loads(github_bytes("--paginate", "--slurp", f"repos/{repo}/issues/{number}/comments?per_page=100"))
-                if not pages or any(not isinstance(page, list) for page in pages):
-                    raise ValueError
-                comments = [row for page in pages for row in page]
-                ids = [row["id"] for row in comments]
-                if ids != sorted(set(ids)):
-                    raise ValueError
-                reviewer_ids, _, _ = scope["policy"](base)
-                if scope["reviewed_sha"](reversed(comments), reviewer_ids, number, False) != head:
-                    raise ValueError
-            scope["evaluate"]("pull_request", {"pull_request": pr}, repo, merge_ref, merge, comments=comments)
-        except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-            raise ScreenError("The protected verdict policy did not admit the current pull request.") from exc
+            comments = [row for page in pages for row in page]
+            ids = [row["id"] for row in comments]
+            if ids != sorted(set(ids)):
+                raise ValueError
+            reviewer_ids, _, _ = scope["policy"](base)
+            if scope["reviewed_sha"](reversed(comments), reviewer_ids, number, False) != head:
+                raise ValueError
+        scope["evaluate"]("pull_request", {"pull_request": pr}, repo, merge_ref, merge, comments=comments)
+        return workflows_changed
+    except ScreenError:
+        raise
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise ScreenError("The protected verdict policy did not admit the current pull request.") from exc
 
 
 def require_green_checks(repo, number):
@@ -595,10 +639,10 @@ def require_green_checks(repo, number):
     raise ScreenError("The pull request needs green required checks, including ci-gate.")
 
 
-def merge_screened_pr(repo, number, reviewed_head, run_id):
+def prepare_squash(repo, number, reviewed_head, run_id, directory):
     pr, (title, body) = verify_binding(repo, number, reviewed_head, run_id)
     require_green_checks(repo, number)
-    require_live_review(repo, number, pr)
+    workflows_changed = require_live_review(repo, number, pr, directory)
     live = read_live_pr({"number": number, "pull_request": pr}, repo=repo)
     if (live["title"], live["body"]) != (title, body):
         raise ScreenError("The pull request text changed before squash. Run privacy screening again.")
@@ -606,10 +650,51 @@ def merge_screened_pr(repo, number, reviewed_head, run_id):
         raise ScreenError("Squash requires a ready, mergeable pull request.")
     if live["auto_merge"] is not None:
         raise ScreenError("Disable the existing native auto-merge request before squash admission.")
-    payload = {"sha": reviewed_head, "commit_title": title, "commit_message": body or "", "merge_method": "squash"}
+    return {
+        "squash": {"sha": reviewed_head, "commit_title": title, "commit_message": body or "", "merge_method": "squash"},
+        "workflows_changed": workflows_changed,
+    }
+
+
+def merge_screened_pr(number, reviewed_head, run_id):
+    if number < 1 or run_id < 1:
+        raise ScreenError("Squash requires a positive pull request number and workflow run ID.")
+    commit_sha(reviewed_head)
+    if any(os.environ.get(name) for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")):
+        raise ScreenError("Start squash admission without a GitHub token. The App helper supplies each phase's scope.")
+    org, repo = ADMISSION_REPO.split("/")
+    with protected_admission_source() as directory:
+        helper = Path(os.environ.get("BALOOTX_APP_HELPER", ""))
+        if not helper.is_absolute() or not helper.is_file():
+            raise ScreenError("BALOOTX_APP_HELPER must identify the installed App helper by absolute path.")
+        app = [sys.executable, "-I", str(helper), "--org", org, "--repo", repo, "--permissions"]
+        read = subprocess.run(
+            [*app, "actions=read,checks=read,contents=read,pull_requests=read", sys.executable, "-I",
+             str(directory / "commit_screen.py"), "--prepare-squash", str(number), reviewed_head, str(run_id)],
+            cwd=directory, capture_output=True, timeout=300,
+        )
+        if read.returncode != 0:
+            # The read phase uses the already verified program, which reports only redacted errors.
+            diagnostic = read.stderr.decode("utf-8", errors="replace").strip()
+            raise ScreenError(diagnostic or "Read-only squash admission did not complete.")
+        prepared = json.loads(read.stdout)
+        payload = prepared["squash"]
+        if (set(payload) != {"sha", "commit_title", "commit_message", "merge_method"}
+                or payload["sha"] != reviewed_head or payload["merge_method"] != "squash"
+                or not all(isinstance(payload[key], str) for key in ("commit_title", "commit_message"))
+                or type(prepared["workflows_changed"]) is not bool):
+            raise ScreenError("The protected admission program did not return the exact expected squash request.")
+        permissions = "contents=write,workflows=write" if prepared["workflows_changed"] else "contents=write"
+        return publish_squash(app, permissions, directory, number, payload)
+
+
+def publish_squash(app, permissions, directory, number, payload):
     try:
-        raw = subprocess.run(["gh", "api", "--method", "PUT", f"repos/{repo}/pulls/{number}/merge", "--input", "-"],
-                             input=json.dumps(payload).encode("utf-8"), check=True, capture_output=True, timeout=15).stdout
+        raw = subprocess.run(
+            [*app, permissions, "gh", "api", "--hostname", "github.com", "--method", "PUT",
+             f"repos/{ADMISSION_REPO}/pulls/{number}/merge", "--input", "-"],
+            input=json.dumps(payload).encode("utf-8"), cwd=directory, check=True, capture_output=True, timeout=60,
+        ).stdout
         result = json.loads(raw)
         if result["merged"] is True:
             return commit_sha(result["sha"])
@@ -633,10 +718,13 @@ def list_armed_prs(repo):
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) == 6 and sys.argv[1] == "--merge-pr":
-            _, _, repo, number, head, run = sys.argv
-            squash = merge_screened_pr(repo, int(number), head, int(run))
+        if len(sys.argv) == 5 and sys.argv[1] == "--merge-pr":
+            _, _, number, head, run = sys.argv
+            squash = merge_screened_pr(int(number), head, int(run))
             print(f"Confirmed squash commit {squash}.")
+        elif len(sys.argv) == 5 and sys.argv[1] == "--prepare-squash":
+            _, _, number, head, run = sys.argv
+            print(json.dumps(prepare_squash(ADMISSION_REPO, int(number), head, int(run), Path(__file__).resolve().parent)))
         elif len(sys.argv) == 3 and sys.argv[1] == "--list-armed-prs":
             print(json.dumps(list_armed_prs(sys.argv[2])))
         elif len(sys.argv) == 1:

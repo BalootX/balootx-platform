@@ -1,5 +1,6 @@
 """Hosted workflow policy and its fail-closed producer contract."""
 import ast
+from contextlib import contextmanager
 from hashlib import sha256
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
 from io import BytesIO
@@ -1063,7 +1064,7 @@ def test_content_screen_reaches_added_lines_in_large_git_diffs(screen_history, t
     None, "title", "body", "head", "base", "base-ref", "event", "workflow", "run-head", "attempt", "loose-rule",
 ])
 @pytest.mark.parametrize("route", ["gate", "workflow-edit"])
-def test_privacy_receipt_binds_the_trusted_run_and_exact_squash_text(screen_history, monkeypatch, changed, route):
+def test_privacy_receipt_binds_the_trusted_run_and_exact_squash_text(screen_history, tmp_path, monkeypatch, changed, route):
     history = screen_history
     head = history.commit("Clean change")
     screen_pull_request(history, head, {"id": SCREEN_OPENER_ID, "type": "Bot"})
@@ -1121,39 +1122,36 @@ def test_privacy_receipt_binds_the_trusted_run_and_exact_squash_text(screen_hist
             }).encode()
     responses[f"repos/{repo}/git/trees/{'1' * 40}"] = responses[f"repos/{repo}/git/trees/{history.base}"]
     monkeypatch.setattr(commit_screen, "github_bytes", responses.__getitem__)
-    posted = []
-
-    def squash(args, *, input, **options):
-        assert args == ["gh", "api", "--method", "PUT", f"repos/{repo}/pulls/17/merge", "--input", "-"]
-        assert options["capture_output"] is True
-        posted.append(json.loads(input))
-        return SimpleNamespace(stdout=json.dumps({"merged": True, "sha": "9" * 40}).encode())
-
     checks = []
     reviews = []
     monkeypatch.setattr(commit_screen, "require_green_checks", lambda *args: checks.append(args))
-    monkeypatch.setattr(commit_screen, "require_live_review", lambda *args: reviews.append(args))
-    monkeypatch.setattr(commit_screen.subprocess, "run", squash)
+
+    def review(*args):
+        reviews.append(args)
+        return route == "workflow-edit"
+
+    monkeypatch.setattr(commit_screen, "require_live_review", review)
     if changed:
         with pytest.raises(commit_screen.ScreenError,
                            match="(workflow and PR head|trusted privacy receipt|reviewed head|protected default branch"
                                  "|up-to-date branch)"):
-            commit_screen.merge_screened_pr(repo, 17, head, run_id)
-        assert not (posted or checks or reviews)
+            commit_screen.prepare_squash(repo, 17, head, run_id, tmp_path)
+        assert not (checks or reviews)
     else:
-        assert commit_screen.merge_screened_pr(repo, 17, head, run_id) == "9" * 40
-        assert checks == [(repo, 17)] and reviews == [(repo, 17, live)]
-        assert posted == [{
-            "sha": head, "merge_method": "squash", "commit_title": "Live title", "commit_message": "First line\nSecond line",
-        }]
+        assert commit_screen.prepare_squash(repo, 17, head, run_id, tmp_path) == {
+            "squash": {"sha": head, "merge_method": "squash", "commit_title": "Live title",
+                       "commit_message": "First line\nSecond line"},
+            "workflows_changed": route == "workflow-edit",
+        }
+        assert checks == [(repo, 17)] and reviews == [(repo, 17, live, tmp_path)]
 
 
 @pytest.mark.parametrize(("case", "diagnostic"), [
     ("armed", "existing native auto-merge"), ("edited-title", "text changed before squash"),
-    ("edited-body", "text changed before squash"), ("new-head", "expected-head squash"),
+    ("edited-body", "text changed before squash"),
     ("no-go", "review denied"), ("red-check", "required check failed"),
 ])
-def test_immediate_squash_refuses_changes_after_receipt_verification(monkeypatch, case, diagnostic):
+def test_immediate_squash_refuses_changes_after_receipt_verification(monkeypatch, tmp_path, case, diagnostic):
     head = "1" * 40
     repo = "fixture-org/fixture-repo"
     pr = {"title": "Screened title", "body": "Screened body", "draft": False, "mergeable": True, "auto_merge": None}
@@ -1173,20 +1171,152 @@ def test_immediate_squash_refuses_changes_after_receipt_verification(monkeypatch
         if case == "no-go":
             raise commit_screen.ScreenError("The independent review denied admission")
 
-    writes = []
-
-    def put(args, *, input, **kwargs):
-        assert args == ["gh", "api", "--method", "PUT", f"repos/{repo}/pulls/17/merge", "--input", "-"]
-        writes.append(json.loads(input))
-        raise subprocess.CalledProcessError(1, args, stderr=b"HTTP 409: Head branch was modified")
-
     monkeypatch.setattr(commit_screen, "require_green_checks", check)
     monkeypatch.setattr(commit_screen, "require_live_review", review)
-    monkeypatch.setattr(commit_screen.subprocess, "run", put)
     with pytest.raises(commit_screen.ScreenError, match=diagnostic) as error:
-        commit_screen.merge_screened_pr(repo, 17, head, 19)
+        commit_screen.prepare_squash(repo, 17, head, 19, tmp_path)
     assert "Custom body" not in str(error.value)
-    assert [write["sha"] for write in writes] == ([head] if case == "new-head" else [])
+
+
+@pytest.mark.parametrize("case", ["clean", "workflow-edit", "read-denied", "new-head"])
+def test_squash_dispatch_limits_the_write_token_to_the_expected_head_put(tmp_path, monkeypatch, case):
+    @contextmanager
+    def protected():
+        yield tmp_path
+
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    helper = tmp_path / "app-run.py"
+    helper.touch()
+    monkeypatch.setenv("BALOOTX_APP_HELPER", str(helper))
+    monkeypatch.setattr(commit_screen, "protected_admission_source", protected)
+    head = "1" * 40
+    payload = {"sha": head, "commit_title": "Screened title", "commit_message": "Screened body", "merge_method": "squash"}
+    commands = []
+
+    def run(args, **kwargs):
+        commands.append(args)
+        assert kwargs["cwd"] == tmp_path and kwargs["capture_output"] is True
+        prefix = [sys.executable, "-I", str(helper), "--org", "BalootX", "--repo", "balootx-platform", "--permissions"]
+        if len(commands) == 1:
+            assert args == [*prefix, "actions=read,checks=read,contents=read,pull_requests=read", sys.executable,
+                            "-I", str(tmp_path / "commit_screen.py"), "--prepare-squash", "17", head, "19"]
+            if case == "read-denied":
+                return SimpleNamespace(returncode=1, stderr=b"The earlier reviewed commit is unavailable.")
+            result = {"squash": payload, "workflows_changed": case == "workflow-edit"}
+            return SimpleNamespace(returncode=0, stdout=json.dumps(result).encode())
+        permissions = "contents=write,workflows=write" if case == "workflow-edit" else "contents=write"
+        assert args == [*prefix, permissions, "gh", "api", "--hostname", "github.com", "--method", "PUT",
+                        "repos/BalootX/balootx-platform/pulls/17/merge", "--input", "-"]
+        assert json.loads(kwargs["input"]) == payload
+        if case == "new-head":
+            raise subprocess.CalledProcessError(1, args, stderr=b"HTTP 409: head branch was modified")
+        return SimpleNamespace(stdout=json.dumps({"merged": True, "sha": "9" * 40}).encode())
+
+    monkeypatch.setattr(commit_screen.subprocess, "run", run)
+    if case in {"read-denied", "new-head"}:
+        diagnostic = "earlier reviewed commit" if case == "read-denied" else "expected-head squash"
+        with pytest.raises(commit_screen.ScreenError, match=diagnostic):
+            commit_screen.merge_screened_pr(17, head, 19)
+    else:
+        assert commit_screen.merge_screened_pr(17, head, 19) == "9" * 40
+    assert len(commands) == (1 if case == "read-denied" else 2)
+
+
+def test_squash_dispatch_refuses_an_inherited_app_token(monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "synthetic-inherited-token")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("An inherited token must be rejected before Git or the App helper is called")
+
+    monkeypatch.setattr(commit_screen.subprocess, "run", unexpected)
+    with pytest.raises(commit_screen.ScreenError, match="without a GitHub token"):
+        commit_screen.merge_screened_pr(17, "1" * 40, 19)
+
+
+@pytest.mark.parametrize("case", ["carried", "unreachable", "tampered-admission", "tampered-verdict"])
+def test_admission_reuses_the_protected_verdict_with_shallow_history(root, screen_history, tmp_path, monkeypatch, case):
+    history = screen_history
+    history.git("switch", "-q", "main")
+    for name in ("ci/commit_screen.py", commit_screen.VERDICT_PATH, critical_review.POLICY_PATH):
+        (tmp_path / name).write_bytes((root / name).read_bytes())
+    workflow = tmp_path / ".github/workflows/fixture.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("name: Synthetic workflow\n", encoding="utf-8")
+    critical = tmp_path / "scripts/render_kickoff.py"
+    critical.parent.mkdir()
+    critical.write_text("base fixture\n", encoding="utf-8")
+    history.git("add", ".")
+    history.base = history.commit("Install protected screening programs")
+    history.git("switch", "-qC", "topic", history.base)
+    critical.write_text("reviewed fixture\n", encoding="utf-8")
+    history.git("add", str(critical))
+    reviewed = history.commit("Review critical fixture")
+    head = history.commit("Follow up without changing the reviewed paths")
+    candidate, event = screen_pull_request(history, head, {"id": SCREEN_OPENER_ID, "type": "Bot"})
+    history.git("switch", "--detach", "-q", candidate)
+    history.git("update-ref", "refs/heads/main", history.base)
+    history.git("update-ref", "refs/heads/reviewed-fixture", reviewed)
+    history.git("update-ref", "refs/pull/17/merge", candidate)
+    monkeypatch.setattr(commit_screen, "ADMISSION_ORIGIN", tmp_path.as_uri())
+    pr = {**event["pull_request"], "number": 17, "state": "open", "changed_files": 1}
+    repo = commit_screen.ADMISSION_REPO
+    endpoint = f"repos/{repo}/pulls/17"
+    reviewer = json.loads((tmp_path / critical_review.POLICY_PATH).read_bytes())["reviewerAccountIds"][0]
+    verdict_sha = "a" * 40 if case == "unreachable" else reviewed
+    responses = {
+        (endpoint,): pr,
+        ("--paginate", "--slurp", f"{endpoint}/files?per_page=100"): [[
+            {"filename": "scripts/render_kickoff.py", "status": "modified"},
+        ]],
+        ("--paginate", "--slurp", f"repos/{repo}/issues/17/comments?per_page=100"): [[
+            {"id": 1, "user": {"id": reviewer}, "body": f"VERDICT: GO {verdict_sha}"},
+        ]],
+        (f"repos/{repo}/compare/{history.base}...{head}?per_page=1",): {
+            "base_commit": {"sha": history.base}, "merge_base_commit": {"sha": history.base},
+        },
+    }
+    monkeypatch.setattr(commit_screen, "github_bytes", lambda *args: json.dumps(responses[args]).encode())
+    if case == "tampered-admission":
+        candidate_evaluator = tmp_path / "candidate.py"
+        candidate_evaluator.write_text("raise SystemExit('candidate program ran')\n", encoding="utf-8")
+        monkeypatch.setattr(commit_screen, "__file__", str(candidate_evaluator))
+        for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+            monkeypatch.delenv(name, raising=False)
+        execute = subprocess.run
+
+        def git_only(args, **kwargs):
+            assert args[0] == "git", "Refusing the candidate must precede all App token requests"
+            return execute(args, **kwargs)
+
+        monkeypatch.setattr(commit_screen.subprocess, "run", git_only)
+        with pytest.raises(commit_screen.ScreenError, match="admission program differs from protected main"):
+            commit_screen.merge_screened_pr(17, head, 19)
+        return
+
+    git = commit_screen.admission_git
+    fetched = []
+
+    def observe_fetch(directory, *args):
+        if args[:1] == ("fetch",) and args[-1] == verdict_sha:
+            assert args[-3:] == ("--depth=1", "origin", verdict_sha)
+            with pytest.raises(subprocess.CalledProcessError):
+                git(directory, "cat-file", "-t", verdict_sha)
+            fetched.append(verdict_sha)
+        return git(directory, *args)
+
+    monkeypatch.setattr(commit_screen, "admission_git", observe_fetch)
+    with commit_screen.protected_admission_source() as protected:
+        if case == "tampered-verdict":
+            (protected / "critical_review.py").write_text("raise SystemExit('candidate evaluator ran')\n", encoding="utf-8")
+            with pytest.raises(commit_screen.ScreenError, match="evaluator differs from protected main"):
+                commit_screen.require_live_review(repo, 17, pr, protected)
+        elif case == "unreachable":
+            with pytest.raises(commit_screen.ScreenError, match="earlier reviewed commit is unavailable"):
+                commit_screen.require_live_review(repo, 17, pr, protected)
+        else:
+            assert commit_screen.require_live_review(repo, 17, pr, protected) is False
+        assert fetched == ([] if case == "tampered-verdict" else [verdict_sha])
 
 
 def test_list_armed_prs_reads_every_open_page_and_reports_numbers_only(monkeypatch):

@@ -207,7 +207,19 @@ The PostgreSQL migration runner keeps the OIDC policy transition and its filenam
 
 ### Privacy admission
 
-Receipt verification is required on the ordinary squash path. Run `python -I ci/commit_screen.py --merge-pr <owner/repo> <number> <expected-head> <run-id>` from a clean protected `main` checkout through the App helper with `actions=read,checks=read,contents=write,pull_requests=write`. Use the successful `ci` run for an ordinary PR. For a workflow-file change, use the successful protected PR privacy run and obtain an independent GO for the same head. The helper verifies the run attempt and receipt, rechecks the base-owned verdict policy and required checks, and reads the live head, base, title and body again immediately before squash. It sends one merge request with the expected SHA and explicit screened title and body. GitHub rejects a moved SHA. An edit observed before the request requires a new receipt. If the response is uncertain, read back the PR before another attempt.
+Receipt verification is required on the ordinary squash path. Use the successful `ci` run for an ordinary PR. For a workflow-file change, use the successful protected PR privacy run and obtain an independent GO for the same head. Start from a trusted operator directory without a GitHub token, using Python 3.12 or newer with `jsonschema` installed. Set `BALOOTX_APP_HELPER` to the absolute path of the installed App helper, and set `pr_number`, `expected_head` and `run_id` for the admission.
+
+```bash
+set -e
+admission_dir=$(mktemp -d)
+trap 'rm -rf -- "$admission_dir"' EXIT
+curl --fail --silent --show-error --proto '=https' \
+  https://raw.githubusercontent.com/BalootX/balootx-platform/main/ci/commit_screen.py \
+  --output "$admission_dir/commit_screen.py"
+python -I "$admission_dir/commit_screen.py" --merge-pr "$pr_number" "$expected_head" "$run_id"
+```
+
+The helper pins the repository and both programs to protected `main` before requesting App access. It verifies the run attempt and receipt, the verdict policy and required checks, then reads the live head, base, title and body again. This phase uses read permissions. A separate App scope authorizes only the GitHub squash request, which supplies the expected SHA and explicit screened text. GitHub rejects a moved SHA. An edit observed before the request requires a new receipt. If the response is uncertain, read back the PR before another attempt.
 
 At cutover, Delivery lists every armed PR with `python -I ci/commit_screen.py --list-armed-prs <owner/repo>` through the App helper with `pull_requests=read`. Delivery disables native auto-merge on every listed PR, reads the list again to verify it is empty, and re-admits each PR through `--merge-pr` after its receipt, required checks and applicable verdict qualify. This is the immediate squash path for all PRs after cutover. The first installation uses independent manual admission because the protected base has no binding producer yet. [#158](https://github.com/BalootX/balootx-platform/issues/158) tracks the App-bound upgrade and hosted private denylist enforcement. The guarded push path continues to use the private denylist.
 
