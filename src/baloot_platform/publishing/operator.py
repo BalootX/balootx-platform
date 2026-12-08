@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+from base64 import b64decode
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
+import re
 from typing import TYPE_CHECKING, Literal, Protocol
 
-from .contracts import SlotHandoff, _unique_members, derive_intent_id, parse_utc
+from .contracts import SlotHandoff, _PACKET_ID, _unique_members, derive_intent_id, parse_utc
 from .outcome import (
-    CustodyWriter, DayHold, DispatchEvidence, Intent, LedgerUpdate, LockedSlot, Reconciliation, ResolutionEvidence,
-    SlotBusy, SlotState, Terminal, history_receipt, is_digest, load_terminal, observed_time, reconcile_unknown, record_outcome,
-    record_refusal, sync_custody,
+    CommandReply, CustodyUncertain, CustodyWriter, DayHold, DispatchEvidence, Intent, LedgerUpdate, LockedSlot,
+    Reconciliation, ResolutionEvidence, SlotBusy, SlotState, Terminal, _decode_command_line, _encode, history_receipt,
+    is_digest, load_terminal, observed_time, reconcile_unknown, record_outcome, record_refusal, sync_custody,
 )
 
 if TYPE_CHECKING:
@@ -48,6 +50,147 @@ class StandingDecision:
     exit_status: int
     output: bytes
     committed_audit: bytes | None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class GateRequest:
+    intent_id: str
+    day_grant_sha256: str
+    day_pack_sha256: str
+    account_binding_sha256: str
+    slot_utc: str
+    packet_id: str
+    expected_ledger_sha256: str
+    studio_post_id: str
+    studio_observed_at_utc: str
+
+    def __post_init__(self) -> None:
+        if (
+            self.intent_id != derive_intent_id(self.account_binding_sha256, self.slot_utc)
+            or not all(map(is_digest, (
+                self.day_grant_sha256, self.day_pack_sha256, self.expected_ledger_sha256,
+            )))
+            or not _PACKET_ID.fullmatch(self.packet_id) or not re.fullmatch(r"[0-9]{19}", self.studio_post_id)
+        ):
+            raise ValueError("invalid standing gate request binding")
+        observed_time(self.studio_observed_at_utc)
+
+
+GateCommandStatus = Literal["ADMITTED", "EVIDENCE_ONLY", "REFUSED", "UNCERTAIN", "ABSENT"]
+
+
+@dataclass(frozen=True, slots=True)
+class GateCommandResult:
+    status: GateCommandStatus
+    invocation_sha256: str | None = None
+    gate_exit_status: int | None = None
+    decision: str | None = None
+    audit_bytes: bytes | None = None
+    hold_reason: str | None = None
+
+    @property
+    def admission(self) -> StandingDecision | None:
+        if (
+            self.status != "ADMITTED" or self.gate_exit_status != 0 or self.decision != "RELEASED"
+            or self.invocation_sha256 is None or self.audit_bytes is None
+        ):
+            return None
+        audit = _decode_command_line(self.audit_bytes)
+        output = _encode({"decision": self.decision, "reasons": audit["reasons"], "auditRow": audit})
+        return StandingDecision(self.invocation_sha256, self.gate_exit_status, output, self.audit_bytes)
+
+
+def _verified_audit(value: object) -> tuple[bytes, dict]:
+    if type(value) is not dict or value.keys() != {
+        "attempt_id", "record_name", "sha256", "record_count", "pending_count", "bytes_b64",
+    }:
+        raise ValueError("invalid gate audit envelope")
+    raw = b64decode(value["bytes_b64"], validate=True)
+    audit = _decode_command_line(raw)
+    digest = sha256(raw).hexdigest()
+    attempt = value["attempt_id"]
+    if (
+        type(attempt) is not str or not re.fullmatch(r"[0-9a-f]{32}", attempt)
+        or audit.get("auditAttemptId") != attempt
+        or value["record_name"] != f"{digest}-{attempt}.json" or value["sha256"] != digest
+        or type(value["record_count"]) is not int or value["record_count"] != 1
+        or type(value["pending_count"]) is not int or value["pending_count"] != 0
+    ):
+        raise ValueError("gate audit receipt readback mismatch")
+    return raw, audit
+
+
+@dataclass(frozen=True, slots=True)
+class CommandStandingGate:
+    """Map the protected version 1 standing gate commands without replay."""
+
+    exchange: Callable[[bytes], CommandReply]
+
+    def gate_invoke(self, request: GateRequest) -> GateCommandResult:
+        result = self._exchange("gate_invoke", asdict(request))
+        if result.status == "ADMITTED":
+            audit = _decode_command_line(result.audit_bytes)
+            expected = {
+                "packetId": request.packet_id, "slotUtc": request.slot_utc,
+                "canonicalLedgerSha256": request.expected_ledger_sha256,
+                "ledgerReadbackSha256": request.expected_ledger_sha256,
+                "studioPostId": request.studio_post_id, "studioObservedAtUtc": request.studio_observed_at_utc,
+            }
+            if any(audit.get(field) != value for field, value in expected.items()):
+                raise CustodyUncertain("standing gate admission binding mismatch")
+        return result
+
+    def gate_readback(self, intent_id: str, invocation_sha256: str) -> GateCommandResult:
+        if not is_digest(intent_id) or not is_digest(invocation_sha256):
+            raise ValueError("invalid standing gate readback key")
+        return self._exchange("gate_readback", {"intent_id": intent_id, "invocation_sha256": invocation_sha256})
+
+    def _exchange(self, operation: str, fields: dict) -> GateCommandResult:
+        reply = self.exchange(_encode({"schema_version": 1, "operation": operation, **fields}))
+        statuses: dict[int, GateCommandStatus] = {
+            0: "ADMITTED", 10: "EVIDENCE_ONLY", 2: "REFUSED", 3: "UNCERTAIN", 4: "ABSENT",
+        }
+        try:
+            if type(reply.exit_status) is not int:
+                raise ValueError("invalid gate command exit status")
+            status = statuses[reply.exit_status]
+            readback = operation == "gate_readback"
+            if (status == "ADMITTED" and readback) or (status == "ABSENT" and not readback):
+                raise ValueError("gate command exit status mismatches operation")
+            if not reply.stdout and status in ("REFUSED", "UNCERTAIN", "ABSENT"):
+                return GateCommandResult(status, invocation_sha256=fields.get("invocation_sha256"))
+            value = _decode_command_line(reply.stdout)
+            if (
+                value.keys() != {
+                    "schema_version", "operation", "invocation_sha256", "gate_exit_status", "decision",
+                    "audit", "hold_reason", "timing",
+                }
+                or type(value["schema_version"]) is not int or value["schema_version"] != 1
+                or value["operation"] != operation
+            ):
+                raise ValueError("invalid gate command response shape")
+            invocation, exit_status = value["invocation_sha256"], value["gate_exit_status"]
+            decision, hold_reason = value["decision"], value["hold_reason"]
+            if (
+                (invocation is not None and not is_digest(invocation))
+                or (readback and invocation != fields["invocation_sha256"])
+                or (exit_status is not None and type(exit_status) is not int)
+                or (decision is not None and type(decision) is not str)
+                or (hold_reason is not None and type(hold_reason) is not str)
+                or (value["timing"] is not None and type(value["timing"]) is not dict)
+            ):
+                raise ValueError("invalid gate command response binding")
+            raw, audit = (None, {}) if value["audit"] is None else _verified_audit(value["audit"])
+            if status == "ADMITTED" and (
+                exit_status != 0 or decision != "RELEASED" or invocation is None or raw is None or hold_reason is not None
+                or audit.get("decision") != decision or audit.get("reasons") != []
+            ):
+                raise ValueError("gate command did not prove original admission")
+            if status == "ABSENT" and raw is not None:
+                raise ValueError("gate absence contains audit evidence")
+            return GateCommandResult(status, invocation, exit_status, decision, raw, hold_reason)
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
+            raise CustodyUncertain("invalid standing gate command response") from exc
 
 
 @dataclass(frozen=True, slots=True)

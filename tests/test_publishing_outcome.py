@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 from dataclasses import asdict, replace
+from datetime import datetime
 from hashlib import sha256
 import json
 import os
@@ -11,8 +12,8 @@ import pytest
 from baloot_platform.publishing import outcome
 from baloot_platform.publishing.contracts import SlotHandoff, derive_intent_id
 from baloot_platform.publishing.outcome import (
-    CommandCustodyWriter, CommandReply, CustodyRefused, DayHold, DispatchEvidence, FileSlotState,
-    Intent, LedgerReadback, LedgerUpdate, PostProof, ResolutionEvidence, VerifiedAbsence,
+    CommandCustodyWriter, CommandReply, CurrentDayGrant, CustodyRefused, DayHold, DispatchEvidence, FileSlotState,
+    Intent, LedgerReadback, LedgerUpdate, PostProof, ResolutionEvidence,
     history_receipt, load_terminal, reconcile_unknown, record_outcome, sync_custody,
 )
 
@@ -72,7 +73,7 @@ class FixtureLedger:
         key = intent.handoff.intent_id
         effective = update.reconciliation or update.terminal
         proof = effective.observation if update.reconciliation else effective.evidence
-        if self.readback(update) is not VerifiedAbsence.ABSENT:
+        if self.readback(update) is not None:
             return
         rows = json.loads(self.snapshot)["records"]
         post = proof.post
@@ -92,7 +93,7 @@ class FixtureLedger:
     def readback(self, update):
         stored = self.imported.get(update.intent.handoff.intent_id)
         if stored is None:
-            return VerifiedAbsence.ABSENT
+            return None
         digest, row = stored
         if digest != update.sha256 or json.loads(self.snapshot)["records"].count(row) != 1:
             raise ValueError("committed row differs")
@@ -283,14 +284,21 @@ def encode_reply(data):
     return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
 
 
-@pytest.mark.parametrize("grant_state", ["active", "missing", "different", "expired", "revoked"])
+def command_writer(exchange, intent):
+    return CommandCustodyWriter(
+        exchange, lambda _: CurrentDayGrant(intent.grant_sha256, LATER, False), lambda: datetime.fromisoformat(ACK),
+    )
+
+
+@pytest.mark.parametrize("grant_state", ["active", "missing", "different", "expired", "revoked", "receiver-revoked"])
 def test_writer_command_enforces_independent_grant_at_append(tmp_path, intent, grant_state):
     writer = FixtureLedger()
     calls = []
+    active = CurrentDayGrant(intent.grant_sha256, LATER, False)
     grant = {
-        "active": (intent.grant_sha256, LATER, False), "missing": None,
-        "different": ("9" * 64, LATER, False), "expired": (intent.grant_sha256, ACK, False),
-        "revoked": (intent.grant_sha256, LATER, True),
+        "active": active, "missing": None,
+        "different": replace(active, sha256="9" * 64), "expired": replace(active, expires_at_utc=ACK),
+        "revoked": replace(active, revoked=True), "receiver-revoked": active,
     }[grant_state]
 
     def exchange(raw):
@@ -305,16 +313,16 @@ def test_writer_command_enforces_independent_grant_at_append(tmp_path, intent, g
         request_update = request["update"]
         assert request_update == asdict(update)
         if operation == "compare_and_append":
-            if grant is None or (
-                grant[0] != request["day_grant_sha256"] or grant[1] <= ACK or grant[2]
+            if grant_state == "receiver-revoked" or grant is None or (
+                grant.sha256 != request["day_grant_sha256"] or grant.expires_at_utc <= ACK or grant.revoked
             ):
                 return CommandReply(2, b"")
             writer.compare_and_append(update)
             return CommandReply(0, encode_reply(asdict(writer.readback(update))))
         proof = writer.readback(update)
-        return CommandReply(4, b"") if proof is VerifiedAbsence.ABSENT else CommandReply(10, encode_reply(asdict(proof)))
+        return CommandReply(4, b"") if proof is None else CommandReply(10, encode_reply(asdict(proof)))
 
-    command = CommandCustodyWriter(exchange)
+    command = CommandCustodyWriter(exchange, lambda _: grant, lambda: datetime.fromisoformat(ACK))
     with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
         claim(slot, intent)
         terminal = record_outcome(slot, intent, evidence_for(intent), ACK)
@@ -322,7 +330,10 @@ def test_writer_command_enforces_independent_grant_at_append(tmp_path, intent, g
         assert command.check_ready(intent.handoff.intent_id, intent.ledger_preimage_sha256)
         assert sync_custody(slot, command, update) == ("VERIFIED" if grant_state == "active" else "REFUSED")
         assert writer.calls == (1 if grant_state == "active" else 0)
-    assert calls == ["check_ready", "readback", "compare_and_append", "readback"]
+    if grant_state in ("active", "receiver-revoked"):
+        assert calls == ["check_ready", "readback", "compare_and_append", "readback"]
+    else:
+        assert calls == ["check_ready", "readback", "readback"]
 
 
 @pytest.mark.parametrize("bad_reply", [
@@ -337,7 +348,7 @@ def test_readback_refusal_or_uncertainty_cannot_authorize_an_append(tmp_path, in
     with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
         claim(slot, intent)
         terminal = record_outcome(slot, intent, evidence_for(intent), ACK)
-        assert sync_custody(slot, CommandCustodyWriter(exchange), LedgerUpdate(intent, terminal, None)) == "UNKNOWN"
+        assert sync_custody(slot, command_writer(exchange, intent), LedgerUpdate(intent, terminal, None)) == "UNKNOWN"
         assert slot.read("custody-attempt") is None
 
 
@@ -349,10 +360,10 @@ def test_already_present_requires_exact_canonical_readback(tmp_path, intent):
         proof = LedgerReadback(update.sha256, "8" * 64)
         replies = iter((CommandReply(4, b""), CommandReply(10, encode_reply(asdict(proof))),
                         CommandReply(10, encode_reply(asdict(proof)))))
-        assert sync_custody(slot, CommandCustodyWriter(lambda raw: next(replies)), update) == "VERIFIED"
-        corrupt = CommandCustodyWriter(lambda raw: CommandReply(10, encode_reply(
+        assert sync_custody(slot, command_writer(lambda raw: next(replies), intent), update) == "VERIFIED"
+        corrupt = command_writer(lambda raw: CommandReply(10, encode_reply(
             asdict(replace(proof, update_sha256="9" * 64))
-        )))
+        )), intent)
         assert sync_custody(slot, corrupt, update) == "UNKNOWN"
 
 

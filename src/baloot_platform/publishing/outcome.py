@@ -4,7 +4,6 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
-from enum import Enum
 from hashlib import sha256
 import json
 import os
@@ -481,10 +480,6 @@ class LedgerReadback:
     committed_ledger_sha256: str
 
 
-class VerifiedAbsence(Enum):
-    ABSENT = "ABSENT"
-
-
 class CustodyRefused(Exception):
     """The protected writer refused the command."""
 
@@ -502,8 +497,8 @@ class CustodyWriter(Protocol):
         """Authenticate the writer and current grant under the mutation lock."""
         ...
 
-    def readback(self, update: LedgerUpdate) -> LedgerReadback | VerifiedAbsence:
-        """Verify the exact canonical resolution by slot and confirmed post ID in private custody."""
+    def readback(self, update: LedgerUpdate) -> LedgerReadback | None:
+        """Verify canonical resolution by slot and post ID. None means verified absence."""
         ...
 
 
@@ -513,11 +508,27 @@ class CommandReply:
     stdout: bytes
 
 
+def _decode_command_line(raw: bytes) -> dict:
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=_unique_members)
+    if type(value) is not dict or raw != _encode(value) + b"\n":
+        raise ValueError("invalid canonical command response")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class CurrentDayGrant:
+    sha256: str
+    expires_at_utc: str
+    revoked: bool
+
+
 @dataclass(frozen=True, slots=True)
 class CommandCustodyWriter:
     """Map the protected custody command protocol at the runtime boundary."""
 
     exchange: Callable[[bytes], CommandReply]
+    read_current_grant: Callable[[Intent], CurrentDayGrant | None]
+    clock: Callable[[], datetime]
 
     def _request(self, operation: str, **fields: object) -> CommandReply:
         reply = self.exchange(_encode({"schema_version": 1, "operation": operation, **fields}))
@@ -539,6 +550,14 @@ class CommandCustodyWriter:
         return reply.exit_status == 0 and reply.stdout == b'{"ready":true}\n'
 
     def compare_and_append(self, update: LedgerUpdate) -> None:
+        current = self.read_current_grant(update.intent)
+        now = self.clock()
+        if (
+            current is None or current.sha256 != update.intent.grant_sha256 or current.revoked is not False
+            or now.utcoffset() != timedelta(0) or now >= observed_time(current.expires_at_utc)
+        ):
+            raise CustodyRefused("current custody day grant refused")
+        # The protected receiver repeats grant verification inside the mutation lock.
         reply = self._request(
             "compare_and_append", day_grant_sha256=update.intent.grant_sha256, update=asdict(update),
         )
@@ -546,10 +565,10 @@ class CommandCustodyWriter:
             raise CustodyUncertain("unexpected custody append response")
         self._proof(reply.stdout, update)
 
-    def readback(self, update: LedgerUpdate) -> LedgerReadback | VerifiedAbsence:
+    def readback(self, update: LedgerUpdate) -> LedgerReadback | None:
         reply = self._request("readback", update=asdict(update))
         if reply.exit_status == 4 and reply.stdout == b"":
-            return VerifiedAbsence.ABSENT
+            return None
         if reply.exit_status != 10:
             raise CustodyUncertain("unexpected custody readback response")
         return self._proof(reply.stdout, update)
@@ -557,12 +576,8 @@ class CommandCustodyWriter:
     @staticmethod
     def _proof(raw: bytes, update: LedgerUpdate) -> LedgerReadback:
         try:
-            value = json.loads(raw.decode("ascii"), object_pairs_hook=_unique_members)
-            proof = LedgerReadback(**value)
-            if (
-                raw == _encode(value) + b"\n" and proof.update_sha256 == update.sha256
-                and is_digest(proof.committed_ledger_sha256)
-            ):
+            proof = LedgerReadback(**_decode_command_line(raw))
+            if proof.update_sha256 == update.sha256 and is_digest(proof.committed_ledger_sha256):
                 return proof
         except (TypeError, ValueError):
             pass
@@ -619,7 +634,7 @@ def sync_custody(
     except (CustodyRefused, CustodyUncertain, OSError):
         return "UNKNOWN"
     status: CustodyStatus = "UNKNOWN"
-    if proof is VerifiedAbsence.ABSENT and attempt is None and not read_only:
+    if proof is None and attempt is None and not read_only:
         claim = slot.commit_once("custody-attempt", mark)
         if claim.value != mark:
             raise OSError("custody attempt readback mismatch")
@@ -640,4 +655,4 @@ def sync_custody(
         proof.committed_ledger_sha256
     ):
         return "VERIFIED"
-    return status if proof is VerifiedAbsence.ABSENT else "UNKNOWN"
+    return status if proof is None else "UNKNOWN"

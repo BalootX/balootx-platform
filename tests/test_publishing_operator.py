@@ -1,5 +1,6 @@
+from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
@@ -11,10 +12,11 @@ import pytest
 
 from baloot_platform.publishing.contracts import SlotHandoff, derive_intent_id
 from baloot_platform.publishing.operator import (
-    LiveSlot, PublishingPorts, ScheduledSlot, SealedSlot, StandingDecision, publish_slot,
+    CommandStandingGate, GateRequest, LiveSlot, PublishingPorts, ScheduledSlot, SealedSlot, StandingDecision,
+    publish_slot,
 )
 from baloot_platform.publishing.outcome import (
-    DispatchEvidence, FileSlotState, LedgerReadback, PostProof, ResolutionEvidence, VerifiedAbsence,
+    CommandReply, CustodyUncertain, DispatchEvidence, FileSlotState, LedgerReadback, PostProof, ResolutionEvidence,
 )
 
 
@@ -50,7 +52,7 @@ class FixtureCustody:
     def readback(self, update):
         if not self.readable:
             raise OSError("injected readback outage")
-        return self.committed or VerifiedAbsence.ABSENT
+        return self.committed
 
 
 class Harness:
@@ -542,3 +544,108 @@ def test_native_late_receipt_holds_rest_of_day_and_never_replays(tmp_path, mode)
     cleared = publish_slot(tomorrow, b"{}", None, ports=harness.ports())
     assert cleared.hold_reason == "INVALID_HANDOFF"
     assert len(list(tmp_path.glob("*.day-hold-*.json"))) == 1
+
+
+def test_standing_gate_command_only_original_verified_invoke_can_admit(tmp_path):
+    harness = Harness(tmp_path)
+    assert not harness.events
+    request = gate_request_for(harness)
+    calls = []
+
+    def exchange(raw):
+        value = json.loads(raw)
+        assert raw == gate_wire(value)[:-1]
+        calls.append(value)
+        operation = value["operation"]
+        return gate_reply(harness, operation, 0 if len(calls) == 1 else 10)
+
+    gate = CommandStandingGate(exchange)
+    result = gate.gate_invoke(request)
+    assert result.status == "ADMITTED"
+    assert result.admission.committed_audit == gate_wire(json.loads(harness.decision.committed_audit))
+    audit_digest = sha256(result.admission.committed_audit).hexdigest()
+    harness.handoff = replace(harness.handoff, gate_audit_sha256=audit_digest)
+    harness.sealed = replace(harness.sealed, committed_audit_sha256=audit_digest)
+    harness.decision = result.admission
+    assert harness.run().terminal.status == "CONFIRMED"
+    duplicate = gate.gate_invoke(request)
+    assert duplicate.status == "EVIDENCE_ONLY" and duplicate.admission is None
+    replay = gate.gate_readback(request.intent_id, result.invocation_sha256)
+    assert replay.status == "EVIDENCE_ONLY" and replay.admission is None and replay.audit_bytes == result.audit_bytes
+    assert calls == [
+        {"schema_version": 1, "operation": "gate_invoke", **asdict(request)},
+        {"schema_version": 1, "operation": "gate_invoke", **asdict(request)},
+        {"schema_version": 1, "operation": "gate_readback", "intent_id": request.intent_id,
+         "invocation_sha256": result.invocation_sha256},
+    ]
+
+
+@pytest.mark.parametrize(("exit_status", "expected"), [(2, "REFUSED"), (3, "UNCERTAIN"), (4, "ABSENT")])
+def test_standing_gate_command_holds_and_readback_absence(tmp_path, exit_status, expected):
+    harness = Harness(tmp_path)
+    gate = CommandStandingGate(lambda raw: gate_reply(harness, json.loads(raw)["operation"], exit_status))
+    result = gate.gate_readback(harness.schedule.intent_id, harness.sealed.gate_invocation_sha256)
+    assert result.status == expected and result.admission is None and result.audit_bytes is None
+    if exit_status == 4:
+        with pytest.raises(CustodyUncertain):
+            gate.gate_invoke(gate_request_for(harness))
+    else:
+        assert gate.gate_invoke(gate_request_for(harness)).admission is None
+
+
+@pytest.mark.parametrize("change", ["audit-digest", "audit-pending", "audit-count", "wrong-slot", "readback-zero"])
+def test_standing_gate_refuses_substituted_or_unverified_admission(tmp_path, change):
+    harness = Harness(tmp_path)
+
+    def exchange(raw):
+        op = json.loads(raw)["operation"]
+        reply = gate_reply(harness, op, 0, audit_changes={"slotUtc": "2030-01-01T13:00:00Z"}
+                           if change == "wrong-slot" else None)
+        body = json.loads(reply.stdout)
+        if change in ("audit-digest", "audit-pending", "audit-count"):
+            key, value = {
+                "audit-digest": ("sha256", "9" * 64),
+                "audit-pending": ("pending_count", 1),
+                "audit-count": ("record_count", 2),
+            }[change]
+            body["audit"][key] = value
+        return CommandReply(0, gate_wire(body))
+
+    gate = CommandStandingGate(exchange)
+    with pytest.raises(CustodyUncertain):
+        if change == "readback-zero":
+            gate.gate_readback(harness.schedule.intent_id, harness.sealed.gate_invocation_sha256)
+        else:
+            gate.gate_invoke(gate_request_for(harness))
+
+
+def gate_wire(value):
+    return json.dumps(value, separators=(",", ":"), sort_keys=True).encode("ascii") + b"\n"
+
+
+def gate_request_for(harness):
+    return GateRequest(
+        intent_id=harness.schedule.intent_id, day_grant_sha256=harness.sealed.grant_sha256,
+        day_pack_sha256=harness.sealed.day_pack_sha256,
+        account_binding_sha256=harness.schedule.account_binding_sha256, slot_utc=harness.schedule.slot_utc,
+        packet_id=harness.sealed.packet_id, expected_ledger_sha256=harness.sealed.ledger_preimage_sha256,
+        studio_post_id=harness.sealed.studio_post_id, studio_observed_at_utc=harness.sealed.studio_observed_at_utc,
+    )
+
+
+def gate_reply(harness, operation, exit_status, *, audit_changes=None):
+    attempt_id = harness.handoff.gate_audit_row_id
+    audited = exit_status in (0, 10)
+    record = None
+    if audited:
+        raw = gate_wire({**json.loads(harness.decision.committed_audit), **(audit_changes or {})})
+        digest = sha256(raw).hexdigest()
+        record = {
+            "attempt_id": attempt_id, "record_name": f"{digest}-{attempt_id}.json", "sha256": digest,
+            "record_count": 1, "pending_count": 0, "bytes_b64": b64encode(raw).decode("ascii"),
+        }
+    return CommandReply(exit_status, gate_wire({
+        "schema_version": 1, "operation": operation, "invocation_sha256": harness.sealed.gate_invocation_sha256,
+        "gate_exit_status": 0 if audited else None, "decision": "RELEASED" if audited else None,
+        "audit": record, "hold_reason": None, "timing": {},
+    }))
