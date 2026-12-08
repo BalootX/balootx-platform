@@ -24,7 +24,7 @@ from .outcome import (
 )
 
 if TYPE_CHECKING:
-    from .native_submit import ClockReading, NativeEventEvidence, NativeTarget, NativeTransport
+    from .native_submit import ClockReading, NativeDispatchOutcome, NativeEventEvidence, NativeTarget, NativeTransport
 
 
 Clock = Callable[[], datetime]
@@ -333,12 +333,12 @@ class ApprovalAuthority(Protocol):
         ...
 
 
-class DispatchOnce(Protocol):
+class DispatchAttempt(Protocol):
     def __call__(
         self, handoff: SlotHandoff, *, target: NativeTarget,
         claim_intent: Callable[[SlotHandoff, NativeTarget], bool],
         clock: Callable[[], ClockReading], transport: NativeTransport,
-    ) -> Literal[0, "UNKNOWN"]: ...
+    ) -> NativeDispatchOutcome: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,7 +351,7 @@ class PublishingPorts:
     verify_live: Callable[[Intent], LiveSlot | None]
     check_account_health: Callable[[SlotHandoff, Checkpoint], bool]
     approval: ApprovalAuthority
-    dispatch_once: DispatchOnce
+    dispatch_attempt: DispatchAttempt
     guarded_transport: Callable[
         [Intent, AuthorizeEvent, Callable[[date], bool], Callable[[date, str, NativeEventEvidence], None]],
         NativeTransport,
@@ -466,7 +466,7 @@ def _has_capabilities(ports: PublishingPorts) -> bool:
         ports.clock, ports.native_clock, getattr(ports.state, "lock", None), ports.sealed_inputs, ports.verify_live,
         ports.check_account_health, getattr(ports.approval, "verify_current_approval", None),
         getattr(ports.approval, "dispatch_with_current_approval", None),
-        getattr(ports.approval, "withdrawal_after_dispatch", None), ports.dispatch_once, ports.guarded_transport,
+        getattr(ports.approval, "withdrawal_after_dispatch", None), ports.dispatch_attempt, ports.guarded_transport,
         ports.dispatch_evidence, ports.post_evidence, ports.observe_read_only, getattr(ports.writer, "check_ready", None),
         getattr(ports.writer, "compare_and_append", None), getattr(ports.writer, "readback", None),
         getattr(ports.grants, "current_head_sha256", None), getattr(ports.grants, "read_verified", None),
@@ -541,8 +541,16 @@ def _pending_hold(
         raise ValueError("pending publication account mismatch")
     if pending.stage == "NATIVE":
         try:
-            receipts = ports.dispatch_evidence(pending.intent_id)
-            if any(receipt.state == "LATE_POSSIBLE" for receipt in receipts):
+            late = any(receipt.state == "LATE_POSSIBLE" for receipt in ports.dispatch_evidence(pending.intent_id))
+        except Exception:
+            late = False
+        try:
+            if not late:
+                with ports.state.lock(pending.intent_id) as previous:
+                    raw = previous.read("intent")
+                    terminal = None if raw is None else load_terminal(previous, Intent.from_record(raw))
+                    late = terminal is not None and terminal.reason == "LATE_POSSIBLE"
+            if late:
                 hold = DayHold(pending.account_binding_sha256, pending.slot_utc, pending.intent_id)
                 stored = _retain_day_hold(account, ports, hold)
                 return PublishResult(None, hold_reason=f"DAY_HELD_{stored.reason}", day_hold=stored)
@@ -732,7 +740,7 @@ def _resume(
     slot: LockedSlot, account: LockedSlot, ports: PublishingPorts, intent: Intent, terminal: Terminal | None,
 ) -> PublishResult:
     now = _stamp(ports.clock)
-    late_reason = None
+    late_reason = "LATE_POSSIBLE" if terminal is not None and terminal.reason == "LATE_POSSIBLE" else None
     day_hold = None
     custody_status = "NOT_REQUESTED"
     try:
@@ -749,6 +757,8 @@ def _resume(
         day_hold = next((hold for hold in account.day_holds() if hold.intent_id == slot.intent_id), None)
         if day_hold is not None:
             late_reason = "LATE_POSSIBLE"
+        elif late_reason is not None:
+            day_hold = _hold_late_day(account, ports, intent)
         if any(receipt.state == "LATE_POSSIBLE" for receipt in ports.dispatch_evidence(intent.handoff.intent_id)):
             late_reason = "LATE_POSSIBLE"
             day_hold = day_hold or _hold_late_day(account, ports, intent)
@@ -875,16 +885,19 @@ def _dispatch(
         if ports.notify_master(day_hold) is not True:
             raise OSError("Master notification readback missing")
 
-    native_failed = False
+    native_failed = near_cutoff = False
     try:
         transport = ports.guarded_transport(intent, authorize, day_is_open, mark_late)
         if transport is None:
             return _refusal(slot, ports, handoff, "MISSING_NATIVE_TRANSPORT")
-        native_result = ports.dispatch_once(
+        native_result = ports.dispatch_attempt(
             handoff, target=target, clock=ports.native_clock, claim_intent=claim, transport=transport,
         )
-        proven_zero = type(native_result) is int and native_result == 0
-        native_failed = not proven_zero and native_result != "UNKNOWN"
+        late = late or native_result.hold_day is True or native_result.notify_master is True
+        near_cutoff = native_result.reason == "NEAR_CUTOFF"
+        state = native_result.state
+        proven_zero = type(state) is int and state == 0 and not late and not near_cutoff
+        native_failed = not proven_zero and state != "UNKNOWN"
     except Exception:
         proven_zero = False
         native_failed = True
@@ -899,7 +912,6 @@ def _dispatch(
         receipts = ports.dispatch_evidence(handoff.intent_id)
         if any(receipt.state == "LATE_POSSIBLE" for receipt in receipts):
             late = True
-            day_hold = day_hold or _hold_late_day(account, ports, intent)
         evidence = ports.post_evidence(intent)
         enqueued = tuple(receipt.event for receipt in receipts if receipt.state == "ENQUEUED")
         if not receipts:
@@ -915,6 +927,13 @@ def _dispatch(
         forced = "POST_DISPATCH_EVIDENCE_UNCERTAIN"
     if late:
         forced = "LATE_POSSIBLE"
+        try:
+            day_hold = day_hold or _hold_late_day(account, ports, intent)
+        except Exception:
+            # Keep the late terminal and the pending action if the day hold cannot be read back.
+            pass
+    elif near_cutoff:
+        forced = "NEAR_CUTOFF"
     terminal = record_outcome(slot, intent, evidence, _stamp(ports.clock), force_unknown=forced)
     if terminal.status == "UNKNOWN":
         custody_status = "NOT_REQUESTED" if _retain_unknown_receipt(slot, ports, intent, terminal) else "UNKNOWN"

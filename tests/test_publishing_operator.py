@@ -161,7 +161,7 @@ class Harness:
         if self.mode == "crash_before_intent":
             raise SimulatedCrash()
         if not claim_intent(handoff, target):
-            return "UNKNOWN"
+            return native_outcome("UNKNOWN", "INTENT_UNAVAILABLE")
         assert clock().utc == self.now
         assert day_is_open(day)
         self.record_evidence(handoff.intent_id, None, "CLOCK_VERIFIED")
@@ -174,22 +174,30 @@ class Harness:
             assert self.continue_dispatch.wait(5)
         if not authorize("press", lambda digest: self.emit("press", digest)):
             self.record_evidence(handoff.intent_id, "press", "GUARD_BLOCKED")
-            return 0
+            return native_outcome(0, "GUARD_BLOCKED")
         self.record_evidence(handoff.intent_id, "press", "ENQUEUED")
         if self.mode == "partial":
             self.now = datetime.fromisoformat(handoff.deadline_utc)
         if not authorize("release", lambda digest: self.emit("release", digest)):
             self.record_evidence(handoff.intent_id, "release", "GUARD_BLOCKED")
-            return "UNKNOWN"
+            return native_outcome("UNKNOWN", "GUARD_BLOCKED")
         self.record_evidence(handoff.intent_id, "release", "ENQUEUED")
         if self.mode in {"late", "late_crash"}:
             receipt = self.record_evidence(handoff.intent_id, "release", "LATE_POSSIBLE")
             if self.mode == "late_crash":
                 raise SimulatedCrash()
-            hold_day(day, handoff.intent_id, receipt)
+            try:
+                hold_day(day, handoff.intent_id, receipt)
+            except OSError:
+                pass
+            return native_outcome("UNKNOWN", "LATE_POSSIBLE", hold_day=True, notify_master=True)
+        if self.mode == "returned_late":
+            return native_outcome("UNKNOWN", "LATE_POSSIBLE", hold_day=True, notify_master=True)
+        if self.mode == "near_cutoff":
+            return native_outcome("UNKNOWN", "NEAR_CUTOFF")
         if self.mode == "crash_after_dispatch":
             raise SimulatedCrash()
-        return "UNKNOWN"
+        return native_outcome("UNKNOWN", "RECONCILE")
 
     def record_evidence(self, key, event, state):
         value = {
@@ -281,7 +289,7 @@ class Harness:
                 utc=self.now, monotonic=timedelta(0), continuity_id="fixture-clock",
             ), state=self.state, sealed_inputs=lambda schedule: self.sealed,
             verify_live=lambda intent: self.live, check_account_health=self.health, approval=self,
-            dispatch_once=self.dispatch, guarded_transport=lambda intent, *hooks: hooks,
+            dispatch_attempt=self.dispatch, guarded_transport=lambda intent, *hooks: hooks,
             dispatch_evidence=self.read_evidence, post_evidence=self.dispatch_proof,
             observe_read_only=self.observe, writer=self.writer,
             grants=SimpleNamespace(
@@ -419,7 +427,7 @@ def test_denied_admission_has_zero_native_invocations(tmp_path, case):
 
 
 @pytest.mark.parametrize("missing", [
-    "approval", "check_account_health", "dispatch_once", "writer", "revoke_grant", "retain_unknown_receipt",
+    "approval", "check_account_health", "dispatch_attempt", "writer", "revoke_grant", "retain_unknown_receipt",
 ])
 def test_missing_required_capability_holds_before_dispatch(tmp_path, missing):
     harness = Harness(tmp_path)
@@ -780,6 +788,52 @@ def test_native_late_receipt_holds_rest_of_day_and_never_replays(tmp_path, mode)
     assert len(list(tmp_path.glob("*.day-hold-*.json"))) == 1
 
 
+def test_structured_late_outcome_holds_even_without_transport_evidence(tmp_path):
+    harness = Harness(tmp_path)
+    harness.mode = "returned_late"
+
+    def unavailable(*_):
+        raise OSError("injected unavailable transport evidence or notice")
+
+    result = harness.run(dispatch_evidence=unavailable, notify_master=unavailable)
+    assert result.terminal.status == "UNKNOWN" and result.terminal.reason == "LATE_POSSIBLE"
+    assert result.day_hold.reason == "LATE_POSSIBLE" and not result.hold_notification_verified
+    assert not any(receipt.state == "LATE_POSSIBLE" for receipt in harness.read_evidence(harness.schedule.intent_id))
+    restarted = Harness(tmp_path, "2030-01-02T12:00:00Z")
+    held = restarted.run(dispatch_evidence=unavailable)
+    assert held.hold_reason == "DAY_HELD_LATE_POSSIBLE" and held.day_hold == result.day_hold
+    assert held.day_hold.sha256 in restarted.master_alerts
+    assert restarted.gate_calls == restarted.native_calls == restarted.writer.calls == 0
+
+
+def test_next_slot_reopens_late_terminal_when_initial_day_hold_write_fails(tmp_path, monkeypatch):
+    harness = Harness(tmp_path)
+    harness.mode = "returned_late"
+
+    def fail_hold(*_):
+        raise OSError("injected interrupted day hold write")
+
+    with monkeypatch.context() as faults:
+        faults.setattr(_FileSlot, "hold_day", fail_hold)
+        result = harness.run()
+    assert result.terminal.status == "UNKNOWN" and result.terminal.reason == "LATE_POSSIBLE"
+    assert result.day_hold is None
+    following = Harness(tmp_path, "2030-01-01T13:00:00Z")
+    held = following.run()
+    assert held.hold_reason == "DAY_HELD_LATE_POSSIBLE"
+    assert held.day_hold.intent_id == harness.schedule.intent_id
+    assert following.gate_calls == following.native_calls == following.writer.calls == 0
+
+
+def test_near_cutoff_outcome_requires_read_only_reconciliation(tmp_path):
+    harness = Harness(tmp_path)
+    harness.mode = "near_cutoff"
+    result = harness.run()
+    assert result.terminal.status == "UNKNOWN" and result.terminal.reason == "NEAR_CUTOFF"
+    assert harness.run().terminal == result.terminal
+    assert harness.native_calls == 1 and harness.writer.calls == 0
+
+
 def test_standing_gate_command_only_original_verified_invoke_can_admit(tmp_path):
     harness = Harness(tmp_path)
     assert not harness.events
@@ -1089,6 +1143,10 @@ def writer_golden_cases():
 
 def gate_client(exchange):
     return CommandStandingGate(exchange, fixture_gate_schema())
+
+
+def native_outcome(state, reason, *, hold_day=False, notify_master=False):
+    return SimpleNamespace(state=state, reason=reason, hold_day=hold_day, notify_master=notify_master)
 
 
 def test_gate_reply_schema_refuses_wrong_seal():
