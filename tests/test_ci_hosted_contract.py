@@ -27,6 +27,10 @@ import asan_verifier_integration
 
 
 NO_QA_JOURNEY = "(!inputs.qa-journey || inputs.qa-journey == 'none')"
+PLAN_ATTEMPT_GUARD = (
+    "(needs.plan.outputs.scheduled-attempt == format('{0}/{1}', github.run_id, github.run_attempt) || "
+    "(github.event_name != 'schedule' && !inputs.scheduled-slot))"
+)
 
 
 SYNTHETIC_ENDPOINT = "https://service.source-literal-fixture.internal/v1"
@@ -949,7 +953,9 @@ def test_hosted_ci_contract(root):
     )
     assert jobs["plan"]["needs"] == jobs["preflight"]["needs"] == "scheduled-slot"
     assert jobs["plan"]["if"] == jobs["preflight"]["if"]
-    eligible = ("((needs.scheduled-slot.result == 'success' && needs.scheduled-slot.outputs.slot) || "
+    eligible = ("((needs.scheduled-slot.result == 'success' && needs.scheduled-slot.outputs.slot && "
+                "needs.scheduled-slot.outputs.run-id == github.run_id && "
+                "needs.scheduled-slot.outputs.run-attempt == github.run_attempt) || "
                 "(github.event_name != 'schedule' && !inputs.scheduled-slot))")
     full_inputs = "!inputs.viewer-seat-proof && " + NO_QA_JOURNEY
     assert " ".join(jobs["plan"]["if"].split()) == "${{ !cancelled() && " + eligible + " && " + full_inputs + " }}"
@@ -957,13 +963,15 @@ def test_hosted_ci_contract(root):
     assert jobs["plan"]["steps"][-1]["env"] == {
         "PR_BASE": "${{ github.event.pull_request.base.sha }}",
         "PR_HEAD": "${{ github.event.pull_request.head.sha }}",
+        "CI_ADMITTED_RUN_ID": "${{ needs.scheduled-slot.outputs.run-id }}",
+        "CI_ADMITTED_RUN_ATTEMPT": "${{ needs.scheduled-slot.outputs.run-attempt }}",
     }
     assert jobs["dependency-review"]["if"] == "github.event_name == 'pull_request'"
     smoke = jobs["python-version-smoke"]
     assert smoke["needs"] == "plan"
     assert smoke["if"] == (
         "github.event_name == 'pull_request' && "
-        "(needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]')"
+        "(needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]') && " + PLAN_ATTEMPT_GUARD
     )
     assert smoke["steps"][1]["with"]["python-version"] == "3.12"
     assert "python -m pytest" in smoke["steps"][-1]["run"]
@@ -971,8 +979,8 @@ def test_hosted_ci_contract(root):
     for job in ci_scope.FULL:
         predicate = "needs.plan.outputs.full == 'true'"
         if job in ci_scope.TEST_SETUP:
-            predicate += " || needs.plan.outputs.tests != '[]'"
-        assert jobs[job]["if"] == predicate
+            predicate = f"({predicate} || needs.plan.outputs.tests != '[]')"
+        assert " ".join(jobs[job]["if"].split()) == predicate + " && " + PLAN_ATTEMPT_GUARD
     gate_step, nightly_receipt = jobs["ci-gate"]["steps"][-2:]
     assert gate_step["id"] == "validate-results"
     assert gate_step["env"] == {
@@ -1976,7 +1984,8 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
     assert runtime["needs"] == ["ci-gate"]
     assert " ".join(runtime["if"].split()) == (
         "!cancelled() && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' && "
-        "(github.event_name == 'push' || ((github.event_name == 'schedule' || inputs.scheduled-slot) && github.ref_protected))"
+        "(github.event_name == 'push' || ((github.event_name == 'schedule' || inputs.scheduled-slot) && "
+        "github.ref_protected && needs.ci-gate.outputs.scheduled-attempt == format('{0}/{1}', github.run_id, github.run_attempt)))"
     )
     assert runtime["permissions"] == {
         "contents": "read",
@@ -3335,7 +3344,7 @@ def test_remotion_image_parity_builds_and_checks_the_video_worker(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     parity = jobs["remotion-image-parity"]
     assert parity["needs"] == "plan"
-    assert parity["if"] == "needs.plan.outputs.video_worker == 'true'"
+    assert " ".join(parity["if"].split()) == "needs.plan.outputs.video_worker == 'true' && " + PLAN_ATTEMPT_GUARD
     assert jobs["plan"]["outputs"]["video_worker"] == "${{ steps.plan.outputs.video_worker }}"
     assert "remotion-image-parity" in jobs["media-render"]["needs"]
     checkout, restore, build, check_checkout, save = parity["steps"]
@@ -3407,8 +3416,9 @@ def test_docker_constraint_job_resolves_the_shared_target(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     check = jobs["docker-constraints"]
     assert check["needs"] == ["plan", "commit-screen"]
-    assert check["if"] == (
-        "${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.docker_constraints == 'true' }}"
+    assert " ".join(check["if"].split()) == (
+        "!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.docker_constraints == 'true' && "
+        + PLAN_ATTEMPT_GUARD
     )
     assert jobs["plan"]["outputs"]["docker_constraints"] == "${{ steps.plan.outputs.docker_constraints }}"
     assert check["steps"][-1]["run"] == "docker build --progress=plain --target docker-constraints ."
@@ -3486,7 +3496,7 @@ def test_windows_job_requires_all_platform_nodes_and_the_capped_launcher(root, m
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     windows = jobs["python-windows"]
     assert windows["runs-on"] == "windows-latest"
-    assert windows["if"] == "needs.plan.outputs.full == 'true'"
+    assert " ".join(windows["if"].split()) == "needs.plan.outputs.full == 'true' && " + PLAN_ATTEMPT_GUARD
     assert "python-windows" in jobs["ci-gate"]["needs"] and "python-windows" in ci_scope.FULL
     assert "python-windows" in jobs["python-backend-run"]["needs"]
     configure, verify, capped = windows["steps"][-3:]
@@ -3950,7 +3960,7 @@ def test_plan_runs_selected_tests_on_all_python_versions(root):
     strategy = affected.get("strategy", {})
     assert strategy.get("matrix", {}).get("python") == list(ci_scope.VERSIONS)
     assert strategy["fail-fast"] is False
-    assert affected["if"] == "needs.plan.outputs.tests != '[]'"
+    assert " ".join(affected["if"].split()) == "needs.plan.outputs.tests != '[]' && " + PLAN_ATTEMPT_GUARD
     assert affected["steps"][2]["with"]["python-version"] == "${{ matrix.python }}"
     assert any(step.get("env", {}).get("AFFECTED_TESTS") == "${{ needs.plan.outputs.tests }}"
                for step in affected["steps"])
@@ -4138,24 +4148,34 @@ def test_merge_group_plan_binds_checkout_and_event_context(tmp_path, monkeypatch
     assert not outputs.exists()
 
 
-def test_scheduled_plan_requires_protected_main_and_the_event_checkout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("event", ["schedule", "workflow_dispatch"])
+def test_scheduled_plan_requires_protected_main_and_the_event_checkout(tmp_path, monkeypatch, event):
     head = "a" * 40
     outputs = tmp_path / "outputs"
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+    if event == "workflow_dispatch":
+        monkeypatch.setenv("SCHEDULED_SLOT_INPUT", "2026-12-08T02:07:00Z")
     monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
     monkeypatch.setenv("GITHUB_REF_PROTECTED", "true")
     monkeypatch.setenv("GITHUB_SHA", head)
     monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    monkeypatch.setenv("GITHUB_RUN_ID", "100")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    monkeypatch.setenv("CI_ADMITTED_RUN_ID", "100")
+    monkeypatch.setenv("CI_ADMITTED_RUN_ATTEMPT", "2")
     monkeypatch.setattr(ci_scope.sys, "argv", ["ci_scope.py", "plan"])
     monkeypatch.setattr(ci_scope, "git", lambda *_: head.encode("ascii"))
     ci_scope.main()
     pairs = dict(line.split("=", 1) for line in outputs.read_text(encoding="utf-8").splitlines())
+    assert pairs.pop("scheduled-attempt") == "100/2"
     assert {key: json.loads(value) for key, value in pairs.items()} == ci_scope.current_plan()
     outputs.unlink()
     for key, value, error in (
         ("GITHUB_REF", "refs/heads/topic", "requires protected main"),
         ("GITHUB_REF_PROTECTED", "false", "requires protected main"),
         ("GITHUB_SHA", "b" * 40, "does not match the event head"),
+        ("CI_ADMITTED_RUN_ID", "101", "requires admission for the current run and attempt"),
+        ("CI_ADMITTED_RUN_ATTEMPT", "1", "requires admission for the current run and attempt"),
     ):
         with monkeypatch.context() as patch, pytest.raises(ValueError, match=error):
             patch.setenv(key, value)

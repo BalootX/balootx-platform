@@ -88,6 +88,8 @@ jobs:
       contents: write
     outputs:
       slot: ${{ steps.admit.outputs.slot }}
+      run-id: ${{ steps.admit.outputs.run-id }}
+      run-attempt: ${{ steps.admit.outputs.run-attempt }}
     steps:
       - *checkout
       - id: admit
@@ -105,8 +107,11 @@ jobs:
 
   plan:
     needs: scheduled-slot
+    # A partial rerun may receive the admission outputs from an earlier attempt.
     if: &full-lane >-
-      ${{ !cancelled() && ((needs.scheduled-slot.result == 'success' && needs.scheduled-slot.outputs.slot) ||
+      ${{ !cancelled() && ((needs.scheduled-slot.result == 'success' && needs.scheduled-slot.outputs.slot &&
+          needs.scheduled-slot.outputs.run-id == github.run_id &&
+          needs.scheduled-slot.outputs.run-attempt == github.run_attempt) ||
           (github.event_name != 'schedule' && !inputs.scheduled-slot)) &&
           !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
@@ -116,6 +121,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       full: ${{ steps.plan.outputs.full }}
+      scheduled-attempt: ${{ steps.plan.outputs.scheduled-attempt }}
       sdk: ${{ steps.plan.outputs.sdk }}
       foundry: ${{ steps.plan.outputs.foundry }}
       remotion: ${{ steps.plan.outputs.remotion }}
@@ -131,6 +137,8 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          CI_ADMITTED_RUN_ID: ${{ needs.scheduled-slot.outputs.run-id }}
+          CI_ADMITTED_RUN_ATTEMPT: ${{ needs.scheduled-slot.outputs.run-attempt }}
         run: python3 -P scripts/ci_scope.py plan
 
   preflight:
@@ -203,7 +211,9 @@ jobs:
     needs: plan
     if: >-
       github.event_name == 'pull_request' &&
-      (needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]')
+      (needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]') &&
+      (needs.plan.outputs.scheduled-attempt == format('{0}/{1}', github.run_id, github.run_attempt) ||
+       (github.event_name != 'schedule' && !inputs.scheduled-slot))
     runs-on: ubuntu-24.04
     concurrency: &hosted-slot-4
       group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}4
@@ -222,7 +232,10 @@ jobs:
   docker-constraints:
     # Keep both jobs inside the full-profile capacity cap.
     needs: [plan, commit-screen]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.docker_constraints == 'true' }}
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.docker_constraints == 'true' &&
+      (needs.plan.outputs.scheduled-attempt == format('{0}/{1}', github.run_id, github.run_attempt) ||
+       (github.event_name != 'schedule' && !inputs.scheduled-slot))
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-2
     timeout-minutes: 3
@@ -233,7 +246,10 @@ jobs:
   postgres-configuration:
     # Reuse the runner slot after the identity proof to stay within hosted capacity.
     needs: [plan, identity-postgres]
-    if: needs.plan.outputs.full == 'true'
+    if: &full-plan >-
+      needs.plan.outputs.full == 'true' &&
+      (needs.plan.outputs.scheduled-attempt == format('{0}/{1}', github.run_id, github.run_attempt) ||
+       (github.event_name != 'schedule' && !inputs.scheduled-slot))
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-4
     timeout-minutes: 5
@@ -286,7 +302,7 @@ jobs:
 
   identity-postgres:
     needs: [plan, preflight]
-    if: needs.plan.outputs.full == 'true'
+    if: *full-plan
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-4
     timeout-minutes: 5
@@ -317,7 +333,9 @@ jobs:
     if: >-
       !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.foundry == 'true' &&
       (needs.python-wheelhouse.result == 'success' ||
-       (needs.plan.outputs.full == 'false' && needs.python-wheelhouse.result == 'skipped'))
+       (needs.plan.outputs.full == 'false' && needs.python-wheelhouse.result == 'skipped')) &&
+      (needs.plan.outputs.scheduled-attempt == format('{0}/{1}', github.run_id, github.run_attempt) ||
+       (github.event_name != 'schedule' && !inputs.scheduled-slot))
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-3
     timeout-minutes: 10
@@ -538,7 +556,10 @@ jobs:
 
   sdks:
     needs: plan
-    if: needs.plan.outputs.sdk == 'true'
+    if: >-
+      needs.plan.outputs.sdk == 'true' &&
+      (needs.plan.outputs.scheduled-attempt == format('{0}/{1}', github.run_id, github.run_attempt) ||
+       (github.event_name != 'schedule' && !inputs.scheduled-slot))
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-3
     timeout-minutes: 8
@@ -567,7 +588,7 @@ jobs:
 
   python-wheelhouse:
     needs: plan
-    if: needs.plan.outputs.full == 'true'
+    if: *full-plan
     runs-on: ubuntu-24.04
     concurrency: &hosted-matrix
       group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}
@@ -613,7 +634,10 @@ jobs:
 
   ffmpeg-packages:
     needs: plan
-    if: needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]'
+    if: &full-or-affected-plan >-
+      (needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]') &&
+      (needs.plan.outputs.scheduled-attempt == format('{0}/{1}', github.run_id, github.run_attempt) ||
+       (github.event_name != 'schedule' && !inputs.scheduled-slot))
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-3
     timeout-minutes: 6
@@ -656,7 +680,7 @@ jobs:
 
   native-build:
     needs: plan
-    if: needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]'
+    if: *full-or-affected-plan
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-4
     timeout-minutes: 10
@@ -688,7 +712,7 @@ jobs:
 
   native-sanitizers:
     needs: plan
-    if: needs.plan.outputs.full == 'true'
+    if: *full-plan
     runs-on: ubuntu-24.04
     concurrency: *hosted-matrix
     timeout-minutes: 12
@@ -729,7 +753,7 @@ jobs:
 
   python-windows:
     needs: plan
-    if: needs.plan.outputs.full == 'true'
+    if: *full-plan
     runs-on: windows-latest
     concurrency: *hosted-slot-1
     timeout-minutes: 10
@@ -770,7 +794,7 @@ jobs:
 
   python-fast-run:
     needs: [plan, python-wheelhouse, native-build, ffmpeg-packages]
-    if: needs.plan.outputs.full == 'true'
+    if: *full-plan
     runs-on: ubuntu-24.04
     concurrency: *hosted-matrix
     timeout-minutes: &fast-timeout 25
@@ -936,7 +960,10 @@ jobs:
 
   python-affected:
     needs: [plan, native-build, ffmpeg-packages]
-    if: needs.plan.outputs.tests != '[]'
+    if: >-
+      needs.plan.outputs.tests != '[]' &&
+      (needs.plan.outputs.scheduled-attempt == format('{0}/{1}', github.run_id, github.run_attempt) ||
+       (github.event_name != 'schedule' && !inputs.scheduled-slot))
     runs-on: ubuntu-24.04
     concurrency: *hosted-matrix
     timeout-minutes: &affected-timeout 18
@@ -983,7 +1010,7 @@ jobs:
   python-backend-run:
     # Let the short producers clear capacity before the widest matrix starts.
     needs: [plan, python-wheelhouse, native-build, ffmpeg-packages, preflight, sdks, foundry, remotion-checks, native-sanitizers, python-windows, identity-postgres, postgres-configuration]
-    if: needs.plan.outputs.full == 'true'
+    if: *full-plan
     runs-on: ubuntu-24.04
     concurrency: *hosted-matrix
     timeout-minutes: &backend-timeout 30
@@ -999,7 +1026,7 @@ jobs:
 
   python-heavy:
     needs: [plan, python-wheelhouse, native-build, ffmpeg-packages]
-    if: needs.plan.outputs.full == 'true'
+    if: *full-plan
     runs-on: ubuntu-24.04
     concurrency: *hosted-matrix
     timeout-minutes: &heavy-timeout 30
@@ -1015,7 +1042,7 @@ jobs:
 
   python-coverage:
     needs: [plan, python-fast-run, python-backend-run, python-heavy]
-    if: needs.plan.outputs.full == 'true'
+    if: *full-plan
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-3
     timeout-minutes: 8
@@ -1032,7 +1059,7 @@ jobs:
 
   media-inputs:
     needs: [plan, python-wheelhouse, ffmpeg-packages]
-    if: needs.plan.outputs.full == 'true'
+    if: *full-plan
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-2
     timeout-minutes: 10
@@ -1065,7 +1092,10 @@ jobs:
 
   remotion-checks:
     needs: plan
-    if: needs.plan.outputs.remotion == 'true'
+    if: >-
+      needs.plan.outputs.remotion == 'true' &&
+      (needs.plan.outputs.scheduled-attempt == format('{0}/{1}', github.run_id, github.run_attempt) ||
+       (github.event_name != 'schedule' && !inputs.scheduled-slot))
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-4
     timeout-minutes: 10
@@ -1084,7 +1114,10 @@ jobs:
 
   remotion-image-parity:
     needs: plan
-    if: needs.plan.outputs.video_worker == 'true'
+    if: >-
+      needs.plan.outputs.video_worker == 'true' &&
+      (needs.plan.outputs.scheduled-attempt == format('{0}/{1}', github.run_id, github.run_attempt) ||
+       (github.event_name != 'schedule' && !inputs.scheduled-slot))
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-4
     timeout-minutes: 20
@@ -1221,7 +1254,7 @@ jobs:
 
   media-render:
     needs: [plan, media-inputs, remotion-image-parity]
-    if: needs.plan.outputs.full == 'true'
+    if: *full-plan
     runs-on: ubuntu-24.04
     concurrency: *hosted-matrix
     timeout-minutes: 25
@@ -1414,7 +1447,7 @@ jobs:
 
   media-release-smoke:
     needs: [plan, media-render]
-    if: needs.plan.outputs.full == 'true'
+    if: *full-plan
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-1
     timeout-minutes: 25
@@ -1582,10 +1615,13 @@ jobs:
       dev-foundry-artifact-id: ${{ needs.foundry.outputs.dev-artifact-id }}
       tier3-jobs: ${{ needs.preflight.outputs.tier3-jobs }}
       scheduled-slot: ${{ needs.scheduled-slot.outputs.slot }}
+      scheduled-attempt: ${{ needs.plan.outputs.scheduled-attempt }}
     name: *ci-gate-name
     needs: [resolve-scheduled-slot, scheduled-slot, plan, preflight, commit-screen, dependency-review, python-version-smoke, docker-constraints, identity-postgres, postgres-configuration, foundry, sdks, python-affected, python-wheelhouse, ffmpeg-packages, native-build, native-sanitizers, python-windows, python-fast-run, python-backend-run, python-heavy, python-coverage, media-inputs, remotion-checks, remotion-image-parity, media-render, media-release-smoke]
     if: >-
-      ${{ always() && ((needs.scheduled-slot.result == 'success' && needs.scheduled-slot.outputs.slot) ||
+      ${{ always() && ((needs.scheduled-slot.result == 'success' && needs.scheduled-slot.outputs.slot &&
+          needs.scheduled-slot.outputs.run-id == github.run_id &&
+          needs.scheduled-slot.outputs.run-attempt == github.run_attempt) ||
           (github.event_name != 'schedule' && !inputs.scheduled-slot)) &&
           !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
@@ -1636,7 +1672,8 @@ jobs:
     # Override implicit success() so expected upstream skips do not suppress a green gate.
     if: >-
       !cancelled() && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' &&
-      (github.event_name == 'push' || ((github.event_name == 'schedule' || inputs.scheduled-slot) && github.ref_protected))
+      (github.event_name == 'push' || ((github.event_name == 'schedule' || inputs.scheduled-slot) &&
+        github.ref_protected && needs.ci-gate.outputs.scheduled-attempt == format('{0}/{1}', github.run_id, github.run_attempt)))
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-4
     timeout-minutes: 15

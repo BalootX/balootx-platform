@@ -521,9 +521,65 @@ def test_workflow_binds_the_ticket_and_requires_successful_admission_before_plan
     assert admission["concurrency"]["cancel-in-progress"] is False
     assert "failure() || cancelled()" in admission["steps"][-1]["if"]
     assert admission["steps"][-1]["run"].endswith(" --release")
-    for key in ("plan", "preflight"):
-        assert jobs[key]["needs"] == fallback.ADMISSION_JOB
-        assert "needs.scheduled-slot.result == 'success' && needs.scheduled-slot.outputs.slot" in jobs[key]["if"]
+
+
+def test_every_job_reachable_from_admission_checks_the_current_attempt():
+    workflow = yaml.safe_load((fallback.ROOT / fallback.WORKFLOW).read_text())
+    jobs = workflow["jobs"]
+    parents = {
+        name: {job["needs"]} if isinstance(job.get("needs"), str) else set(job.get("needs", []))
+        for name, job in jobs.items()
+    }
+    descendants = {fallback.ADMISSION_JOB}
+    while next_jobs := {name for name, needs in parents.items() if needs & descendants} - descendants:
+        descendants |= next_jobs
+    descendants.remove(fallback.ADMISSION_JOB)
+    assert {"plan", "preflight", "ci-gate", "dev-runtime"} <= descendants
+
+    slot_outputs = jobs[fallback.ADMISSION_JOB]["outputs"]
+    assert slot_outputs["run-id"] == "${{ steps.admit.outputs.run-id }}"
+    assert slot_outputs["run-attempt"] == "${{ steps.admit.outputs.run-attempt }}"
+    assert jobs["plan"]["outputs"]["scheduled-attempt"] == "${{ steps.plan.outputs.scheduled-attempt }}"
+    assert jobs["ci-gate"]["outputs"]["scheduled-attempt"] == "${{ needs.plan.outputs.scheduled-attempt }}"
+
+    admission_check = (
+        "(needs.scheduled-slot.result == 'success' && needs.scheduled-slot.outputs.slot && "
+        "needs.scheduled-slot.outputs.run-id == github.run_id && "
+        "needs.scheduled-slot.outputs.run-attempt == github.run_attempt)"
+    )
+    current_attempt = "format('{0}/{1}', github.run_id, github.run_attempt)"
+    for name in descendants:
+        condition = " ".join(jobs[name]["if"].split())
+        if name in {"plan", "preflight", "ci-gate"}:
+            assert fallback.ADMISSION_JOB in parents[name]
+            assert admission_check in condition, name
+        elif name == "dev-runtime":
+            assert "ci-gate" in parents[name]
+            assert condition.endswith(f"&& needs.ci-gate.outputs.scheduled-attempt == {current_attempt})))")
+        else:
+            assert "plan" in parents[name], name
+            assert condition.endswith(
+                f" && (needs.plan.outputs.scheduled-attempt == {current_attempt} || "
+                "(github.event_name != 'schedule' && !inputs.scheduled-slot))"
+            ), name
+
+
+def test_guard_only_emits_attempt_outputs_after_reservation(tmp_path, monkeypatch):
+    output = tmp_path / "output"
+    for key, value in {
+        "CI_SLOT": fallback.timestamp(SLOT), "GITHUB_SHA": HEAD,
+        "GITHUB_RUN_ID": "100", "GITHUB_RUN_ATTEMPT": "2", "SCHEDULED_RESERVATION": "",
+        "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(fallback, "admit_run", lambda *_: None)
+    fallback.guard(FakeGitHub())
+    assert not output.exists()
+    monkeypatch.setattr(fallback, "admit_run", lambda *_: HEAD)
+    fallback.guard(FakeGitHub())
+    assert dict(line.split("=", 1) for line in output.read_text().splitlines()) == {
+        "reservation": HEAD, "slot": fallback.timestamp(SLOT), "run-id": "100", "run-attempt": "2",
+    }
 
 
 def test_dispatch_writes_the_ticket_and_slot_to_main(monkeypatch):

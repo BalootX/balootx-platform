@@ -586,6 +586,8 @@ def guard(api):
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         print(f"reservation={reservation}", file=output)
         print(f"slot={timestamp(slot)}", file=output)
+        print(f"run-id={run_id}", file=output)
+        print(f"run-attempt={attempt}", file=output)
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
         print(f"Full suite slot `{slot_title(slot)}` reserved by run `{run_id}` attempt `{attempt}`.", file=summary)
 

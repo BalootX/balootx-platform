@@ -244,10 +244,18 @@ def validate_coverage(receipts: Path, head: str, history: dict, event: str) -> d
     return coverage
 
 
+def require_current_scheduled_admission() -> str:
+    run_id, run_attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+    if (os.getenv("CI_ADMITTED_RUN_ID"), os.getenv("CI_ADMITTED_RUN_ATTEMPT")) != (run_id, run_attempt):
+        raise ValueError("nightly CI requires admission for the current run and attempt")
+    return f"{run_id}/{run_attempt}"
+
+
 def main() -> None:
     mode = sys.argv[1]
     if mode == "plan":
         event = os.environ["GITHUB_EVENT_NAME"]
+        scheduled_attempt = None
         if event == "merge_group":
             group = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["merge_group"]
             checked_out = git("rev-parse", "HEAD").decode("ascii").strip()
@@ -259,8 +267,11 @@ def main() -> None:
                 raise ValueError("nightly CI requires protected main")
             if git("rev-parse", "HEAD").decode("ascii").strip() != os.environ["GITHUB_SHA"]:
                 raise ValueError("nightly checkout does not match the event head")
+            scheduled_attempt = require_current_scheduled_admission()
         outputs = current_plan(event, os.getenv("PR_BASE", ""), os.getenv("PR_HEAD", ""))
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
+            if scheduled_attempt is not None:
+                print(f"scheduled-attempt={scheduled_attempt}", file=stream)
             for key, value in outputs.items():
                 print(f"{key}={json.dumps(value, ensure_ascii=True, separators=(',', ':'))}", file=stream)
     elif mode == "gate":
