@@ -251,7 +251,11 @@ python -B -m scripts.build_nightly_shadow_day \
   --locations-sha "$LOCATIONS_SHA" --output "$SLOT_RECORDS"
 ```
 
-Use the same pre-created private `SLOT_RECORDS` directory across runs. The command verifies the pick against the shadow day's ledger digest, then screens the slot's primary and reserves against current canonical history and checks that history again before writing. `PREPARED` binds the exact clip digest, slot, branch and evidence. `SKIP` records the no-post reason. `UNKNOWN` covers unverified inputs or history and an exceeded deadline. A repeated invocation reads the existing record for that UTC slot, including an `UNKNOWN`. JSON logs identify the run and slot. `PREPARED` and `SKIP` exit zero. `UNKNOWN` and failures to write a record exit nonzero.
+Use the same pre-created private `SLOT_RECORDS` directory across runs. The command verifies the pick against the shadow day's ledger digest, then screens the slot's primary and reserves against current canonical history. A confirmed post with no explicit slot occupies the slot if its verified post time falls between the scheduled start and the deadline, exclusive of the deadline. A range that crosses either boundary leaves occupancy uncertain.
+
+The command binds the resolved canonical ledger and its digest on read, then checks the snapshot immediately before and after linking the staged record. Read records after the command exits, since detected drift replaces a provisional record with `UNKNOWN` under the output lock.
+
+`PREPARED` binds the exact clip digest, slot, branch and evidence. `SKIP` records the no-post reason. `UNKNOWN` covers unverified inputs or history and an exceeded deadline. A repeated invocation validates and reads the existing record for that UTC slot, including an `UNKNOWN`. JSON logs identify the run and slot. `PREPARED` and `SKIP` exit zero. `UNKNOWN` and failures to write a record exit nonzero.
 
 Every record carries `NEVER_POST`, `submissionAttempts: 0` and `gateStatus: STANDING_ADMISSION_AT_HANDOFF`. The operator handoff runs standing admission with the slot-bound release packet, independent media QA approval and fresh Studio predecessor evidence.
 
