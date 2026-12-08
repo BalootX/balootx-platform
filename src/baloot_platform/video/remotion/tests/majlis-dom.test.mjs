@@ -294,7 +294,34 @@ const rule = (selector) => {
   assert.ok(match, selector);
   return match[1];
 };
-const px = (selector, property) => Number(rule(selector).match(new RegExp(`(?:^|[;\\s])${property}:\\s*(-?\\d+)px`))[1]);
+const parseCssPixels = (value) => {
+  const match = /^([+-]?(?:\d*\.)?\d+)(?:e[+-]?\d+)?(px)?$/i.exec(value);
+  const error = `expected a pixel length or unitless zero, got ${JSON.stringify(value)}`;
+  assert.ok(match, error);
+  if (!match[2]) {
+    assert.doesNotMatch(match[1], /[1-9]/, error);
+    return 0;
+  }
+  const pixels = Number(value.slice(0, -2));
+  assert.ok(Number.isFinite(pixels), error);
+  return pixels;
+};
+const px = (selector, property) => {
+  const declaration = rule(selector).match(new RegExp(`(?:^|[;\\s])${property}:([^;]+)`));
+  assert.ok(declaration, `${selector} must declare ${property}`);
+  const value = declaration[1].trim();
+  // The border shorthand starts with the width used by the geometry check.
+  return parseCssPixels(property === "border" ? value.split(/\s+/, 1)[0] : value);
+};
+
+test("CSS pixel lengths allow unitless zero and reject unsupported values", () => {
+  assert.equal(parseCssPixels("0"), 0);
+  assert.equal(parseCssPixels("-.0e2"), 0);
+  assert.equal(parseCssPixels("-12.5px"), -12.5);
+  for (const value of ["12", "-0.5", "1e-999", "0em", "12%", "12px-extra", "0 1px", "calc(0px)"]) {
+    assert.throws(() => parseCssPixels(value), /expected a pixel length or unitless zero/, value);
+  }
+});
 
 test("answer-only reveal keeps the full badge 12 px clear of all four name pills", () => {
   const MIN_GAP = 12;
@@ -342,6 +369,7 @@ test("answer-only reveal keeps the full badge 12 px clear of all four name pills
   value.presentation.presentation.show_justification_text = false;
   value.identity.players.south = "South Example";
   const [, question] = value.scenes;
+  let pillClearanceChecks = 0;
   // Raise each hand card in turn: outer cards carry the largest rotation and sideways shift.
   for (const code of ["CA", "C9", "SJ", "H7", "HA"]) {
     value.scenes = [value.scenes[0], question, {...question, stage: "reveal", layers: [...question.layers, {id: "analysis", content: {selectedAction: code}}]}];
@@ -377,11 +405,13 @@ test("answer-only reveal keeps the full badge 12 px clear of all four name pills
       for (const [seat, pill] of Object.entries(pills)) {
         const clearance = gap(badge, pill);
         assert.ok(clearance >= MIN_GAP, `${code} name ${nameWidth}px: full badge vs ${seat} pill gap ${clearance}px`);
+        pillClearanceChecks++;
       }
       assert.ok(gap(badge, raised) >= MIN_GAP, `${code} name ${nameWidth}: badge vs raised card gap ${gap(badge, raised)}`);
       assert.ok(gap(southPill, raised) >= MIN_GAP, `${code} name ${nameWidth}: pill vs raised card gap ${gap(southPill, raised)}`);
     }
   }
+  assert.equal(pillClearanceChecks, 60, "check all four seats, three name widths, and five card choices");
 });
 
 test("side tags follow the name and the viewer prompt follows its role tags", () => {
