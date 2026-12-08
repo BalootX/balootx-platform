@@ -3718,6 +3718,7 @@ def test_main_ci_retains_synthetic_visual_evidence(root):
     output_ref = output_dir.removeprefix("${{ ").removesuffix(" }}")
     foundry = next(step for step in foundry_steps if step.get("name") == "Upload Foundry test receipts")
     assert foundry["if"] == "${{ !cancelled() }}"
+    assert "${{ " + output_ref + " }}/**/publishing-cutoff-timing.json" in foundry["with"]["path"].splitlines()
     assert foundry["with"]["path"].splitlines()[-1] == (
         "${{ " + main_push + " && job.status == 'success' && "
         f"format('{{0}}/**/*.png', {output_ref}) || '' " + "}}"

@@ -481,6 +481,7 @@ jobs:
             ${{ runner.temp }}/foundry-vitest.xml
             ${{ runner.temp }}/foundry-playwright.xml
             ${{ runner.temp }}/foundry-live-result-latency.json
+            ${{ steps.playwright-output.outputs.path }}/**/publishing-cutoff-timing.json
             ${{ steps.playwright-output.outputs.path }}/**/audit-*.png
             ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && job.status == 'success' && format('{0}/**/*.png', steps.playwright-output.outputs.path) || '' }}
           if-no-files-found: error
