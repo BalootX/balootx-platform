@@ -2,11 +2,9 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "measured_on", "expires_on", "layers", "python_files", "slow_tests"],
+  "required": ["schemaVersion", "layers", "python_files", "python_cases", "tests"],
   "properties": {
     "schemaVersion": {"const": 1},
-    "measured_on": {"type": "string", "format": "date"},
-    "expires_on": {"type": "string", "format": "date"},
     "layers": {
       "type": "object",
       "required": ["unit", "component", "integration", "browser"],
@@ -21,17 +19,23 @@
     "python_files": {
       "type": "object",
       "propertyNames": {"pattern": "^tests/[a-zA-Z0-9_/]+[.]py$"},
-      "additionalProperties": {"enum": ["unit", "component", "integration"]}
+      "additionalProperties": {"$ref": "#/$defs/python_layer"}
     },
-    "slow_tests": {
+    "python_cases": {
+      "type": "object",
+      "propertyNames": {"pattern": "^tests/[a-zA-Z0-9_/]+[.]py::.+$"},
+      "additionalProperties": {"$ref": "#/$defs/python_layer"}
+    },
+    "tests": {
       "type": "object",
       "propertyNames": {"pattern": "^[^:]+::[^:]+.*$"},
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["layer", "p95_seconds", "samples", "run", "artifact"],
+        "required": ["added", "expires", "p95_seconds", "samples", "run", "artifact"],
         "properties": {
-          "layer": {"enum": ["unit", "component", "integration", "browser"]},
+          "added": {"type": "string", "format": "date"},
+          "expires": {"type": "string", "format": "date"},
           "p95_seconds": {"type": "number", "exclusiveMinimum": 0},
           "samples": {"type": "integer", "minimum": 1},
           "run": {"type": "integer", "minimum": 1},
@@ -41,6 +45,7 @@
     }
   },
   "$defs": {
+    "python_layer": {"enum": ["unit", "component", "integration"]},
     "layer": {
       "type": "object",
       "additionalProperties": false,

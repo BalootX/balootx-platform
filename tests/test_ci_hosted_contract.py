@@ -4342,27 +4342,33 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
 
 
 def test_hosted_test_budgets_expire_and_can_only_shrink():
-    measured = date(2026, 1, 1)
-    expires = measured + timedelta(days=30)
-    record = {"layer": "integration", "p95_seconds": 100, "samples": 4, "run": 1, "artifact": 1}
+    added = date(2026, 1, 1)
+    expires = added + timedelta(days=30)
+    record = {"added": added.isoformat(), "expires": expires.isoformat(),
+              "p95_seconds": 100, "samples": 4, "run": 1, "artifact": 1}
+    component = "tests/test_example.py::test_component"
+    integration = "tests/test_example.py::test_slow"
     base = {
         **test_budgets.load(),
-        "measured_on": measured.isoformat(),
-        "expires_on": expires.isoformat(),
         "python_files": {"tests/test_engine_interest_score.py": "unit"},
-        "slow_tests": {"tests/test_example.py::test_slow": record},
+        "python_cases": {component: "component"},
+        "tests": {component: {**record, "p95_seconds": 3}, integration: record},
     }
-    narrowed = {**base, "slow_tests": {}}
-    test_budgets.validate(narrowed, measured, base)
+    narrowed = {**base, "tests": {}}
+    test_budgets.validate(narrowed, added, base)
+    test_budgets.validate(base, expires, base)
     with pytest.raises(ValueError, match="expired"):
-        test_budgets.validate(base, expires)
+        test_budgets.validate(base, expires + timedelta(days=1))
     with pytest.raises(ValueError, match="within 30 days"):
-        test_budgets.validate({**base, "expires_on": (measured + timedelta(days=31)).isoformat()}, measured)
+        test_budgets.validate(
+            {**base, "tests": {integration: {**record, "expires": (expires + timedelta(days=1)).isoformat()}}}, added)
     with pytest.raises(ValueError, match="only shrink"):
-        test_budgets.validate({**base, "slow_tests": {**base["slow_tests"], "tests/test_new.py::test_case": record}},
-                              measured, base)
-    with pytest.raises(ValueError, match="slower layer"):
-        test_budgets.validate({**base, "python_files": {}}, measured, base)
+        test_budgets.validate({**base, "tests": {**base["tests"], "tests/test_new.py::test_case": record}}, added, base)
+    with pytest.raises(ValueError, match="longer test deadline"):
+        test_budgets.validate({**base, "python_files": {}}, added, base)
+    with pytest.raises(ValueError, match="longer test deadline"):
+        test_budgets.validate({**narrowed, "python_cases": {}}, added, base)
     assert test_budgets.python_timeout(base, "tests/test_engine_interest_score.py::test_example") == 10
     assert test_budgets.python_timeout(base, "tests/test_unclassified.py::test_example") == 60
-    assert test_budgets.python_timeout(base, "tests/test_example.py::test_slow") == 125
+    assert test_budgets.python_timeout(base, integration) == 125
+    assert test_budgets.python_timeout(base, component) == test_budgets.python_timeout(narrowed, component) == 15

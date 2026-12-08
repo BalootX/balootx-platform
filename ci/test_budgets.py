@@ -18,33 +18,41 @@ def load() -> dict:
     return json.loads((ROOT / BUDGETS).read_bytes())
 
 
+def layer_for_case(budget: dict, node: str) -> str:
+    path = node.partition("::")[0]
+    if path.endswith(".py"):
+        return budget["python_cases"].get(node, budget["python_files"].get(path, "integration"))
+    return "browser"
+
+
 def validate(budget: dict, today: date, base: dict | None = None) -> None:
     from jsonschema import Draft202012Validator, FormatChecker
 
     schema = json.loads((ROOT / "ci/test-budgets.schema.json").read_bytes())
     Draft202012Validator.check_schema(schema)
     Draft202012Validator(schema, format_checker=FormatChecker()).validate(budget)
-    measured = date.fromisoformat(budget["measured_on"])
-    expires = date.fromisoformat(budget["expires_on"])
-    slow = budget["slow_tests"]
-    if not measured <= today or not measured < expires <= measured + timedelta(days=30):
-        raise ValueError("Slow-test evidence must be current and expire within 30 days of measurement.")
-    if slow and today >= expires:
-        raise ValueError(f"Slow-test budget expired on {expires}. Remove the exceptions after fixing the tests.")
     for name, layer in budget["layers"].items():
         if layer["p95_seconds"] > layer["timeout_seconds"]:
             raise ValueError(f"{name} p95 exceeds its timeout.")
-    for node, record in slow.items():
-        if record["p95_seconds"] <= budget["layers"][record["layer"]]["p95_seconds"]:
+    for node, record in budget["tests"].items():
+        added = date.fromisoformat(record["added"])
+        expires = date.fromisoformat(record["expires"])
+        if not added <= today or not added <= expires <= added + timedelta(days=30):
+            raise ValueError(f"{node} must have an added date and expire within 30 days.")
+        if expires < today:
+            raise ValueError(f"{node} expired on {expires}. Remove the exception after fixing the test.")
+        if record["p95_seconds"] <= budget["layers"][layer_for_case(budget, node)]["p95_seconds"]:
             raise ValueError(f"{node} does not exceed its p95 target.")
     if base is not None:
-        if budget["layers"] != base["layers"] or expires > date.fromisoformat(base["expires_on"]):
-            raise ValueError("Existing test limits and expiry cannot be relaxed.")
-        if any(base["slow_tests"].get(node) != record for node, record in slow.items()):
+        if budget["layers"] != base["layers"]:
+            raise ValueError("Existing layer limits cannot be changed.")
+        if any(base["tests"].get(node) != record for node, record in budget["tests"].items()):
             raise ValueError("The existing slow-test list can only shrink.")
-        for path in budget["python_files"].keys() | base["python_files"].keys():
-            if python_timeout(budget, path) > python_timeout(base, path):
-                raise ValueError(f"{path} cannot move to a slower layer.")
+        selectors = set().union(*(config[key] for config in (base, budget)
+                                  for key in ("python_files", "python_cases", "tests")))
+        for selector in sorted(selectors):
+            if selector.startswith("tests/") and python_timeout(budget, selector) > python_timeout(base, selector):
+                raise ValueError(f"{selector} cannot have a longer test deadline.")
 
 
 def base_budget(sha: str) -> dict | None:
@@ -57,14 +65,11 @@ def base_budget(sha: str) -> dict | None:
 
 
 def python_timeout(budget: dict, node: str) -> int:
-    layer = budget["python_files"].get(node.partition("::")[0], "integration")
-    slow = budget["slow_tests"].get(node)
-    if slow is None:
-        return budget["layers"][layer]["timeout_seconds"]
-    standard = budget["layers"][slow["layer"]]["timeout_seconds"]
-    if slow["p95_seconds"] <= standard:
-        return standard
-    return math.ceil(slow["p95_seconds"] * 1.25)
+    standard = budget["layers"][layer_for_case(budget, node)]["timeout_seconds"]
+    slow = budget["tests"].get(node)
+    if slow and slow["p95_seconds"] > standard:
+        return math.ceil(slow["p95_seconds"] * 1.25)
+    return standard
 
 
 def slowest_pytest(receipts: Path) -> list[tuple[float, str]]:
