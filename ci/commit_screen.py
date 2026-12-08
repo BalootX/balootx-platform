@@ -1,6 +1,7 @@
-"""Screen Git commit identities against the event's base policy."""
+"""Screen Git changes and live pull request text against the event's base policies."""
 
 from collections import Counter
+from hashlib import sha256
 from itertools import batched
 import json
 import os
@@ -15,8 +16,14 @@ from jsonschema.exceptions import SchemaError, ValidationError
 
 POLICY_PATH = "ci/commit-identities.json"
 SCHEMA_PATH = "schemas/contracts/commit-identities-v1.schema.json"
+CONTENT_POLICY_PATH = "ci/commit-content.json"
+CONTENT_SCHEMA_PATH = "ci/commit-content.schema.json"
 SHA = re.compile(r"[0-9a-f]{40}")
 ZERO = "0" * 40
+REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+BLOB_MODES = {b"100644", b"100755", b"120000"}
+DIFF_ENTRY = re.compile(rb":([0-7]{6}) ([0-7]{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) [ADMT]")
+HUNK = re.compile(rb"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@.*")
 EMAIL = re.compile(r"[\w.!#$%&'*+/=?^_{|}~\[\]-]+@[\w-]+(?:\.[\w-]+)+")
 IDENTITY_TRAILERS = {"co-authored-by": "Co-authored-by", "signed-off-by": "Signed-off-by"}
 IDENTITY_KEYS = {"author", "co-author", "committer", "reviewer", "signer", "cc", "bcc", "to"}
@@ -146,6 +153,8 @@ def event_scope(event_name, event, candidate):
         raise ScreenError("The checkout must match the event commit.")
 
     if event_name == "pull_request":
+        if git("rev-parse", "--is-shallow-repository").strip() != b"false":
+            raise ScreenError("Pull request screening requires complete Git history.")
         pr = event["pull_request"]
         base, head = commit_sha(pr["base"]["sha"]), commit_sha(pr["head"]["sha"])
         if parents != [candidate, base, head]:
@@ -165,12 +174,17 @@ def event_scope(event_name, event, candidate):
     raise ScreenError("The checkout must match a supported screening event.")
 
 
+def load_base_json(base, policy_path, schema_path):
+    policy = json.loads(git("show", f"{base}:{policy_path}"))
+    schema = json.loads(git("show", f"{base}:{schema_path}"))
+    Draft202012Validator.check_schema(schema)
+    Draft202012Validator(schema).validate(policy)
+    return policy
+
+
 def load_policy(base):
     try:
-        policy = json.loads(git("show", f"{base}:{POLICY_PATH}"))
-        schema = json.loads(git("show", f"{base}:{SCHEMA_PATH}"))
-        Draft202012Validator.check_schema(schema)
-        Draft202012Validator(schema).validate(policy)
+        policy = load_base_json(base, POLICY_PATH, SCHEMA_PATH)
     except (ValueError, SchemaError, ValidationError, subprocess.SubprocessError) as exc:
         raise ScreenError(f"Commit {base} needs a valid base commit identity policy and schema.") from exc
     rows = policy["identities"]
@@ -181,6 +195,154 @@ def load_policy(base):
     if any(type(account_id) is not int for account_id in openers):
         raise ScreenError(f"Commit {base} needs integer pull request opener IDs in its policy.")
     return identities, set(openers)
+
+
+def load_content_policy(base):
+    try:
+        policy = load_base_json(base, CONTENT_POLICY_PATH, CONTENT_SCHEMA_PATH)
+        rules = {"path": [], "text": []}
+        for row in policy["rules"]:
+            rules[row["surface"]].append((row["class"], re.compile(row["pattern"], re.IGNORECASE)))
+        return rules, set(policy["deniedBlobSha256"])
+    except (ValueError, SchemaError, ValidationError, re.error, subprocess.SubprocessError) as exc:
+        raise ScreenError("The trusted base needs a valid content screening policy and schema.") from exc
+
+
+def changed_entries(*trees):
+    # Work from Git objects to avoid the REST API's file and patch size limits.
+    records = git("diff-tree", "--root", "-m", "-r", "--raw", "--no-renames", "--no-commit-id",
+                  "--no-abbrev", "--ignore-submodules=none", "-z", *trees, "--")
+    if records and not records.endswith(b"\0"):
+        raise ScreenError("Git did not return a complete changed-path diff.")
+    fields = records.split(b"\0")[:-1]
+    if len(fields) % 2:
+        raise ScreenError("Git did not return a complete changed-path diff.")
+    for header, path in batched(fields, 2):
+        record = DIFF_ENTRY.fullmatch(header)
+        if not record or not path:
+            raise ScreenError("Git did not return valid changed-path records.")
+        old_mode, new_mode, old_blob, new_blob = record.groups()
+        yield path.decode("utf-8"), old_mode, new_mode, old_blob.decode("ascii"), new_blob.decode("ascii")
+
+
+def text_blob(blob):
+    if blob.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return blob.decode("utf-16"), "utf-16"
+        except UnicodeDecodeError:
+            return None, None
+    if b"\0" in blob:
+        return None, None
+    try:
+        return blob.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        return blob.decode("cp1252", errors="replace"), "cp1252"
+
+
+def added_lines(patch):
+    if not patch.endswith(b"\n"):
+        raise ScreenError("Git did not return a complete text diff.")
+    old = new = 0
+    found_hunk = False
+    lines = []
+    for line in patch.split(b"\n")[:-1]:
+        if line == b"\\ No newline at end of file":
+            continue
+        if old or new:
+            marker = line[:1]
+            if marker == b"+" and new:
+                lines.append(line[1:])
+                new -= 1
+            elif marker == b"-" and old:
+                old -= 1
+            else:
+                raise ScreenError("Git did not return a complete text diff hunk.")
+        elif match := HUNK.fullmatch(line):
+            if lines:
+                yield b"\n".join(lines)
+                lines.clear()
+            found_hunk = True
+            old, new = (1 if count is None else int(count) for count in match.groups())
+        elif found_hunk or not line.startswith((b"diff --git ", b"index ", b"--- ", b"+++ ")):
+            raise ScreenError("Git did not return valid text diff records.")
+    if old or new or not found_hunk:
+        raise ScreenError("Git did not return a complete text diff hunk.")
+    if lines:
+        yield b"\n".join(lines)
+
+
+def added_content(text, encoding, old_mode, old_blob, new_blob):
+    if old_mode in BLOB_MODES and old_blob == new_blob:
+        return
+    if old_mode in BLOB_MODES and encoding != "utf-16":
+        _, old_encoding = text_blob(git("cat-file", "blob", old_blob))
+        if old_encoding == encoding:
+            patch = git("diff", "--text", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0",
+                        "--inter-hunk-context=0", "--diff-algorithm=histogram", old_blob, new_blob, "--")
+            for lines in added_lines(patch):
+                yield lines.decode(encoding, errors="replace")
+            return
+    # A binary-to-text or encoding change needs the entire text from the new blob.
+    yield text
+
+
+def github_pull_request(repo, number):
+    result = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{number}"],
+                            check=True, capture_output=True, timeout=15)
+    return json.loads(result.stdout)
+
+
+def live_pr_fields(event):
+    try:
+        repository = os.environ["GITHUB_REPOSITORY"]
+        number = event["number"]
+        if type(number) is not int or number < 1 or not REPOSITORY.fullmatch(repository):
+            raise ValueError
+        live = github_pull_request(repository, number)
+        pr = event["pull_request"]
+        if (type(live["number"]) is not int or live["number"] != number or live["state"] != "open"
+                or live["head"]["sha"] != pr["head"]["sha"] or live["base"]["sha"] != pr["base"]["sha"]
+                or live["base"]["ref"] != pr["base"]["ref"]
+                or not isinstance(live["title"], str) or not live["title"].strip()
+                or (live["body"] is not None and not isinstance(live["body"], str))):
+            raise ValueError
+        return live["title"], live["body"] or ""
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise ScreenError("GitHub did not return live pull request text for the checked head and base.") from exc
+
+
+def screen_content(base, commits, event_name, event, candidate):
+    rules, denied_hashes = load_content_policy(base)
+    hits = Counter()
+
+    def check(surface, text):
+        hits.update({name for name, matcher in rules[surface] if matcher.search(text)})
+
+    entries = set()
+    for commit in commits:
+        entries.update(changed_entries(commit))
+    if event_name == "pull_request":
+        # Include the merge preview relative to its base for the prospective squash tree.
+        entries.update(changed_entries(base, candidate))
+    for path, old_mode, new_mode, old_blob, new_blob in entries:
+        check("path", path)
+        check("text", path)
+        if new_mode not in BLOB_MODES:
+            continue
+        blob = git("cat-file", "blob", new_blob)
+        if sha256(blob).hexdigest() in denied_hashes:
+            hits["blob-hash"] += 1
+        text, encoding = text_blob(blob)
+        if text is not None:
+            for added in added_content(text, encoding, old_mode, old_blob, new_blob):
+                check("text", added)
+    if event_name == "pull_request":
+        for field in live_pr_fields(event):
+            check("text", field)
+    if hits:
+        counts = ", ".join(f"{name}={count}" for name, count in sorted(hits.items()))
+        raise ScreenError(f"Content screening refused changes. Match counts {counts}.")
+    print(f"Screened {len(entries)} changed path records with zero content matches.")
 
 
 def screen(event_name, event, candidate):
@@ -203,6 +365,8 @@ def screen(event_name, event, candidate):
             if not raw.endswith(b"\0"):
                 raise ScreenError("Git did not return complete commit records.")
             fields = raw.decode("utf-8").split("\0")[:-1]
+    if len(fields) % 7:
+        raise ScreenError("Git did not return complete commit records.")
     failures = []
     for sha, author, author_email, committer, committer_email, message, trailers in batched(fields, 7):
         commit_sha(sha)
@@ -233,6 +397,7 @@ def screen(event_name, event, candidate):
             failures.append(f"Commit {sha} message: use listed no-reply addresses for attribution.")
     if failures:
         raise ScreenError("\n".join(failures))
+    screen_content(base, fields[::7], event_name, event, candidate)
     print(f"Screened {len(fields) // 7} commits using the policy at {base}.")
 
 
@@ -243,4 +408,4 @@ if __name__ == "__main__":
     except ScreenError as exc:
         sys.exit(str(exc))
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
-        sys.exit("Commit screening could not read or verify the event's Git history.")
+        sys.exit("Commit screening could not read or verify the event's Git objects or content.")

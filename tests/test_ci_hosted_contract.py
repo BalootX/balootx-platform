@@ -453,6 +453,8 @@ SCREEN_IDENTITY = f"{SCREEN_NAME} <{SCREEN_ADDRESS}>"
 OTHER_ADDRESS = f"unlisted@{SCREEN_DOMAIN}"
 DEPENDABOT_NAME = "dependabot[bot]"
 SCREEN_OPENER_ID = 10001
+SCREEN_BINARY = b"\0fixture-confidential\xff"
+SCREEN_CREDENTIAL = "-----BEGIN " + "PRIVATE KEY-----"
 
 
 @pytest.fixture
@@ -485,13 +487,24 @@ def screen_history(tmp_path, monkeypatch, root, commit_identity_policy):
     policy.write_text(json.dumps({
         "schemaVersion": 1, "pullRequestOpenerIds": [SCREEN_OPENER_ID], "identities": [row, *provider_rows],
     }), encoding="utf-8")
+    content_policy = tmp_path / commit_screen.CONTENT_POLICY_PATH
+    content = json.loads((root / commit_screen.CONTENT_POLICY_PATH).read_bytes())
+    content["deniedBlobSha256"] = [sha256(SCREEN_BINARY).hexdigest()]
+    content_policy.write_text(json.dumps(content), encoding="utf-8")
+    content_schema = tmp_path / commit_screen.CONTENT_SCHEMA_PATH
+    content_schema.write_bytes((root / commit_screen.CONTENT_SCHEMA_PATH).read_bytes())
     git("add", ".")
     base = commit("Install identity policy")
     git("update-ref", "refs/remotes/origin/main", base)
     git("switch", "-qc", "topic")
     monkeypatch.setattr(commit_screen, "git", git)
+    live_pr = {}
+    fetch_pr = commit_screen.github_pull_request
+    monkeypatch.setenv("GITHUB_REPOSITORY", "fixture-org/fixture-repo")
+    monkeypatch.setattr(commit_screen, "github_pull_request", lambda repo, number: live_pr)
     return SimpleNamespace(git=git, commit=commit, base=base, legacy=legacy, policy=policy, schema=schema, row=row,
-                           provider_addresses=provider_addresses)
+                           provider_addresses=provider_addresses, live_pr=live_pr, fetch_pr=fetch_pr,
+                           content_policy=content_policy, content_schema=content_schema)
 
 
 def screen_push(before, head, *, branch="topic", commits=(), forced=False):
@@ -508,10 +521,12 @@ def screen_pull_request(history, head, opener):
     history.git("switch", "-q", "main")
     history.git("merge", "--no-ff", "topic", "-m", "PR merge checkout")
     candidate = history.git("rev-parse", "HEAD").decode("ascii").strip()
-    pr = {"base": {"sha": history.base}, "head": {"sha": head}}
+    pr = {"base": {"ref": "main", "sha": history.base}, "head": {"sha": head},
+          "title": "Original title", "body": "Original body"}
+    history.live_pr.update({**pr, "number": 17, "state": "open", "title": "Live title", "body": None})
     if opener is not None:
         pr["user"] = opener
-    return candidate, {"pull_request": pr}
+    return candidate, {"number": 17, "pull_request": pr}
 
 
 @pytest.mark.parametrize(("message", "overrides", "field"), [
@@ -832,6 +847,161 @@ def test_commit_screen_requires_a_valid_base_policy(screen_history):
 
 
 
+@pytest.mark.parametrize("event_name", ["push", "pull_request"])
+@pytest.mark.parametrize(("surface", "match_class"), [
+    ("path", "private-path"), ("added-text", "credential"), ("binary-name", "private-path"),
+    ("binary-hash", "blob-hash"),
+])
+@pytest.mark.parametrize("denied", [False, True])
+def test_content_screen_checks_changed_files(screen_history, tmp_path, capsys, event_name, surface, match_class, denied):
+    history = screen_history
+    marker_path = ".env" if surface == "path" else "fixture.p12"
+    path = marker_path if denied and surface in {"path", "binary-name"} else "fixture.dat"
+    payload = b"Clean fixture\n"
+    if surface == "binary-name":
+        payload = b"\0Clean binary fixture"
+    elif surface == "binary-hash":
+        payload = SCREEN_BINARY if denied else b"\0Clean binary fixture"
+    elif surface == "added-text":
+        # The leading plus is file content, and this line has no final newline.
+        (tmp_path / path).write_bytes(payload)
+        history.git("add", "--", path)
+        history.commit("Add clean fixture")
+        payload += b"+" + (SCREEN_CREDENTIAL.encode() if denied else b"Clean addition")
+
+    (tmp_path / path).write_bytes(payload)
+    history.git("add", "-f", "--", path)
+    head = history.commit("Update fixture")
+    if event_name == "pull_request":
+        candidate, event = screen_pull_request(history, head, {"id": SCREEN_OPENER_ID, "type": "Bot"})
+    else:
+        candidate, event = head, screen_push(history.base, head)
+    if denied:
+        with pytest.raises(commit_screen.ScreenError, match=rf"\b{match_class}=[1-9][0-9]*") as error:
+            commit_screen.screen(event_name, event, candidate)
+        diagnostic = str(error.value) + capsys.readouterr().out
+        assert SCREEN_CREDENTIAL not in diagnostic
+        assert marker_path not in diagnostic
+        assert sha256(SCREEN_BINARY).hexdigest() not in diagnostic
+    else:
+        commit_screen.screen(event_name, event, candidate)
+        assert "zero content matches" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("field", ["title", "body"])
+@pytest.mark.parametrize("denied", [False, True])
+def test_content_screen_uses_live_pr_text(screen_history, capsys, field, denied):
+    history = screen_history
+    head = history.commit("Clean change")
+    candidate, event = screen_pull_request(history, head, {"id": SCREEN_OPENER_ID, "type": "Bot"})
+    event["pull_request"][field] = "Original text" if denied else SCREEN_CREDENTIAL
+    history.live_pr[field] = SCREEN_CREDENTIAL if denied else "Clean live text"
+    if denied:
+        with pytest.raises(commit_screen.ScreenError, match="credential=1") as error:
+            commit_screen.screen("pull_request", event, candidate)
+        assert SCREEN_CREDENTIAL not in str(error.value) + capsys.readouterr().out
+    else:
+        commit_screen.screen("pull_request", event, candidate)
+        assert "zero content matches" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("problem", ["api-error", "non-json", "missing-body", "stale-head", "wrong-base", "closed"])
+def test_content_screen_refuses_unverified_pr_text(screen_history, monkeypatch, problem):
+    history = screen_history
+    head = history.commit("Clean change")
+    candidate, event = screen_pull_request(history, head, {"id": SCREEN_OPENER_ID, "type": "Bot"})
+    if problem in {"api-error", "non-json"}:
+        run = subprocess.run
+
+        def broken_api(args, **kwargs):
+            if args[0] == "gh":
+                assert args == ["gh", "api", "repos/fixture-org/fixture-repo/pulls/17"]
+                if problem == "api-error":
+                    raise subprocess.CalledProcessError(1, args, stderr=SCREEN_CREDENTIAL.encode())
+                return SimpleNamespace(stdout=b"{")
+            return run(args, **kwargs)
+
+        monkeypatch.setattr(commit_screen, "github_pull_request", history.fetch_pr)
+        monkeypatch.setattr(commit_screen.subprocess, "run", broken_api)
+    elif problem == "missing-body":
+        history.live_pr.pop("body")
+    elif problem == "stale-head":
+        history.live_pr["head"] = {"sha": history.base}
+    elif problem == "wrong-base":
+        history.live_pr["base"] = {"sha": history.base, "ref": "other"}
+    else:
+        history.live_pr["state"] = "closed"
+    with pytest.raises(commit_screen.ScreenError, match="did not return live pull request text") as error:
+        commit_screen.screen("pull_request", event, candidate)
+    assert SCREEN_CREDENTIAL not in str(error.value)
+
+
+@pytest.mark.parametrize("git_command", ["diff-tree", "diff"])
+def test_content_screen_refuses_truncated_diffs(screen_history, tmp_path, monkeypatch, git_command):
+    history = screen_history
+    path = tmp_path / "fixture.txt"
+    path.write_text("First line\n", encoding="utf-8")
+    history.git("add", path.name)
+    before = history.commit("Add fixture")
+    path.write_text("First line\nSecond line\n", encoding="utf-8")
+    history.git("add", path.name)
+    head = history.commit("Change fixture")
+
+    def truncated(*args):
+        result = history.git(*args)
+        if args[0] == git_command:
+            return result[:-1] if git_command == "diff-tree" else result.rsplit(b"\n", 2)[0] + b"\n"
+        return result
+
+    monkeypatch.setattr(commit_screen, "git", truncated)
+    with pytest.raises(commit_screen.ScreenError, match="complete .*diff"):
+        commit_screen.screen("push", screen_push(before, head), head)
+
+
+@pytest.mark.parametrize("filename", ["content_policy", "content_schema"])
+def test_content_screen_requires_both_trusted_base_files(screen_history, filename):
+    history = screen_history
+    path = getattr(history, filename)
+    data = path.read_bytes()
+    history.git("rm", str(path))
+    base = history.commit("Remove trusted file")
+    path.write_bytes(data)
+    history.git("add", str(path))
+    head = history.commit("Add candidate file")
+    with pytest.raises(commit_screen.ScreenError, match="trusted base needs a valid content screening policy"):
+        commit_screen.screen("push", screen_push(base, head, branch="main"), head)
+
+
+def test_content_screen_uses_base_rules_and_scans_content_removed_in_a_later_commit(screen_history, tmp_path):
+    history = screen_history
+    policy = json.loads(history.content_policy.read_bytes())
+    for rule in policy["rules"]:
+        rule["pattern"] = "different-fixture"
+    history.content_policy.write_text(json.dumps(policy), encoding="utf-8")
+    path = tmp_path / "fixture.txt"
+    path.write_text(SCREEN_CREDENTIAL, encoding="utf-8")
+    history.git("add", ".")
+    history.commit("Introduce fixture with candidate policy")
+    history.git("rm", path.name)
+    head = history.commit("Remove fixture")
+    candidate, event = screen_pull_request(history, head, {"id": SCREEN_OPENER_ID, "type": "Bot"})
+    with pytest.raises(commit_screen.ScreenError, match="credential=1"):
+        commit_screen.screen("pull_request", event, candidate)
+
+
+def test_content_screen_checks_only_added_lines_in_a_modified_blob(screen_history, tmp_path, capsys):
+    history = screen_history
+    path = tmp_path / "fixture.txt"
+    path.write_text(f"{SCREEN_CREDENTIAL}\nOriginal line\n", encoding="utf-8")
+    history.git("add", path.name)
+    before = history.commit("Existing fixture")
+    path.write_text(f"{SCREEN_CREDENTIAL}\nReplacement line\n", encoding="utf-8")
+    history.git("add", path.name)
+    head = history.commit("Change an unrelated line")
+    commit_screen.screen("push", screen_push(before, head), head)
+    assert "zero content matches" in capsys.readouterr().out
+
+
 def test_commit_screen_workflow_contract(root):
     caller = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
     shared = yaml.safe_load((root / ".github/workflows/commit-screen.yml").read_bytes())
@@ -843,12 +1013,12 @@ def test_commit_screen_workflow_contract(root):
     jobs = caller["jobs"]
     assert jobs["commit-screen"] == {
         "if": "github.event_name != 'workflow_dispatch' && github.event_name != 'schedule'",
+        "permissions": {"contents": "read", "pull-requests": "read"},
         "uses": "./.github/workflows/commit-screen.yml",
     }
     assert "commit-screen" in jobs["ci-gate"]["needs"]
     assert "secrets" not in json.dumps(shared).lower()
-    assert "github.token" not in json.dumps(shared).lower()
-    assert shared["permissions"] == {"contents": "read"}
+    assert shared["permissions"] == jobs["commit-screen"]["permissions"]
     assert set(shared["jobs"]) == {"screen"}
     job = shared["jobs"]["screen"]
     assert "permissions" not in job and job["timeout-minutes"] > 0
@@ -861,6 +1031,7 @@ def test_commit_screen_workflow_contract(root):
         "PUSH_BEFORE": "${{ github.event.before }}",
         "PUSH_REF": "${{ github.event.ref }}",
         "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
+        "GH_TOKEN": "${{ github.event_name == 'pull_request' && github.token || '' }}",
     }
     for step in job["steps"]:
         assert not step.get("continue-on-error")
@@ -921,7 +1092,7 @@ def test_hosted_ci_contract(root):
     assert triggers["merge_group"] == {"types": ["checks_requested"], "branches": ["main"]}
     assert "pull_request_target" not in triggers
     assert not {"paths", "paths-ignore"} & triggers["pull_request"].keys()
-    assert triggers["pull_request"]["types"] == ["opened", "synchronize", "reopened"]
+    assert {"opened", "synchronize", "reopened", "edited"} <= set(triggers["pull_request"]["types"])
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
     main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main' && "

@@ -22,7 +22,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, edited]
   merge_group:
     types: [checks_requested]
     branches: [main]
@@ -1515,6 +1515,9 @@ jobs:
 
   commit-screen:
     if: github.event_name != 'workflow_dispatch' && github.event_name != 'schedule'
+    permissions:
+      contents: read
+      pull-requests: read
     uses: ./.github/workflows/commit-screen.yml
 
   ci-gate:
