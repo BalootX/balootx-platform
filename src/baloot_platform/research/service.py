@@ -15573,9 +15573,9 @@ class ResearchFoundryServiceV1:
                                 disagreement_reference(determinism_disagreement)
                             )
                         record_hashes = {
-                            str(effect[1][0])
+                            str(effect.payload)
                             for effect in primary_qualified_draft["effects"]
-                            if effect[0] == "finalize_audit_trace"
+                            if effect.write is write_trace_finalization
                         }
                         for record_hash in sorted(
                             record_hashes - finalized_record_hashes
