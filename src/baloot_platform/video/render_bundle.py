@@ -1319,7 +1319,10 @@ class RenderBundleV1:
     def to_dict(self) -> dict[str, Any]:
         return self.value
 
-    def verify(self, *, raise_voice_errors: bool = False) -> bool:
+    def verify(
+        self, *, raise_voice_errors: bool = False, allow_historical_renderer: bool = False,
+    ) -> bool:
+        """Check the bundle and its renderer pin, with historical support for existing media."""
         value = self.to_dict()
         try:
             validate_render_voice(value)
@@ -1348,7 +1351,9 @@ class RenderBundleV1:
             except (TypeError, ValueError):
                 return False
         try:
-            validate_renderer_identity(value.get("renderer") or {})
+            validate_renderer_identity(
+                value.get("renderer") or {}, allow_historical=allow_historical_renderer,
+            )
         except (OSError, RuntimeError, TypeError, ValueError):
             return False
         scenes = value.get("scenes")

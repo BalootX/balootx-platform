@@ -1,5 +1,7 @@
 """Hosted wheelhouse regression for the shadow-day bundle and layout checks."""
 
+from base64 import b64decode
+import gzip
 from hashlib import sha256
 import json
 import os
@@ -39,13 +41,22 @@ def write_layout(directory, bundle_sha, video_sha, table):
 
 
 @pytest.fixture
-def sealed_nightly_pool(
-    tmp_path, rules, pool_binding, audio_finishing_receipt, first_audio_probe_standin,
-):
+def notice_bundle(root, rules, request):
+    if request.param == "7e88d8ee":
+        archived = root / "tests/fixtures/shadow-render-bundle-7e88d8ee.json.gz.b64"
+        bundle = json.loads(gzip.decompress(b64decode(archived.read_bytes())))
+        assert bundle["renderer"]["version"] == "21.10.7"
+        return bundle
     profile = nightly.notice.notice_profile()
     profile["identity"] = nightly.synthetic_identity()
-    bundle = nightly.notice.build_notice_bundle(rules, profile).to_dict()
-    bundle_sha = bundle["bundleSha256"]
+    return nightly.notice.build_notice_bundle(rules, profile).to_dict()
+
+
+@pytest.fixture
+def sealed_nightly_pool(
+    tmp_path, notice_bundle, pool_binding, audio_finishing_receipt, first_audio_probe_standin,
+):
+    bundle_sha = notice_bundle["bundleSha256"]
     table = (nightly.REMOTION / media_validation.APPROVED_LAYOUT_TABLE).read_bytes()
     shards = tmp_path / "shards"
     shard = shards / "nightly-candidate-shard-0"
@@ -58,9 +69,9 @@ def sealed_nightly_pool(
         row["viewerProof"] = nightly.write_json(directory / "viewer-proof.json", {
             "status": "exact_complete", "coverageComplete": True, "R": 1.0,
             "scenarioSha256": row["fixture"]["sha256"], "sourceCommit": pool_binding["source"],
-            "rulesSha256": bundle["source"]["rulesHash"],
+            "rulesSha256": notice_bundle["source"]["rulesHash"],
         })
-        row["bundle"] = nightly.write_json(directory / "bundle.json", bundle)
+        row["bundle"] = nightly.write_json(directory / "bundle.json", notice_bundle)
         geometry, row["fullLayout"] = write_layout(directory, bundle_sha, video_sha, table)
         finishing = audio_finishing_receipt(video_sha, video_size=video.stat().st_size, bundle_sha256=bundle_sha)
         row["mediaPreflight"] = nightly.write_json(directory / "media.json", {
@@ -75,6 +86,7 @@ def sealed_nightly_pool(
 
 
 @pytest.mark.usefixtures("deterministic_work")
+@pytest.mark.parametrize("notice_bundle", ("7e88d8ee", "current"), indirect=True)
 def test_installed_wheel_builds_never_post_shadow_day(root, tmp_path, nightly_pick):
     assert nightly_pick.pick() == (0, "NIGHTLY_PICK_READY")
     runtime = tmp_path / "runtime"
@@ -90,7 +102,9 @@ def test_installed_wheel_builds_never_post_shadow_day(root, tmp_path, nightly_pi
         for path in media_validation.renderer_source_files(root)
     })
     pick = nightly_pick.handoff
-    pool = pick.parent / json.loads(pick.read_bytes())["pool"]
+    handoff = json.loads(pick.read_bytes())
+    pool = pick.parent / handoff["pool"]
+    selected_bundle = pool / handoff["days"][0][0]["id"] / "bundle.json"
     media = [json.loads(path.read_bytes()) for path in pool.glob("*/media.json")]
     nightly.write_json(tmp_path / "measurements.json", {
         row["videoSha256"]: row["loudness"] for row in media
@@ -105,18 +119,21 @@ def test_installed_wheel_builds_never_post_shadow_day(root, tmp_path, nightly_pi
         "reference-sha": sha256((tmp_path / "slots.json").read_bytes()).hexdigest(),
         "output": tmp_path / "shadow",
     }
-    command = """
+    command = r"""
 from datetime import UTC, datetime
 from hashlib import sha256
 import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
-root, inputs = map(Path, sys.argv[1:3])
-sys.argv = ["build_nightly_shadow_day", *sys.argv[3:]]
+root, inputs, selected_bundle = map(Path, sys.argv[1:4])
+sys.argv = ["build_nightly_shadow_day", *sys.argv[4:]]
 sys.path.insert(0, str(Path.cwd()))
+from baloot_platform.audit.models import content_hash
 from baloot_platform.video import media_validation as media
+from baloot_platform.video.render_bundle import RenderBundleV1
 from scripts import build_nightly_shadow_day as shadow
 
 assert all(not Path(path).resolve().is_relative_to(root) for path in sys.path)
@@ -150,6 +167,24 @@ status = shadow.main()
 if status:
     raise SystemExit(status)
 
+value = json.loads(selected_bundle.read_bytes())
+is_current = value["renderer"]["version"] == media.REMOTION_RENDERER_VERSION
+assert RenderBundleV1(value).verify() is is_current
+shared_source = package / "video/remotion/scripts/ffmpeg-runtime.json"
+read_bytes = Path.read_bytes
+
+def changed_source(path):
+    raw = read_bytes(path)
+    return raw + b"\n" if path == shared_source else raw
+
+with patch.object(Path, "read_bytes", changed_source):
+    assert not RenderBundleV1(value).verify(allow_historical_renderer=True)
+
+value["renderer"]["sourceSha256"] = "0" * 64
+del value["bundleSha256"]
+value["bundleSha256"] = content_hash(value)
+assert not RenderBundleV1(value).verify(allow_historical_renderer=True)
+
 assert {
     path.relative_to(package).as_posix(): sha256(path.read_bytes()).hexdigest()
     for path in media.renderer_source_files()
@@ -157,7 +192,8 @@ assert {
 """
     cli_args = [str(arg) for key, value in args.items() for arg in (f"--{key}", value)]
     result = subprocess.run(
-        [os.environ["BALOOT_WHEEL_PYTHON"], "-I", "-B", "-c", command, str(root), str(tmp_path), *cli_args],
+        [os.environ["BALOOT_WHEEL_PYTHON"], "-I", "-B", "-c", command,
+         str(root), str(tmp_path), str(selected_bundle), *cli_args],
         cwd=runtime,
         env={**os.environ, "BALOOT_ROOT": str(runtime)},
         capture_output=True,

@@ -30,11 +30,12 @@ from baloot_platform.video.media_probe import (
 )
 
 
-REMOTION_RENDERER_VERSION = "21.10.7"
+REMOTION_RENDERER_VERSION = "21.10.8"
 APPROVED_LAYOUT_TABLE = "scripts/approved-layout-adjacencies.json"
 APPROVED_LAYOUT_PIN = "scripts/approved-layout-pin.json"
 _APPROVED_LAYOUT_PIN_PATH = Path(__file__).with_name("remotion") / APPROVED_LAYOUT_PIN
 _RENDERER_SOURCE_PREFIX = Path("src/baloot_platform")
+_RENDERER_FINGERPRINTS = Path(__file__).with_name("renderer-fingerprints")
 RELEASE_TARGET_LUFS = -19.4
 MAXIMUM_LOUDNESS_DEVIATION_LUFS = 1.5
 MAXIMUM_TRUE_PEAK_DBTP = -1.5
@@ -115,27 +116,69 @@ def renderer_source_files(root: Path | None = None) -> tuple[Path, ...]:
     return _renderer_source_files(_renderer_package_root(root))
 
 
-def renderer_source_sha256(root: Path | None = None) -> str:
-    package_root = _renderer_package_root(root)
+def _renderer_source_sha256(package_root: Path, sources: Mapping[str, str | None]) -> str:
     digest = hashlib.sha256()
-    for path in _renderer_source_files(package_root):
+    for path, archived in sorted(sources.items()):
         # Keep repository-relative labels in the v1 fingerprint after installation.
-        relative = (_RENDERER_SOURCE_PREFIX / path.relative_to(package_root)).as_posix()
+        relative = (_RENDERER_SOURCE_PREFIX / path).as_posix()
         digest.update(relative.encode("utf-8"))
         digest.update(b"\0")
-        digest.update(path.read_bytes())
+        digest.update((package_root / path).read_bytes() if archived is None else archived.encode("utf-8"))
         digest.update(b"\0")
     return digest.hexdigest()
 
 
-def validate_renderer_identity(renderer: Mapping[str, Any], *, root: Path | None = None) -> None:
+def renderer_source_sha256(root: Path | None = None) -> str:
+    package_root = _renderer_package_root(root)
+    sources = {
+        path.relative_to(package_root).as_posix(): None
+        for path in _renderer_source_files(package_root)
+    }
+    return _renderer_source_sha256(package_root, sources)
+
+
+def _historical_renderer_source_sha256(version: object, root: Path | None) -> str:
+    # The bundle can select a packaged revision, never a path to a source inventory.
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("render bundle pins an unsupported renderer version")
+    snapshot = json.loads((_RENDERER_FINGERPRINTS / f"{version}.json").read_bytes())
+    sources = snapshot.get("files") if isinstance(snapshot, dict) else None
+    if (
+        not isinstance(sources, dict)
+        or not sources
+        or snapshot.get("schemaVersion") != 1
+        or snapshot.get("rendererVersion") != version
+        or any(
+            not re.fullmatch(r"[a-zA-Z0-9_./-]+", path)
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+            or (archived is not None and not isinstance(archived, str))
+            for path, archived in sources.items()
+        )
+    ):
+        raise ValueError("invalid historical renderer source inventory")
+    source_sha256 = _renderer_source_sha256(_renderer_package_root(root), sources)
+    if source_sha256 != snapshot.get("sourceSha256"):
+        raise ValueError("historical renderer source does not match its recorded fingerprint")
+    return source_sha256
+
+
+def validate_renderer_identity(
+    renderer: Mapping[str, Any], *, root: Path | None = None, allow_historical: bool = False,
+) -> None:
+    identity = dict(renderer)
+    version = identity.get("version") if allow_historical else REMOTION_RENDERER_VERSION
+    source_sha256 = (
+        renderer_source_sha256(root)
+        if version == REMOTION_RENDERER_VERSION
+        else _historical_renderer_source_sha256(version, root)
+    )
     expected = {
         "plugin": "remotion_professional",
         "contractVersion": 1,
-        "version": REMOTION_RENDERER_VERSION,
-        "sourceSha256": renderer_source_sha256(root),
+        "version": version,
+        "sourceSha256": source_sha256,
     }
-    if dict(renderer) != expected:
+    if identity != expected:
         raise ValueError("render bundle does not pin the current renderer source")
 
 

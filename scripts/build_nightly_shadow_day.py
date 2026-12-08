@@ -69,7 +69,7 @@ def check_presentation(bundle):
         ),
         "SHADOW_JUSTIFICATION_ENABLED",
     )
-    require(RenderBundleV1(bundle).verify(), "INVALID_SHADOW_BUNDLE")
+    require(RenderBundleV1(bundle).verify(allow_historical_renderer=True), "INVALID_SHADOW_BUNDLE")
 
 
 def check_viewer(proof, *, fixture_sha, source, rules_sha):
