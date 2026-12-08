@@ -209,7 +209,7 @@ class _ProviderFailure(ValueError):
     """The provider exchange could not complete."""
 
 
-_RESTART_SIGN_IN = "Sign-in is temporarily unavailable. Start a new sign-in and try again."
+OIDC_RESTART_SIGN_IN = "Sign-in is temporarily unavailable. Start a new sign-in and try again."
 
 
 def discover_oidc_issuer(
@@ -514,8 +514,16 @@ class PkceTransactionStore:
         return item
 
 
+class OidcExchangeError(ValueError):
+    """The token exchange failed at the HTTP boundary."""
+
+    def __init__(self, error_type: str):
+        super().__init__(OIDC_RESTART_SIGN_IN)
+        self.error_type = error_type
+
+
 class OidcSigningKeyError(ValueError):
-    """Discovery or signing-key retrieval failed."""
+    """Discovery, signing-key retrieval, or key validation failed."""
 
 
 def _validate_public_jwks(data):
@@ -614,8 +622,8 @@ class OidcCallbackService:
                     raise ValueError("OIDC ID token signing key ID is missing")
                 try:
                     signing_key = self._jwks_client(provider).get_signing_key(kid)
-                except _ProviderFailure:
-                    raise
+                except (_ProviderFailure, httpx.TimeoutException):
+                    raise OidcSigningKeyError(OIDC_RESTART_SIGN_IN) from None
                 except ValueError as exc:
                     raise OidcSigningKeyError(str(exc)) from None
                 except jwt.PyJWTError:
@@ -671,16 +679,18 @@ class OidcCallbackService:
             try:
                 _validate_oidc_url(provider.token_endpoint)
                 tokens = provider_json(self._client, "POST", _outbound_url(provider.token_endpoint), data=body)
-            except (httpx.HTTPError, ValueError, RecursionError):
-                raise ValueError(_RESTART_SIGN_IN) from None
+            except httpx.HTTPError as exc:
+                raise OidcExchangeError(type(exc).__name__) from None
+            except (ValueError, RecursionError):
+                raise ValueError(OIDC_RESTART_SIGN_IN) from None
             id_token = tokens.get("id_token") if isinstance(tokens, dict) else None
             if not isinstance(id_token, str) or not id_token:
                 raise ValueError("OIDC provider did not return an ID token")
             try:
                 claims = self._verify_id_token(id_token, provider, transaction.nonce)
                 remaining()
-            except (_ProviderFailure, httpx.TimeoutException):
-                raise ValueError(_RESTART_SIGN_IN) from None
+            except httpx.TimeoutException:
+                raise ValueError(OIDC_RESTART_SIGN_IN) from None
         return {
             "providerId": provider_id, "issuer": provider.issuer,
             "externalSubject": str(claims["sub"]), "claims": claims,

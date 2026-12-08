@@ -68,6 +68,8 @@ The identity read policy limits regular reads to a caller's own account. Verifie
 
 Signed-out clients can send JSON POSTs to the OIDC begin and callback routes without a session or API key. Clients presenting a valid session must follow the API's session CSRF policy. An API key or a verified access token follows the same rules as on other routes. A successful callback returns a session token in its response body. It does not set a browser cookie.
 
+The v1 callback retains its existing error responses. When token exchange fails at the HTTP boundary or signing keys cannot be retrieved or verified, it emits an `oidc.exchange_failed` or `oidc.signing_keys_failed` event with the request ID and exception type. Once a callback consumes state, retry by starting a new sign-in.
+
 If the callback cannot save the account link or session, start a new sign-in when the response asks you to retry. For a link ownership conflict or incompatible provider configuration, contact support. The failed callback does not issue a session.
 
 The current API restricts OIDC registry rows and audit history to authenticated configuration administrators on PostgreSQL and SQLite. Ordinary callers see only accessible profiles in listings. A direct lookup for a restricted revision returns not found. The sign-in runtime can resolve the published registry internally. PostgreSQL also keeps earlier API binaries from reading or modifying OIDC registry rows, including retained revisions. Use the current API for registry administration.
