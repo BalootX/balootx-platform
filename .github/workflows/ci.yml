@@ -35,8 +35,8 @@ permissions:
   contents: read
 
 concurrency:
-  # Serialize App deliveries for the same slot. Native runs resolve their slot in the admission job.
-  group: ${{ inputs.scheduled-slot && format('ci-slot-{0}', inputs.scheduled-slot) || format('ci-{0}-{1}-{2}', github.event_name, github.event.pull_request.number || github.ref, github.event_name != 'pull_request' && github.run_id || 'pr') }}
+  # Keep one group per PR and a unique group for every other run.
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name != 'pull_request' && github.run_id || 'pr' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -50,7 +50,7 @@ env:
 
 # Give protected main and merge groups their own four slot positions.
 jobs:
-  scheduled-slot:
+  resolve-scheduled-slot:
     if: github.event_name == 'schedule' || inputs.scheduled-slot
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -58,22 +58,52 @@ jobs:
       actions: read
       contents: read
     outputs:
-      slot: ${{ steps.admit.outputs.slot }}
+      slot: ${{ steps.resolve.outputs.slot }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - id: admit
+      - id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
           OTHER_DISPATCH_MODE: ${{ inputs.viewer-seat-proof || (inputs.qa-journey && inputs.qa-journey != 'none') }}
+        run: python3 -I ci/scheduled_slot_fallback.py --resolve
+
+  scheduled-slot:
+    needs: resolve-scheduled-slot
+    if: needs.resolve-scheduled-slot.outputs.slot
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    concurrency:
+      group: ci-admission-${{ needs.resolve-scheduled-slot.outputs.slot }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      slot: ${{ steps.reserve.outputs.slot }}
+    steps:
+      - *checkout
+      - id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_SLOT: ${{ needs.resolve-scheduled-slot.outputs.slot }}
         run: python3 -I ci/scheduled_slot_fallback.py --guard
+      - id: reserve
+        name: Reserve full-suite slot ${{ needs.resolve-scheduled-slot.outputs.slot }}
+        if: steps.admit.outputs.slot
+        env:
+          CI_SLOT: ${{ steps.admit.outputs.slot }}
+        run: |
+          printf 'slot=%s\n' "$CI_SLOT" >> "$GITHUB_OUTPUT"
+          printf 'Full suite slot `ci.yml @ %s`\n' "$CI_SLOT" >> "$GITHUB_STEP_SUMMARY"
 
   plan:
     needs: scheduled-slot
     if: &full-lane >-
-      ${{ !cancelled() && (needs.scheduled-slot.result == 'skipped' || needs.scheduled-slot.outputs.slot) &&
+      ${{ !cancelled() && (needs.scheduled-slot.outputs.slot || (github.event_name != 'schedule' && !inputs.scheduled-slot)) &&
           !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
     concurrency: &hosted-slot-1
@@ -1549,9 +1579,9 @@ jobs:
       tier3-jobs: ${{ needs.preflight.outputs.tier3-jobs }}
       scheduled-slot: ${{ needs.scheduled-slot.outputs.slot }}
     name: *ci-gate-name
-    needs: [scheduled-slot, plan, preflight, commit-screen, dependency-review, python-version-smoke, docker-constraints, identity-postgres, postgres-configuration, foundry, sdks, python-affected, python-wheelhouse, ffmpeg-packages, native-build, native-sanitizers, python-windows, python-fast-run, python-backend-run, python-heavy, python-coverage, media-inputs, remotion-checks, remotion-image-parity, media-render, media-release-smoke]
+    needs: [resolve-scheduled-slot, scheduled-slot, plan, preflight, commit-screen, dependency-review, python-version-smoke, docker-constraints, identity-postgres, postgres-configuration, foundry, sdks, python-affected, python-wheelhouse, ffmpeg-packages, native-build, native-sanitizers, python-windows, python-fast-run, python-backend-run, python-heavy, python-coverage, media-inputs, remotion-checks, remotion-image-parity, media-render, media-release-smoke]
     if: >-
-      ${{ always() && (needs.scheduled-slot.result == 'skipped' || needs.scheduled-slot.outputs.slot) &&
+      ${{ always() && (needs.scheduled-slot.outputs.slot || (github.event_name != 'schedule' && !inputs.scheduled-slot)) &&
           !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
     concurrency: *hosted-slot-2

@@ -949,7 +949,7 @@ def test_hosted_ci_contract(root):
     )
     assert jobs["plan"]["needs"] == jobs["preflight"]["needs"] == "scheduled-slot"
     assert jobs["plan"]["if"] == jobs["preflight"]["if"]
-    eligible = "(needs.scheduled-slot.result == 'skipped' || needs.scheduled-slot.outputs.slot)"
+    eligible = "(needs.scheduled-slot.outputs.slot || (github.event_name != 'schedule' && !inputs.scheduled-slot))"
     full_inputs = "!inputs.viewer-seat-proof && " + NO_QA_JOURNEY
     assert " ".join(jobs["plan"]["if"].split()) == "${{ !cancelled() && " + eligible + " && " + full_inputs + " }}"
     assert jobs["plan"]["steps"][0]["with"]["fetch-depth"] == 2
@@ -990,7 +990,8 @@ def test_hosted_ci_contract(root):
         "retention-days": 7,
     }
     expected_producers = ci_scope.FULL | ci_scope.SCOPED.keys() | {
-        "scheduled-slot", "plan", "preflight", "commit-screen", "dependency-review", "python-version-smoke", "python-affected",
+        "resolve-scheduled-slot", "scheduled-slot", "plan", "preflight", "commit-screen",
+        "dependency-review", "python-version-smoke", "python-affected",
     }
     assert set(jobs["ci-gate"]["needs"]) == expected_producers
     # Dev publication starts after ci-gate passes.
@@ -3549,7 +3550,7 @@ def test_viewer_seat_proof_dispatch_and_nightly_use_the_same_pinned_cohort(root)
         "inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}",
     }
     assert {name for name, job in jobs.items() if "needs" not in job} == {
-        "scheduled-slot", "commit-screen", "dependency-review", "viewer-seat-proof", "qa-journey",
+        "resolve-scheduled-slot", "commit-screen", "dependency-review", "viewer-seat-proof", "qa-journey",
     }
     nightly = yaml.safe_load((root / ".github/workflows/nightly-candidates.yml").read_bytes())
     assert nightly["jobs"]["viewer-seat-proof"] == workflow_call
@@ -3755,7 +3756,8 @@ def full_gate_results(event):
     results = {job: {"result": "success"} for job in ci_scope.FULL | ci_scope.SCOPED.keys()
                | {"plan", "preflight", "commit-screen", "dependency-review", "python-affected", "python-version-smoke"}}
     results["plan"]["outputs"] = plan
-    results["scheduled-slot"] = {"result": "success" if event == "schedule" else "skipped"}
+    for job in ("resolve-scheduled-slot", "scheduled-slot"):
+        results[job] = {"result": "success" if event == "schedule" else "skipped"}
     results["dependency-review"]["result"] = ("success" if event == "pull_request" else "skipped")
     results["python-affected"]["result"] = "skipped"
     results["python-version-smoke"]["result"] = results["dependency-review"]["result"]

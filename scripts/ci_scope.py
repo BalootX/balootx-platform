@@ -161,6 +161,7 @@ def validate_results(event: str, results: dict, *, scheduled_slot: bool = False)
         raise ValueError("invalid CI plan test list")
     full = selection["full"] == "true"
     expected = {
+        "resolve-scheduled-slot": "success" if event == "schedule" or scheduled_slot else "skipped",
         "scheduled-slot": "success" if event == "schedule" or scheduled_slot else "skipped",
         "plan": "success",
         "preflight": "success",
