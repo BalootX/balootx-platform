@@ -3682,7 +3682,8 @@ def test_renderer_rehearsal_attests_before_rendering_and_retains_separate_artifa
     assert render["permissions"] == {"contents": "read"}
     assert all(job["concurrency"] == build["concurrency"] for job in (sign, render))
     assert sign["needs"] == "build" and render["needs"] == "sign"
-    assert build["steps"][0]["id"] == "source"
+    assert build["steps"][0]["with"]["ref"] == "${{ github.sha }}"
+    assert build["steps"][1]["id"] == "source"
     assert build["steps"][2]["with"]["ref"] == render["steps"][1]["with"]["ref"] == "${{ inputs.source-sha }}"
 
     for job, previous in ((sign, "build"), (render, "sign")):
@@ -3701,18 +3702,31 @@ def test_renderer_rehearsal_attests_before_rendering_and_retains_separate_artifa
     assert all(job["steps"][-1]["with"]["retention-days"] == "${{ env.RETENTION_DAYS }}" for job in (sign, render))
 
 
-@pytest.mark.parametrize(("cohort", "fault", "allowed"), [
-    ("LEGACY", None, True),
-    ("LEGACY", "not_main_ancestor", False),
-    ("SUCCESSOR", None, True),
-    ("SUCCESSOR", "wrong_head", False),
-    ("SUCCESSOR", "fork", False),
-    ("SUCCESSOR", "branch_input", False),
-    ("refs/heads/unrelated", None, False),
+@pytest.mark.parametrize(("cohort", "fault", "error"), [
+    ("LEGACY", None, None),
+    ("LEGACY", "not_main_ancestor", "false"),
+    ("SUCCESSOR", None, None),
+    ("SUCCESSOR", "approved_head_moved", "false"),
+    ("SUCCESSOR", "live_head_without_its_own_go", "exact successor SHA"),
+    ("SUCCESSOR", "no_verdict", "from a configured reviewer"),
+    ("SUCCESSOR", "wrong_reviewer", "from a configured reviewer"),
+    ("SUCCESSOR", "newer_no_go", "NO_GO verdict"),
+    ("SUCCESSOR", "fork", "false"),
+    ("SUCCESSOR", "branch_input", "Supply full source commit"),
+    ("refs/heads/unrelated", None, "Select LEGACY or SUCCESSOR"),
 ])
-def test_renderer_rehearsal_admits_only_main_history_or_the_reviewed_pr(rehearsal_workflow, tmp_path, cohort, fault, allowed):
+def test_renderer_rehearsal_admits_only_main_history_or_the_reviewed_pr(
+    root, rehearsal_workflow, tmp_path, cohort, fault, error,
+):
     repository = "example/project"
-    sha, main, tree = "a" * 40, "b" * 40, "c" * 40
+    main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True, timeout=10).strip()
+    sha, tree, other_head = "a" * 40, "c" * 40, "e" * 40
+    reviewers = json.loads((root / "ci/critical-paths.json").read_bytes())["reviewerAccountIds"]
+    reviewer = max(reviewers) + 1 if fault == "wrong_reviewer" else reviewers[0]
+    approved = other_head if fault == "live_head_without_its_own_go" else sha
+    comments = [] if fault == "no_verdict" else [{"id": 1, "user": {"id": reviewer}, "body": f"VERDICT: GO {approved}"}]
+    if fault == "newer_no_go":
+        comments.append({"id": 2, "user": {"id": reviewer}, "body": f"VERDICT: NO_GO {sha}"})
     prefix = f"repos/{repository}"
     responses = {
         f"{prefix}/compare/{sha}...{main}?per_page=1": {
@@ -3722,32 +3736,41 @@ def test_renderer_rehearsal_admits_only_main_history_or_the_reviewed_pr(rehearsa
         f"{prefix}/pulls/390": {
             "state": "open",
             "head": {
-                "sha": main if fault == "wrong_head" else sha,
+                "sha": other_head if fault == "approved_head_moved" else sha,
                 "repo": {"full_name": "fork/project" if fault == "fork" else repository},
             },
             "base": {"repo": {"full_name": repository}, "ref": "main"},
         },
+        f"{prefix}/issues/390/comments?per_page=100": [comments[:1], comments[1:]],
         f"{prefix}/git/commits/{sha}": {"sha": sha, "tree": {"sha": tree}},
     }
     response_path = tmp_path / "responses.json"
     response_path.write_text(json.dumps(responses), encoding="utf-8")
+    fake_gh = tmp_path / "gh"
+    fake_gh.write_text("""#!/bin/bash
+set -eu
+test "$1" = api
+jq -e --arg path "${!#}" '.[$path]' "$RESPONSES"
+""", encoding="ascii")
+    fake_gh.chmod(0o700)
     output = tmp_path / "output"
-    admit = rehearsal_workflow["jobs"]["build"]["steps"][0]["run"]
-    fake_gh = """gh() { test "$1" = api && jq -e --arg path "$2" '.[$path]' "$RESPONSES"; }"""
+    admit = rehearsal_workflow["jobs"]["build"]["steps"][1]["run"]
     result = subprocess.run(
-        ["bash", "-eo", "pipefail", "-c", fake_gh + "\n" + admit],
-        env={**os.environ, "RESPONSES": str(response_path), "GITHUB_OUTPUT": str(output),
+        ["bash", "-eo", "pipefail", "-c", admit], cwd=root,
+        env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+             "RESPONSES": str(response_path), "GITHUB_OUTPUT": str(output),
              "GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true", "GITHUB_REPOSITORY": repository,
              "GITHUB_SHA": main, "COHORT": cohort, "SUCCESSOR_PR": "390", "LAYOUT_SHA256": "d" * 64,
              "SOURCE_SHA": "refs/heads/unrelated" if fault == "branch_input" else sha},
         capture_output=True, text=True, timeout=10,
     )
-    if allowed:
+    if error:
+        assert result.returncode != 0
+        assert error in result.stdout + result.stderr
+        assert not output.exists()
+    else:
         assert result.returncode == 0, result.stderr
         assert output.read_text(encoding="ascii") == f"tree={tree}\n"
-    else:
-        assert result.returncode != 0
-        assert not output.exists()
 
 
 @pytest.mark.parametrize("fault", [None, "transfer", "crossed_source", "wrong_config_revision"])

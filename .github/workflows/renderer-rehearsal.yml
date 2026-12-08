@@ -47,6 +47,11 @@ jobs:
       subjects-sha256: ${{ steps.image.outputs.subjects-sha256 }}
       artifact-id: ${{ steps.transfer.outputs.artifact-id }}
     steps:
+      - &checkout-workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Admit the exact renderer source
         id: source
         env:
@@ -56,6 +61,7 @@ jobs:
             echo 'Dispatch the rehearsal workflow on protected main.' >&2
             exit 1
           fi
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ || ! "$LAYOUT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
             echo 'Supply full source commit and layout table digests.' >&2
             exit 1
@@ -67,6 +73,25 @@ jobs:
                 (.status == "ahead" or .status == "identical") and .merge_base_commit.sha == $sha'
               ;;
             SUCCESSOR)
+              python3 -I -B - <<'PY'
+          import os
+          import runpy
+
+          review = runpy.run_path("ci/critical_review.py")
+          number = int(os.environ["SUCCESSOR_PR"])
+          repo = os.environ["GITHUB_REPOSITORY"]
+          reviewer_ids, _, _ = review["policy"](os.environ["GITHUB_SHA"])
+          pages = review["github"]("--paginate", "--slurp", f"repos/{repo}/issues/{number}/comments?per_page=100")
+          if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+              raise SystemExit(f"PR #{number} comment snapshot is unavailable")
+          comments = [comment for page in pages for comment in page]
+          try:
+              approved = review["reviewed_sha"](reversed(comments), reviewer_ids, number, False)
+          except ValueError as exc:
+              raise SystemExit(str(exc)) from exc
+          if approved != os.environ["SOURCE_SHA"]:
+              raise SystemExit(f"PR #{number} needs a VERDICT: GO on the exact successor SHA")
+          PY
               gh api "$repo/pulls/$SUCCESSOR_PR" | jq -e --arg sha "$SOURCE_SHA" --arg repo "$GITHUB_REPOSITORY" '
                 .state == "open" and .head.sha == $sha and .head.repo.full_name == $repo and
                 .base.repo.full_name == $repo and .base.ref == "main"'
@@ -76,10 +101,6 @@ jobs:
           tree=$(gh api "$repo/git/commits/$SOURCE_SHA" | jq -er --arg sha "$SOURCE_SHA" '
             select(.sha == $sha) | .tree.sha | select(test("^[0-9a-f]{40}$"))')
           printf 'tree=%s\n' "$tree" >> "$GITHUB_OUTPUT"
-      - &checkout-workflow
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - &checkout-source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
