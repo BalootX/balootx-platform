@@ -563,16 +563,16 @@ class SlotAdmission:
             "slotUtc": utc_text(self.slot), "deadlineUtc": utc_text(self.deadline),
             "scheduleSha256": self.schedule_digest,
         }
-
-    def expiry(self):
-        return {"boot": self.boot, "bootDeadlineNs": self.deadline_ns,
-                "deadlineUtc": utc_text(self.deadline), "maxClockSampleNs": self.bound_ns}
         return {
             "schemaVersion": 1, "status": "NEVER_POST", "submissionAttempts": 0,
             **window, "deadlineSha256": sha256(json.dumps(window, sort_keys=True).encode()).hexdigest(),
             "boot": self.boot,
             "admissionSample": self.anchor.encoded(), "monotonicDeadlineNs": self.deadline_ns,
         }
+
+    def expiry(self):
+        return {"boot": self.boot, "bootDeadlineNs": self.deadline_ns,
+                "deadlineUtc": utc_text(self.deadline), "maxClockSampleNs": self.bound_ns}
 
     def verify_sample(self, sample, earliest, *previous):
         require(sample.utc < self.deadline and sample.after_ns < self.deadline_ns,
