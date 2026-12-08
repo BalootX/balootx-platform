@@ -716,11 +716,14 @@ def test_native_late_receipt_holds_rest_of_day_and_never_replays(tmp_path, mode)
     held = tomorrow.run()
     assert held.hold_reason == "DAY_HELD_LATE_POSSIBLE"
     assert held.day_hold == result.day_hold
-    assert tomorrow.native_calls == 0
-    tomorrow.owner_clearances.add(result.day_hold.sha256)
-    cleared = tomorrow.run()
+    assert tomorrow.gate_calls == tomorrow.native_calls == 0
+
+    # The held invocation never reached the gate. Reopen the slot after clearance.
+    reopened_slot = Harness(tmp_path, tomorrow.schedule.slot_utc)
+    reopened_slot.owner_clearances.add(result.day_hold.sha256)
+    cleared = reopened_slot.run()
     assert cleared.terminal.status == "CONFIRMED"
-    assert tomorrow.native_calls == 1 and tomorrow.writer.calls == 1
+    assert reopened_slot.gate_calls == reopened_slot.native_calls == reopened_slot.writer.calls == 1
     assert len(list(tmp_path.glob("*.day-hold-*.json"))) == 1
 
 
