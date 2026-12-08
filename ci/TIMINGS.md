@@ -33,6 +33,20 @@ The worker build uses the digest in [the BuildKit image declaration](Dockerfile.
 
 For the main merge queue, GitHub requests checks on the temporary merge-group ref. CI verifies the checkout against the event's head SHA and runs the same full producer and Python shard profile as a main push. The gate reports on that SHA. PRs keep scoped feedback, and main pushes keep the full post-merge run. Merge groups can restore caches. Only main pushes save them.
 
+## Commit screening queues
+
+On 2026-12-08 at 09:57 UTC the Actions API listed 44 pending standalone screens and 10 pending PR screens routed to the same group as the PR `plan` job. The oldest of the pending standalone screens had waited 1h 44m since job creation. [Oldest screen](https://github.com/BalootX/balootx-platform/actions/runs/48017510270/job/147310074974)
+
+The screening workflow gives topic pushes, PRs, main pushes and merge groups separate concurrency keys on the same shared GitHub-hosted runners. Each queue allows one active screen and up to 100 waiting jobs. As before, GitHub cancels new arrivals when their queue is full. Topic pushes can fill their own queue only. Check the standalone workflow's cancelled runs on the affected push SHA for screens that did not run. `ci-gate` fails if a required screen is cancelled. Earlier runs keep their original group until they finish. [Screening workflow](../.github/workflows/commit-screen.yml) · [GitHub queue limits](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+
+## PR hosted job slots
+
+The standing PR heavy-pool size is five, temporarily raised to ten. Set `PR_HOSTED_SLOT_COUNT` back to five when pending PR jobs stay under 20 for 2 h, by 2026-12-11T10:00Z at the latest, or immediately if the release-cut CI queues. Main-push and merge-group jobs each keep four keys. Other CI events share the first four standard keys with PR jobs. [Configured workflow](../.github/workflows/ci.yml)
+
+With only the screening split, the workflow configuration could demand 18 runners at once (12 CI slots, four screening keys and two main fast guard jobs), or 23 with one five-job managed CodeQL run. The temporary PR setting adds six, for 24 repository-controlled jobs and 29 with that CodeQL overlap. The shared 180-job enterprise ceiling also covers other repositories and workflows, so GitHub may still delay pickup. [Shared hosted capacity](https://github.com/WasalX/wasalx-platform/issues/952#issuecomment-7407846644) · [Managed CodeQL sample](https://github.com/BalootX/balootx-platform/actions/runs/48035661902)
+
+Compare job creation to runner pickup for standalone `screen`, reusable `commit-screen / screen`, and PR `plan` on the first overlapping runs after rollout. Report `ci-gate` separately because the time also includes required producers and the GitHub runner wait.
+
 ## Hosted QA journeys
 
 In Actions, open the [ci workflow](../.github/workflows/ci.yml), choose **Run workflow**, and select one `qa-journey` on the intended ref. Leave `viewer-seat-proof` off. The default `none` preserves the existing manual CI and viewer-seat dispatches.
