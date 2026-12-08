@@ -10,6 +10,9 @@ import sys
 
 
 POLICY_PATH = "ci/critical-paths.json"
+VIDEO_DIRECTORY = "src/baloot_platform/video/"
+VIDEO_GLOB = VIDEO_DIRECTORY + "**"
+PATH_GLOB = re.compile(r"[\w.*-]+(?:/[\w.*-]+)*", re.ASCII)
 SHA = r"[0-9a-f]{40}"
 VERDICT = re.compile(rf"VERDICT: (GO|NO_GO) ({SHA})")
 PYTEST_MODULE = re.compile(rb"tests/test_[a-zA-Z0-9_]+\.py")
@@ -44,19 +47,35 @@ def github(*args):
     return json.loads(subprocess.run(["gh", "api", *args], check=True, capture_output=True, timeout=30).stdout)
 
 
-def path_patterns(globs, name, commit):
+def path_patterns(globs, name, commit, *, video_exclusions=()):
     if not isinstance(globs, list) or not globs or any(
-        not isinstance(pattern, str) or not re.fullmatch(r"[\w.*-]+(?:/[\w.*-]+)*", pattern, re.ASCII)
+        not isinstance(pattern, str) or not PATH_GLOB.fullmatch(pattern)
         or {".", ".."} & set(pattern.split("/")) for pattern in globs
     ):
         raise ValueError(f"Invalid critical-path globs in {name} at {commit}")
+    excluded = "|".join(re.escape(path) for path in video_exclusions)
     return [
         re.compile(
-            re.escape(pattern).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*").replace(r"\*", "[^/]*"),
+            (rf"(?!(?:{excluded})\Z)" if excluded and pattern == VIDEO_GLOB else "")
+            + re.escape(pattern).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*").replace(r"\*", "[^/]*"),
             re.DOTALL,
         )
         for pattern in globs
     ]
+
+
+def video_presentation_exclusions(config, commit):
+    exclusions = config.get("videoPresentationExclusions", {})
+    if not isinstance(exclusions, dict):
+        raise ValueError(f"Invalid videoPresentationExclusions at {commit}")
+    for path, reason in exclusions.items():
+        if (
+            not path.startswith(VIDEO_DIRECTORY) or not PATH_GLOB.fullmatch(path)
+            or "*" in path or {".", ".."} & set(path.split("/"))
+            or not isinstance(reason, str) or not reason or reason != reason.strip() or len(reason.splitlines()) != 1
+        ):
+            raise ValueError(f"Invalid video presentation exclusion {path!r} at {commit}")
+    return exclusions
 
 
 def policy(commit):
@@ -72,7 +91,14 @@ def policy(commit):
         raise ValueError(f"Missing critical-path classes at {commit}")
     if "" in classes:
         raise ValueError(f"Unnamed critical-path class at {commit}")
-    critical = [pattern for name, globs in classes.items() for pattern in path_patterns(globs, name, commit)]
+    exclusions = video_presentation_exclusions(config, commit)
+    critical = [
+        pattern
+        for name, globs in classes.items()
+        for pattern in path_patterns(globs, name, commit, video_exclusions=exclusions)
+    ]
+    if exclusions and not any(VIDEO_GLOB in globs for globs in classes.values()):
+        raise ValueError(f"Missing default critical video path at {commit}")
     if not any(".github/workflows/**" in globs for globs in classes.values()):
         raise ValueError(f"Missing critical workflow paths at {commit}")
     coverage = path_patterns(config["testCoveragePaths"], "testCoveragePaths", commit)

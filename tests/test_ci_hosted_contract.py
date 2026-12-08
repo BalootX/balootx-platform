@@ -6,7 +6,6 @@ from ipaddress import IPv4Address, IPv6Address
 import json
 import os
 from pathlib import Path
-import posixpath
 import re
 import shlex
 import subprocess
@@ -1175,6 +1174,7 @@ def review_history(tmp_path, monkeypatch, root):
     ("ci/critical-paths.json", None, False, (), False, "needs a VERDICT"),
     ("ci/critical_review.py", None, False, (), False, "needs a VERDICT"),
     ("ci/expected-pytest-skips.txt", None, False, (), False, "needs a VERDICT"),
+    ("src/baloot_platform/video/new_renderer.cjs", None, False, (), False, "needs a VERDICT"),
     ("README.md", None, False, (), False, None),
 ])
 def test_critical_review_on_pull_request(review_history, monkeypatch, path, followup, remove, records, other_verdict, error):
@@ -4182,179 +4182,210 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
         assert group == {"patterns": ["*"], "update-types": ["minor", "patch"]}
 
 
-VIDEO_REVIEW_DIRECTORY = "src/baloot_platform/video/"
+VIDEO_BOUNDARY_SOURCE = re.compile(
+    r"""
+    \b(?:publicationEligible|publicationPolicy|stable_mp4|encoded_audio_snapshot
+        |validate_audio_finishing|validate_encoded_loudness|retain_meter_refusal
+        |record_encoded_audio_rejection|encodedAudioRejection
+        |verify_snapshot_loudness|verify_snapshot_audio_stream|validate_renderer_identity
+        |validate_media_probe|validate_render_voice|BALOOTX_QR_POLICY|NEVER_POST|postingAuthorized
+        |createRenderOutput|writeRenderEvidence|build_render_bundle|build_golden_bundle
+        |write_render_bundle|write_bundle|write_sidecar|write_candidate_index
+        |uploadArtifact|upload_artifact|upload_file|upload_fileobj|put_object
+        |FONT_BODY_BOLD|assert_text_supported|checkLayoutGeometry|LayoutGeometryArtifact
+        |tableSha256|intersection_width_height_in_composition_pixels
+        |playbackEvidence|playbackCheckpoints|checkpointPhase|trickCollectionSampleFrameRange|derivePlaybackState
+        |observerIsolation|productionRecommendationIncluded|crowdConsensusIncluded
+        |build_observer_safe_render_episode|build_observer_safe_exact_state_v1
+        |public_proof_outcome_v1|actor_public_proof_outcome_v1|reduce_scene_document
+        |observer_safe_episode_payload|media_validation|render_bundle|render_projection
+        |exact_state_view|scenario_result|render_service|render-output|encoded_audio_diagnostics
+        |candidate-index\.json|render-bundle\.json|bundle\.json|manifest\.json|sidecar\.json)\b
+    |\.notice-sentence\b
+    |\btrim(?:Before|After)\s*=
+    |\bid\s*[:=]\s*["'](?:ProfessionalDecisionClip|ProfessionalFlagship|MultiAngleComposition)["']
+    |\bregisterRoot\(RemotionRoot\)
+    """,
+    re.VERBOSE,
+)
+VIDEO_JS_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".tsx")
+VIDEO_SCAN_SUFFIXES = {".py", ".css", ".json", *VIDEO_JS_SUFFIXES}
+VIDEO_RELATIVE_MODULE = re.compile(r"""(?P<quote>["'\x60])(?P<path>\.\.?/[^"'\x60\s]+)(?P=quote)""")
+VIDEO_ELIGIBILITY_TYPE = re.compile(
+    r"(?m)^[ \t]*(?:(?:export\s+)?type\s+\w+\s*=\s*\{\s*)?"
+    r"publicationEligible\s*\??:\s*boolean(?=\s*(?:;|\}\s*;))"
+)
+
+
+def _video_boundary_reference(root, excluded):
+    """Return the boundary token and source reachable from one presentation exclusion."""
+    pending = [root / excluded]
+    visited = set()
+    while pending:
+        path = pending.pop()
+        if path in visited or path.suffix not in VIDEO_SCAN_SUFFIXES:
+            continue
+        visited.add(path)
+        source = source_literals.without_comments(path.name, path.read_text(encoding="utf-8"))
+        if path.suffix in VIDEO_JS_SUFFIXES:
+            source = VIDEO_ELIGIBILITY_TYPE.sub("", source)
+        if match := VIDEO_BOUNDARY_SOURCE.search(source):
+            return f"{path.relative_to(root)} uses {match[0]}"
+        if path.suffix not in VIDEO_JS_SUFFIXES:
+            continue
+        # A literal relative module reference has the same target for imports,
+        # re-exports, require(), and import(), regardless of the local binding.
+        for match in VIDEO_RELATIVE_MODULE.finditer(source):
+            target = (path.parent / match["path"]).resolve()
+            if not target.is_relative_to(root):
+                continue
+            candidates = [target]
+            if target.suffix in VIDEO_JS_SUFFIXES:
+                candidates.extend(target.with_suffix(suffix) for suffix in VIDEO_JS_SUFFIXES)
+            else:
+                candidates.extend(
+                    candidate for suffix in VIDEO_JS_SUFFIXES
+                    for candidate in (Path(f"{target}{suffix}"), target / f"index{suffix}")
+                )
+            pending.extend(candidate for candidate in candidates if candidate.is_file())
+    return None
 
 
 @pytest.fixture
-def video_review_patterns(root):
-    config = json.loads((root / critical_review.POLICY_PATH).read_bytes())
-    critical = [
-        pattern
-        for name, paths in config["classes"].items()
-        for pattern in critical_review.path_patterns(paths, name, "working tree")
-    ]
-    coverage = critical_review.path_patterns(config["testCoveragePaths"], "testCoveragePaths", "working tree")
+def video_review_patterns(root, monkeypatch):
+    policy_source = (root / critical_review.POLICY_PATH).read_bytes()
+    monkeypatch.setattr(critical_review, "git", lambda *_: policy_source)
+    _, critical, coverage = critical_review.policy("working tree")
     return critical, coverage
 
 
-def _unreviewed_video_boundaries(root, files, critical):
-    # Follow the symbols used to admit exact media and enforce disclosure,
-    # including the notice and layout inputs those checks consume.
-    boundary = re.compile(
-        rb"""
-        \b(?:stable_mp4|encoded_audio_snapshot|validate_audio_finishing|validate_encoded_loudness
-            |retain_meter_refusal|record_encoded_audio_rejection|encodedAudioRejection
-            |verify_snapshot_loudness|verify_snapshot_audio_stream|validate_renderer_identity
-            |validate_media_probe|validate_render_voice|BALOOTX_QR_POLICY|NEVER_POST|postingAuthorized
-            |createRenderOutput|writeRenderEvidence
-            |FONT_BODY_BOLD|assert_text_supported|checkLayoutGeometry|LayoutGeometryArtifact
-            |tableSha256|intersection_width_height_in_composition_pixels
-            |playbackEvidence|playbackCheckpoints|checkpointPhase|trickCollectionSampleFrameRange|derivePlaybackState
-            |observerIsolation|productionRecommendationIncluded|crowdConsensusIncluded
-            |build_observer_safe_render_episode|build_observer_safe_exact_state_v1
-            |actor_public_proof_outcome_v1|reduce_scene_document|observer_safe_episode_payload)\b
-        |\.notice-sentence\b
-        |["']publicationEligible["']|\.publicationEligible\b
-        |\btrim(?:Before|After)\s*=
-        |\bid\s*[:=]\s*["'](?:ProfessionalDecisionClip|ProfessionalFlagship|MultiAngleComposition)["']
-        |\bregisterRoot\(RemotionRoot\)
-        """,
-        re.VERBOSE,
-    )
-    # A colon can introduce a TypeScript field type or a binding alias.
-    # Require an assignment or arrow parameter after an aliased binding.
-    js_disclosure = re.compile(
-        rb"""
-        \bpublicationEligible\s*(?=[,}=]|as\b)
-        |\bpublicationEligible\s*:\s*[\w$]+\b[^{}]*\}(?:[^{};=]*\})*
-            \s*(?:(?::[^{};=\n]+)?=|\)\s*=>)
-        """,
-        re.VERBOSE,
-    )
-    js_module_link = re.compile(
-        rb"""
-        (?:\bexport\s+(?:\*(?:\s+as\s+[\w$]+)?|\{[^{}]*\})
-        |\bimport\s+(?:\*\s+as\s+[\w$]+|\{[^{}]*\bas\b[^{}]*\}))
-        \s+from\s*["'](\.[^"']+)["']
-        """,
-        re.VERBOSE,
-    )
-    js_extensions = (b".js", b".mjs", b".ts", b".tsx")
-    boundaries = set()
-    linked_modules = {}
-    for path in files:
-        if b"/tests/" in path or not path.endswith(js_extensions + (b".py", b".css", b".json")):
-            continue
-        name = path.decode("utf-8")
-        source = (root / name).read_bytes()
-        if path.endswith(js_extensions):
-            source = source_literals.without_comments(name, source.decode("utf-8")).encode("utf-8")
-        if boundary.search(source):
-            boundaries.add(path)
-        if not path.endswith(js_extensions):
-            continue
-        if js_disclosure.search(source):
-            boundaries.add(path)
-        for target in js_module_link.findall(source):
-            target = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
-            stem, extension = posixpath.splitext(target)
-            linked_modules.setdefault(path, set()).add(stem if extension in js_extensions else target)
-
-    # Follow relative module links when a boundary name is renamed or omitted.
-    while linked_modules:
-        modules = {posixpath.splitext(path)[0] for path in boundaries if path.endswith(js_extensions)}
-        discovered = {path for path, targets in linked_modules.items() if targets & modules} - boundaries
-        if not discovered:
-            break
-        boundaries.update(discovered)
-    return boundaries - critical_review.matching_paths(boundaries, critical)
-
-
-def test_video_critical_review_covers_gate_and_publication_contracts(root, video_review_patterns):
-    critical, coverage = video_review_patterns
-    files = set(subprocess.check_output(
-        ["git", "ls-files", "-z", "--", VIDEO_REVIEW_DIRECTORY], cwd=root, timeout=10,
-    ).split(b"\0")) - {b""}
-    covered = critical_review.matching_paths(files, coverage)
-    assert not _unreviewed_video_boundaries(root, files - covered, critical)
-
-    regression_inputs = {
-        f"{VIDEO_REVIEW_DIRECTORY}{relative}".encode()
-        for relative in (
-            "remotion/scripts/test-playback-visibility.mjs",
-            "remotion/tests/hook-layout.integration.mjs",
-            "remotion/tests/transition-layout.fixture.tsx",
-            "remotion/tests/transition-layout.integration.mjs",
-        )
-    }
-    assert not regression_inputs - covered
-
-    ordinary_paths = {
-        f"{VIDEO_REVIEW_DIRECTORY}{relative}".encode()
-        for relative in (
-            "captions.py",
-            "card_assets.py",
-            "remotion/scripts/render-prototypes.mjs",
-            "remotion/src/types.ts",
-        )
-    }
-    assert ordinary_paths <= files
-    assert not critical_review.matching_paths(ordinary_paths, critical)
-
-
-def test_public_media_artifact_producers_require_critical_review(root, video_review_patterns):
+def test_video_critical_review_defaults_to_all_paths_except_presentation_files(root, video_review_patterns):
+    config = json.loads((root / critical_review.POLICY_PATH).read_bytes())
+    exclusions = critical_review.video_presentation_exclusions(config, "working tree")
     critical, _ = video_review_patterns
-    producers = {
+    files = set(subprocess.check_output(
+        ["git", "ls-files", "-z", "--", critical_review.VIDEO_DIRECTORY], cwd=root, timeout=10,
+    ).split(b"\0")) - {b""}
+    exempt = {name.encode() for name in exclusions}
+    assert exempt and exempt <= files
+    assert critical_review.matching_paths(files, critical) == files - exempt
+    new_paths = {
+        f"{critical_review.VIDEO_DIRECTORY}new/subdir/module{suffix}".encode()
+        for suffix in (*VIDEO_SCAN_SUFFIXES, ".md")
+    }
+    assert critical_review.matching_paths(new_paths, critical) == new_paths
+
+    for excluded in exclusions:
+        path = root / excluded
+        assert path.is_file() and not path.is_symlink(), excluded
+        assert (reference := _video_boundary_reference(root, excluded)) is None, reference
+
+
+@pytest.mark.parametrize(("path", "reason"), [
+    ("scripts/render_release.py", "Outside the video tree"),
+    ("src/baloot_platform/video/remotion/**", "A wildcard"),
+    ("src/baloot_platform/video/../core/exact_state_view.py", "A parent path"),
+    ("src/baloot_platform/video/cards.py", ""),
+    ("src/baloot_platform/video/cards.py", "Two\nlines"),
+])
+def test_video_critical_review_rejects_invalid_presentation_exclusions(path, reason):
+    config = {"videoPresentationExclusions": {path: reason}}
+    with pytest.raises(ValueError, match="Invalid video presentation exclusion"):
+        critical_review.video_presentation_exclusions(config, "fixture")
+
+
+def test_video_critical_review_exclusions_are_exact_and_scoped():
+    path = critical_review.VIDEO_DIRECTORY + "art.py"
+    critical = critical_review.path_patterns(
+        [critical_review.VIDEO_GLOB, path], "fixture", "working tree", video_exclusions=[path],
+    )
+    assert not critical[0].fullmatch(path)
+    assert critical[0].fullmatch(path + ".js")
+    assert critical[1].fullmatch(path)
+
+
+def test_public_media_boundary_and_test_inputs_require_critical_review(root, video_review_patterns):
+    critical, coverage = video_review_patterns
+    authorities = {
         b"scripts/generate_professional_video_prototypes.py",
         b"scripts/nightly_candidates.py",
         b"scripts/render_release.py",
+        b"scripts/render_remotion_plugin_parity.py",
+        b"scripts/render_research_scenario_v4_goldens.py",
         b"scripts/viewer_seat_proof.py",
+        b"src/baloot_platform/core/exact_state_view.py",
+        b"src/baloot_platform/research/render_service.py",
+        b"src/baloot_platform/research/scenario_result.py",
     }
-    assert all((root / path.decode("utf-8")).is_file() for path in producers)
-    assert not producers - critical_review.matching_paths(producers, critical)
+    video = critical_review.VIDEO_DIRECTORY
+    authorities.update(f"{video}{path}".encode() for path in (
+        "batch_executor.py",
+        "encoded_audio_diagnostics.py",
+        "hitl_review_v18.py",
+        "multi_angle_composer.py",
+        "remotion/scripts/render-flagship.mjs",
+        "remotion/scripts/render-prototypes.mjs",
+        "remotion/src/multi-angle-composition.tsx",
+        "remotion/src/root.tsx",
+        "remotion/src/style.css",
+        "render_plan.py",
+        "typography.py",
+        "visual_qa.py",
+    ))
+    regression_inputs = {f"{video}{path}".encode() for path in (
+        "remotion/scripts/test-playback-visibility.mjs",
+        "remotion/tests/hook-layout.integration.mjs",
+        "remotion/tests/transition-layout.fixture.tsx",
+        "remotion/tests/transition-layout.integration.mjs",
+    )}
+    paths = authorities | regression_inputs
+    assert all((root / path.decode()).is_file() for path in paths)
+    assert critical_review.matching_paths(paths, critical) == paths
+    assert critical_review.matching_paths(regression_inputs, coverage) == regression_inputs
 
 
 @pytest.mark.parametrize(("name", "source", "boundary"), [
     ("admission.py", "from .media_validation import stable_mp4 as snapshot\n", True),
+    ("projection.py", "from ..core.exact_state_view import build_observer_safe_exact_state_v1\n", True),
+    ("proof.py", "from ..research.scenario_result import actor_public_proof_outcome_v1\n", True),
     ("receipt.py", "from .encoded_audio_diagnostics import retain_meter_refusal as retain\n", True),
+    ("bundle.py", "from .render_bundle import build_render_bundle\n", True),
+    ("index.py", "output = root / 'candidate-index.json'\n", True),
+    ("upload.py", "client.upload_file(artifact, bucket, key)\n", True),
     ("sidecar.mjs", "export { writeRenderEvidence as save } from './render-output.mjs';\n", True),
     ("disclosure.js", "export const eligible = source => source.publicationEligible === true;\n", True),
+    ("computed.js", "const eligible = source['publicationEligible'];\n", True),
+    ("template.cjs", "const eligible = source[\x60publicationEligible\x60];\n", True),
     ("destructure.mjs", "({ publicationEligible } = source);\n", True),
     ("destructure.ts", "const { publicationEligible: eligible } = source;\n", True),
     ("commented.js", "const { publicationEligible /* gate */ } = source;\n", True),
     ("nested.ts", "const { source: { publicationEligible: canPublish } }: Input = bundle;\n", True),
-    ("admission.js", "const { stable_mp4: snapshot } = validation;\n", True),
-    ("import.tsx", "import { publicationEligible as eligible } from './policy';\n", True),
-    ("reexport.mjs", "export { publicationEligible as eligible } from './policy.mjs';\n", True),
-    ("reexport.js", "export { stable_mp4 as snapshot } from './admission.mjs';\n", True),
-    ("renderer.py", "from .media_validation import run_media_command\n", False),
+    ("parameter.tsx", "function render({ publicationEligible: eligible }: Input) { return eligible; }\n", True),
+    ("art.py", "from .cards import PremiumCardArt\n", False),
     ("types.ts", "export type Source = {publicationEligible: boolean};\n", False),
 ])
-def test_video_critical_review_detects_new_boundary_users(tmp_path, video_review_patterns, name, source, boundary):
-    critical, _ = video_review_patterns
-    relative = VIDEO_REVIEW_DIRECTORY + name
-    path = tmp_path / relative
-    path.parent.mkdir(parents=True)
-    path.write_text(source, encoding="utf-8")
-    files = {relative.encode()}
-
-    assert _unreviewed_video_boundaries(tmp_path, files, critical) == (files if boundary else set())
-    if boundary:
-        protected = critical_review.path_patterns([relative], "fixture", "working tree")
-        assert not _unreviewed_video_boundaries(tmp_path, files, critical + protected)
+def test_video_presentation_guard_detects_boundary_contracts(tmp_path, name, source, boundary):
+    (tmp_path / name).write_text(source, encoding="utf-8")
+    assert bool(_video_boundary_reference(tmp_path, name)) is boundary
 
 
-def test_video_critical_review_follows_aliased_imports_and_reexports(tmp_path, video_review_patterns):
-    critical, _ = video_review_patterns
+@pytest.mark.parametrize(("name", "source"), [
+    ("named.js", "import { mayPublish } from './policy';"),
+    ("alias.ts", "import { mayPublish as allowed } from './policy.ts';"),
+    ("transpiled.ts", "import { mayPublish } from './policy.js';"),
+    ("namespace.tsx", "import * as rules from './policy';"),
+    ("default.mjs", "import allowed from './policy';"),
+    ("dynamic.mjs", "const rules = await import('./policy.ts');"),
+    ("require.cjs", "const { mayPublish } = require('./policy.ts');"),
+    ("reexport.js", "export { mayPublish as allowed } from './policy';"),
+    ("barrel.mjs", "import { allowed } from './reexport.js';"),
+])
+def test_video_presentation_guard_follows_module_references(tmp_path, name, source):
     sources = {
-        "policy.ts": "export const eligible = source => source.publicationEligible === true;\n",
-        "renamed.js": "export { eligible as mayPublish } from './policy';\n",
-        "public.mjs": "export * as policy from './renamed.js';\n",
-        "consumer.tsx": "import { policy as releasePolicy } from './public.mjs';\n",
+        "policy.ts": "export const mayPublish = source => source.publicationEligible === true;",
+        "reexport.js": "export { mayPublish as allowed } from './policy';",
+        name: source,
     }
-    (tmp_path / VIDEO_REVIEW_DIRECTORY).mkdir(parents=True)
-    files = {(VIDEO_REVIEW_DIRECTORY + name).encode() for name in sources}
-    for name, source in sources.items():
-        (tmp_path / VIDEO_REVIEW_DIRECTORY / name).write_text(source, encoding="utf-8")
-
-    assert _unreviewed_video_boundaries(tmp_path, files, critical) == files
+    for filename, text in sources.items():
+        (tmp_path / filename).write_text(text, encoding="utf-8")
+    assert _video_boundary_reference(tmp_path, name) == "policy.ts uses publicationEligible"
