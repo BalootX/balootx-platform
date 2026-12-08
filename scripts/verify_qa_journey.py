@@ -4,6 +4,7 @@ from collections import defaultdict
 from glob import glob
 import json
 from pathlib import Path
+from struct import unpack_from
 import sys
 from xml.etree import ElementTree
 
@@ -23,9 +24,11 @@ FOUNDRY_TEST = (
     "ACC-19 exact request and disclosed alternative › "
     "the disclosed target-wins-trick-6 alternative diagnoses its first result"
 )
-FOUNDRY_SCREENSHOTS = {
-    f"alternate-first-result-{view}.png" for view in ("estimate", "terminal-run", "terminal-result")
+FOUNDRY_SCREENSHOT_PAIRS = {
+    f"alternate-first-result-{view}.png": f"alternate-first-result-{view}-state.png"
+    for view in ("estimate", "terminal-run", "terminal-result")
 }
+FOUNDRY_SCREENSHOTS = set(FOUNDRY_SCREENSHOT_PAIRS) | set(FOUNDRY_SCREENSHOT_PAIRS.values())
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
@@ -53,6 +56,22 @@ def _passed_count(group: ElementTree.Element, count: int) -> bool:
     return group.get("tests") == str(count) and all(group.get(field) == "0" for field in ("skipped", "errors", "failures"))
 
 
+def _png_height(path: Path) -> int:
+    with path.open("rb") as image:
+        if image.read(len(PNG_SIGNATURE)) != PNG_SIGNATURE:
+            raise ValueError(f"Foundry screenshot is not a PNG: {path.name}")
+        # IHDR is the first chunk: 8 bytes of framing, 13 bytes of data and 4 bytes of CRC.
+        header = image.read(25)
+    if len(header) != 25:
+        raise ValueError(f"Foundry screenshot is missing a complete PNG IHDR: {path.name}")
+    length, chunk, width, height = unpack_from(">I4sII", header)
+    if length != 13 or chunk != b"IHDR":
+        raise ValueError(f"Foundry screenshot has an invalid PNG IHDR: {path.name}")
+    if width == 0 or height == 0:
+        raise ValueError(f"Foundry screenshot must have non-zero PNG dimensions: {path.name}")
+    return height
+
+
 def verify_foundry(receipt: Path, screenshot_glob: str) -> None:
     report = ElementTree.parse(receipt).getroot()
     suites = report.findall("testsuite")
@@ -71,17 +90,21 @@ def verify_foundry(receipt: Path, screenshot_glob: str) -> None:
             raise ValueError("Foundry receipt requires the named journey in each browser project")
 
     screenshots = [Path(path) for path in glob(screenshot_glob)]
-    if len(screenshots) != len(FOUNDRY_PROJECTS) * len(FOUNDRY_SCREENSHOTS):
-        raise ValueError("Foundry requires three screenshots per browser project")
+    expected_count = len(FOUNDRY_PROJECTS) * len(FOUNDRY_SCREENSHOTS)
+    if len(screenshots) != expected_count:
+        raise ValueError(f"Foundry requires {expected_count} screenshots across its browser projects, found {len(screenshots)}")
     for project in sorted(FOUNDRY_PROJECTS):
         views = [path for path in screenshots if path.parent.name.endswith(f"-{project}")]
         if ({path.name for path in views} != FOUNDRY_SCREENSHOTS
                 or len({path.parent for path in views}) != 1):
             raise ValueError(f"Foundry screenshot set differs for {project}")
-    for path in screenshots:
-        with path.open("rb") as image:
-            if image.read(len(PNG_SIGNATURE)) != PNG_SIGNATURE or not image.read(1):
-                raise ValueError(f"Foundry screenshot is not a PNG: {path.name}")
+        heights = {path.name: _png_height(path) for path in views}
+        for full_page, state in FOUNDRY_SCREENSHOT_PAIRS.items():
+            if heights[state] >= heights[full_page]:
+                raise ValueError(
+                    f"Foundry {project} state screenshot {state} ({heights[state]}px) must be shorter "
+                    f"than {full_page} ({heights[full_page]}px)"
+                )
 
 
 if __name__ == "__main__":

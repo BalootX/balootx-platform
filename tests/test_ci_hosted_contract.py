@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 import re
 import shlex
+from struct import pack
 import subprocess
 import sys
 import tomllib
 from types import SimpleNamespace
 from xml.etree import ElementTree
+from zlib import compress, crc32
 
 import pytest
 import yaml
@@ -1897,6 +1899,18 @@ def test_go_qa_journey_requires_complete_uncached_test_and_package_results(tmp_p
             verifier.verify_go(receipt)
 
 
+def _qa_journey_png(width, height):
+    def chunk(kind, data):
+        return pack(">I", len(data)) + kind + data + pack(">I", crc32(kind + data))
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
+        + chunk(b"IDAT", compress(bytes((width + 1) * height)))
+        + chunk(b"IEND", b"")
+    )
+
+
 @pytest.mark.parametrize("defect,message", [
     (None, ""),
     ("skipped", "complete passing browser results"),
@@ -1904,22 +1918,33 @@ def test_go_qa_journey_requires_complete_uncached_test_and_package_results(tmp_p
     ("error", "incomplete browser result"),
     ("missing-project", "one suite for each journey project"),
     ("wrong-test", "requires the named journey"),
-    ("missing-screenshot", "three screenshots per browser project"),
+    ("missing-screenshot", "requires 12 screenshots.*found 11"),
+    ("missing-state", "requires 12 screenshots.*found 11"),
+    ("extra-screenshot", "requires 12 screenshots.*found 13"),
     ("wrong-view", "screenshot set differs"),
     ("wrong-project", "screenshot set differs"),
+    ("non-png", "not a PNG: alternate-first-result-estimate-state.png"),
+    ("truncated-ihdr", "missing a complete PNG IHDR"),
+    ("wrong-chunk", "invalid PNG IHDR"),
+    ("zero-width", "non-zero PNG dimensions"),
+    ("zero-height", "non-zero PNG dimensions"),
+    ("equal-height", "must be shorter than alternate-first-result-estimate.png"),
+    ("taller-state", "must be shorter than alternate-first-result-estimate.png"),
 ])
 def test_foundry_qa_journey_requires_the_named_test_and_screenshot_set(tmp_path, defect, message):
     verifier = verify_qa_journey
     counts = {"errors": "0", "failures": "0", "skipped": "0"}
     report = ElementTree.Element("testsuites", tests="2", **counts)
-    for project in sorted(verifier.FOUNDRY_PROJECTS):
+    for project, full_height in [("desktop-chrome", 60), ("mobile-touch-chrome", 100)]:
         suite = ElementTree.SubElement(report, "testsuite", hostname=project, tests="1", **counts)
         case = ElementTree.SubElement(suite, "testcase", name=verifier.FOUNDRY_TEST, classname=verifier.FOUNDRY_SPEC)
         directory = tmp_path / f"operator-journey-{project}"
         directory.mkdir()
-        for name in sorted(verifier.FOUNDRY_SCREENSHOTS):
-            screenshot = directory / name
-            screenshot.write_bytes(verifier.PNG_SIGNATURE + b"synthetic")
+        for view, height in [("estimate", full_height), ("terminal-run", full_height + 5), ("terminal-result", full_height + 10)]:
+            (directory / f"alternate-first-result-{view}.png").write_bytes(_qa_journey_png(32, height))
+            (directory / f"alternate-first-result-{view}-state.png").write_bytes(_qa_journey_png(24, height - 1))
+    screenshot = directory / "alternate-first-result-estimate.png"
+    state = directory / "alternate-first-result-estimate-state.png"
     if defect == "skipped":
         suite.set("skipped", "1")
         ElementTree.SubElement(case, "skipped")
@@ -1931,10 +1956,28 @@ def test_foundry_qa_journey_requires_the_named_test_and_screenshot_set(tmp_path,
         case.set("name", "different browser case")
     elif defect == "missing-screenshot":
         screenshot.unlink()
+    elif defect == "missing-state":
+        state.unlink()
+    elif defect == "extra-screenshot":
+        (directory / "alternate-first-result-extra.png").write_bytes(screenshot.read_bytes())
     elif defect == "wrong-view":
         screenshot.rename(directory / "alternate-first-result-other.png")
     elif defect == "wrong-project":
         directory.rename(tmp_path / "operator-journey-wrong-chrome")
+    elif defect == "non-png":
+        state.write_bytes(b"synthetic text")
+    elif defect == "truncated-ihdr":
+        state.write_bytes(state.read_bytes()[:24])
+    elif defect == "wrong-chunk":
+        state.write_bytes(state.read_bytes().replace(b"IHDR", b"IDAT", 1))
+    elif defect == "zero-width":
+        state.write_bytes(_qa_journey_png(0, full_height - 1))
+    elif defect == "zero-height":
+        state.write_bytes(_qa_journey_png(24, 0))
+    elif defect == "equal-height":
+        state.write_bytes(_qa_journey_png(24, full_height))
+    elif defect == "taller-state":
+        state.write_bytes(_qa_journey_png(24, full_height + 1))
     receipt = tmp_path / "foundry.xml"
     ElementTree.ElementTree(report).write(receipt, encoding="utf-8")
     screenshot_glob = str(tmp_path / "*" / "alternate-first-result-*.png")

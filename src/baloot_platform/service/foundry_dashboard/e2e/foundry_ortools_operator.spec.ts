@@ -382,6 +382,7 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
       path: test.info().outputPath('alternate-first-result-estimate.png'),
       fullPage: true,
     });
+    await estimate.screenshot({path: test.info().outputPath('alternate-first-result-estimate-state.png')});
 
     await actions.nth(2).click();
     const runDialog = page.getByRole('dialog');
@@ -414,6 +415,8 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
       fullPage: true,
     });
     const drawer = terminalRunDialog.locator('.drawer');
+    await drawer.evaluate((element) => { element.scrollTop = 0; });
+    await drawer.screenshot({path: test.info().outputPath('alternate-first-result-terminal-run-state.png')});
     const shellHeader = drawer.locator(':scope > header');
     const close = shellHeader.getByRole('button');
     const performanceHeader = drawer.locator('.research-performance-summary > header');
@@ -545,6 +548,14 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
       path: test.info().outputPath('alternate-first-result-terminal-result.png'),
       fullPage: true,
     });
+    const resultDrawer = resultDialog.locator('.drawer');
+    await resultDrawer.evaluate((element) => {
+      const header = element.querySelector(':scope > header')!;
+      const proof = element.querySelector('.research-scenario-result')!;
+      // Keep the proof summary below the sticky header in the phone capture.
+      element.scrollTop += proof.getBoundingClientRect().top - header.getBoundingClientRect().bottom;
+    });
+    await resultDrawer.screenshot({path: test.info().outputPath('alternate-first-result-terminal-result-state.png')});
 
     const scenario = object(detail.scenarioProjection);
     const proof = object(detail.proofOutcome);
