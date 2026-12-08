@@ -142,12 +142,78 @@ def test_runtime_and_build_directories_are_not_tracked(root: Path) -> None:
     assert not [path for path in tracked if path.startswith(forbidden)]
 
 
+def _receipt_citation_values(nodes):
+    # Match research receipt fields and the tables that populate them.
+    fields = {"documentation", "tests", "influence_proof", "owning_test"}
+    for node in nodes:
+        if isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values):
+                if isinstance(key, ast.Constant) and key.value in fields:
+                    yield value
+        elif isinstance(node, ast.keyword) and node.arg in fields:
+            yield node.value
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Subscript):
+                    if isinstance(target.slice, ast.Constant) and target.slice.value in fields:
+                        yield node.value
+                elif isinstance(target, ast.Name):
+                    if target.id in {"_DOCS", "_TEST_OWNERS", "documentation"}:
+                        yield node.value
+                    elif target.id == "tests" and isinstance(node.value, ast.DictComp):
+                        yield node.value
+        elif isinstance(node, ast.Call) and (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "ScenarioPredicateLoweringRegistrationV2"
+            and len(node.args) == 5
+        ):
+            yield node.args[4]  # owning_test in the lowering registration
+
+
+def _file_input_expressions(nodes):
+    bindings = {}
+    pending = set()
+    for node in nodes:
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
+            for target in targets:
+                if isinstance(target, ast.Name) and node.value is not None:
+                    bindings.setdefault(target.id, set()).add(node.value)
+        elif isinstance(node, ast.Call):
+            function = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+            if function in {"Path", "open", "joinpath", "import_module", "__import__"}:
+                pending.update(node.args)
+                pending.update(keyword.value for keyword in node.keywords)
+            if isinstance(node.func, ast.Attribute) and function in {
+                "open", "read_bytes", "read_text",
+            }:
+                pending.add(node.func.value)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            pending.add(node)
+
+    # Follow all assignments to a name so that aliases and conditional values
+    # retain any citation they could pass to a file operation.
+    inputs = set()
+    while pending:
+        node = pending.pop()
+        if node in inputs:
+            continue
+        inputs.add(node)
+        pending.update(ast.iter_child_nodes(node))
+        if isinstance(node, ast.Name):
+            pending.update(bindings.get(node.id, ()))
+    return inputs
+
+
 def _python_checkout_references(path, source, modules):
     module = path.removeprefix("src/").removesuffix(".py").replace("/", ".")
     package = module.removesuffix(".__init__") if path.endswith("/__init__.py") else module.rpartition(".")[0]
     imports = set()
     references = set()
-    for node in ast.walk(ast.parse(source, filename=path)):
+    nodes = tuple(ast.walk(ast.parse(source, filename=path)))
+    citations = {child for value in _receipt_citation_values(nodes) for child in ast.walk(value)}
+    citation_only = citations - _file_input_expressions(nodes) if citations else set()
+    for node in nodes:
         if isinstance(node, ast.Import):
             imports.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -157,14 +223,7 @@ def _python_checkout_references(path, source, modules):
             imports.add(imported)
             imports.update(f"{imported}.{alias.name}" for alias in node.names)
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            # Research receipts cite documentation and test modules as evidence.
-            # Explicit file operations and imports below still count as inputs.
-            is_test_citation = re.fullmatch(r"tests/(?:[\w-]+/)*test_[\w-]+\.py", node.value)
-            if (
-                not is_test_citation
-                and not node.value.endswith(".md")
-                and re.fullmatch(r"[\w./-]+", node.value)
-            ):
+            if node not in citation_only and re.fullmatch(r"[\w./-]+", node.value):
                 references.add(node.value)
         elif isinstance(node, ast.Call) and node.args:
             target = node.args[0]
@@ -340,11 +399,15 @@ def _nightly_checkout_inputs(root, tracked):
     return inputs
 
 
+def _uncovered_nightly_inputs(inputs, paths):
+    return sorted(path for path in inputs if not render_kickoff.nightly_pool_path_matches(path, paths))
+
+
 def test_nightly_pickup_policy_covers_workflow_checkout_inputs(root):
     inputs = _nightly_checkout_inputs(root, _tracked_files(root))
     assert "assets" in inputs, "Trace the checkout directory passed to Remotion's publicDir"
     paths = render_kickoff.load_policy()["nightlyPoolPaths"]
-    uncovered = sorted(path for path in inputs if not render_kickoff.nightly_pool_path_matches(path, paths))
+    uncovered = _uncovered_nightly_inputs(inputs, paths)
     assert not uncovered, f"nightlyPoolPaths misses checkout inputs: {', '.join(uncovered)}"
 
 
@@ -388,15 +451,20 @@ jobs:
 from pathlib import Path
 
 evidence = {"tests": ["tests/test_cited.py"]}
+runtime_receipt = {"tests": ["tests/test_runtime.py"]}
+filename = runtime_receipt["tests"][0]
+Path(filename).read_text()
 Path("tests/test_direct.py").read_text()
 (Path.cwd() / "tests" / "test_joined.py").read_text()
 """,
         "tests/test_cited.py": 'PROFILE = "configs/cited.yaml"\n',
         "tests/test_direct.py": 'PROFILE = "configs/direct.yaml"\n',
         "tests/test_joined.py": 'PROFILE = "configs/joined.yaml"\n',
+        "tests/test_runtime.py": 'PROFILE = "configs/runtime.yaml"\n',
         "configs/cited.yaml": "enabled: true\n",
         "configs/direct.yaml": "enabled: true\n",
         "configs/joined.yaml": "enabled: true\n",
+        "configs/runtime.yaml": "enabled: true\n",
     }
     for path, content in files.items():
         target = tmp_path / path
@@ -408,6 +476,10 @@ Path("tests/test_direct.py").read_text()
         "tests/test_direct.py", "tests/test_joined.py", "configs/direct.yaml", "configs/joined.yaml",
     } <= inputs
     assert inputs.isdisjoint({"tests/test_cited.py", "configs/cited.yaml"})
+    assert "configs/runtime.yaml" in inputs
+    paths = sorted(set(files) - {"tests/test_runtime.py"})
+    assert _uncovered_nightly_inputs(inputs, paths) == ["tests/test_runtime.py"]
+    assert not _uncovered_nightly_inputs(inputs, [*paths, "tests/test_runtime.py"])
 
 
 def test_workspace_root_is_the_repository_root(root: Path) -> None:
