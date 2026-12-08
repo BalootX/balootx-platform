@@ -2743,6 +2743,54 @@ def test_scheduled_slot_rejects_writable_evidence_custody(slot_commit_job):
     assert not job.receipt.exists()
 
 
+@pytest.mark.parametrize("removed_slot", [False, True])
+def test_scheduled_slot_history_survives_schedule_update_and_rollback(slot_commit_job, monkeypatch, removed_slot):
+    job = slot_commit_job
+    deployed = job.authority.parent / "deployed-schedule.json"
+    original = shadow.TIMER_SCHEDULE.read_bytes()
+    deployed.write_bytes(original)
+    monkeypatch.setattr(shadow, "TIMER_SCHEDULE", deployed)
+    assert job.execute()[0] == 0
+    admission = job.admission.read_bytes()
+    digest = sha256(original).hexdigest()
+    assert json.loads(admission)["scheduleSha256"] == digest
+    assert json.loads(job.verification.read_bytes())["scheduleSha256"] == digest
+    updated = json.loads(original)
+    updated["maxClockSampleNs"] //= 2
+    updated["windows"][0]["deadline"] = "09:10"
+    if removed_slot:
+        updated["windows"][0]["start"] = "09:05"
+    nightly.write_json(deployed, updated)
+    job.clock.now += timedelta(minutes=15)
+    job.clock.tick += 15 * 60 * 1_000_000_000
+    assert job.execute()[0] == 0
+    job.expire()
+    code, before_rollback = job.execute("reconcile")
+    assert (code, before_rollback["outcome"], before_rollback["historicalOutcome"]) == (0, "HISTORICAL", "PREPARED")
+    deployed.write_bytes(original)
+    code, after_rollback = job.execute("reconcile")
+    assert code == 0
+    assert {k: v for k, v in before_rollback.items() if k != "runId"} == {
+        k: v for k, v in after_rollback.items() if k != "runId"
+    }
+    assert job.admission.read_bytes() == admission and not job.recovery.exists()
+
+
+def test_scheduled_slot_reconciliation_rejects_mismatched_archived_schedule(slot_commit_job):
+    job = slot_commit_job
+    assert job.execute()[0] == 0
+    admission = json.loads(job.admission.read_bytes())
+    changed = json.loads(admission["scheduleSource"])
+    changed["maxClockSampleNs"] //= 2
+    admission["scheduleSource"] = json.dumps(changed)
+    nightly.write_json(job.admission, admission)
+    job.expire()
+    code, outcome = job.execute("reconcile")
+    assert (code, outcome["outcome"], outcome["reason"], outcome["submissionAttempts"]) == (
+        1, "UNKNOWN", "SLOT_ADMISSION_UNVERIFIED", 0,
+    )
+
+
 def test_scheduled_slot_has_no_submission_entry_point():
     blocked = ("publisher", "publication_service", "publish", "submit")
     for module in (shadow, picker):
