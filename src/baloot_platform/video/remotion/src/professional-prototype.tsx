@@ -365,16 +365,17 @@ const CupIcon: React.FC = () => (
 );
 
 const destinationTransform: Record<Seat, string> = {
-  north: "translate(-50%, -92%) rotate(-2deg)",
+  north: "translate(-50%, -82%) rotate(-2deg)",
   west: "translate(-119%, -49%) rotate(-7deg)",
   east: "translate(19%, -49%) rotate(7deg)",
-  south: "translate(-50%, -7%) rotate(1deg)",
+  south: "translate(-50%, -9%) rotate(1deg)",
 };
+// Keep entering cards inside the rug and out of the side-seat lanes.
 const entryOffset: Record<Seat, [number, number]> = {
-  north: [0, -430],
-  west: [-440, 0],
-  east: [440, 0],
-  south: [0, 560],
+  north: [0, -64],
+  west: [-44, 0],
+  east: [44, 0],
+  south: [0, 60],
 };
 const collectionOffset: Record<Seat, [number, number]> = {
   north: [0, -650],
@@ -1039,6 +1040,7 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
           data-completed-play-count={completedPlayCount}
           data-current-trick-count={currentTrickCount}
           data-table-play-count={plays.length}
+          data-play-progress={capturePlaybackDom ? playProgress : undefined}
           data-collection-progress={collectionProgress}
           data-table-opacity={tableOpacity}
           data-visible-table-card-ids={JSON.stringify(tableOpacity > 0 ? plays.map(play => play.card.id) : [])}

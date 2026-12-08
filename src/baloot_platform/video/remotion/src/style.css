@@ -14,13 +14,22 @@
   --north-fan-top: max(calc(var(--safe-top) + 200px), calc(var(--hud-top) + 144px));
   --north-row-top: calc(var(--north-fan-top) + 94px);
   --table-top: calc(var(--north-row-top) + 66px);
-  --side-row-width: min(208px, calc((100% - var(--safe-left) - var(--safe-right)) / 4));
+  --side-row-width: min(208px, calc((var(--canvas-width) - var(--safe-left) - var(--safe-right)) / 4));
   --hand-depth: 324px;
   --prompt-offset: 106px;
   --viewer-reveal-offset: 86px;
   --hand-top: calc(100% - var(--safe-bottom) - var(--hand-depth));
   --prompt-top: calc(var(--hand-top) - var(--prompt-offset));
   --viewer-reveal-bottom: calc(var(--hand-top) - var(--viewer-reveal-offset));
+  /* Leave the east seat row clear even when the viewer name wraps. */
+  --reveal-center-shift: 52px;
+  --seat-lane-gap: 16px;
+  --answer-card-width: 96px;
+  --answer-panel-padding: 24px;
+  --answer-panel-border: 2px;
+  --answer-panel-width: calc(var(--answer-card-width) + 2 * (var(--answer-panel-padding) + var(--answer-panel-border)));
+  --reveal-pill-max-width: calc(var(--canvas-width) - var(--safe-left) - var(--safe-right)
+    + 2 * (var(--reveal-center-shift) - var(--side-row-width) - var(--seat-lane-gap) - var(--answer-panel-width) - 12px));
   /* Allow for the widest card's rotated corners and translated center. */
   --hand-fan-span: calc(var(--canvas-width) - 2 * max(var(--safe-left), var(--safe-right)) - 248px);
   overflow: hidden;
@@ -674,7 +683,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
-  column-gap: 16px;
+  column-gap: var(--seat-lane-gap);
   pointer-events: none;
 }
 
@@ -698,10 +707,20 @@
    badge beside the pill (column gap), all clear of the raised card below. */
 .lane-south.is-reveal {
   z-index: 55;
+  right: calc(var(--safe-right) + 2 * var(--reveal-center-shift));
 }
 
 .lane-south.is-reveal .lane-end {
   align-self: end;
+}
+
+.lane-south.is-reveal .lane-start {
+  max-width: 100%;
+}
+
+.lane-south.is-reveal .seat-tags {
+  flex-wrap: wrap;
+  justify-content: flex-start;
 }
 
 .seat-lane .reveal-reason {
@@ -712,6 +731,27 @@
 
 .row-south.is-reveal {
   top: calc(var(--viewer-reveal-bottom) - 64px);
+  left: var(--safe-left);
+  right: calc(var(--safe-right) + 2 * var(--reveal-center-shift));
+  width: auto;
+}
+
+:is(.lane-south, .row-south).is-reveal .seat {
+  max-width: var(--reveal-pill-max-width);
+}
+
+:is(.lane-south, .row-south).is-reveal .name {
+  display: -webkit-box;
+  overflow: hidden;
+  line-height: 1;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+:is(.lane-south, .row-south).is-reveal .count {
+  flex: none;
 }
 
 /* Tray bottom meets the pill-row bottom. */
@@ -819,10 +859,10 @@
 
 .played {
   position: absolute;
-  top: 50%;
+  top: 46%;
   left: 50%;
-  width: 208px;
-  height: 291px;
+  width: 176px;
+  height: 246px;
   border-radius: 12px;
   box-shadow: 0 16px 28px rgba(0, 0, 0, 0.5);
   transform: translate(-50%, -50%);
@@ -830,6 +870,9 @@
 
 .motion-card {
   z-index: 12;
+  top: 50%;
+  width: 208px;
+  height: 291px;
 }
 
 .is-trick-winner {
@@ -1275,7 +1318,7 @@
 .reason {
   width: 780px;
   overflow: hidden;
-  border: 2px solid var(--mj-brass);
+  border: var(--answer-panel-border) solid var(--mj-brass);
   border-radius: 24px;
   background: var(--mj-sand);
   color: var(--mj-ink-warm);
@@ -1302,12 +1345,12 @@
   display: flex;
   align-items: center;
   gap: 20px;
-  padding: 14px 24px 16px;
+  padding: 14px var(--answer-panel-padding) 16px;
 }
 
 .pick {
   display: flex;
-  width: 96px;
+  width: var(--answer-card-width);
   height: 100px;
   flex: none;
   flex-direction: column;

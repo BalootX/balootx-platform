@@ -18,6 +18,7 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
     setCountdown(document.querySelector(".decision-prompt .timer > span")?.textContent ?? null);
     const capture = async () => {
       await document.fonts.ready;
+      await Promise.all(Array.from(document.images, image => image.decode()));
       const root = document.querySelector(".canvas");
       if (!root) throw new Error("synthetic clip canvas is missing");
       const canvas = root.getBoundingClientRect();
@@ -27,9 +28,16 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
       const selectors = {
         hand: ".observer-hand .card",
         table: ".play-table",
+        deck: ".setup-deck .deck",
         prompt: ".decision-prompt .ask",
-        reveal: ".reason.is-answer-only",
+        reveal: ".reveal-reason .reason",
         namePills: ".seat-dock .seat, .viewer-identity .seat",
+        played: ".trick-zone .played.card",
+        seatElements: ".seat-dock .back, .tag, .tag .pcard, .call, .call .pcard, .ptray, .project-badge",
+        setupCallouts: ".call-setup",
+        eastPurchaseCard: ".row-east .buyer .pcard",
+        eastPill: ".row-east .seat",
+        viewerPill: ".viewer-identity.is-reveal .seat",
       };
       const measure = (selector: string, includeDescendants = false) =>
         Array.from(root.querySelectorAll(selector), element => {
@@ -42,11 +50,20 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
       ]));
       // Keep the additional essential roles beside the existing gate evidence.
       const essential = {
-        answerBadge: measure(".reveal-reason .reason"),
+        answerBadge: measure(selectors.reveal),
         cards: measure("img.card"),
         callouts: measure(".call, .ptray-label, .project-badge", true),
       };
-      setSafeAreaGeometry(JSON.stringify({bounds, essential}));
+      const table = root.querySelector(".play-table");
+      const trick = table?.querySelector<HTMLElement>(".trick-zone");
+      if (!table || !trick) throw new Error("synthetic clip table or trick zone is missing");
+      const trickState = {
+        clipOverflow: getComputedStyle(table).overflow,
+        playProgress: Number(trick.dataset.playProgress),
+        collectionProgress: Number(trick.dataset.collectionProgress),
+        cardIds: Array.from(trick.querySelectorAll<HTMLElement>(".played.card"), card => card.dataset.cardId),
+      };
+      setSafeAreaGeometry(JSON.stringify({bounds, essential, trickState}));
     };
     void capture().catch(cancelRender);
   }, [frame, width, height]);
