@@ -109,3 +109,32 @@ def test_gate_decision_determines_audit_fields(released_slot, decision, row_id, 
     else:
         with pytest.raises(ValueError):
             SlotHandoff.from_json(payload)
+
+
+@pytest.mark.parametrize(("packet_id", "accepted"), [
+    ("2359-000000001-01", True),
+    ("2359-00000000１-01", False),
+])
+def test_gate_hold_packet_uses_trusted_schedule_when_intake_refuses(released_slot, tmp_path, packet_id, accepted):
+    # The fixture gate returns a hold for a scheduled slot. Derive the refusal
+    # address before reading its output, as the protected caller does.
+    trusted_key = derive_intent_id("a" * 64, "2030-01-01T23:59:30Z")
+    wire = json.dumps(dict(
+        released_slot, packet_id=packet_id, gate_decision="NEVER_POST",
+        gate_audit_row_id=None, gate_audit_sha256=None,
+    ))
+    try:
+        handoff = SlotHandoff.from_json(wire)
+    except ValueError:
+        reason = "INVALID_HANDOFF"
+    else:
+        assert handoff.intent_id == trusted_key
+        reason = handoff.gate_decision
+
+    receipt = tmp_path / f"{trusted_key}.json"
+    receipt.write_text(json.dumps({"intent_id": trusted_key, "status": "NOT_POSTED", "reason": reason}))
+    assert json.loads(receipt.read_text()) == {
+        "intent_id": released_slot["intent_id"],
+        "status": "NOT_POSTED",
+        "reason": "NEVER_POST" if accepted else "INVALID_HANDOFF",
+    }
