@@ -64,7 +64,7 @@ pythonpath = ["src"]
 markers = ["real_clock: test intentionally exercises wall-clock, timeout, CPU, or cancellation behavior"]
 
 [tool.setuptools.package-data]
-"baloot_platform.publishing" = ["cutoff_guard.js", "cutoff_handshake.js"]
+"baloot_platform.publishing" = ["cutoff_guard.js", "cutoff_handshake.js", "cutoff_policy.json"]
 "baloot_platform.video" = [
   "renderer-fingerprints/*.json",
   "remotion/package.json",
