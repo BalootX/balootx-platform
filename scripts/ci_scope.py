@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT))
 from ci import flaky_quarantine
 from ci.critical_review import POLICY_PATH, path_patterns, pull_request_merge
 from scripts.run_heavy_pytest import HEAVY_SHARDS, validate_union
-from scripts.run_isolated_pytest import fast_files, node_sharded_files, validate_shards
+from scripts.run_isolated_pytest import WINDOWS_MARKERS, fast_files, node_sharded_files, test_declarations, validate_shards
 
 HISTORY = Path(".github/python-test-durations.json")
 VERSIONS = ("3.12", "3.13")
@@ -144,6 +144,9 @@ def scoped_plan(paths: set[str]) -> dict | None:
         seconds = history["shardSeconds"]
         if (not tests <= set(fast_files(history)) or not tests <= seconds.keys()
                 or sum(seconds[path] for path in tests) > 600):
+            return None
+        if any(mark in WINDOWS_MARKERS.values() for file in tests
+               for mark, _ in test_declarations(ROOT, file).values()):
             return None
     # Foundry UI is the scoped change class included in the worker's COPY src.
     return {

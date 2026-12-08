@@ -16,8 +16,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.run_isolated_pytest import (
-    clear_outputs, isolated_environment, job_seconds_remaining, node_sharded_files, quarantine_nodes,
-    quarantined_call, resource_snapshot,
+    clear_outputs, isolated_environment, job_seconds_remaining, lane_deselections, node_sharded_files,
+    planned_deselections, quarantine_nodes, quarantined_call, resource_snapshot,
 )
 
 HEAVY_SHARDS = 2
@@ -141,9 +141,11 @@ def run_shard(shard: int, output: Path, versioned: bool = False, *, workers: int
         code, collection = _pytest(["--collect-only", *files], output, "collection", collection_limit)
         if code or collection is None or collection["exitstatus"] or collection["deselected"] or collection["collectionIssues"]:
             raise ValueError("heavy collection failed, skipped, or was incomplete")
-        nodes = sorted(collection["collected"])
-        if any(node.split("::", 1)[0] not in files or "::" not in node for node in nodes):
+        if any(node.split("::", 1)[0] not in files or "::" not in node for node in collection["collected"]):
             raise ValueError("collection escaped the configured heavy files")
+        selectors = set().union(*(lane_deselections(ROOT, file, os.name) for file in files))
+        routed = planned_deselections(collection["collected"], selectors)
+        nodes = sorted(node for node in collection["collected"] if node not in routed)
         required = {node for node in quarantine_nodes() if node.split("::", 1)[0] in files}
         if required - set(nodes):
             raise ValueError("quarantine nodes are missing from the heavy collection")

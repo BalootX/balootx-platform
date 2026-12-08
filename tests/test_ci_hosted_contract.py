@@ -4132,20 +4132,75 @@ def test_windows_job_requires_all_platform_nodes_and_the_capped_launcher(root, m
     configure, verify, capped = windows["steps"][-3:]
     assert configure["run"] == "Copy-Item -LiteralPath ci/windows-ci-local-cpu.json -Destination configs/runtime/local_cpu.json"
     assert json.loads((root / "ci/windows-ci-local-cpu.json").read_bytes()) == {"schemaVersion": 1, "cpuPercent": 25}
-    assert "python -m scripts.run_required_pytest @nodes" in verify["run"]
+    assert verify["run"] == "python -m scripts.run_required_pytest --platform windows"
     assert "./scripts/run_local_capped.ps1" in capped["run"]
-    assert "'scripts.run_required_pytest', $env:CAPPED_PYTEST_NODE" in capped["run"]
+    assert "'scripts.run_required_pytest', '--platform', 'capped-windows'" in capped["run"]
     assert capped["if"] == f"!cancelled() && steps.{configure['id']}.outcome == 'success'"
     assert all("continue-on-error" not in step for step in (configure, verify, capped))
-    nodes = verify["env"]["WINDOWS_PYTEST_NODES"].splitlines() + [capped["env"]["CAPPED_PYTEST_NODE"]]
-    assert len(nodes) == len(set(nodes)) == 12
-    assert nodes[-1] == "tests/test_local_cpu_launcher.py::test_current_capped_process_has_verified_inherited_limits"
+    selections = run_isolated_pytest.windows_selectors(root)
+    assert selections["capped-windows"] == {
+        "tests/test_local_cpu_launcher.py::test_current_capped_process_has_verified_inherited_limits",
+    }
+    nodes = set.union(*selections.values())
+    assert len(nodes) >= 10
     paths = {node.split("::")[0] for node in nodes}
     platform_tests = set().union(*(run_isolated_pytest.lane_deselections(root, path, "posix") for path in paths))
-    assert {node.split("[")[0] for node in nodes} == platform_tests
+    assert nodes == platform_tests
     for path in paths:
         monkeypatch.setattr(ci_scope, "changed_paths", lambda *_, path=path: {path})
         assert ci_scope.current_plan("pull_request")["full"]
+
+
+def test_new_windows_parameter_cases_run_in_the_required_job_and_force_full_pr_ci(tmp_path, monkeypatch):
+    file = "tests/test_fresh_platform.py"
+    node = f"{file}::test_platform"
+    (tmp_path / "tests").mkdir()
+    (tmp_path / file).write_text(
+        "import pytest\n@pytest.mark.requires_windows\n"
+        "@pytest.mark.parametrize('value', [1, 2])\ndef test_platform(value): pass\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests/test_capped.py").write_text(
+        "import pytest\n@pytest.mark.requires_capped_windows\ndef test_capped(): pass\n", encoding="utf-8",
+    )
+    assert run_isolated_pytest.lane_deselections(tmp_path, file, "posix") == {node}
+    run_isolated_pytest.validate_test_routing(tmp_path)
+    monkeypatch.setattr(ci_scope, "ROOT", tmp_path)
+    monkeypatch.setattr(run_isolated_pytest, "ROOT", tmp_path)
+    monkeypatch.setattr(ci_scope, "has_repository_reference", lambda *args: False)
+    (tmp_path / ci_scope.HISTORY).parent.mkdir()
+    (tmp_path / ci_scope.HISTORY).write_text(json.dumps({"shardSeconds": {file: 1}, "seconds": {}}), encoding="utf-8")
+    (tmp_path / flaky_quarantine.POLICY).parent.mkdir()
+    (tmp_path / flaky_quarantine.POLICY).write_text('{"schemaVersion":1,"tests":[]}', encoding="utf-8")
+    assert ci_scope.scoped_plan({file}) is None
+
+    selected = [f"{node}[1]", f"{node}[2]"]
+    commands = []
+    monkeypatch.setattr(run_required_pytest, "ROOT", tmp_path)
+    monkeypatch.setattr(run_required_pytest.sys, "argv", ["run_required_pytest", "--platform", "windows"])
+
+    def run(command, *, env, check):
+        collecting = "--collect-only" in command
+        commands.append(collecting)
+        assert command[-(1 if collecting else 2):] == ([node] if collecting else selected)
+        Path(env["BALOOT_CI_NODE_RECEIPT"]).write_text(json.dumps({
+            "exitstatus": 0, "deselected": [], "collectionIssues": [], "collected": selected,
+            "reports": {} if collecting else {
+                case: [{"phase": phase, "outcome": "passed", "xfail": False}
+                       for phase in ("setup", "call", "teardown")] for case in selected
+            },
+        }), encoding="utf-8")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(run_required_pytest.subprocess, "run", run)
+    assert run_required_pytest.main() == 0
+    assert commands == [True, False]
+
+    nested = tmp_path / "tests/nested/test_unassigned.py"
+    nested.parent.mkdir()
+    nested.write_text("def test_unassigned(): pass\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="pytest files have no required job"):
+        run_isolated_pytest.validate_test_routing(tmp_path)
 
 
 @pytest.mark.parametrize("outcome", ["passed", "skipped", "quarantined"])

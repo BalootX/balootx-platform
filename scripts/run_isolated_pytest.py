@@ -22,6 +22,7 @@ LANE_MARKERS = {
     "posix": {"requires_windows", "requires_capped_windows", "requires_private_inputs"},
     "nt": {"requires_posix", "requires_capped_windows", "requires_private_inputs"},
 }
+WINDOWS_MARKERS = {"windows": "requires_windows", "capped-windows": "requires_capped_windows"}
 PRIVATE_MARKER = "requires_private_inputs"
 
 
@@ -73,6 +74,32 @@ def test_declarations(root: Path, file: str) -> dict[str, tuple[str, str | None]
     return dict(in_scope(ast.parse(source, filename=file).body, file + "::"))
 
 
+def _public_test_files(root: Path) -> set[str]:
+    return {path.relative_to(root).as_posix() for path in (root / "tests").glob("test_*.py")}
+
+
+def windows_selectors(root: Path) -> dict[str, set[str]]:
+    """Preflight and Windows execution use the same inventory of platform declarations."""
+    selection = {profile: set() for profile in WINDOWS_MARKERS}
+    for file in sorted(_public_test_files(root)):
+        for node, (mark, _) in test_declarations(root, file).items():
+            for profile, required_mark in WINDOWS_MARKERS.items():
+                if mark == required_mark:
+                    selection[profile].add(node)
+    return selection
+
+
+def validate_test_routing(root: Path) -> None:
+    tests = root / "tests"
+    collected_files = {path.relative_to(root).as_posix() for pattern in ("test_*.py", "*_test.py")
+                       for path in tests.rglob(pattern)}
+    if unassigned := collected_files - _public_test_files(root):
+        raise ValueError(f"pytest files have no required job: {', '.join(sorted(unassigned))}")
+    for profile, nodes in windows_selectors(root).items():
+        if not nodes:
+            raise ValueError(f"required pytest platform job has no declared nodes: {profile}")
+
+
 def lane_deselections(root: Path, file: str, system: str) -> set[str]:
     return {node for node, (mark, _) in test_declarations(root, file).items() if mark in LANE_MARKERS[system]}
 
@@ -103,7 +130,7 @@ def node_sharded_files(history: dict) -> set[str]:
 
 
 def fast_files(history: dict) -> list[str]:
-    inventory = {path.relative_to(ROOT).as_posix() for path in ROOT.glob("tests/test_*.py")}
+    inventory = _public_test_files(ROOT)
     legacy, versioned = node_sharded_files(history), set(history.get("versionedNodeShardedFiles", []))
     if legacy & versioned:
         raise ValueError("legacy and per-version node profiles must be disjoint")
