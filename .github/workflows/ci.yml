@@ -541,7 +541,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.13"]' || '["3.12","3.13"]') }}
+        python: &full-python ${{ fromJSON(github.event_name == 'pull_request' && '["3.13"]' || '["3.12","3.13"]') }}
     steps:
       - *checkout
       - &matrix-python
@@ -751,7 +751,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: &primary-python ['3.13']
+        python: *full-python
         shard: [1, 2, 3]
     services:
       postgres:
@@ -917,7 +917,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: *primary-python
+        python: ['3.12', '3.13']
     steps:
       - *pytest-job-deadline
       - *checkout
@@ -963,8 +963,9 @@ jobs:
       BALOOT_PYTEST_JOB_MINUTES: *backend-timeout
     strategy:
       fail-fast: false
+      max-parallel: 7
       matrix:
-        python: *primary-python
+        python: *full-python
         shard: [1, 2, 3, 4]
     steps: *python-shard
 
@@ -980,7 +981,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        python: *primary-python
+        python: *full-python
         shard: [1, 2]
     steps: *python-shard
 

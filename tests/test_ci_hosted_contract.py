@@ -2609,7 +2609,7 @@ def test_tier3_inventory_expands_matrix_legs_and_transitive_prerequisites(
 ):
     assert tier3_inventory["python-backend-run"] == [
         f"python-backend-run ({version}, {shard})"
-        for version in ("3.13",)
+        for version in ci_scope.VERSIONS
         for shard in range(1, 5)
     ]
     assert tier3_inventory["native-sanitizers"] == [
@@ -2696,7 +2696,7 @@ def test_tier3_requires_provider_jobs_and_foundry_from_current_attempt(
         "workflow_run": {"id": 123, "head_branch": "main", "head_sha": source["head"]},
     }
     artifacts = [artifact]
-    leg = "python-backend-run (3.13, 4)"
+    leg = "python-backend-run (3.12, 4)"
     if defect == "current-attempt-changed":
         run["run_attempt"] = 3
     if defect == "carried-matrix-leg":
@@ -3094,15 +3094,16 @@ def test_workflow_only_cancels_superseded_runs_of_the_same_pr(root):
     assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
 
 
-def test_main_runs_one_suite_with_packaged_runtime_and_foundry_checks(root):
+def test_main_combines_packaged_runtime_and_foundry_checks_in_the_primary_workflow(root):
     assert not (root / ".github/workflows/main-fast.yml").exists()
     workflow = yaml.load((root / ".github/workflows/ci.yml").read_bytes(), Loader=yaml.BaseLoader)
     assert workflow["on"]["push"] == {"branches": ["main"]}
     jobs = workflow["jobs"]
-    for name in ("python-fast-run", "python-affected", "python-backend-run", "python-heavy"):
-        assert jobs[name]["strategy"]["matrix"]["python"] == ["3.13"]
+    wheelhouse_axis = jobs["python-wheelhouse"]["strategy"]["matrix"]["python"]
+    assert '["3.12","3.13"]' in wheelhouse_axis
+    for name in ("python-fast-run", "python-backend-run", "python-heavy"):
+        assert jobs[name]["strategy"]["matrix"]["python"] == wheelhouse_axis
         assert name in jobs["ci-gate"]["needs"]
-    assert '["3.12","3.13"]' in jobs["python-wheelhouse"]["strategy"]["matrix"]["python"]
     smoke = next(
         step["run"] for step in jobs["python-wheelhouse"]["steps"]
         if step.get("name") == "Verify packaged configuration and OR-Tools in the installed runtime"
@@ -3342,7 +3343,7 @@ def test_remotion_image_parity_builds_and_checks_the_video_worker(root):
     assert "safe.directory" not in checkout_run
     dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
     assert re.fullmatch(r"FROM python:3\.13-slim@sha256:[0-9a-f]{64} AS python-base", dockerfile.splitlines()[0])
-    assert jobs["python-fast-run"]["strategy"]["matrix"]["python"] == ["3.13"]
+    assert jobs["python-fast-run"]["strategy"]["matrix"]["python"] == jobs["python-wheelhouse"]["strategy"]["matrix"]["python"]
     assert '"3.13"' in jobs["python-wheelhouse"]["strategy"]["matrix"]["python"]
     assert "sha256sum package-lock.json > .lock-sha256" in dockerfile
     assert "COPY --from=remotion-runtime /remotion/.lock-sha256 /opt/baloot-remotion/.lock-sha256" in dockerfile
@@ -3906,13 +3907,13 @@ def test_reference_scan_error_forces_full(monkeypatch):
     assert ci_scope.current_plan("pull_request") == ci_scope.current_plan()
 
 
-def test_plan_runs_selected_tests_on_the_primary_python_version(root):
+def test_plan_runs_selected_tests_on_all_python_versions(root):
     selection = ci_scope.scoped_plan({ci_scope.FOUNDRY + "main.tsx"})
     assert selection and not selection["full"] and selection["tests"]
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     affected = jobs["python-affected"]
     strategy = affected.get("strategy", {})
-    assert strategy.get("matrix", {}).get("python") == [ci_scope.VERSIONS[-1]]
+    assert strategy.get("matrix", {}).get("python") == list(ci_scope.VERSIONS)
     assert strategy["fail-fast"] is False
     assert affected["if"] == "needs.plan.outputs.tests != '[]'"
     assert affected["steps"][2]["with"]["python-version"] == "${{ matrix.python }}"
@@ -4131,10 +4132,7 @@ def test_python_job_deadline_and_ortools_wheelhouse_follow_the_matrix(root, monk
         assert isolated.job_seconds_remaining(900) == remaining
     wheelhouse, heavy = jobs["python-wheelhouse"], jobs["python-heavy"]
     assert "python-wheelhouse" in heavy["needs"]
-    primary, = heavy["strategy"]["matrix"]["python"]
-    wheelhouse_axes = re.findall(r"\[[^]]+\]", wheelhouse["strategy"]["matrix"]["python"])
-    assert len(wheelhouse_axes) == 2
-    assert all(primary in json.loads(axis) for axis in wheelhouse_axes)
+    assert heavy["strategy"]["matrix"]["python"] == wheelhouse["strategy"]["matrix"]["python"]
     install, verify = [next(step for step in wheelhouse["steps"] if step.get("name") == name)
                        for name in ("Build wheels and install the run-local Python runtime",
                                     "Verify packaged configuration and OR-Tools in the installed runtime")]

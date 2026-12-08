@@ -290,10 +290,11 @@ def test_full_workflow_requires_coverage_for_all_matrices(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     versions = """${{ fromJSON(github.event_name == 'pull_request' && '["3.13"]' || '["3.12","3.13"]') }}"""
     assert jobs["python-wheelhouse"]["strategy"]["matrix"] == {"python": versions}
-    assert jobs["python-backend-run"]["strategy"]["matrix"] == {"shard": [1, 2, 3, 4], "python": ["3.13"]}
-    assert jobs["python-fast-run"]["strategy"]["matrix"] == {"python": ["3.13"], "shard": [1, 2, 3]}
-    assert jobs["python-heavy"]["strategy"]["matrix"] == {"python": ["3.13"], "shard": [1, 2]}
-    assert "max-parallel" not in jobs["python-backend-run"]["strategy"]
+    assert jobs["python-backend-run"]["strategy"]["matrix"] == {"shard": [1, 2, 3, 4], "python": versions}
+    assert jobs["python-fast-run"]["strategy"]["matrix"] == {"python": versions, "shard": [1, 2, 3]}
+    assert jobs["python-heavy"]["strategy"]["matrix"] == {"python": versions, "shard": [1, 2]}
+    # Keep the hosted 20-job cap enforced by test_one_run_never_holds_more_than_twenty_hosted_jobs.
+    assert jobs["python-backend-run"]["strategy"]["max-parallel"] == 7
     assert jobs["python-heavy"]["strategy"]["max-parallel"] == 2
     assert "max-parallel" not in jobs["python-fast-run"]["strategy"]
     for name in ("python-backend-run", "python-fast-run", "python-heavy"):
@@ -331,7 +332,7 @@ def test_coverage_rejects_stale_version_missing_and_duplicate_receipts(tmp_path,
         target.write_text(json.dumps(value))
         return target
 
-    versions = (ci_scope.VERSIONS[-1],)
+    versions = ("3.13",) if event == "pull_request" else ci_scope.VERSIONS
     for version in versions:
         for index, group in enumerate(isolated.split_files(files, history), 1):
             write(f"python-fast-run-{version}-{index}", "python-fast-status.json",
@@ -354,11 +355,14 @@ def test_coverage_rejects_stale_version_missing_and_duplicate_receipts(tmp_path,
         **{f"backend-{version}": 15 for version in versions},
         **{f"heavy-{version}": 12 for version in versions},
     }
-    for name, filename in (("python-fast-run-3.12-1", "python-fast-status.json"), ("python-heavy-3.12-1", "receipt.json")):
-        stray = write(name, filename, {})
-        with pytest.raises(ValueError, match="unexpected Python version"):
-            ci_scope.validate_coverage(tmp_path, head_sha, history, event)
-        stray.unlink()
+    if event == "pull_request":
+        with pytest.raises(ValueError):
+            ci_scope.validate_coverage(tmp_path, head_sha, history, "push")
+        for name, filename in (("python-fast-run-3.12-1", "python-fast-status.json"), ("python-heavy-3.12-1", "receipt.json")):
+            stray = write(name, filename, {})
+            with pytest.raises(ValueError, match="unexpected Python version"):
+                ci_scope.validate_coverage(tmp_path, head_sha, history, event)
+            stray.unlink()
     for name, filename, changes in (
         (f"python-fast-run-{versions[0]}-1", "python-fast-status.json",
          {"head": "stale", "python": "3.11", "shard": 2, "files": [], "result": "cancelled"}),
