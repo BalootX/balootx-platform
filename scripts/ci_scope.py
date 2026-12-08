@@ -147,7 +147,7 @@ def current_plan(event: str = "", base: str = "", head: str = "") -> dict:
     return full
 
 
-def validate_results(event: str, results: dict) -> None:
+def validate_results(event: str, results: dict, *, scheduled_slot: bool = False) -> None:
     """Require success from selected producers and an explicit skip from every other producer."""
     plan = results.get("plan", {})
     selection = plan.get("outputs")
@@ -161,6 +161,8 @@ def validate_results(event: str, results: dict) -> None:
         raise ValueError("invalid CI plan test list")
     full = selection["full"] == "true"
     expected = {
+        "resolve-scheduled-slot": "success" if event == "schedule" or scheduled_slot else "skipped",
+        "scheduled-slot": "success" if event == "schedule" or scheduled_slot else "skipped",
         "plan": "success",
         "preflight": "success",
         "commit-screen": "skipped" if event in ("workflow_dispatch", "schedule") else "success",
@@ -185,16 +187,19 @@ def validate_results(event: str, results: dict) -> None:
 def validate_nightly_results(results: dict) -> None:
     head = git("rev-parse", "HEAD").decode("ascii").strip()
     event_head = os.environ["GITHUB_SHA"]
+    event = os.environ["GITHUB_EVENT_NAME"]
+    slot = os.environ["CI_SLOT"]
     result = "failure"
     try:
-        if head != event_head:
-            raise ValueError("nightly rollup checkout does not match the event head")
-        validate_results("schedule", results)
+        if head != event_head or not slot:
+            raise ValueError("nightly rollup requires the admitted slot and event checkout")
+        validate_results(event, results, scheduled_slot=True)
         result = "success"
     finally:
         plan_outputs = results.get("plan", {}).get("outputs")
         receipt = {
-            "event": "schedule",
+            "event": event,
+            "slot": slot,
             "ref": os.environ["GITHUB_REF"],
             "runId": os.environ["GITHUB_RUN_ID"],
             "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"],
@@ -239,29 +244,40 @@ def validate_coverage(receipts: Path, head: str, history: dict, event: str) -> d
     return coverage
 
 
+def require_current_scheduled_admission() -> str:
+    run_id, run_attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+    if (os.getenv("CI_ADMITTED_RUN_ID"), os.getenv("CI_ADMITTED_RUN_ATTEMPT")) != (run_id, run_attempt):
+        raise ValueError("nightly CI requires admission for the current run and attempt")
+    return f"{run_id}/{run_attempt}"
+
+
 def main() -> None:
     mode = sys.argv[1]
     if mode == "plan":
         event = os.environ["GITHUB_EVENT_NAME"]
+        scheduled_attempt = None
         if event == "merge_group":
             group = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["merge_group"]
             checked_out = git("rev-parse", "HEAD").decode("ascii").strip()
             if (group["head_ref"] != os.environ["GITHUB_REF"] or group["head_sha"] != os.environ["GITHUB_SHA"]
                     or group["head_sha"] != checked_out):
                 raise ValueError("checkout or workflow context does not match the merge group head")
-        elif event == "schedule":
+        elif event == "schedule" or (event == "workflow_dispatch" and os.getenv("SCHEDULED_SLOT_INPUT")):
             if os.environ["GITHUB_REF"] != "refs/heads/main" or os.environ["GITHUB_REF_PROTECTED"] != "true":
                 raise ValueError("nightly CI requires protected main")
             if git("rev-parse", "HEAD").decode("ascii").strip() != os.environ["GITHUB_SHA"]:
                 raise ValueError("nightly checkout does not match the event head")
+            scheduled_attempt = require_current_scheduled_admission()
         outputs = current_plan(event, os.getenv("PR_BASE", ""), os.getenv("PR_HEAD", ""))
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
+            if scheduled_attempt is not None:
+                print(f"scheduled-attempt={scheduled_attempt}", file=stream)
             for key, value in outputs.items():
                 print(f"{key}={json.dumps(value, ensure_ascii=True, separators=(',', ':'))}", file=stream)
     elif mode == "gate":
         event = os.environ["GITHUB_EVENT_NAME"]
         results = json.loads(os.environ["CI_RESULTS"])
-        if event == "schedule":
+        if event == "schedule" or (event == "workflow_dispatch" and os.getenv("SCHEDULED_SLOT_INPUT")):
             validate_nightly_results(results)
         else:
             validate_results(event, results)

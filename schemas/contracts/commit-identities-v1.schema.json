@@ -6,6 +6,11 @@
   "required": ["schemaVersion", "pullRequestOpenerIds", "identities"],
   "properties": {
     "schemaVersion": { "const": 1 },
+    "scheduledDispatchActorId": {
+      "description": "GitHub account ID of the App allowed to dispatch a scheduled CI slot.",
+      "type": "integer",
+      "minimum": 1
+    },
     "pullRequestOpenerIds": {
       "description": "GitHub account IDs allowed to open pull requests under a bot identity.",
       "type": "array",
