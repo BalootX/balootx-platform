@@ -24,6 +24,14 @@ The reusable r54 workflows are pending. Delivery will compare the shared and rep
 
 For a failure on `main`, identify the breaking commit, open a revert PR and file a Bug naming the failing check. Delivery targets a revert or fix merged within 15 minutes and verifies the affected checks on the resulting SHA. The nightly candidate pool keeps its separate schedule and must still match protected `main` at pickup.
 
+### PR delivery metrics
+
+BalootX Delivery records the number of pull requests merged to `main`, PR `ci-gate` p50 and p95, and median first-commit-to-merge lead time daily over a 24-hour UTC window. Record the window, sample counts and GitHub evidence in the delivery summary. Measure `ci-gate` from PR workflow creation to the end of the gate in workflow attempt 1, counting completed success, failure or timeout. Report cancelled and unfinished gates separately. Use the first observed PR commit's author timestamp and GitHub's merge timestamp for lead time, and report missing first-commit evidence.
+
+The first window closed on 2026-12-08 at 16:45:47 UTC. Five pull requests merged. First-attempt `ci-gate` p50 was 2h 18m 15s and p95 was 3h 44m 17s across 27 completed gates. Median lead time was 5h 53m 50s across five merges. [Gate p50](https://github.com/BalootX/balootx-platform/actions/runs/48072178521/job/147553527073) · [Gate p95](https://github.com/BalootX/balootx-platform/actions/runs/47871960467/job/146955365130) · [Median lead-time PR](https://github.com/BalootX/balootx-platform/pull/401)
+
+The production DORA metrics are scoped to [v0.3.0](https://github.com/BalootX/balootx-platform/milestone/3). Start weekly measurement with the first authorized production deployment. Daily PR delivery metrics continue throughout.
+
 ### Current checks
 
 | Event or lane | Checks |
@@ -213,14 +221,6 @@ Then add `What:` for the change, `Why:` for the reason, `Test:` for the test or 
 
 Every new PR takes one `lane:<name>` label from the [CI settings](.github/ci-settings.json). The lane check counts open PRs including drafts and reports a failure when the configured cap is exceeded. Delivery owns publisher integration and admission.
 
-### PR delivery metrics
-
-BalootX Delivery records the number of pull requests merged to `main`, PR `ci-gate` p50 and p95, and median first-commit-to-merge lead time daily over a 24-hour UTC window. Record the window, sample counts and GitHub evidence in the delivery summary. Measure `ci-gate` from PR workflow creation to the end of the gate in workflow attempt 1, counting completed success, failure or timeout. Report cancelled and unfinished gates separately. Use the first observed PR commit's author timestamp and GitHub's merge timestamp for lead time, and report missing first-commit evidence.
-
-The first window closed on 2026-12-08 at 16:45:47 UTC. Five pull requests merged. First-attempt `ci-gate` p50 was 2h 18m 15s and p95 was 3h 44m 17s across 27 completed gates. Median lead time was 5h 53m 50s across five merges. [Gate p50](https://github.com/BalootX/balootx-platform/actions/runs/48072178521/job/147553527073) · [Gate p95](https://github.com/BalootX/balootx-platform/actions/runs/47871960467/job/146955365130) · [Median lead-time PR](https://github.com/BalootX/balootx-platform/pull/401)
-
-The production DORA metrics are scoped to [v0.3.0](https://github.com/BalootX/balootx-platform/milestone/3). Start weekly measurement with the first authorized production deployment. Daily PR delivery metrics continue throughout.
-
 ## GitHub Releases
 
 - `public-switch-lock-tag` blocks creating, moving or deleting tags outside `v*`. `release-tags-create` lets only the project's App create `v*` tags. `release-tags-immutable` blocks everyone from moving or deleting them.
@@ -303,6 +303,7 @@ The hosted `remotion-image-parity` job exercises this preflight with the built i
 
 | Rule | BalootX reason | Review date |
 | --- | --- | --- |
+| Production observability under the engineering standard | BalootX has no production environment under the 2026-12-01 owner ruling. | 2027-03-30 or the first production deployment, whichever comes first |
 | `ci-gate` runs without a skip condition | The manual viewer-seat proof and QA journey lanes run their own proof checks. | 2026-12-22 |
 | Measured per-job limits in `.github/ci-timings.json` | BalootX Delivery needs [current per-job p95 samples](https://github.com/BalootX/balootx-platform/issues/156) before setting measured limits. | 2026-12-11 |
 | Release tags and GitHub Releases | The first release awaits the milestone's approved commit. BalootX Delivery tracks the [tag and GitHub Release](https://github.com/BalootX/balootx-platform/issues/102). Clips follow the [media release path](#media-release). | 2026-12-22 |
@@ -314,4 +315,3 @@ The hosted `remotion-image-parity` job exercises this preflight with the built i
 | Protection of network identifiers in source code | The push guard screens private values. General URL and IP literals in source await the [hosted source-literal check](https://github.com/BalootX/balootx-platform/issues/252) owned by BalootX Delivery. | 2026-12-06 |
 | No-reply-only commit identities, which protect against committing a human-reachable address | Dependabot adds a GitHub role mailbox in its `Signed-off-by` trailer. GitHub provides no option to remove it, and the sign-off appears on both the [branch commit](https://github.com/BalootX/balootx-platform/commit/e27cc970f3cb8553fe19184e72101e7cec38447b) and the [squash on main](https://github.com/BalootX/balootx-platform/commit/79e25fa4cfef3c4dc934c26435428538db02c18e). The exact pair is approved for `Signed-off-by` only. Decided by BalootX Master, 26 Nov, after one independent review. Review the [commit-screen workflow](.github/workflows/commit-screen.yml) results on merged heads. [#159](https://github.com/BalootX/balootx-platform/issues/159#issuecomment-7192485136) | 2026-12-31 |
 | PR feedback (`ci-gate`) p50 under 1 min and p95 under 2 min | `ci-gate` reports after every affected job finishes. The Python shards, Foundry Playwright suite and media renders contribute to that time. Measure p50 and p95 over first-attempt PR runs on the [Tier 1 gate](https://github.com/BalootX/balootx-platform/pull/335). Use the [CI timing samples](ci/TIMINGS.md) and [per-job measurements](https://github.com/BalootX/balootx-platform/issues/156) to identify the slow jobs. | 2026-12-07 |
-| Production observability under the engineering standard | BalootX has no production environment under the 2026-12-01 owner ruling. | 2027-03-30 or the first production deployment, whichever comes first |
