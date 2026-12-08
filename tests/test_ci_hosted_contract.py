@@ -2,6 +2,7 @@
 import ast
 from hashlib import sha256
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
+from io import BytesIO
 from ipaddress import IPv4Address, IPv6Address
 import json
 import os
@@ -19,6 +20,7 @@ from zlib import compress, crc32
 import pytest
 import yaml
 from jsonschema import Draft202012Validator, ValidationError
+from PIL import Image
 
 from ci import commit_screen, critical_review, source_literals
 from ci import review_verdict_poster, tier3
@@ -1903,18 +1905,17 @@ def _qa_journey_png_chunk(kind, data):
     return pack(">I", len(data)) + kind + data + pack(">I", crc32(kind + data))
 
 
-def _qa_journey_png_header(width, height):
+def _qa_journey_png_header(width, height, *, bit_depth=8):
     return b"\x89PNG\r\n\x1a\n" + _qa_journey_png_chunk(
-        b"IHDR", pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
+        b"IHDR", pack(">IIBBBBB", width, height, bit_depth, 0, 0, 0, 0)
     )
 
 
 def _qa_journey_png(width, height):
-    return (
-        _qa_journey_png_header(width, height)
-        + _qa_journey_png_chunk(b"IDAT", compress(bytes((width + 1) * height)))
-        + _qa_journey_png_chunk(b"IEND", b"")
-    )
+    output = BytesIO()
+    with Image.new("L", (width, height)) as image:
+        image.save(output, format="PNG")
+    return output.getvalue()
 
 
 @pytest.mark.parametrize("defect,message", [
@@ -1934,6 +1935,10 @@ def _qa_journey_png(width, height):
     ("wrong-chunk", "invalid PNG IHDR"),
     ("zero-width", "non-zero PNG dimensions"),
     ("zero-height", "non-zero PNG dimensions"),
+    ("zero-decoded-bytes", "cannot decode PNG"),
+    ("one-byte-idat", "cannot decode PNG"),
+    ("invalid-bit-depth", "cannot decode PNG"),
+    ("invalid-chunk-type", "invalid PNG chunk type"),
     ("equal-height", "must be shorter than alternate-first-result-estimate.png"),
     ("taller-state", "must be shorter than alternate-first-result-estimate.png"),
 ])
@@ -1976,10 +1981,20 @@ def test_foundry_qa_journey_requires_the_named_test_and_screenshot_set(tmp_path,
         state.write_bytes(state.read_bytes()[:24])
     elif defect == "wrong-chunk":
         state.write_bytes(state.read_bytes().replace(b"IHDR", b"IDAT", 1))
-    elif defect == "zero-width":
-        state.write_bytes(_qa_journey_png(0, full_height - 1))
-    elif defect == "zero-height":
-        state.write_bytes(_qa_journey_png(24, 0))
+    elif defect in {"zero-width", "zero-height"}:
+        width, height = (0, full_height - 1) if defect == "zero-width" else (24, 0)
+        header = _qa_journey_png_header(width, height)
+        state.write_bytes(header + state.read_bytes()[len(header):])
+    elif defect in {"zero-decoded-bytes", "one-byte-idat", "invalid-bit-depth", "invalid-chunk-type"}:
+        valid_pixel = _qa_journey_png(1, 1)
+        header = _qa_journey_png_header(1, 1)
+        replacements = {
+            "zero-decoded-bytes": header + _qa_journey_png_chunk(b"IDAT", compress(b"")) + valid_pixel[-12:],
+            "one-byte-idat": header + _qa_journey_png_chunk(b"IDAT", b"\x78") + valid_pixel[-12:],
+            "invalid-bit-depth": _qa_journey_png_header(1, 1, bit_depth=3) + valid_pixel[len(header):],
+            "invalid-chunk-type": header + _qa_journey_png_chunk(b"tEX1", b"") + valid_pixel[len(header):],
+        }
+        state.write_bytes(replacements[defect])
     elif defect == "equal-height":
         state.write_bytes(_qa_journey_png(24, full_height))
     elif defect == "taller-state":
@@ -1997,17 +2012,22 @@ def test_foundry_qa_journey_requires_the_named_test_and_screenshot_set(tmp_path,
 @pytest.mark.parametrize("defect,message", [
     ("header-only", "missing PNG IEND"),
     ("bad-ihdr-length", "invalid PNG IHDR"),
-    ("bad-ihdr-crc", "invalid PNG IHDR CRC"),
+    ("bad-ihdr-crc", "cannot decode PNG"),
+    ("bad-idat-crc", "cannot decode PNG"),
+    ("bad-iend-crc", "invalid PNG IEND"),
     ("missing-idat", "missing PNG IDAT data"),
     ("empty-idat", "missing PNG IDAT data"),
     ("missing-iend", "missing PNG IEND"),
-    ("oversized-width", "PNG dimensions exceed 2147483647"),
-    ("oversized-height", "PNG dimensions exceed 2147483647"),
-    ("oversized-chunk", "invalid PNG chunk length"),
+    ("oversized-width", "pixel PNG limit"),
+    ("oversized-height", "pixel PNG limit"),
+    ("oversized-area", "pixel PNG limit"),
+    ("oversized-file", "byte PNG limit"),
+    ("oversized-chunk", "truncated PNG chunk"),
     ("truncated-chunk", "truncated PNG chunk"),
     ("trailing-data", "invalid PNG IEND"),
+    ("animated", "must be a static PNG"),
 ])
-def test_foundry_qa_journey_rejects_invalid_png_structure(tmp_path, defect, message):
+def test_foundry_qa_journey_rejects_invalid_png_structure(tmp_path, monkeypatch, defect, message):
     header = _qa_journey_png_header(8, 8)
     png = _qa_journey_png(8, 8)
     idat = png[len(header):-12]
@@ -2019,6 +2039,10 @@ def test_foundry_qa_journey_rejects_invalid_png_structure(tmp_path, defect, mess
             data = png[:8] + pack(">I", 12) + png[12:]
         case "bad-ihdr-crc":
             data = header[:-1] + bytes([header[-1] ^ 1]) + idat + iend
+        case "bad-idat-crc":
+            data = header + idat[:-1] + bytes([idat[-1] ^ 1]) + iend
+        case "bad-iend-crc":
+            data = png[:-1] + bytes([png[-1] ^ 1])
         case "missing-idat":
             data = header + iend
         case "empty-idat":
@@ -2029,12 +2053,22 @@ def test_foundry_qa_journey_rejects_invalid_png_structure(tmp_path, defect, mess
             data = _qa_journey_png_header(1 << 31, 8) + idat + iend
         case "oversized-height":
             data = _qa_journey_png_header(8, 1 << 31) + idat + iend
+        case "oversized-area":
+            data = _qa_journey_png_header(8_000, 7_000) + idat + iend
+        case "oversized-file":
+            monkeypatch.setattr(verify_qa_journey, "MAX_SCREENSHOT_BYTES", len(png) - 1)
+            data = png
         case "oversized-chunk":
             data = header + pack(">I", 1 << 31) + idat[4:] + iend
         case "truncated-chunk":
             data = header + idat[:9]
         case "trailing-data":
             data = png + b"synthetic tail"
+        case "animated":
+            output = BytesIO()
+            with Image.new("L", (8, 8)) as first, Image.new("L", (8, 8), 255) as second:
+                first.save(output, format="PNG", save_all=True, append_images=[second])
+            data = output.getvalue()
     path = tmp_path / "alternate-first-result-estimate-state.png"
     path.write_bytes(data)
     with pytest.raises(ValueError, match=message):
