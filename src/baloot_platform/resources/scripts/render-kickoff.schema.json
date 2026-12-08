@@ -42,7 +42,14 @@
     },
     "excludedPaths": {"$ref": "#/$defs/repositoryPaths"},
     "nightlyPoolPaths": {
-      "$ref": "#/$defs/repositoryPaths",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "anyOf": [
+          {"$ref": "#/$defs/repositoryPath"},
+          {"const": "**/.gitattributes"}
+        ]
+      },
       "contains": {"const": "scripts/render-kickoff.json"}
     }
   },
@@ -50,10 +57,11 @@
     "repositoryPaths": {
       "type": "array",
       "uniqueItems": true,
-      "items": {
-        "type": "string",
-        "pattern": "^(?!.*(?:^|/)\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$"
-      }
+      "items": {"$ref": "#/$defs/repositoryPath"}
+    },
+    "repositoryPath": {
+      "type": "string",
+      "pattern": "^(?!.*(?:^|/)\\.{1,2}(?:/|$))[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$"
     }
   }
 }

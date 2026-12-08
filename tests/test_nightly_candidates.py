@@ -1663,6 +1663,9 @@ def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nig
 
 @pytest.mark.parametrize(("case", "reason"), [
     ("producer", "NOT_CURRENT_MAIN"),
+    (".gitattributes", "NOT_CURRENT_MAIN"),
+    ("native/tests/native_tests.cpp", "NOT_CURRENT_MAIN"),
+    ("src/.gitattributes", "NOT_CURRENT_MAIN"),
     ("path-policy", "NOT_CURRENT_MAIN"),
     ("renamed-away", "NOT_CURRENT_MAIN"),
     ("behind", "NOT_MAIN_ANCESTOR"),
@@ -1677,6 +1680,9 @@ def test_public_pickup_holds_without_a_complete_safe_comparison(tmp_path, monkey
     comparison = github_comparison(source, main, tree)
     if case == "producer":
         comparison["files"] = [{"status": "modified", "filename": "src/baloot_platform/core/rules.py"}]
+    elif case in {".gitattributes", "native/tests/native_tests.cpp", "src/.gitattributes"}:
+        status = {"native/tests/native_tests.cpp": "removed", "src/.gitattributes": "added"}
+        comparison["files"] = [{"status": status.get(case, "modified"), "filename": case}]
     elif case == "path-policy":
         comparison["files"] = [{"status": "modified", "filename": "scripts/render-kickoff.json"}]
     elif case == "renamed-away":

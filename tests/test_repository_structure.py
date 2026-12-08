@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import ast
+from importlib.util import resolve_name
 import json
 import os
+import posixpath
+import re
 import shlex
 import shutil
 import subprocess
@@ -15,6 +19,7 @@ import pytest
 from packaging.version import Version
 
 from baloot_platform.version import __version__
+from scripts import render_kickoff
 
 
 FOUNDRY_NPM = "service/foundry_dashboard"
@@ -112,14 +117,20 @@ def test_npm_lockfiles_keep_security_fixes(root, package_dir, dependency, first_
     )
 
 
-def test_runtime_and_build_directories_are_not_tracked(root: Path) -> None:
-    tracked = subprocess.run(
-        ["git", "ls-files"],
+def _tracked_files(root):
+    return set(subprocess.run(
+        ["git", "ls-files", "-z"],
         cwd=root,
         check=True,
         capture_output=True,
         text=True,
-    ).stdout.splitlines()
+        encoding="utf-8",
+        timeout=10,
+    ).stdout.rstrip("\0").split("\0"))
+
+
+def test_runtime_and_build_directories_are_not_tracked(root: Path) -> None:
+    tracked = _tracked_files(root)
     forbidden = (
         ".release-runtime/",
         ".pytest_cache/",
@@ -129,6 +140,143 @@ def test_runtime_and_build_directories_are_not_tracked(root: Path) -> None:
     )
 
     assert not [path for path in tracked if path.startswith(forbidden)]
+
+
+def _python_checkout_references(path, source, modules):
+    module = path.removeprefix("src/").removesuffix(".py").replace("/", ".")
+    package = module.removesuffix(".__init__") if path.endswith("/__init__.py") else module.rpartition(".")[0]
+    imports = set()
+    references = set()
+    for node in ast.walk(ast.parse(source, filename=path)):
+        if isinstance(node, ast.Import):
+            imports.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported = node.module or ""
+            if node.level:
+                imported = resolve_name("." * node.level + imported, package)
+            imports.add(imported)
+            imports.update(f"{imported}.{alias.name}" for alias in node.names)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if re.fullmatch(r"[\w./-]+", node.value):
+                references.add(node.value)
+        elif isinstance(node, ast.Call) and node.args and (
+            getattr(node.func, "id", None) in {"__import__", "import_module"}
+            or getattr(node.func, "attr", None) == "import_module"
+        ):
+            target = node.args[0]
+            if isinstance(target, ast.Constant) and isinstance(target.value, str):
+                imports.add(resolve_name(target.value, package))
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            # Follow resource paths composed as root / "configs" / "name.yaml".
+            parts = []
+            current = node
+            if isinstance(node.right, ast.JoinedStr):
+                parts.append("".join(
+                    part.value if isinstance(part, ast.Constant) else "*"
+                    for part in node.right.values
+                ))
+                current = node.left
+            while (
+                isinstance(current, ast.BinOp) and isinstance(current.op, ast.Div)
+                and isinstance(current.right, ast.Constant) and isinstance(current.right.value, str)
+            ):
+                parts.append(current.right.value)
+                current = current.left
+            if parts and (len(parts) > 1 or "*" not in parts[0]):
+                references.add("/".join(reversed(parts)))
+
+    imported_files = set()
+    for name in imports:
+        while name:
+            if name in modules:
+                imported_files.add(modules[name])
+            name = name.rpartition(".")[0]
+    return references, imported_files
+
+
+def _nightly_checkout_inputs(root, tracked):
+    """Walk repository inputs from workflow commands, build roots and source references."""
+    modules = {
+        path.removeprefix("src/").removesuffix(".py").removesuffix("/__init__").replace("/", "."): path
+        for path in tracked if path.endswith(".py")
+    }
+    pending = {".github/workflows/nightly-candidates.yml"}
+    inputs = {path for path in tracked if posixpath.basename(path) == ".gitattributes"}
+    while pending:
+        path = pending.pop()
+        if path in inputs:
+            continue
+        inputs.add(path)
+        parent, name = posixpath.split(path)
+        suffix = Path(name).suffix
+        # Follow source references and asset manifests. Other data files are leaves.
+        if not (
+            path.startswith((".github/workflows/", "assets/"))
+            and suffix in {".yml", ".yaml", ".json"}
+            or name in {"CMakeLists.txt", "pyproject.toml"}
+            or suffix in {".py", ".cmake", ".cpp", ".h", ".mjs", ".ts", ".tsx", ".css"}
+            or path.startswith("configs/video/") and suffix == ".yaml"
+        ):
+            continue
+        source = (root / path).read_text(encoding="utf-8")
+        references = set(re.findall(r"[\w./-]+", source))
+        bases = ("", parent)
+        if path.startswith(".github/workflows/"):
+            jobs = yaml.safe_load(source)["jobs"]
+            for job in jobs.values():
+                if job.get("uses", "").startswith("./"):
+                    pending.add(job["uses"].removeprefix("./"))
+                for step in job.get("steps", ()):
+                    run = step.get("run", "")
+                    for directory in re.findall(r"\bcmake -S ([\w./-]+)", run):
+                        pending.add(posixpath.join(directory, "CMakeLists.txt"))
+                    if run.startswith("npm ci"):
+                        directory = step["working-directory"]
+                        pending.update(file for file in tracked if file.startswith(f"{directory}/"))
+                    if re.search(r"\bpython -m pip install \.(?:\s|$)", run):
+                        pending.add("pyproject.toml")
+                        pending.update(tracked & {"setup.py", "setup.cfg", "MANIFEST.in"})
+        elif name == "CMakeLists.txt":
+            # Configure visits the native project, including sources of targets the job does not build.
+            pending.update(file for file in tracked if file.startswith(f"{parent}/"))
+        elif path == "pyproject.toml":
+            project = tomllib.loads(source)
+            license_files = project["tool"]["setuptools"].get("license-files", [])
+            license_spec = project["project"].get("license")
+            if isinstance(license_spec, dict) and "file" in license_spec:
+                license_files = [*license_files, license_spec["file"]]
+            for pattern in license_files:
+                pending.update(
+                    tracked.intersection(file.relative_to(root).as_posix() for file in root.glob(pattern))
+                )
+            continue
+        elif suffix == ".py":
+            references, imports = _python_checkout_references(path, source, modules)
+            pending.update(imports)
+            bases += ("src/baloot_platform",)
+
+        for reference in references:
+            for base in bases:
+                candidate = posixpath.normpath(posixpath.join(base, reference.lstrip("/")))
+                if candidate in tracked:
+                    pending.add(candidate)
+                elif "*" in candidate and not candidate.startswith("../"):
+                    pending.update(
+                        tracked.intersection(file.relative_to(root).as_posix() for file in root.glob(candidate))
+                    )
+                if name == "CMakeLists.txt":
+                    subproject = f"{candidate}/CMakeLists.txt"
+                    if subproject in tracked:
+                        pending.add(subproject)
+
+    return inputs
+
+
+def test_nightly_pickup_policy_covers_workflow_checkout_inputs(root):
+    inputs = _nightly_checkout_inputs(root, _tracked_files(root))
+    paths = render_kickoff.load_policy()["nightlyPoolPaths"]
+    uncovered = sorted(path for path in inputs if not render_kickoff.nightly_pool_path_matches(path, paths))
+    assert not uncovered, f"nightlyPoolPaths misses checkout inputs: {', '.join(uncovered)}"
 
 
 def test_workspace_root_is_the_repository_root(root: Path) -> None:
