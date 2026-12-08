@@ -204,13 +204,13 @@ class Scenario:
         # The fixture alert runs under the transaction's witness lock.
         return HealthState.model_validate_json(self.path.read_bytes())
 
-    def sign(self, hold, role, **changes):
+    def sign(self, hold, default_role, **changes):
         ack = Acknowledgement(
             hold_sha256=hold.sha256,
             account_sha256=ACCOUNT,
             generation=hold.generation,
-            role=role,
-            signer_sha256=SIGNERS[role],
+            role=default_role,
+            signer_sha256=SIGNERS[default_role],
             signature="placeholder",
         ).model_copy(update=changes)
         return ack.model_copy(
