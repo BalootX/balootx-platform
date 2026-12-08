@@ -1175,7 +1175,7 @@ def test_dashboard_connects_operator_workflow_and_governed_configuration(root):
     assert "optimalityCutCount" not in source
     assert "onOpenDisagreement(item)" in source
     assert (
-        "request<ResearchResultPage>(`/api/v2/research-results?${query.toString()}`)"
+        "request<ResearchResultPage>(`/api/v2/research-results?${resultQuery}`)"
         in research_scenario_source
     )
     configuration = research_recipe_configuration_v1()
@@ -1222,11 +1222,20 @@ def test_dashboard_connects_operator_workflow_and_governed_configuration(root):
         ("variantCollection", "variant_collection"),
     ):
         assert f"{query_parameter}:'{facet_name}'" in research_scenario_source
-    assert "setStudioResults(page.items)" in research_scenario_source
+    assert "const resultQuery = resultParameters.toString()" in research_scenario_source
+    assert (
+        "setResultRead({query: resultQuery, status: 'ready', page})"
+        in research_scenario_source
+    )
+    assert (
+        "resultRead?.query === resultQuery ? resultRead : null"
+        in research_scenario_source
+    )
+    assert "currentResultRead?.page?.items" in research_scenario_source
     assert "getResearchResultOperatorAudit(result.resultCode)" in research_audit_source
-    assert "setStudioResultTotal(page.total)" in research_scenario_source
-    assert "setResultGroups(page.groups)" in research_scenario_source
-    assert "query.set('groupBy',resultGroupBy)" in research_scenario_source
+    assert "currentResultRead?.page?.total" in research_scenario_source
+    assert "currentResultRead?.page?.groups" in research_scenario_source
+    assert "resultParameters.set('groupBy',resultGroupBy)" in research_scenario_source
     assert "sort: 'score_desc'" in research_scenario_source
     assert "useState<ResearchV4ResultFilters>({})" in research_scenario_source
     assert "setResultGroupBy('')" in research_scenario_source

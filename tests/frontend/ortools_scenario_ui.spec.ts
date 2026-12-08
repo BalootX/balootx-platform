@@ -1642,7 +1642,7 @@ describe('OR-Tools Scenario Studio capability integration', () => {
     expect(studio).toContain("exactStateAvailable: scenario.exactStateAvailable === true ? 'true' : 'false'");
     expect(studio).toContain("researchBackend:'research_backend'");
     expect(studio).toContain("variantCollection:'variant_collection'");
-    expect(studio).toContain('setStudioResults(page.items)');
+    expect(studio).toContain('const studioResults = currentResultRead?.page?.items');
     expect(studio).toContain('Number(activeRun?.resultCount??0)');
     expect(studio).toContain('studioResults.slice(0,Math.max(desiredResultCount,Number(activeRun?.resultCount??0)))');
     expect(studio).toContain("groupFields.filter((field)=>field!=='variantCollection')");
@@ -1678,7 +1678,7 @@ describe('OR-Tools Scenario Studio capability integration', () => {
     expect(studio).toContain("/api/v2/render-batches/${encodeURIComponent(renderBatchJobId)}:cancel");
     expect(studio).toContain("if (selectedAction && !selectedActionOptions.includes(selectedAction))");
     expect(studio).toContain('renderedMedia.map');
-    expect(studio).toContain('renderBatchPlayerEntries(renderJob)');
+    expect(studio).toContain('renderBatchPlayerEntries(renderBatch)');
     expect(studio).toContain('data-testid="scenario-prepared-player-link"');
     expect(studio).toContain('data-testid="scenario-player-link"');
     expect(studio).toContain('role="status" aria-live="polite"');

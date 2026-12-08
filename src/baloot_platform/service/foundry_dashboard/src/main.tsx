@@ -2059,9 +2059,10 @@ function App() {
     }
   };
 
-  const openResearchResult = async (item: ResearchResult) => {
+  const openResearchResult = async (item: ResearchResult, queryStillActive?: () => boolean) => {
     // No drawer shows while a result loads, so the request itself is the intent a later open or close replaces.
-    const stillOpen = setDrawer(null);
+    const ownsDrawer = setDrawer(null);
+    const stillOpen = () => ownsDrawer() && (queryStillActive?.() ?? true);
     setBusy(true); setMessage('');
     try {
       const [detail, ledger, renderPage] = await Promise.all([
