@@ -214,6 +214,39 @@ def test_archive_runner_decodes_utf8_diagnostics(tmp_path: Path) -> None:
     assert result["stdout"] == "وش تلعب؟\n"
 
 
+def test_wheel_packaging_snapshot_copies_working_tree_inputs(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    package = checkout / "src" / "example"
+    package.mkdir(parents=True)
+    for name in ("pyproject.toml", "LICENSE", "THIRD-PARTY-NOTICES"):
+        (checkout / name).write_text("fixture", encoding="utf-8")
+    (checkout / ".gitignore").write_text("build/\n*.egg-info/\n", encoding="utf-8")
+    tracked = package / "tracked.py"
+    deleted = package / "deleted.py"
+    tracked.write_text("old", encoding="utf-8")
+    deleted.write_text("delete me", encoding="utf-8")
+    subprocess.run(["git", "init", "--quiet", "--template=", str(checkout)], check=True)
+    subprocess.run(["git", "-C", str(checkout), "add", "."], check=True)
+
+    tracked.write_text("modified", encoding="utf-8")
+    deleted.unlink()
+    (package / "new.py").write_text("new", encoding="utf-8")
+    staging = package / "example.egg-info"
+    staging.mkdir()
+    stale = staging / "stale"
+    stale.write_text("leave alone", encoding="utf-8")
+    monkeypatch.setattr(build_reproducible_wheel, "ROOT", checkout)
+
+    snapshot = tmp_path / "snapshot"
+    build_reproducible_wheel._snapshot_packaging_inputs(snapshot)
+    copied_package = snapshot / "src" / "example"
+    assert sorted(path.name for path in copied_package.iterdir()) == ["new.py", "tracked.py"]
+    assert (copied_package / "tracked.py").read_text(encoding="utf-8") == "modified"
+    assert (copied_package / "new.py").read_text(encoding="utf-8") == "new"
+    assert stale.read_text(encoding="utf-8") == "leave alone"
+
+
 def test_reproducible_wheel_install_ignores_ambient_source_tree(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
