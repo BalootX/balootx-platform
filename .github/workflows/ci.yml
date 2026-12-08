@@ -131,6 +131,8 @@ jobs:
             ${{ github.event_name == 'schedule' && 'Nightly full suite result' ||
                 github.event_name == 'workflow_dispatch' && 'CI diagnostic result' || 'ci-gate' }}
         run: python -I ci/tier3.py inventory
+      - name: Validate CI settings
+        run: python -I ci/pr_hygiene.py
 
   dependency-review:
     if: github.event_name == 'pull_request'

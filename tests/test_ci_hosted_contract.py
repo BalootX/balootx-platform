@@ -19,7 +19,7 @@ import yaml
 from jsonschema import Draft202012Validator, ValidationError
 
 from ci import commit_screen, critical_review, source_literals
-from ci import review_verdict_poster, tier3
+from ci import pr_hygiene, review_verdict_poster, tier3
 from scripts import ci_scope
 from scripts import run_required_pytest
 from scripts import verify_qa_journey
@@ -4020,6 +4020,11 @@ def test_hosted_workflows_give_main_and_merge_groups_four_separate_slots(root):
     assert used_slots == set(range(1, 5))
     for family in ("producer", "media"):
         assert mapping[family][:8] == [1, 2, 3, 4] * 2 and set(mapping[family][8:]) == {4}
+    config = json.loads((root / ".github/ci-settings.json").read_bytes())
+    steps = yaml.safe_load((workflow_dir / "ci.yml").read_bytes())["jobs"]["plan"]["steps"]
+    pr_slots = int(next(step["env"]["PR_HOSTED_SLOT_COUNT"] for step in steps if step.get("id") == "plan"))
+    screen_groups = ("push", "main", "pull_request", "merge_group")
+    assert max(pr_slots, len(used_slots)) + 2 * len(used_slots) + len(screen_groups) <= config["pool"]
 
 
 @pytest.mark.parametrize("count", [1, 5, 10])
@@ -4267,7 +4272,7 @@ def test_ambiguous_or_empty_git_diff_runs_full(monkeypatch, delta):
     assert ci_scope.current_plan("pull_request", base, head) == ci_scope.current_plan()
 
 
-def test_one_run_never_holds_more_than_twenty_hosted_jobs(root):
+def test_one_run_fits_the_project_hosted_pool(root):
     # Shared Actions capacity: the largest set of mutually independent jobs, weighted by matrix width.
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     needs = {name: set([job["needs"]] if isinstance(job.get("needs"), str) else job.get("needs", ())) for name, job in jobs.items()}
@@ -4296,8 +4301,31 @@ def test_one_run_never_holds_more_than_twenty_hosted_jobs(root):
             best = max(best, width(jobs[name], is_pr) + peak(index + 1, chosen | {name}, names, is_pr))
         return best
     full = jobs.keys() - {"python-affected", "viewer-seat-proof", "qa-journey"}
-    assert peak(0, frozenset(), sorted(full), True) <= 20
-    assert peak(0, frozenset(), sorted(full - {"dependency-review", "python-version-smoke"}), False) <= 20
+    pool = json.loads((root / ".github/ci-settings.json").read_bytes())["pool"]
+    assert peak(0, frozenset(), sorted(full), True) <= pool
+    assert peak(0, frozenset(), sorted(full - {"dependency-review", "python-version-smoke"}), False) <= pool
+
+
+@pytest.mark.parametrize(("labels", "other_prs", "error"), [
+    (["lane:delivery"], 2, None),
+    (["lane:delivery"], 3, "4 open PRs"),
+    ([], 0, "exactly one"),
+    (["lane:unknown"], 0, "exactly one"),
+    (["lane:delivery", "lane:qa"], 0, "exactly one"),
+])
+def test_hygiene_counts_drafts_and_requires_one_configured_lane(labels, other_prs, error):
+    current = {"number": 1, "labels": [{"name": label} for label in labels]}
+    drafts = [
+        {"number": number, "labels": [{"name": "lane:delivery"}], "draft": True}
+        for number in range(2, other_prs + 2)
+    ]
+    pulls = [current, *drafts, {"number": 99, "labels": [{"name": "lane:qa"}]}]
+    config = pr_hygiene.settings()
+    if error is None:
+        pr_hygiene.check_lane(config, pulls, 1)
+    else:
+        with pytest.raises(ValueError, match=error):
+            pr_hygiene.check_lane(config, pulls, 1)
 
 
 def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
@@ -4305,5 +4333,6 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
     assert {row["package-ecosystem"] for row in updates} == {"github-actions", "pip", "npm", "gomod", "docker"}
     for update in updates:
         assert update["schedule"]["interval"] == "weekly"
+        assert "lane:dependencies" in update["labels"]
         group, = update["groups"].values()
         assert group == {"patterns": ["*"], "update-types": ["minor", "patch"]}

@@ -2,6 +2,7 @@ version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
+    labels: [dependencies, 'lane:dependencies']
     schedule:
       interval: weekly
     groups:
@@ -10,6 +11,7 @@ updates:
         update-types: ["minor", "patch"]
   - package-ecosystem: pip
     directory: /
+    labels: [dependencies, 'lane:dependencies']
     schedule:
       interval: weekly
     ignore:
@@ -25,6 +27,7 @@ updates:
     directories:
       - /src/baloot_platform/service/foundry_dashboard
       - /src/baloot_platform/video/remotion
+    labels: [dependencies, 'lane:dependencies']
     schedule:
       interval: weekly
     groups:
@@ -33,6 +36,7 @@ updates:
         update-types: ["minor", "patch"]
   - package-ecosystem: gomod
     directory: /sdk/go
+    labels: [dependencies, 'lane:dependencies']
     schedule:
       interval: weekly
     groups:
@@ -43,6 +47,7 @@ updates:
     directories:
       - /
       - /ci
+    labels: [dependencies, 'lane:dependencies']
     schedule:
       interval: weekly
     groups:
