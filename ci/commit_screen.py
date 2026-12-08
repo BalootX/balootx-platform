@@ -1,7 +1,9 @@
 """Screen Git changes and live pull request text against the event's base policies."""
 
 from collections import Counter
+from contextlib import contextmanager
 from hashlib import sha256
+from io import BytesIO
 from itertools import batched
 import json
 import os
@@ -9,6 +11,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
+from zipfile import BadZipFile, ZipFile
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
@@ -18,6 +22,7 @@ POLICY_PATH = "ci/commit-identities.json"
 SCHEMA_PATH = "schemas/contracts/commit-identities-v1.schema.json"
 CONTENT_POLICY_PATH = "ci/commit-content.json"
 CONTENT_SCHEMA_PATH = "ci/commit-content.schema.json"
+PR_WORKFLOW = ".github/workflows/commit-privacy-pr.yml"
 SHA = re.compile(r"[0-9a-f]{40}")
 ZERO = "0" * 40
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -239,13 +244,41 @@ def text_blob(blob):
         return blob.decode("cp1252", errors="replace"), "cp1252"
 
 
+@contextmanager
+def read_blobs():
+    with subprocess.Popen(["git", "--no-replace-objects", "cat-file", "--batch"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        def read(oid):
+            process.stdin.write(oid.encode("ascii") + b"\n")
+            process.stdin.flush()
+            header = process.stdout.readline(128)
+            match = re.fullmatch(rb"([a-f0-9]{40}) blob ([0-9]+)\n", header)
+            if not match or match[1].decode("ascii") != oid:
+                raise ScreenError("Git did not provide the expected blob.")
+            size = int(match[2])
+            blob = process.stdout.read(size)
+            if len(blob) != size or process.stdout.read(1) != b"\n":
+                raise ScreenError("Git did not provide a complete blob.")
+            return blob
+
+        try:
+            yield read
+            process.stdin.close()
+            if process.wait(timeout=30) != 0:
+                raise ScreenError("Git did not finish reading blobs.")
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
 def added_lines(patch):
-    if not patch.endswith(b"\n"):
-        raise ScreenError("Git did not return a complete text diff.")
     old = new = 0
     found_hunk = False
     lines = []
-    for line in patch.split(b"\n")[:-1]:
+    for record in patch:
+        if not record.endswith(b"\n"):
+            raise ScreenError("Git did not return a complete text diff.")
+        line = record[:-1]
         if line == b"\\ No newline at end of file":
             continue
         if old or new:
@@ -275,26 +308,36 @@ def added_content(text, encoding, old_mode, old_blob, new_blob):
     if old_mode in BLOB_MODES and old_blob == new_blob:
         return
     if old_mode in BLOB_MODES and encoding != "utf-16":
-        _, old_encoding = text_blob(git("cat-file", "blob", old_blob))
-        if old_encoding == encoding:
-            patch = git("diff", "--text", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0",
-                        "--inter-hunk-context=0", "--diff-algorithm=histogram", old_blob, new_blob, "--")
-            for lines in added_lines(patch):
-                yield lines.decode(encoding, errors="replace")
-            return
-    # A binary-to-text or encoding change needs the entire text from the new blob.
+        with TemporaryDirectory(prefix="privacy-diff-") as scratch:
+            patch = Path(scratch) / "patch"
+            git("diff", "--text", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=0",
+                "--inter-hunk-context=0", "--diff-algorithm=histogram", f"--output={patch}", old_blob, new_blob, "--")
+            with patch.open("rb") as stream:
+                for lines in added_lines(stream):
+                    yield lines.decode(encoding, errors="replace")
+        return
+    # Git splits hunks on byte newlines, so a UTF-16 blob needs a full decoded scan.
     yield text
 
 
+def github_bytes(endpoint):
+    return subprocess.run(["gh", "api", endpoint], check=True, capture_output=True, timeout=15).stdout
+
+
 def github_pull_request(repo, number):
-    result = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{number}"],
-                            check=True, capture_output=True, timeout=15)
-    return json.loads(result.stdout)
+    return json.loads(github_bytes(f"repos/{repo}/pulls/{number}"))
 
 
-def live_pr_fields(event):
+def privacy_binding(repo, number, base_ref, base, head, title, body):
+    # Bind the exact text used by the squash, without storing either field in the receipt.
+    payload = json.dumps([repo.casefold(), number, base_ref, base, head, title, body],
+                         ensure_ascii=False, separators=(",", ":"))
+    return sha256(payload.encode("utf-8")).hexdigest()
+
+
+def live_pr_fields(event, *, repo=None):
     try:
-        repository = os.environ["GITHUB_REPOSITORY"]
+        repository = repo if repo is not None else os.environ["GITHUB_REPOSITORY"]
         number = event["number"]
         if type(number) is not int or number < 1 or not REPOSITORY.fullmatch(repository):
             raise ValueError
@@ -306,7 +349,7 @@ def live_pr_fields(event):
                 or not isinstance(live["title"], str) or not live["title"].strip()
                 or (live["body"] is not None and not isinstance(live["body"], str))):
             raise ValueError
-        return live["title"], live["body"] or ""
+        return live["title"], live["body"]
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
         raise ScreenError("GitHub did not return live pull request text for the checked head and base.") from exc
 
@@ -325,28 +368,48 @@ def screen_content(base, commits, event_name, event, candidate):
     if event_name == "pull_request":
         # Include the merge preview relative to its base for the prospective squash tree.
         entries.update(changed_entries(base, candidate))
-    for path, old_mode, new_mode, old_blob, new_blob in entries:
-        check("path", path)
-        check("text", path)
-        if new_mode not in BLOB_MODES:
-            continue
-        blob = git("cat-file", "blob", new_blob)
-        if sha256(blob).hexdigest() in denied_hashes:
-            hits["blob-hash"] += 1
-        text, encoding = text_blob(blob)
-        if text is not None:
-            for added in added_content(text, encoding, old_mode, old_blob, new_blob):
-                check("text", added)
+    if entries:
+        with read_blobs() as read:
+            for path, old_mode, new_mode, old_blob, new_blob in entries:
+                check("path", path)
+                check("text", path)
+                if new_mode not in BLOB_MODES:
+                    continue
+                blob = read(new_blob)
+                if denied_hashes and sha256(blob).hexdigest() in denied_hashes:
+                    hits["blob-hash"] += 1
+                text, encoding = text_blob(blob)
+                if text is not None:
+                    for added in added_content(text, encoding, old_mode, old_blob, new_blob):
+                        check("text", added)
+    fields = None
     if event_name == "pull_request":
-        for field in live_pr_fields(event):
-            check("text", field)
+        fields = live_pr_fields(event)
+        for field in fields:
+            check("text", field or "")
     if hits:
         counts = ", ".join(f"{name}={count}" for name, count in sorted(hits.items()))
         raise ScreenError(f"Content screening refused changes. Match counts {counts}.")
     print(f"Screened {len(entries)} changed path records with zero content matches.")
+    return fields
+
+
+def publish_binding(event, base, fields):
+    if live_pr_fields(event) != fields:
+        raise ScreenError("The pull request text changed during privacy screening.")
+    pr = event["pull_request"]
+    head = commit_sha(pr["head"]["sha"])
+    binding = privacy_binding(os.environ["GITHUB_REPOSITORY"], event["number"], pr["base"]["ref"], base, head, *fields)
+    path = Path(os.environ["RUNNER_TEMP"]) / "privacy-binding.json"
+    path.write_text(json.dumps({"binding": binding}), encoding="utf-8")
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+        output.write(f"binding={binding}\n")
 
 
 def screen(event_name, event, candidate):
+    trusted_pr = event_name == "pull_request_target"
+    if trusted_pr:
+        event_name = "pull_request"
     base, revisions = event_scope(event_name, event, candidate)
     if base is None:
         print("Screened 0 commits. The branch was deleted.")
@@ -399,15 +462,67 @@ def screen(event_name, event, candidate):
             failures.append(f"Commit {sha} message: use listed no-reply addresses for attribution.")
     if failures:
         raise ScreenError("\n".join(failures))
-    screen_content(base, commits, event_name, event, candidate)
+    fields = screen_content(base, commits, event_name, event, candidate)
+    if trusted_pr:
+        publish_binding(event, base, fields)
     print(f"Screened {len(commits)} commits using the policy at {base}.")
+
+
+def verify_binding(repo, number, reviewed_head, run_id):
+    """Verify a trusted run and its receipt against the live PR before manual admission."""
+    if not REPOSITORY.fullmatch(repo) or number < 1 or run_id < 1:
+        raise ScreenError("Privacy verification needs a repository, PR number and trusted run ID.")
+    endpoint = f"repos/{repo}"
+    run_endpoint = f"{endpoint}/actions/runs/{run_id}"
+    run = json.loads(github_bytes(run_endpoint))
+    pr = github_pull_request(repo, number)
+    base, head = commit_sha(pr["base"]["sha"]), commit_sha(pr["head"]["sha"])
+    if head != commit_sha(reviewed_head):
+        raise ScreenError("The live PR head differs from the reviewed head.")
+    base_ref = pr["base"]["ref"]
+    base_repo = pr["base"]["repo"]
+    if base_repo["full_name"].casefold() != repo.casefold() or base_repo["default_branch"] != base_ref:
+        raise ScreenError("The live PR must target the repository's protected default branch.")
+    paths = {PR_WORKFLOW, f"{PR_WORKFLOW}@{base_ref}", f"{PR_WORKFLOW}@refs/heads/{base_ref}"}
+    # The Runs API identifies the PR head. The receipt binds the base used by the runner.
+    if (run["id"] != run_id or run["event"] != "pull_request_target" or run["path"] not in paths
+            or run["status"] != "completed" or run["conclusion"] != "success" or run["head_sha"] != head
+            or run["repository"]["full_name"].casefold() != repo.casefold()
+            or type(run["run_attempt"]) is not int or run["run_attempt"] < 1):
+        raise ScreenError("The Actions run is unavailable or does not match the trusted privacy workflow and PR head.")
+    artifact_name = f"privacy-binding-{run['run_attempt']}"
+    listing = json.loads(github_bytes(f"{run_endpoint}/artifacts?name={artifact_name}"))
+    artifact, = listing["artifacts"]
+    if (listing["total_count"] != 1 or artifact["name"] != artifact_name or artifact["expired"] is not False
+            or type(artifact["id"]) is not int or artifact["id"] < 1 or artifact["size_in_bytes"] > 2048):
+        raise ScreenError("The trusted privacy receipt is unavailable.")
+    archive = github_bytes(f"{endpoint}/actions/artifacts/{artifact['id']}/zip")
+    with ZipFile(BytesIO(archive)) as zipped:
+        entry, = zipped.infolist()
+        if entry.filename != "privacy-binding.json" or entry.file_size > 256:
+            raise ScreenError("The trusted privacy receipt is invalid.")
+        receipt = json.loads(zipped.read(entry))
+    fields = live_pr_fields({"number": number, "pull_request": pr}, repo=repo)
+    if receipt != {"binding": privacy_binding(repo, number, base_ref, base, head, *fields)}:
+        raise ScreenError("The PR head, base or live text differs from the trusted privacy receipt.")
+    # The admission caller can pass this exact screened text to the squash API.
+    return {"sha": head, "commit_title": fields[0], "commit_message": fields[1] or "", "merge_method": "squash"}
 
 
 if __name__ == "__main__":
     try:
-        screen(os.environ["GITHUB_EVENT_NAME"], json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()),
-               os.environ["GITHUB_SHA"])
+        if len(sys.argv) == 7 and sys.argv[1] == "--verify-pr":
+            _, _, repo, number, head, run, destination = sys.argv
+            payload = verify_binding(repo, int(number), head, int(run))
+            with os.fdopen(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as output:
+                json.dump(payload, output)
+            print("Verified the trusted PR privacy receipt.")
+        elif len(sys.argv) == 1:
+            screen(os.environ["GITHUB_EVENT_NAME"], json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()),
+                   os.environ["GITHUB_SHA"])
+        else:
+            raise ScreenError("Use --verify-pr with a repository, PR number, reviewed head, run ID and new output file.")
     except ScreenError as exc:
         sys.exit(str(exc))
-    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+    except (BadZipFile, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
         sys.exit("Commit screening could not read or verify the event's Git objects or content.")
