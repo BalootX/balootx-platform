@@ -93,7 +93,7 @@
       "src/baloot_platform/video/render_projection.py"
     ],
     "repo-settings-branch-protection-and-release-gates": [
-      ".gitattributes",
+      "**/.gitattributes",
       ".github/**",
       "ci/**",
       "ci/review_verdict_poster.py",

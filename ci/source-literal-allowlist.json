@@ -13,8 +13,8 @@
     },
     {
       "path": "src/baloot_platform/research/slot_sequencer.py",
-      "literal": "https://www.tiktok.com/@",
-      "reason": "Publication evidence constructs the canonical TikTok permalink from the account and post ID."
+      "literal": "https://www.tiktok.com",
+      "reason": "The TIKTOK_ORIGIN declaration supplies the canonical public origin for legacy simulated post records without a bound location policy."
     }
   ]
 }

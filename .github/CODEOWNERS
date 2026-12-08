@@ -1,5 +1,4 @@
 # Hosted CI and its test and coverage controls.
-/.gitattributes @BalootX/maintainers
 /.github/ @BalootX/maintainers
 /ci/ @BalootX/maintainers
 /scripts/__init__.py @BalootX/maintainers

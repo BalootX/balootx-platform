@@ -719,10 +719,12 @@ def test_source_literal_screen_requires_attribute_context_for_encoded_allowlist(
         source_literals.screen("pull_request", {}, "candidate")
 
 
-@pytest.mark.parametrize("separator", ("\u2028", "\u2029"))
-def test_source_literal_continued_allowlist_requires_a_committed_match(root, monkeypatch, separator):
-    path = "src/client.js"
-    literal = f"{SYNTHETIC_ENDPOINT}\\{separator}/continued"
+@pytest.mark.parametrize(("path", "literal"), [
+    ("src/client.py", SYNTHETIC_ENDPOINT),
+    ("src/client.js", f"{SYNTHETIC_ENDPOINT}\\\u2028/continued"),
+    ("src/client.js", f"{SYNTHETIC_ENDPOINT}\\\u2029/continued"),
+])
+def test_source_literal_allowlist_requires_a_committed_match(root, monkeypatch, path, literal):
     policy = {"schemaVersion": 1, "allowlist": [
         {"path": path, "literal": literal, "reason": "Synthetic fixture"},
     ]}
@@ -732,9 +734,19 @@ def test_source_literal_continued_allowlist_requires_a_committed_match(root, mon
         source_literals, "git",
         lambda _, ref: schema if ref.startswith("base:") else json.dumps(policy).encode(),
     )
-    monkeypatch.setattr(source_literals, "source_blobs", lambda *_: [(path, "const endpoint = null;")])
+    monkeypatch.setattr(source_literals, "source_blobs", lambda *_: [(path, "")])
     with pytest.raises(source_literals.ScreenError, match="no matching screened source span"):
         source_literals.screen("pull_request", {}, "candidate")
+
+
+def test_source_literal_repository_allowlist_entries_match_source(root):
+    policy = json.loads((root / source_literals.POLICY_PATH).read_bytes())
+    with source_literals.javascript_tokenizer() as js_spans:
+        for row in policy["allowlist"]:
+            path = row["path"]
+            source = (root / path).read_bytes().decode("utf-8")
+            matches = source_literals.find_literals(path, source, js_spans=js_spans)
+            assert any(literal == row["literal"] for _, literal in matches), path
 
 
 @pytest.mark.parametrize("attributes", [
@@ -900,7 +912,7 @@ def test_codeowners_covers_hosted_ci_and_release_controls(root, codeowners_rules
         for script in re.findall(r"\bscripts/[\w.]+\.py\b", workflow.read_text(encoding="utf-8"))
     }
     required = {
-        "/.gitattributes", "/.github/", "/ci/", "/scripts/__init__.py", "/scripts/*/", "/scripts/ci_known_failures.py",
+        "/.github/", "/ci/", "/scripts/__init__.py", "/scripts/*/", "/scripts/ci_known_failures.py",
         "/scripts/run_required_pytest.py", "/scripts/run_local_capped.ps1",
         "/tests/conftest.py", "/tests/test_ci_hosted_contract.py",
         "/scripts/remotion_image_parity.py", "/tests/test_remotion_image_parity.py", "/tests/test_remotion_image_parity/",
@@ -1753,6 +1765,8 @@ def review_history(tmp_path, monkeypatch, root):
     ("scripts/render-kickoff.json", None, False, ("VERDICT: GO {head}", "VERDICT: GO ffffffff"), False, "malformed VERDICT"),
     ("scripts/render-kickoff.json", None, False, ("PR #104 verdict GO on {head}",), False, "needs a VERDICT"),
     ("scripts/render-kickoff.schema.json", None, False, (), False, "needs a VERDICT"),
+    (".gitattributes", None, False, (), False, "needs a VERDICT"),
+    ("src/dashboard/.gitattributes", None, False, (), False, "needs a VERDICT"),
     ("ci/critical-paths.json", None, False, (), False, "needs a VERDICT"),
     ("ci/critical_review.py", None, False, (), False, "needs a VERDICT"),
     ("ci/expected-pytest-skips.txt", None, False, (), False, "needs a VERDICT"),

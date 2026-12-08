@@ -1142,7 +1142,6 @@ def load_allowlist(base, candidate):
         allowed = {(row["path"], row["literal"]) for row in rows}
         if len(rows) != len(allowed):
             raise ValueError("Duplicate allowlist pairs.")
-        needs_source_context = set()
         for path, literal in allowed:
             source_path = PurePosixPath(path)
             if (
@@ -1162,16 +1161,15 @@ def load_allowlist(base, candidate):
                 re.search(rf"\\(?:{line_end})", literal)
                 or "\\" in literal and ffmpeg_compound(literal) is not None
             ):
-                needs_source_context.add((path, literal))
                 continue
             entry = literal_match(literal)
             if entry is not None and (is_screened_uri(literal) if entry["uri"] is not None else is_screened_ip(literal)):
                 continue
             if source_path.suffix in MARKUP_SUFFIXES or source_path.suffix in {".js", ".jsx", ".tsx"} and "&" in literal:
-                needs_source_context.add((path, literal))
-            else:
-                raise ValueError("Allowlist entries must name source paths and screened literals.")
-        return allowed, needs_source_context
+                # Markup and JSX may need source context to validate encoded literals.
+                continue
+            raise ValueError("Allowlist entries must name source paths and screened literals.")
+        return allowed
     except (ValueError, SchemaError, ValidationError, subprocess.SubprocessError) as exc:
         raise ScreenError("The source literal allowlist or its base schema is invalid.") from exc
 
@@ -1228,7 +1226,8 @@ def source_blobs(base, candidate):
 
 def screen(event_name, event, candidate):
     base = event_base(event_name, event, candidate)
-    allowed, needs_source_context = load_allowlist(base, candidate)
+    allowed = load_allowlist(base, candidate)
+    unmatched = allowed.copy()
     found = False
     with javascript_tokenizer() as js_spans:
         for path, source in source_blobs(base, candidate):
@@ -1240,12 +1239,12 @@ def screen(event_name, event, candidate):
                         print(f"Network literal in {label}:{line}.")
                         found = True
                     else:
-                        needs_source_context.discard((path, literal))
+                        unmatched.discard((path, literal))
             except (AssertionError, SyntaxError, tokenize.TokenError) as exc:
                 raise ScreenError("Could not parse a committed source file.") from exc
     if found:
         raise ScreenError("Move source network literals to configuration or record a reviewed exception.")
-    if needs_source_context:
+    if unmatched:
         raise ScreenError("A source literal allowlist entry has no matching screened source span.")
     print(f"Source literal screening passed for commit {candidate}.")
 
