@@ -22,6 +22,7 @@ def run(run_id, delay, event="schedule", *, actor=APP_ID, branch="main"):
     return {
         "id": run_id,
         "created_at": fallback.timestamp(SLOT + timedelta(minutes=delay)),
+        "updated_at": fallback.timestamp(SLOT + timedelta(minutes=delay)),
         "event": event,
         "head_branch": branch,
         "head_sha": HEAD,
@@ -50,6 +51,7 @@ class FakeGitHub(fallback.GitHub):
         self.posts = []
         self.dispatch_slots = []
         self.attempts = {}
+        self.current_runs = {}
         self.jobs = {}
 
     def save(self, record):
@@ -103,6 +105,9 @@ class FakeGitHub(fallback.GitHub):
 
     def attempt(self, claim):
         return self.attempts.get(claim.run_id, run(claim.run_id, 31))
+
+    def run(self, run_id):
+        return self.current_runs.get(run_id, self.attempts.get(run_id, run(run_id, 31)))
 
     def attempt_jobs(self, claim):
         return self.jobs.get(claim.run_id, [])
@@ -301,9 +306,9 @@ def test_checker_reconciles_an_expired_older_ticket_after_the_next_slot_is_due(l
         assert api.dispatch_slots == [SLOT]
         assert api.claim(SLOT)[0] != older
     else:
-        assert rows[0] == fallback.decision(SLOT, "pruned", ref=fallback.slot_ref(SLOT))
+        assert rows[0] == fallback.decision(LATER, "dispatched", 101)
         assert api.dispatch_slots == [LATER]
-        assert api.claim(SLOT) is None
+        assert api.claim(SLOT)[0] == older
 
 
 def test_checker_reopens_an_older_bound_owner_after_the_next_slot_is_due():
@@ -353,10 +358,11 @@ def test_unavailable_ref_commit_keeps_that_slot_closed_and_other_slots_proceed(m
     assert api.dispatch_slots == [LATER]
 
 
-def test_expired_history_is_pruned_by_exact_sha_without_reading_owner_evidence(monkeypatch):
+def test_expired_completed_history_is_pruned_by_exact_sha_without_reading_its_jobs(monkeypatch):
     api = FakeGitHub()
     original = native(api, 100)
-    monkeypatch.setattr(api, "read_claim", lambda row: pytest.fail("read the expired claim"))
+    api.attempts[100] = {**run(100, 32), "status": "completed", "conclusion": "success"}
+    monkeypatch.setattr(api, "attempt_jobs", lambda claim: pytest.fail("read the expired claim's jobs"))
     swap = api.replace_claim
 
     def prune(slot, expected, owner=None):
@@ -364,12 +370,71 @@ def test_expired_history_is_pruned_by_exact_sha_without_reading_owner_evidence(m
         return swap(slot, expected)
 
     monkeypatch.setattr(api, "replace_claim", prune)
-    now = LATER + fallback.GRACE
+    now = LATER + fallback.GRACE + fallback.RERUN_RETENTION
     assert sweep(api, now, lookback=1, dispatch=False)[0]["outcome"] == "would-prune"
     assert api.refs[fallback.slot_ref(SLOT)] == original
     assert sweep(api, now, lookback=1)[0]["outcome"] == "pruned"
     assert api.claim(SLOT) is None
-    assert api.dispatch_slots == [LATER]
+    assert api.dispatch_slots == [LATER + fallback.RERUN_RETENTION]
+    largest_lookback = fallback.RERUN_RETENTION // timedelta(hours=1)
+    assert SLOT not in fallback.due_slots(TIMES, now, largest_lookback)
+    assert fallback.admit_run(api, SLOT, HEAD, now, 100, 2) is None
+
+
+def test_successful_native_rerun_still_finds_its_reservation_after_the_lookback():
+    api = FakeGitHub()
+    original = native(api, 100)
+    api.attempts[100] = {**run(100, 32), "status": "completed", "conclusion": "success"}
+    now = SLOT + timedelta(days=2)
+    rows = sweep(api, now)
+    assert not any(row["slot"] == fallback.slot_title(SLOT) for row in rows)
+    assert fallback.admit_run(api, SLOT, HEAD, now, 100, 2) is None
+    assert api.claim(SLOT)[0] == original
+    assert SLOT not in api.dispatch_slots
+
+
+def test_active_current_attempt_survives_pruning_even_if_the_original_attempt_completed():
+    api = FakeGitHub()
+    original = native(api, 100)
+    api.attempts[100] = {**run(100, 32), "status": "completed", "conclusion": "success"}
+    api.current_runs[100] = {**run(100, 32), "run_attempt": 2}
+    now = LATER + fallback.RERUN_RETENTION
+    rows = sweep(api, now)
+    assert not any(row["outcome"] == "pruned" for row in rows)
+    assert api.claim(SLOT)[0] == original
+
+
+def test_retention_covers_a_workflow_finished_long_after_its_slot():
+    api = FakeGitHub()
+    original = native(api, 100)
+    completed_at = SLOT + timedelta(days=3)
+    api.attempts[100] = {**run(100, 32), "status": "completed", "conclusion": "success",
+                         "updated_at": fallback.timestamp(completed_at)}
+    sweep(api, SLOT + timedelta(days=31))
+    assert api.claim(SLOT)[0] == original
+    assert sweep(api, completed_at + fallback.RERUN_RETENTION + timedelta(seconds=1))[0]["outcome"] == "pruned"
+
+
+def test_pruning_keeps_unbound_tickets_and_releases_expired_ones_as_history():
+    api = FakeGitHub()
+    now = SLOT + fallback.RERUN_RETENTION + timedelta(seconds=1)
+    ticket = api.create_claim(SLOT, fallback.new_claim(SLOT, HEAD, now, dispatch_attempts=1))
+    sweep(api, now)
+    assert api.claim(SLOT)[0] == ticket
+    rows = sweep(api, now + fallback.GRACE)
+    assert rows[0]["outcome"] == "released"
+    assert api.claim(SLOT)[1].open_slot
+
+
+def test_lookback_greater_than_retention_is_rejected_before_reading_refs(monkeypatch):
+    api = FakeGitHub()
+    monkeypatch.setattr(api, "claim_refs", lambda: pytest.fail("loaded refs with invalid configuration"))
+    max_hours = fallback.RERUN_RETENTION // timedelta(hours=1)
+    assert fallback.lookback_hours(str(max_hours)) == max_hours
+    with pytest.raises(fallback.argparse.ArgumentTypeError, match="slot retention window"):
+        fallback.lookback_hours(str(max_hours + 1))
+    with pytest.raises(ValueError, match="slot retention window"):
+        sweep(api, DUE, lookback=max_hours + 1)
 
 
 def test_expired_dispatches_keep_a_durable_attempt_count_and_newer_slots_proceed():

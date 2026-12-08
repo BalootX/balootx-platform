@@ -22,6 +22,8 @@ SLOT_REFS = "refs/ci-slots"
 ADMISSION_JOB = "scheduled-slot"
 SUITE_JOB = "Nightly full suite result"
 GRACE = timedelta(minutes=30)
+# https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs
+RERUN_RETENTION = timedelta(days=30)
 DEFAULT_LOOKBACK_HOURS = 24
 DEFAULT_MAX_DISPATCHES = 1
 DEFAULT_MAX_ATTEMPTS = 2
@@ -180,23 +182,27 @@ def decision(slot, outcome, run_id=None, **details):
 def check_slots(api, times, now, head, *, lookback_hours, max_dispatches,
                 max_attempts=DEFAULT_MAX_ATTEMPTS, dispatch=False):
     """Reconcile every reservation before filling due slots under the pass budget."""
+    validate_lookback(lookback_hours)
     occupied = {}
     open_slots = {}
     latest_test = None
-    cutoff = now - timedelta(hours=lookback_hours)
+    lookback_cutoff = now - timedelta(hours=lookback_hours)
+    retention_cutoff = now - RERUN_RETENTION
     for row in api.claim_refs():
         ref = row["ref"]
         slot = None
         try:
             slot = ref_slot(ref)
             sha = ref_sha(row)
-            if slot < cutoff:
-                outcome = "would-prune"
-                if dispatch:
-                    outcome = "pruned" if api.replace_claim(slot, sha) else "contended"
-                yield decision(slot, outcome, ref=ref)
+            if retention_cutoff <= slot < lookback_cutoff:
+                # Keep the ref for reruns and any future expansion of the lookback.
                 continue
             _, claim = api.read_claim(row)
+            if slot < retention_cutoff:
+                outcome = reconcile_old_claim(api, slot, sha, claim, now, dispatch)
+                if outcome is not None:
+                    yield decision(slot, outcome, ref=ref)
+                continue
             state = claim_state(api, claim, now)
             if state == "releasable":
                 result = reopen_claim(api, slot, sha, claim) if dispatch else sha
@@ -250,6 +256,27 @@ def reserve(api, slot, claim, expected=None):
     return api.create_claim(slot, claim) if expected is None else api.replace_claim(slot, expected, claim)
 
 
+def reconcile_old_claim(api, slot, sha, claim, now, dispatch):
+    if not claim.open_slot and claim.run_id is None:
+        if not ticket_expired(claim, now):
+            return None
+        if not dispatch:
+            return "would-release"
+        return "released" if reopen_claim(api, slot, sha, claim) else "contended"
+
+    cutoff = now - RERUN_RETENTION
+    if parse_timestamp(claim.created_at) >= cutoff:
+        return None
+    if claim.run_id is not None:
+        run = api.run(claim.run_id)
+        validate_owner(run, claim)
+        if run["status"] != "completed" or parse_timestamp(run["updated_at"]) >= cutoff:
+            return None
+    if not dispatch:
+        return "would-prune"
+    return "pruned" if api.replace_claim(slot, sha) else "contended"
+
+
 def reopen_claim(api, slot, sha, claim):
     marker = None
     if claim.dispatch_attempts:
@@ -283,6 +310,8 @@ def resolve_slot(run, times, app_id, requested_slot=""):
 
 
 def admit_run(api, slot, head, now, run_id, attempt, ticket=""):
+    if slot < now - RERUN_RETENTION:
+        return None
     if not ticket:
         owner = new_claim(slot, head, now, run_id, attempt)
         reservation = api.create_claim(slot, owner)
@@ -322,9 +351,8 @@ def claim_state(api, claim, now):
     if claim.run_id is None:
         return "releasable" if ticket_expired(claim, now) else "pending"
     run = api.attempt(claim)
-    if (run["id"], run["run_attempt"], run["head_sha"], run["head_branch"], run["path"]) != (
-        claim.run_id, claim.attempt, claim.head, BRANCH, WORKFLOW,
-    ):
+    validate_owner(run, claim)
+    if run["run_attempt"] != claim.attempt:
         raise RuntimeError("GitHub run differs from the scheduled slot owner")
     jobs = {job["name"]: job for job in api.attempt_jobs(claim)}
     admission = jobs.get(ADMISSION_JOB, {})
@@ -335,6 +363,13 @@ def claim_state(api, claim, now):
             return "releasable"
         return "admitted"
     return "releasable" if can_release(run, admission, jobs) else "pending"
+
+
+def validate_owner(run, claim):
+    if (run["id"], run["head_sha"], run["head_branch"], run["path"]) != (
+        claim.run_id, claim.head, BRANCH, WORKFLOW,
+    ) or run["run_attempt"] < claim.attempt:
+        raise RuntimeError("GitHub run differs from the scheduled slot owner")
 
 
 def job_passed(job):
@@ -386,6 +421,9 @@ class GitHub:
 
     def attempt(self, claim):
         return self.read(f"actions/runs/{claim.run_id}/attempts/{claim.attempt}")
+
+    def run(self, run_id):
+        return self.read(f"actions/runs/{run_id}")
 
     def attempt_jobs(self, claim):
         pages = self.read(
@@ -589,6 +627,20 @@ def positive_int(value):
     return number
 
 
+def validate_lookback(hours):
+    max_hours = RERUN_RETENTION // timedelta(hours=1)
+    if type(hours) is not int or not 1 <= hours <= max_hours:
+        raise ValueError(f"lookback must be an integer between 1 and {max_hours} hours (the slot retention window)")
+    return hours
+
+
+def lookback_hours(value):
+    try:
+        return validate_lookback(int(value))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -597,7 +649,7 @@ def main():
     mode.add_argument("--resolve", action="store_true", help="attribute the workflow run to a UTC slot")
     mode.add_argument("--guard", action="store_true", help="decide admission while holding the slot group")
     mode.add_argument("--release", action="store_true", help="release an admission that failed before the suite")
-    parser.add_argument("--lookback-hours", type=positive_int, default=DEFAULT_LOOKBACK_HOURS,
+    parser.add_argument("--lookback-hours", type=lookback_hours, default=DEFAULT_LOOKBACK_HOURS,
                         help="age of the oldest slot eligible for fallback (default: %(default)s)")
     parser.add_argument("--max-dispatches", type=positive_int, default=DEFAULT_MAX_DISPATCHES,
                         help="maximum App dispatches in one checker pass (default: %(default)s)")
