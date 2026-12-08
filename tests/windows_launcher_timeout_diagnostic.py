@@ -51,6 +51,7 @@ def test_trace_launcher_distinguishes_timeout_states(case):
     assert cleanup["finishedAt"] - cleanup["startedAt"] <= _FIXTURE_CLEANUP_SECONDS
     assert all(start <= eof <= cleanup["finishedAt"] for eof in evidence["afterCleanupPipeEof"].values())
     assert cleanup["startedAt"] <= evidence["afterCleanupPipeEof"]["stdout"]
+    assert cleanup["snapshotStatus"] == "completed", cleanup
     assert not cleanup["snapshotErrors"], cleanup
     assert cleanup["after"]["active"] == 0
     member_pids = cleanup["memberPidsBeforeStop"]
@@ -66,9 +67,7 @@ def test_trace_launcher_distinguishes_timeout_states(case):
     assert len(member_pids) == cleanup["assignedProcessesBeforeStop"]
     role_by_pid = {identity["pid"]: name for name, identity in roles.items()}
     for row in rows:
-        if row["status"] == "budget-exceeded":
-            assert set(row) == {"pid", "status"}, row
-            continue
+        assert row["status"] != "budget-exceeded", row
         assert row.get("role") == role_by_pid.get(row["pid"], "unexpected"), row
         fields = {"pid", "role", "status"}
         if row["status"] == "resolved":
@@ -97,7 +96,8 @@ def test_trace_launcher_distinguishes_timeout_states(case):
         assert cleanup["rootExitCode"] == 0
 
     snapshot_started = cleanup["snapshotStartedAt"]
-    snapshot_finished = snapshot_started + cleanup["snapshotSeconds"]
+    snapshot_seconds = cleanup["snapshotSeconds"]
+    snapshot_finished = snapshot_started + snapshot_seconds
     snapshot_deadline = snapshot_started + SNAPSHOT_BUDGET_SECONDS
-    assert deadline <= snapshot_started <= snapshot_finished <= snapshot_deadline, cleanup
+    assert deadline <= snapshot_started and 0 <= snapshot_seconds < SNAPSHOT_BUDGET_SECONDS, cleanup
     assert snapshot_finished <= cleanup["startedAt"] <= snapshot_deadline + _SNAPSHOT_CLEANUP_MARGIN_SECONDS, cleanup

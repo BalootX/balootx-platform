@@ -333,7 +333,8 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
             if any(ended is None for ended in observed["afterCleanupPipeEof"].values()):
                 cleanup["errors"].append("both_pipe_eofs_not_observed_after_cleanup")
             if snapshot is not None:
-                fixture.label_member_roles(snapshot, trace_dir)
+                if snapshot["snapshotStatus"] == "completed":
+                    fixture.label_member_roles(snapshot, trace_dir)
                 cleanup.update(snapshot)
             observed["cleanup"] = cleanup
             if failure is not None and cleanup["errors"]:

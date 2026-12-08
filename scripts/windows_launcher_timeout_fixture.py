@@ -5,6 +5,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import subprocess
 import sys
+from threading import Lock, Thread
 from time import monotonic, sleep
 
 
@@ -74,6 +75,8 @@ class LauncherFixtureJob:
         self._terminate = bind("TerminateJobObject", BOOL, HANDLE, DWORD)
         self._query = bind("QueryInformationJobObject", BOOL, HANDLE, c_int, c_void_p, DWORD, POINTER(DWORD))
         self._close = bind("CloseHandle", BOOL, HANDLE)
+        get_current_process = bind("GetCurrentProcess", HANDLE)
+        duplicate_handle = bind("DuplicateHandle", BOOL, HANDLE, HANDLE, HANDLE, POINTER(HANDLE), DWORD, BOOL, DWORD)
         open_process = bind("OpenProcess", HANDLE, DWORD, BOOL, DWORD)
         is_process_in_job = bind("IsProcessInJob", BOOL, HANDLE, HANDLE, POINTER(BOOL))
         get_times = bind("GetProcessTimes", BOOL, HANDLE, *([POINTER(FILETIME)] * 4))
@@ -86,13 +89,13 @@ class LauncherFixtureJob:
         status_to_error.argtypes = [LONG]
         status_to_error.restype = ULONG
 
-        def read_identity(pid):
+        def read_identity(job_handle, pid):
             handle = None
             try:
                 handle = open_process(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
                 try:
                     in_job = BOOL()
-                    is_process_in_job(handle, self._handle, byref(in_job))
+                    is_process_in_job(handle, job_handle, byref(in_job))
                     if not in_job.value:
                         return {"pid": pid, "status": "not-in-job"}
 
@@ -122,8 +125,8 @@ class LauncherFixtureJob:
                 return {"pid": pid, "status": "unresolved", "error": reason}
 
         self._read_identity = read_identity
-        self._accounting = BasicAccounting()
-        self._read_accounting = (byref(self._accounting), sizeof(self._accounting), None)
+        self._accounting_type = BasicAccounting
+        self._snapshot_handle_lock = Lock()
         self._assigned = False
         self._handle = create(None, None)
         limits = ExtendedLimits()
@@ -131,6 +134,13 @@ class LauncherFixtureJob:
         limits.basic.flags = 0x2000
         try:
             configure(self._handle, 9, byref(limits), sizeof(limits))  # JobObjectExtendedLimitInformation
+            # Reserve the duplicate before the observation window so the snapshot
+            # caller can wait on a thread without making a Win32 call itself.
+            current_process = get_current_process()
+            snapshot_handle = HANDLE()
+            duplicate_handle(current_process, self._handle, current_process, byref(snapshot_handle),
+                             0x0004, False, 0)  # JOB_OBJECT_QUERY
+            self._snapshot_handle = snapshot_handle.value
         except OSError:
             self._close(self._handle)
             raise
@@ -139,21 +149,36 @@ class LauncherFixtureJob:
         return self
 
     def __exit__(self, *_):
-        self._close(self._handle)
+        try:
+            snapshot_handle = self._take_snapshot_handle()
+            if snapshot_handle is not None:
+                self._close(snapshot_handle)
+        finally:
+            self._close(self._handle)
+
+    def _take_snapshot_handle(self):
+        # Context exit and the worker may both try to claim the reserved handle.
+        with self._snapshot_handle_lock:
+            handle = self._snapshot_handle
+            self._snapshot_handle = None
+            return handle
 
     def assign(self, process):
         self._assign(self._handle, int(process._handle))
         self._assigned = True
 
-    def _counts(self):
-        self._query(self._handle, 1, *self._read_accounting)  # JobObjectBasicAccountingInformation
+    def _counts(self, job_handle):
+        from ctypes import byref, sizeof
+
+        accounting = self._accounting_type()
+        self._query(job_handle, 1, byref(accounting), sizeof(accounting), None)  # JobObjectBasicAccountingInformation
         return {
-            "total": self._accounting.total,
-            "active": self._accounting.active,
-            "terminated": self._accounting.terminated,
+            "total": accounting.total,
+            "active": accounting.active,
+            "terminated": accounting.terminated,
         }
 
-    def _member_pids(self, deadline):
+    def _member_pids(self, job_handle, deadline):
         from ctypes import Structure, byref, c_size_t, sizeof
         from ctypes.wintypes import DWORD
 
@@ -166,7 +191,7 @@ class LauncherFixtureJob:
             if monotonic() >= deadline:
                 raise TimeoutError("Fixture snapshot budget exhausted before reading the process list")
             try:
-                self._query(self._handle, 3, byref(processes), sizeof(processes), None)  # JobObjectBasicProcessIdList
+                self._query(job_handle, 3, byref(processes), sizeof(processes), None)  # JobObjectBasicProcessIdList
             except OSError as error:
                 if error.winerror != 234 or attempt == 2:  # ERROR_MORE_DATA
                     raise
@@ -177,19 +202,47 @@ class LauncherFixtureJob:
                 return processes.assigned, sorted(processes.pids[:processes.listed])
 
     def snapshot(self):
-        """Capture membership and look up identities before starting cleanup."""
+        """Allow the caller to start cleanup even if a Win32 lookup stalls."""
         started = monotonic()
         deadline = started + SNAPSHOT_BUDGET_SECONDS
-        outcome = {"snapshotStartedAt": started, "snapshotErrors": []}
-        # These local Win32 calls query kernel metadata or open/close handles without
-        # waiting for a process to exit or requiring it to respond.
+        outcome = None
+        worker_error = None
+
+        def capture():
+            nonlocal outcome, worker_error
+            try:
+                job_handle = self._take_snapshot_handle()
+                if job_handle is None:
+                    raise RuntimeError("Fixture snapshot handle is unavailable")
+                try:
+                    outcome = self._snapshot(job_handle, deadline)
+                finally:
+                    self._close(job_handle)
+            except BaseException as error:
+                worker_error = error
+
+        worker = Thread(target=capture, daemon=True)
+        worker.start()
+        worker.join(timeout=max(0, deadline - monotonic()))
+        running = worker.is_alive()
+        finished = monotonic()
+        timing = {"snapshotStartedAt": started, "snapshotSeconds": finished - started}
+        if running or finished >= deadline:
+            return {**timing, "snapshotStatus": "timed-out", "snapshotErrors": []}
+        # The worker has exited. Only this path reads its results or exception.
+        if worker_error is not None:
+            raise worker_error
+        return {**timing, "snapshotStatus": "completed", **outcome}
+
+    def _snapshot(self, job_handle, deadline):
+        outcome = {"snapshotErrors": []}
         # Accounting is informational. The PID list carries its own count from the same query.
         try:
-            outcome["before"] = self._counts()
+            outcome["before"] = self._counts(job_handle)
         except OSError:
             outcome["snapshotErrors"].append("accounting-query")
         try:
-            assigned, pids = self._member_pids(deadline)
+            assigned, pids = self._member_pids(job_handle, deadline)
         except (OSError, ValueError) as error:
             outcome["snapshotErrors"].append(f"process-list:{type(error).__name__}")
         else:
@@ -198,13 +251,12 @@ class LauncherFixtureJob:
             rows = []
             for pid in pids:
                 if monotonic() < deadline:
-                    row = self._read_identity(pid)
+                    row = self._read_identity(job_handle, pid)
                     if monotonic() <= deadline:
                         rows.append(row)
                         continue
                 rows.append({"pid": pid, "status": "budget-exceeded"})
             outcome["memberIdentitiesBeforeStop"] = rows
-        outcome["snapshotSeconds"] = monotonic() - started
         return outcome
 
     @staticmethod
@@ -232,16 +284,18 @@ class LauncherFixtureJob:
         outcome = {"method": "fixture_job", "errors": []}
         try:
             if self._assigned:
+                # Both handles refer to the same job. Explicit termination works
+                # while both are open. The close backstop needs the last handle closed.
                 self._terminate(self._handle, 1)
             elif process.poll() is None:
                 # An assignment failure leaves only the launcher at the unopened stdin gate.
                 process.kill()
             outcome["rootExitCode"] = process.wait(timeout=max(0, deadline - monotonic()))
             if self._assigned:
-                outcome["after"] = self._counts()
+                outcome["after"] = self._counts(self._handle)
                 while outcome["after"]["active"] and monotonic() < deadline:
                     sleep(min(0.01, max(0, deadline - monotonic())))
-                    outcome["after"] = self._counts()
+                    outcome["after"] = self._counts(self._handle)
                 if outcome["after"]["active"]:
                     outcome["errors"].append("fixture_job_still_active")
         except (OSError, subprocess.TimeoutExpired) as error:
