@@ -296,17 +296,30 @@ const rule = (selector) => {
 };
 const px = (selector, property) => Number(rule(selector).match(new RegExp(`(?:^|[;\\s])${property}:\\s*(-?\\d+)px`))[1]);
 
-test("answer-only reveal keeps the choice box and viewer pill clear of the raised card", () => {
+test("answer-only reveal keeps the full badge 12 px clear of all four name pills", () => {
   const MIN_GAP = 12;
   const W = 1080;
   // Separation of two boxes: positive when apart on either axis, negative when they intersect.
   const gap = (a, b) => Math.max(b.x0 - a.x1, a.x0 - b.x1, b.y0 - a.y1, a.y0 - b.y1);
   const box = (x0, y0, w, h) => ({x0, y0, x1: x0 + w, y1: y0 + h});
-  // Global border-box sizing: the pill is exactly .seat height tall.
+  // The north and south pills use the .seat border-box height.
   assert.match(css, /^[\s\S]*?\* \{\s*box-sizing: border-box;/);
   const seatHeight = px(".seat", "height");
-  const [, padRight, , padLeft] = rule(".seat").match(/padding:\s*(\d+)px (\d+)px (\d+)px (\d+)px/).slice(1).map(Number);
-  const seatChrome = 2 * px(".seat", "border") + padLeft + padRight + px(".count", "width") + px(".seat", "gap");
+  const [padTop, padRight, padBottom, padLeft] = rule(".seat").match(/padding:\s*(\d+)px (\d+)px (\d+)px (\d+)px/).slice(1).map(Number);
+  const seatBorder = px(".seat", "border");
+  const seatChrome = 2 * seatBorder + padLeft + padRight + px(".count", "width") + px(".seat", "gap");
+  const sideRows = ".row-west,\n.row-east";
+  const sideSeats = ".row-west .seat,\n.row-east .seat";
+  const sideNames = ".row-west .name,\n.row-east .name";
+  const sideRowWidth = px(sideRows, "width");
+  const sideRowTop = px(sideRows, "top");
+  const sideNameWidth = sideRowWidth - seatChrome;
+  const sideNameLineHeight = px(".name", "font-size") * Number(rule(sideNames).match(/line-height:\s*([\d.]+)/)[1]);
+  const sideSeatMinHeight = px(sideSeats, "min-height");
+  const countHeight = px(".count", "height");
+  assert.ok(sideNameWidth > 0, `side name column is ${sideNameWidth}px wide`);
+  assert.match(rule(sideSeats), /max-width:\s*100%/);
+  assert.match(rule(sideNames), /overflow-wrap:\s*anywhere/);
   // Badge: answer-only panel = border + band + body padding + pick box.
   const border = px(".reason", "border");
   const [bodyTop, bodySide, bodyBottom] = rule(".reason-body").match(/padding:\s*(\d+)px (\d+)px (\d+)px/).slice(1).map(Number);
@@ -349,7 +362,22 @@ test("answer-only reveal keeps the choice box and viewer pill clear of the raise
       const pillW = seatChrome + nameWidth;
       const southPill = box(W / 2 - pillW / 2, laneBottom - seatHeight, pillW, seatHeight);
       const badge = box(W / 2 + pillW / 2 + laneGap, laneBottom - badgeH, badgeW, badgeH);
-      assert.ok(gap(badge, southPill) >= MIN_GAP, `${code} name ${nameWidth}: badge vs pill gap ${gap(badge, southPill)}`);
+      // Side pills cap the width and wrap the modeled name into the space left beside the count.
+      const sidePillW = Math.min(pillW, sideRowWidth);
+      const lineCount = Math.ceil(nameWidth / sideNameWidth);
+      const sidePillH = Math.max(sideSeatMinHeight,
+        2 * seatBorder + padTop + padBottom + Math.max(countHeight, lineCount * sideNameLineHeight));
+      const sidePill = (row) => box(px(row, "left") + (sideRowWidth - sidePillW) / 2, sideRowTop, sidePillW, sidePillH);
+      const pills = {
+        south: southPill,
+        north: box(px(".row-north", "left") + (px(".row-north", "width") - pillW) / 2, px(".row-north", "top"), pillW, seatHeight),
+        west: sidePill(".row-west"),
+        east: sidePill(".row-east"),
+      };
+      for (const [seat, pill] of Object.entries(pills)) {
+        const clearance = gap(badge, pill);
+        assert.ok(clearance >= MIN_GAP, `${code} name ${nameWidth}px: full badge vs ${seat} pill gap ${clearance}px`);
+      }
       assert.ok(gap(badge, raised) >= MIN_GAP, `${code} name ${nameWidth}: badge vs raised card gap ${gap(badge, raised)}`);
       assert.ok(gap(southPill, raised) >= MIN_GAP, `${code} name ${nameWidth}: pill vs raised card gap ${gap(southPill, raised)}`);
     }
