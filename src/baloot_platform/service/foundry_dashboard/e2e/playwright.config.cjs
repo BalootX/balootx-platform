@@ -10,6 +10,7 @@ module.exports = defineConfig({
   testDir: __dirname,
   fullyParallel: false,
   workers: process.env.CI ? 2 : 1,
+  retries: 0,
   timeout: 120_000,
   expect: {timeout: 30_000},
   use: {

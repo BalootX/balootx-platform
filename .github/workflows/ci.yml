@@ -516,8 +516,8 @@ jobs:
               raise SystemExit("Go SDK module path differs from the QA journey contract")
           PY
       - run: npx --yes --package typescript@5.8.3 tsc -p sdk/typescript/tsconfig.json --noEmit
-      - run: node --experimental-strip-types --test sdk/typescript/src/client.test.mjs
-      - run: go test ./...
+      - run: node --experimental-strip-types --test --test-timeout=15000 sdk/typescript/src/client.test.mjs
+      - run: go test -timeout=15s ./...
         working-directory: sdk/go
 
   python-wheelhouse:
