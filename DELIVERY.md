@@ -1,4 +1,4 @@
-Follows engineering standard r51.
+Follows engineering standard r54.
 
 # BalootX delivery
 
@@ -80,7 +80,15 @@ The main ruleset's CodeQL rule evaluates each PR at admission and blocks new hig
 
 The concurrency key uses the PR number to keep same-named branches from different forks in separate groups. A new run supersedes only the same PR's older run. Every other CI run has its own group.
 
-Fix failed checks at the source and link the reproduction, log, trace or measurement that identifies the cause in the issue or PR. Do not rerun failures, widen deadlines or skip tests to get CI green. Keep real defects out of quarantine lists and known-failure entries. Keep authorization, privacy, migration and concurrency tests. Removing a test that only detects change requires two weeks of evidence. Follow the [test data and service rules](AGENTS.md#data-safety). Pin actions by full commit SHA, keep workflow defaults read-only, and grant writes only to jobs that need them. Keep secrets off fork runs and untrusted code off privileged triggers. A new `tests/test_*.py` file needs both `seconds` and `shardSeconds` entries in [.github/python-test-durations.json](.github/python-test-durations.json).
+Fix failed checks at the source and link the reproduction, log, trace or measurement that identifies the cause in the issue or PR. Do not rerun failures, widen deadlines or skip tests to get CI green. Fix or revert real defects. Keep authorization, privacy, migration and concurrency tests. Removing a test that only detects change requires two weeks of evidence. Follow the [test data and service rules](AGENTS.md#data-safety). Pin actions by full commit SHA, keep workflow defaults read-only, and grant writes only to jobs that need them. Keep secrets off fork runs and untrusted code off privileged triggers. A new `tests/test_*.py` file needs both `seconds` and `shardSeconds` entries in [.github/python-test-durations.json](.github/python-test-durations.json).
+
+### Flaky-test quarantine
+
+[ci/flaky-quarantine.json](ci/flaky-quarantine.json) is the project’s quarantine file under the [engineering standard’s CI/CD rule](AGENTS.md#links). `ci-gate` requires the file to be empty until trusted receipt verification is in place. Every change to the file requires an independent `VERDICT: GO` naming the current head. The reviewer verifies the flake evidence and a High Bug with an Owner and a Due. Delivery’s daily check rechecks Bug fields and removes or escalates expired entries.
+
+The validator protects the test suites and source paths in the [critical-path policy](ci/critical-paths.json), test files reached by [Project limits](AGENTS.md#project-limits) enforcement links, and files selected by fixed workflow commands. It traces repository imports and source references, and treats unclassified coverage as protected. A test must also declare `@pytest.mark.quarantine_eligible` to qualify. Eligible nodes still run and report. Only the matching call failure can become non-blocking during the 14-day window. The main fast guard, archive and release verifiers require blocking results.
+
+The source release verifier can run historical comparisons with approved inputs already available on the host. The Docker test target, verifier container and archive verifier report holds for those host-only comparisons. The container launcher keeps those private inputs on the host.
 
 ### Main fast guard
 

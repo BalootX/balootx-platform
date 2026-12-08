@@ -16,7 +16,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.run_isolated_pytest import (
-    clear_outputs, isolated_environment, job_seconds_remaining, node_sharded_files, resource_snapshot,
+    clear_outputs, isolated_environment, job_seconds_remaining, node_sharded_files,
+    quarantine_nodes, quarantined_call, resource_snapshot,
 )
 
 HEAVY_SHARDS = 2
@@ -38,10 +39,13 @@ def pytest_collectreport(report):
 
 
 def pytest_runtest_logreport(report):
-    event = {"phase": report.when, "outcome": report.outcome,
+    outcome = "quarantined" if getattr(report, "quarantined_failure", False) else report.outcome
+    event = {"phase": report.when, "outcome": outcome,
              "xfail": hasattr(report, "wasxfail"), "seconds": report.duration}
-    if report.outcome == "failed":
+    if outcome in {"failed", "quarantined"}:
         event["longrepr"] = str(report.longrepr)
+        if signature := getattr(report, "failure_signature", None):
+            event["failureSignature"] = signature
     elif report.outcome == "skipped" and isinstance(report.longrepr, tuple):
         event["skipReason"] = report.longrepr[2].removeprefix("Skipped: ")
     _nodes["reports"].setdefault(report.nodeid, []).append(event)
@@ -51,10 +55,11 @@ def pytest_runtest_logreport(report):
             output.write(json.dumps({"nodeid": report.nodeid, **event}) + "\n")
 
 
-def pytest_sessionfinish(session, exitstatus):
+def pytest_sessionfinish(session):
     target = os.environ.get("BALOOT_CI_NODE_RECEIPT")
     if target:
-        Path(target).write_text(json.dumps({**_nodes, "exitstatus": int(exitstatus)}, indent=2) + "\n", encoding="utf-8")
+        receipt = {**_nodes, "exitstatus": int(session.exitstatus)}
+        Path(target).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 
 def split_nodes(nodes: list[str], shard: int, seconds: dict | None = None, shards: int = 4) -> list[str]:
@@ -72,7 +77,7 @@ def split_nodes(nodes: list[str], shard: int, seconds: dict | None = None, shard
     return sorted(groups[shard - 1])
 
 
-def validate_execution(selected: list[str], execution: dict) -> None:
+def validate_execution(selected: list[str], execution: dict, *, allow_quarantine: bool = False) -> None:
     if execution["exitstatus"] or execution["deselected"] or execution["collectionIssues"]:
         raise ValueError("pytest failed, deselected nodes, or skipped/failed collection")
     if sorted(execution["collected"]) != sorted(selected) or set(execution["reports"]) != set(selected):
@@ -80,7 +85,8 @@ def validate_execution(selected: list[str], execution: dict) -> None:
     for node in selected:
         phases = execution["reports"][node]
         if ([event["phase"] for event in phases] != ["setup", "call", "teardown"] or
-                any(event["outcome"] != "passed" or event["xfail"] for event in phases)):
+                any((event["outcome"] != "passed" or event["xfail"])
+                    and not (allow_quarantine and quarantined_call(node, event)) for event in phases)):
             raise ValueError(f"node did not pass exactly once without skipping: {node}")
 
 
@@ -133,9 +139,13 @@ def run_shard(shard: int, output: Path, versioned: bool = False, *, workers: int
         code, collection = _pytest(["--collect-only", *files], output, "collection", collection_limit)
         if code or collection is None or collection["exitstatus"] or collection["deselected"] or collection["collectionIssues"]:
             raise ValueError("heavy collection failed, skipped, or was incomplete")
-        nodes = sorted(collection["collected"])
-        if any(node.split("::", 1)[0] not in files or "::" not in node for node in nodes):
+        if any(node.split("::", 1)[0] not in files or "::" not in node for node in collection["collected"]):
             raise ValueError("collection escaped the configured heavy files")
+        nodes = sorted(collection["collected"])
+        required = {node for node in quarantine_nodes() if node.split("::", 1)[0] in files}
+        if required - set(nodes):
+            raise ValueError("quarantine nodes are missing from the heavy collection")
+        allow_quarantine = os.environ.get("BALOOT_CI_FLAKY_QUARANTINE") == "1"
         selected = split_nodes(nodes, shard, seconds, shards)
         receipt.update(collected=nodes, selected=selected)
         print(f"Heavy shard {shard}: {len(selected)}/{len(nodes)} nodes", flush=True)
@@ -159,7 +169,7 @@ def run_shard(shard: int, output: Path, versioned: bool = False, *, workers: int
                     code, part = result.result()
                     if code or part is None:
                         raise ValueError(f"node worker execution incomplete or failed (exit {code})")
-                    validate_execution(nodes, part)
+                    validate_execution(nodes, part, allow_quarantine=allow_quarantine)
                     execution["collected"].extend(part["collected"])
                     execution["reports"].update(part["reports"])
                 except (OSError, ValueError) as exc:
@@ -167,7 +177,7 @@ def run_shard(shard: int, output: Path, versioned: bool = False, *, workers: int
         receipt["execution"] = execution
         if errors:
             raise ValueError("; ".join(errors))
-        validate_execution(selected, execution)
+        validate_execution(selected, execution, allow_quarantine=allow_quarantine)
         receipt["status"] = "passed"
         return 0
     except (OSError, ValueError) as exc:
@@ -181,7 +191,7 @@ def run_shard(shard: int, output: Path, versioned: bool = False, *, workers: int
 
 
 def validate_union(receipts: list[dict], head: str | None, files: list[str], python: str = "3.13",
-                   seconds: dict | None = None, shards: int = 4) -> dict:
+                   seconds: dict | None = None, shards: int = 4, *, allow_quarantine: bool = False) -> dict:
     if type(shards) is not int or shards < 1 or len(receipts) != shards or {row["shard"] for row in receipts} != set(range(1, shards + 1)):
         raise ValueError("exactly the configured distinct node shard receipts are required")
     nodes = receipts[0]["collected"]
@@ -195,7 +205,7 @@ def validate_union(receipts: list[dict], head: str | None, files: list[str], pyt
         selected = split_nodes(nodes, row["shard"], seconds, shards)
         if row["selected"] != selected:
             raise ValueError("heavy shard assignment differs from the deterministic partition")
-        validate_execution(selected, row["execution"])
+        validate_execution(selected, row["execution"], allow_quarantine=allow_quarantine)
         executed.extend(row["execution"]["reports"])
     if sorted(executed) != nodes:
         raise ValueError("heavy executed union differs from the complete collection")

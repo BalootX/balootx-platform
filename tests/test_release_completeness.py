@@ -185,6 +185,38 @@ def test_release_verifier_has_a_measured_source_suite_budget_and_node_progress(
     assert 'timeout=PYTHON_SUITE_TIMEOUT_SECONDS' in source
 
 
+@pytest.mark.parametrize("available", [False, True])
+def test_release_history_is_host_only_and_docker_uses_the_prerequisite_selector(root, tmp_path, monkeypatch, available):
+    from scripts import verifier_preflight, verify_release, pytest_history
+
+    (tmp_path / "tests").mkdir()
+    file = "tests/test_history_example.py"
+    node = f"{file}::test_historical"
+    (tmp_path / file).write_text(
+        "import pytest\n"
+        "@pytest.mark.requires_private_inputs('BALOOT_SYNTHETIC_HISTORY')\n"
+        "def test_historical(): pass\n"
+        "def test_ordinary(): pass\n", encoding="utf-8",
+    )
+    monkeypatch.setattr(verify_release, "ROOT", tmp_path)
+    monkeypatch.setattr(verifier_preflight, "ROOT", tmp_path)
+    monkeypatch.delenv("BALOOT_SYNTHETIC_HISTORY", raising=False)
+    if available:
+        monkeypatch.setenv("BALOOT_SYNTHETIC_HISTORY", str(tmp_path))
+    source, host_holds = verify_release.source_python_suite()
+    holds = {}
+    container = next(command for command in verifier_preflight.container_suite_commands(holds) if file in command)
+    assert (f"--deselect={node}" in source) is not available
+    assert f"--deselect={node}" in container
+    assert f"--deselect={file}::test_ordinary" not in source + container
+    assert holds == pytest_history.historical_holds(tmp_path, {file}) == {
+        node: "optional history runs only in the host verifier with approved inputs",
+    }
+    assert host_holds == ({} if available else {node: "optional historical input BALOOT_SYNTHETIC_HISTORY is unavailable"})
+    test_target = (root / "Dockerfile").read_text().split("FROM build AS test", 1)[1].split("FROM ", 1)[0]
+    assert "python -m scripts.pytest_history -q" in test_target
+
+
 def test_release_verifier_preserves_structured_failure_tail(
     root: Path, tmp_path: Path
 ):
@@ -694,7 +726,7 @@ def test_archive_file_requires_fresh_expected_node_phases(
     (clean_root / "tests").mkdir(parents=True)
     (clean_root / "scripts").mkdir()
     (clean_root / "ci").mkdir()
-    for name in ("run_archive_pytest_file", "run_heavy_pytest", "run_isolated_pytest", "ci_known_failures"):
+    for name in ("run_archive_pytest_file", "run_heavy_pytest", "run_isolated_pytest", "pytest_history"):
         relative = f"scripts/{name}.py"
         shutil.copyfile(root / relative, clean_root / relative)
     (clean_root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
@@ -732,6 +764,7 @@ def test_archive_file_requires_fresh_expected_node_phases(
 
 def test_archive_file_cannot_pass_without_a_new_execution_receipt(tmp_path, monkeypatch):
     monkeypatch.setattr(verify_archive, "_archive_skip_phases", lambda *_args: {})
+    monkeypatch.setattr(verify_archive, "historical_holds", lambda *_args: {})
     monkeypatch.setattr(verify_archive, "_run_complete", lambda *_args, **_kwargs: {
         "status": "passed", "returnCode": 0,
     })

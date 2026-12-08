@@ -113,7 +113,7 @@ COPY assets/fonts ./assets/fonts
 COPY examples ./examples
 COPY tests ./tests
 ENV BALOOT_NATIVE_LIBRARY=/tmp/native/libbaloot_native.so
-RUN --mount=type=cache,target=/root/.cache/pip wheel_path="$(echo /app/dist/baloot_platform-*.whl)" && python -m pip install --no-cache-dir "${wheel_path}[${VERIFIER_EXTRAS}]" && PYTHONPATH=src pytest -q && ctest --test-dir /tmp/native --output-on-failure
+RUN --mount=type=cache,target=/root/.cache/pip wheel_path="$(echo /app/dist/baloot_platform-*.whl)" && python -m pip install --no-cache-dir "${wheel_path}[${VERIFIER_EXTRAS}]" && PYTHONPATH=src python -m scripts.pytest_history -q && ctest --test-dir /tmp/native --output-on-failure
 
 FROM python-base AS verifier
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked apt-get update && apt-get install -y --no-install-recommends git ffmpeg && rm -rf /var/lib/apt/lists/*

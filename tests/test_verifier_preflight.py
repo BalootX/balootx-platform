@@ -141,7 +141,7 @@ def test_verifier_collects_the_complete_shard_failure_wave(
     monkeypatch.setattr(
         verifier_preflight,
         "container_suite_commands",
-        lambda: (["shard-1"], ["shard-2"], ["shard-3"]),
+        lambda _holds: (["shard-1"], ["shard-2"], ["shard-3"]),
     )
     seen_shards: list[str] = []
 

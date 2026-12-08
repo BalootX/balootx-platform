@@ -21,8 +21,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 try:
+    from scripts.pytest_history import historical_holds
     from scripts.run_isolated_pytest import expected_skip_phases, validate_execution
 except ModuleNotFoundError:
+    from pytest_history import historical_holds
     from run_isolated_pytest import expected_skip_phases, validate_execution
 
 
@@ -373,11 +375,11 @@ def _archive_skip_phases(root: Path, files: set[str], system: str) -> dict:
     return allowed
 
 
-def _validate_archive_file(result: dict, nodes: list[str], allowed: dict) -> None:
+def _validate_archive_file(result: dict, nodes: list[str], allowed: dict, holds=()) -> None:
     if result.get("returnCode") != 0:
         raise ValueError("archive pytest process did not exit successfully")
     execution = result["execution"]
-    deselected = SOURCE_ONLY_NODES.intersection(nodes)
+    deselected = SOURCE_ONLY_NODES.intersection(nodes) | {node for node in nodes if node.split("[", 1)[0] in holds}
     selected = set(nodes) - deselected
     if (execution["exitstatus"] != 0 or not selected
             or sorted(execution["collected"]) != sorted(selected)):
@@ -407,10 +409,11 @@ def validate_archive_python_check(
     if [result["path"] for result in results] != list(plan):
         raise ValueError("archive Python phase receipts do not cover the selected files")
     allowed = _archive_skip_phases(root, set(plan), tools["os"])
+    holds = historical_holds(root, set(plan))
     for result in results:
         if result.get("status") != "passed":
             raise ValueError(f"archive Python file did not pass: {result['path']}")
-        _validate_archive_file(result, plan[result["path"]], allowed)
+        _validate_archive_file(result, plan[result["path"]], allowed, holds)
 
 
 def _run_archive_python_files(
@@ -424,6 +427,7 @@ def _run_archive_python_files(
     started = time.perf_counter()
     allowed = _archive_skip_phases(clean_root, set(plan), os.name)
     for index, (relative_test, nodes) in enumerate(plan.items()):
+        holds = historical_holds(clean_root, {relative_test})
         test_file = Path(relative_test)
         runtime = parent / "python-file-runtimes" / f"{index:03d}-{test_file.stem}"
         runtime.mkdir(parents=True, exist_ok=False)
@@ -450,6 +454,7 @@ def _run_archive_python_files(
             "no:cacheprovider",
             relative_test,
             *(f"--deselect={node}" for node in sorted(SOURCE_ONLY_NODES.intersection(nodes))),
+            *(f"--deselect={node}" for node in holds),
         ]
         environment = {
             "PYTHONPATH": os.pathsep.join(
@@ -486,7 +491,7 @@ def _run_archive_python_files(
         if result["status"] == "passed":
             try:
                 result["execution"] = json.loads(receipt.read_bytes())
-                _validate_archive_file(result, nodes, allowed)
+                _validate_archive_file(result, nodes, allowed, holds)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 result.update(status="failed", receiptError=str(exc))
         results.append(result)
