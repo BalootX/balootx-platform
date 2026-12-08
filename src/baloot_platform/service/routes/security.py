@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -25,6 +26,10 @@ OIDC_SIGN_IN_PATHS = frozenset((SECURITY_PREFIX + OIDC_BEGIN, SECURITY_PREFIX + 
 _OIDC_VERIFY_FAILED = "Unable to verify sign-in. Start a new sign-in and try again."
 
 
+def _callback_request_id(request: Request) -> str:
+    return getattr(request.state, "request_id", None) or uuid4().hex
+
+
 def _verify_oidc_callback(
     attempt: Callable[[], dict[str, Any]], request: Request, *, restart_reply: bool = False,
 ) -> dict[str, Any]:
@@ -32,14 +37,14 @@ def _verify_oidc_callback(
         return attempt()
     except OidcExchangeError as exc:
         log_event(
-            "oidc.exchange_failed", level=logging.WARNING, request_id=request.state.request_id,
+            "oidc.exchange_failed", level=logging.WARNING, request_id=_callback_request_id(request),
             error_type=exc.error_type,
         )
         raise HTTPException(502 if restart_reply else 400, OIDC_RESTART_SIGN_IN) from None
     except (ValueError, RuntimeError) as exc:
         if isinstance(exc, OidcSigningKeyError):
             log_event(
-                "oidc.signing_keys_failed", level=logging.WARNING, request_id=request.state.request_id,
+                "oidc.signing_keys_failed", level=logging.WARNING, request_id=_callback_request_id(request),
                 error_type=type(exc).__name__,
             )
         if restart_reply:
@@ -177,7 +182,7 @@ def build_security_router(
             raise HTTPException(409, "Unable to complete sign-in for this account. Contact support to continue.") from exc
         except Exception as exc:
             log_event(
-                "oidc.link_failed", level=logging.ERROR, request_id=request.state.request_id,
+                "oidc.link_failed", level=logging.ERROR, request_id=_callback_request_id(request),
                 error_type=type(exc).__name__,
             )
             raise HTTPException(503, OIDC_RESTART_SIGN_IN) from None
