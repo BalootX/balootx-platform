@@ -364,24 +364,19 @@ const CupIcon: React.FC = () => (
   <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><path d="M6 9 H24 L21 24 H9Z" style={fill("escalation_red")} /><rect x="6" y="8" width="18" height="3" style={fill("team_us")} /></svg>
 );
 
-const destinationTransform: Record<Seat, string> = {
-  north: "translate(-50%, -82%) rotate(-2deg)",
-  west: "translate(-119%, -49%) rotate(-7deg)",
-  east: "translate(19%, -49%) rotate(7deg)",
-  south: "translate(-50%, -9%) rotate(1deg)",
+// Coordinates are percentages of the card, followed by its rotation in degrees.
+const playedCardPosition: Record<Seat, [number, number, number]> = {
+  north: [-50, -82, -2],
+  west: [-119, -49, -7],
+  east: [19, -49, 7],
+  south: [-50, -9, 1],
 };
-// Leave at least 33 px to the rug edge even at entry on the shorter notice layout.
+// Preserve the rug inset and the clearance from the seat lanes throughout entry.
 const entryOffset: Record<Seat, [number, number]> = {
   north: [0, -54],
-  west: [-44, 0],
-  east: [44, 0],
-  south: [0, 60],
-};
-const collectionOffset: Record<Seat, [number, number]> = {
-  north: [0, -650],
-  west: [-650, 0],
-  east: [650, 0],
-  south: [0, 720],
+  west: [-40, 0],
+  east: [40, 0],
+  south: [0, 52],
 };
 
 export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionFrame: number}> = ({
@@ -740,6 +735,8 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
     ? trickCollectionProgress(lastPlayAge, playbackTiming)
     : 0;
   const collectionEase = Easing.bezier(0.4, 0, 0.2, 1)(collectionProgress);
+  const collectionTravel = reducedMotion ? 0 : collectionEase;
+  const collectionTarget = winner ? playedCardPosition[visualOfActual(winner)] : null;
   const tableOpacity = collectionOpacity(collectionProgress);
   const showProjects = Boolean(layout.show_projects ?? true);
   const projectAnnouncementTrick = Number(layout.project_announcement_trick ?? 1);
@@ -1050,14 +1047,16 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
           {plays.map((play, index) => {
             const entering = isFlagship && index === plays.length - 1 && playProgress < 1;
             const visualSeat = visualOfActual(play.seat);
-            const offset = entryOffset[visualSeat];
-            const collected = collectionOffset[visualOfActual(winner ?? play.seat)];
-            const baseTransform = entering
-              ? `${destinationTransform[visualSeat]} translate(${offset[0] * (1 - playProgress)}px, ${offset[1] * (1 - playProgress)}px) scale(${0.82 + 0.18 * playProgress})`
-              : destinationTransform[visualSeat];
-            const transform = collectionProgress > 0
-              ? `${baseTransform} translate(${reducedMotion ? 0 : collected[0] * collectionEase}px, ${reducedMotion ? 0 : collected[1] * collectionEase}px) scale(${1 - 0.24 * collectionEase})`
-              : baseTransform;
+            const [x, y, angle] = playedCardPosition[visualSeat];
+            const [winnerX, winnerY] = collectionTarget ?? playedCardPosition[visualSeat];
+            const [entryX, entryY] = entryOffset[visualSeat];
+            // Gather into the winner's spot on the rug so cards never sweep through a seat lane.
+            const tableTransform = `translate(${x + (winnerX - x) * collectionTravel}%, ${y + (winnerY - y) * collectionTravel}%) rotate(${angle}deg)`;
+            const flightTransform = entering
+              ? ` translate(${entryX * (1 - playProgress)}px, ${entryY * (1 - playProgress)}px) scale(${0.82 + 0.18 * playProgress})`
+              : "";
+            const shrinkTransform = collectionProgress > 0 ? ` scale(${1 - 0.24 * collectionEase})` : "";
+            const transform = `${tableTransform}${flightTransform}${shrinkTransform}`;
             const winning = winner === play.seat && completedPlayCount % 4 === 0 && collectionProgress < 0.12;
             const answer = replaysFromDeal && ["hold", "continuation"].includes(String(activeTimelineSegment?.stage)) && play.card.id === recommended?.id;
             return <Card key={`${play.seat}-${play.card.id}`} card={play.card} className={`played ${winning ? "is-trick-winner" : ""}${answer ? " is-answer" : ""}`} style={{zIndex: index + 1, transform, opacity: tableOpacity}} />;

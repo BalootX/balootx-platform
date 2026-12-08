@@ -1270,8 +1270,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/media-stage-logs"
           exec >"$RUNNER_TEMP/media-stage-logs/transition-layout.log" 2>&1
           bundle="$RUNNER_TEMP/transition-layout-bundle.json"
+          r8="$RUNNER_TEMP/transition-layout-r8.json"
           fit="$RUNNER_TEMP/media-stage-logs/notice-fit.json"
-          PYTHONPATH="$PWD:$PWD/src" python -P - "$bundle" "$fit" <<'PY'
+          PYTHONPATH="$PWD:$PWD/src" python -P - "$bundle" "$fit" "$r8" <<'PY'
           import json
           from pathlib import Path
           import sys
@@ -1287,9 +1288,12 @@ jobs:
           notice.validate_notice_bundle(bundle, notice.engine_round_result(rules))
           Path(sys.argv[1]).write_text(json.dumps(bundle.to_dict(), ensure_ascii=False), encoding="utf-8")
           Path(sys.argv[2]).write_text(json.dumps(notice.notice_sentence_fit(bundle.value)), encoding="utf-8")
+          r8_fixture = notice.ROOT / "examples/research-r8/research-scenario-v4-single-winner-r8-fbc475685bd8709d-27.json"
+          r8_bundle = notice.build_notice_bundle(rules, profile, fixture=r8_fixture, golden="sun-siri-r8")
+          Path(sys.argv[3]).write_text(json.dumps(r8_bundle.to_dict(), ensure_ascii=False), encoding="utf-8")
           PY
           cd src/baloot_platform/video/remotion
-          node tests/transition-layout.integration.mjs "$bundle" "$RUNNER_TEMP/media-stage-logs/transition-layout" "$fit"
+          node tests/transition-layout.integration.mjs "$bundle" "$RUNNER_TEMP/media-stage-logs/transition-layout" "$fit" "$r8"
       - name: Record render stage status
         if: always()
         timeout-minutes: 1

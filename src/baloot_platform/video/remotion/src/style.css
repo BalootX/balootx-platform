@@ -20,6 +20,7 @@
   --prompt-offset: 106px;
   --viewer-reveal-offset: 86px;
   --hand-top: calc(100% - var(--safe-bottom) - var(--hand-depth));
+  --south-callout-top: calc(var(--hand-top) - 126px);
   --prompt-top: calc(var(--hand-top) - var(--prompt-offset));
   --viewer-reveal-bottom: calc(var(--hand-top) - var(--viewer-reveal-offset));
   /* Leave the east seat row clear even when the viewer name wraps. */
@@ -674,6 +675,15 @@
   align-self: flex-start;
 }
 
+:is(.row-west, .row-east) > :is(.call, .ptray, .project-badge) {
+  max-width: 100%;
+}
+
+:is(.row-west, .row-east) > .call {
+  flex-direction: column;
+  white-space: normal;
+}
+
 /* North and south side items sit in a lane around an invisible copy of the name pill,
    so long names push them outward instead of overlapping. */
 .seat-lane {
@@ -758,6 +768,14 @@
 /* Tray bottom meets the pill-row bottom. */
 .lane-north .ptray {
   align-self: end;
+  max-width: 100%;
+}
+
+.lane-north .lane-end:has(.call-play, .ptray, .project-badge) {
+  max-width: 100%;
+  align-self: end;
+  align-items: start;
+  flex-direction: column;
 }
 
 .lane-spacer {
@@ -1063,7 +1081,7 @@
 }
 
 .canvas > .call-at-south.call-play {
-  bottom: 713px;
+  top: var(--south-callout-top);
   left: 664px;
 }
 
@@ -1135,17 +1153,36 @@
 .ptray-cards {
   display: flex;
   gap: 10px;
+  min-width: 0;
 }
 
 .tray-card {
   width: 64px;
+  min-width: 0;
   height: 90px;
+  object-fit: contain;
   border-radius: 6px;
   box-shadow: 0 4px 10px rgba(0, 0, 0, 0.4);
 }
 
 .ptray.is-dense .tray-card + .tray-card {
   margin-right: -40px;
+}
+
+/* Side projects share the badge row's width with the label above the cards. */
+:is(.row-west, .row-east) > .ptray {
+  flex-direction: column;
+  padding-inline: 10px;
+  gap: 6px;
+}
+
+:is(.row-west, .row-east) .ptray-cards {
+  gap: 6px;
+}
+
+:is(.row-west, .row-east) .tray-card {
+  width: min(56px, calc((var(--side-row-width) - 36px) / 3));
+  height: auto;
 }
 
 .tray-at-north {
@@ -1164,7 +1201,7 @@
 }
 
 .tray-at-south {
-  bottom: 713px;
+  top: var(--south-callout-top);
   right: 72px;
 }
 
