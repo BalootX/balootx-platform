@@ -929,7 +929,7 @@ jobs:
           name: python-affected-results-${{ matrix.python }}
           path: ${{ runner.temp }}/affected/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
 
   python-backend-run:
     # Let the short producers clear capacity before the widest matrix starts.
@@ -979,7 +979,9 @@ jobs:
           pattern: python-{fast-run,backend-run,heavy}-*
           path: ${{ runner.temp }}/python-coverage
           digest-mismatch: error
-      - run: python -P scripts/ci_scope.py coverage "$RUNNER_TEMP/python-coverage"
+      - env:
+          BALOOT_CI_VERIFY_QUARANTINE: '1'
+        run: python -P scripts/ci_scope.py coverage "$RUNNER_TEMP/python-coverage"
 
   media-inputs:
     needs: [plan, python-wheelhouse, ffmpeg-packages]

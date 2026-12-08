@@ -211,7 +211,7 @@ def validate_nightly_results(results: dict) -> None:
         path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 
-def validate_coverage(receipts: Path, head: str, history: dict, event: str) -> dict:
+def validate_coverage(receipts: Path, head: str, history: dict, event: str, *, allow_quarantine: bool = False) -> dict:
     """Verify every shard for the event's Python versions."""
     files = fast_files(history)
     coverage = {}
@@ -231,12 +231,12 @@ def validate_coverage(receipts: Path, head: str, history: dict, event: str) -> d
         coverage[f"backend-{version}"] = validate_union(
             backend, head, sorted(history["versionedNodeShardedFiles"]),
             python=version, seconds=history["nodeSeconds"][version],
-            shards=history["versionedNodeShards"],
+            shards=history["versionedNodeShards"], allow_quarantine=allow_quarantine,
         )
         heavy = [json.loads(path.read_bytes()) for path in receipts.glob(f"python-heavy-{version}-*/receipt.json")]
         coverage[f"heavy-{version}"] = validate_union(
             heavy, head, sorted(node_sharded_files(history)), python=version,
-            seconds=history["heavyNodeSeconds"], shards=HEAVY_SHARDS,
+            seconds=history["heavyNodeSeconds"], shards=HEAVY_SHARDS, allow_quarantine=allow_quarantine,
         )
     return coverage
 
@@ -269,7 +269,8 @@ def main() -> None:
             validate_results(event, results)
     elif mode == "coverage":
         coverage = validate_coverage(Path(sys.argv[2]), os.environ["GITHUB_SHA"],
-                                     json.loads(HISTORY.read_bytes()), os.environ["GITHUB_EVENT_NAME"])
+                                     json.loads(HISTORY.read_bytes()), os.environ["GITHUB_EVENT_NAME"],
+                                     allow_quarantine=os.environ.get("BALOOT_CI_VERIFY_QUARANTINE") == "1")
         print(json.dumps(coverage, indent=2))
     else:
         raise ValueError(f"unknown CI mode: {mode}")

@@ -100,7 +100,7 @@ def quarantine_nodes() -> set[str]:
 
 
 def validate_execution(execution: dict, expected_skips: dict | None = None, *, expected_deselections=(),
-                       required_nodes=()) -> dict:
+                       required_nodes=(), allow_quarantine: bool = False) -> dict:
     if (execution["exitstatus"] not in (0, 1) or execution["collectionIssues"]
             or sorted(execution["deselected"]) != sorted(expected_deselections)):
         raise ValueError("pytest failed, unexpectedly deselected tests, or skipped/failed collection")
@@ -126,7 +126,7 @@ def validate_execution(execution: dict, expected_skips: dict | None = None, *, e
                 if (node in required_nodes or phase not in {"setup", "call"}
                         or expected_skips.get(node) != (phase, event.get("skipReason"))):
                     raise ValueError(f"unexpected pytest skip in {phase}: {node}: {event.get('skipReason')}")
-            elif outcome != "passed" and not quarantined_call(node, event):
+            elif outcome != "passed" and not (allow_quarantine and quarantined_call(node, event)):
                 if not is_known(node, event):
                     raise ValueError(f"incomplete or failed test phases: {node}")
                 known.append(node)
@@ -232,6 +232,7 @@ def run(
     serial = set(serial)
     allowed = expected_skip_phases(available)
     required_nodes = quarantine_nodes()
+    allow_quarantine = os.environ.get("BALOOT_CI_FLAKY_QUARANTINE") == "1"
     planned = schedule(files, history)
     resources = {"beforeAffinity": resource_snapshot()}
     # Descendants inherit this affinity even if a native library ignores thread caps.
@@ -297,7 +298,8 @@ def run(
                         try:
                             required = {node for node in required_nodes if node.split("::", 1)[0] == path}
                             evidence = validate_execution(json.loads(execution.read_text(encoding="utf-8")),
-                                                          allowed, required_nodes=required)
+                                                          allowed, required_nodes=required,
+                                                          allow_quarantine=allow_quarantine)
                             if evidence["callCount"] == 0 and not evidence.get("knownFailures"):
                                 raise ValueError("zero call phases: no tests executed in file")
                         except (OSError, ValueError, KeyError, TypeError) as exc:

@@ -56,7 +56,9 @@ def pytest_runtest_makereport(item, call):
         return report
     if (report.when == "call" and report.failed and call.excinfo is not None
             and not hasattr(report, "wasxfail")):
-        report.failure_signature = flaky_quarantine.failure_signature(call.excinfo.value)
+        report.failure_signature = flaky_quarantine.failure_signature(
+            call.excinfo.value, item.nodeid, call.excinfo.value.__traceback__, item.config.rootpath,
+        )
     row = entries.get(item.nodeid)
     if row is None:
         return report

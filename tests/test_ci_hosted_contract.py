@@ -26,7 +26,7 @@ from ci import review_verdict_poster, tier3
 from scripts import ci_scope
 from scripts import run_heavy_pytest, run_isolated_pytest
 from scripts import run_required_pytest
-from scripts import verify_qa_journey
+from scripts import verify_archive, verify_qa_journey
 import asan_verifier_integration
 
 
@@ -38,12 +38,15 @@ QUARANTINE_REPO = "BalootX/balootx-platform"
 def quarantine_row(node=FLAKY_NODE):
     repo = f"https://github.com/{QUARANTINE_REPO}"
     return {
-        "nodeid": node, "added": "2026-12-01", "expires": "2026-12-15", "bug": f"{repo}/issues/1",
+        "nodeid": node, "added": "2026-12-01", "expires": "2026-12-15", "bug": f"{repo}/issues/1", "bugTriage": 6,
         "reason": {
-            "summary": "Observed both outcomes", "commit": "a" * 40,
+            "kind": "sameCommit", "summary": "Observed both outcomes", "commit": "a" * 40,
             "passedRun": f"{repo}/actions/runs/2", "failedRun": f"{repo}/actions/runs/3",
             "passedArtifact": 4, "failedArtifact": 5,
-            "signature": flaky_quarantine.failure_signature(AssertionError("observed test failure")),
+            "signature": {
+                "exception": "builtins.AssertionError", "messageSha256": sha256(b"observed test failure").hexdigest(),
+                "location": {"nodeid": node, "file": node.split("::")[0], "function": "test_example", "line": 1},
+            },
         },
     }
 
@@ -69,6 +72,7 @@ def quarantine_config(root, tmp_path):
 
 @pytest.mark.parametrize(("change", "error"), [
     ({"bug": None}, "Bug issue"),
+    ({"bugTriage": None}, "publishing App comment ID"),
     ({"bug": "https://github.com/example/project/pull/1"}, "Bug issue"),
     ({"reason": "No run evidence"}, "run links"),
     ({"added": "20261201"}, "UTC date"),
@@ -126,6 +130,30 @@ def test_existing_protected_contracts_are_ineligible(root, tmp_path, quarantine_
         flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
 
 
+def test_concurrency_test_inventory_is_ineligible(root, tmp_path, quarantine_config, monkeypatch):
+    by_file = {
+        file.name: flaky_quarantine.concurrency_tests(file) for file in sorted((root / "tests").glob("test_*.py"))
+    }
+    assert "test_reclaimed_job_rejects_stale_worker_events" in by_file["test_job_leases.py"]
+    assert "test_atomic_checkpoint_retries_while_a_real_reader_denies_delete" in by_file["test_combined_finalist_policy_pilot.py"]
+    synthetic = tmp_path / "tests/test_new.py"
+    synthetic.write_text("def test_ordinary_name(store):\n    assert store.lease_owner is None\n", encoding="utf-8")
+    by_file[synthetic.name] = flaky_quarantine.concurrency_tests(synthetic)
+    assert by_file[synthetic.name] == {"test_ordinary_name"}
+    monkeypatch.setattr(flaky_quarantine, "concurrency_tests", lambda path: by_file[path.name])
+    inventory = [f"tests/{path}::{test}" for path, tests in by_file.items() for test in sorted(tests)]
+    eligible = []
+    for node in inventory:
+        quarantine_config([quarantine_row(node)])
+        try:
+            flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
+        except ValueError as exc:
+            assert "protected" in str(exc), node
+        else:
+            eligible.append(node)
+    assert eligible == []
+
+
 @pytest.mark.parametrize(("day", "mode", "exit_code", "outcome", "summary_status"), [
     (14, "fail", 0, "quarantined", "call failed (non-blocking)"),
     (14, "pass", 0, "passed", "call passed"),
@@ -133,6 +161,7 @@ def test_existing_protected_contracts_are_ineligible(root, tmp_path, quarantine_
     (14, "teardown_failure", 1, "quarantined", "teardown failed"),
     (14, "different_message", 1, "failed", "call failed"),
     (14, "different_type", 1, "failed", "call failed"),
+    (14, "different_site", 1, "failed", "call failed"),
     (14, "empty_message", 1, "failed", "call failed"),
     (14, "call_skip", 1, "skipped", "call skipped"),
     (14, "setup_skip", 1, None, "setup skipped"),
@@ -150,7 +179,6 @@ def test_flaky_quarantine_pytest_execution(
     row = quarantine_row()
     if mode == "invalid":
         row.pop("bug")
-    quarantine_config([row])
     (tmp_path / "conftest.py").write_text(
         "from datetime import date\nfrom functools import partial\nfrom pathlib import Path\n"
         "from ci import flaky_quarantine\n"
@@ -175,9 +203,12 @@ def test_flaky_quarantine_pytest_execution(
     elif mode != "pass":
         exception = "ValueError" if mode == "different_type" else "AssertionError"
         message = {"different_message": "unrelated test failure", "empty_message": ""}.get(mode, "observed test failure")
+        source += f"    if {mode == 'different_site'}:\n        raise AssertionError('observed test failure')\n"
+        row["reason"]["signature"]["location"]["line"] = source.count("\n") + 1
         source += f"    raise {exception}({message!r})\n"
     if mode in {"ordinary_failure", "deselected"}:
         source += "def test_other():\n    assert False, 'ordinary test failure'\n"
+    quarantine_config([row])
     (tmp_path / "tests/test_example.py").write_text(source, encoding="utf-8")
     summary = tmp_path / "summary.md"
     receipt = tmp_path / "execution.json"
@@ -212,6 +243,11 @@ def test_flaky_quarantine_pytest_execution(
         assert "expired" in summary.read_text(encoding="utf-8")
     if outcome == "quarantined":
         assert "QUARANTINED FAILURE" in result.stdout and "observed test failure" in call["longrepr"]
+    if mode == "different_site":
+        signature = row["reason"]["signature"]
+        assert call["failureSignature"]["messageSha256"] == signature["messageSha256"]
+        assert call["failureSignature"]["exception"] == signature["exception"]
+        assert call["failureSignature"]["location"]["line"] != signature["location"]["line"]
     if mode == "ordinary_failure":
         assert "ordinary test failure" in result.stdout
     if mode == "teardown_failure":
@@ -220,14 +256,14 @@ def test_flaky_quarantine_pytest_execution(
         entries = flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
         monkeypatch.setenv(flaky_quarantine.ENABLED, "1")
         monkeypatch.setattr(flaky_quarantine, "load", lambda: entries)
-        assert run_isolated_pytest.validate_execution(execution)["callCount"] == 1
-        run_heavy_pytest.validate_execution([FLAKY_NODE], execution)
+        assert run_isolated_pytest.validate_execution(execution, allow_quarantine=True)["callCount"] == 1
+        run_heavy_pytest.validate_execution([FLAKY_NODE], execution, allow_quarantine=True)
         if outcome == "quarantined":
             entries.clear()
             with pytest.raises(ValueError, match="failed test phases"):
-                run_isolated_pytest.validate_execution(execution)
+                run_isolated_pytest.validate_execution(execution, allow_quarantine=True)
             with pytest.raises(ValueError, match="did not pass"):
-                run_heavy_pytest.validate_execution([FLAKY_NODE], execution)
+                run_heavy_pytest.validate_execution([FLAKY_NODE], execution, allow_quarantine=True)
 
 
 def test_flaky_quarantine_keeps_listed_files_in_scoped_ci(monkeypatch):
@@ -266,6 +302,22 @@ def test_required_quarantine_receipts_reject_missing_calls_and_expected_skips():
         run_isolated_pytest.validate_execution(receipt, skips, required_nodes=[FLAKY_NODE])
 
 
+def test_archive_release_verification_refuses_even_a_matching_quarantined_call(monkeypatch):
+    call = {"phase": "call", "outcome": "quarantined", "xfail": False,
+            "failureSignature": quarantine_row()["reason"]["signature"]}
+    phases = [{"phase": phase, "outcome": "passed", "xfail": False} for phase in ("setup", "teardown")]
+    phases.insert(1, call)
+    execution = {"exitstatus": 0, "collectionIssues": [], "deselected": [],
+                 "collected": [FLAKY_NODE], "reports": {FLAKY_NODE: phases}}
+    monkeypatch.setenv(flaky_quarantine.ENABLED, "1")
+    monkeypatch.setattr(run_isolated_pytest, "quarantined_call", lambda node, event: node == FLAKY_NODE and event == call)
+    assert run_isolated_pytest.validate_execution(execution, allow_quarantine=True)["callCount"] == 1
+    with pytest.raises(ValueError, match="failed test phases"):
+        verify_archive._validate_archive_file({"returnCode": 0, "execution": execution}, [FLAKY_NODE], {})
+    with pytest.raises(ValueError, match="failed test phases"):
+        run_isolated_pytest.validate_execution(execution)
+
+
 def test_quarantine_is_enabled_only_in_workflow_steps_that_schedule_listed_tests(root):
     ci = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
     guard = (root / ".github/workflows/main-fast.yml").read_text(encoding="utf-8")
@@ -274,26 +326,61 @@ def test_quarantine_is_enabled_only_in_workflow_steps_that_schedule_listed_tests
         step.get("env", {}).get(flaky_quarantine.ENABLED) == "1" for step in job.get("steps", [])
     )}
     assert enabled == {"python-fast-run", "python-affected", "python-backend-run", "python-heavy"}
+    verifier = [name for name, job in ci["jobs"].items() if any(
+        step.get("env", {}).get("BALOOT_CI_VERIFY_QUARANTINE") == "1" for step in job.get("steps", [])
+    )]
+    assert verifier == ["python-coverage"]
     assert ci["jobs"]["preflight"]["permissions"] == {"contents": "read", "actions": "read", "issues": "read"}
 
 
-@pytest.mark.parametrize("fault", [
-    None, "wrong_repo", "missing_issue", "wrong_issue_type", "wrong_commit", "wrong_run", "same_outcome",
-    "missing_node", "bad_digest", "unrelated_signature", "wrong_version", "incomplete_receipt", "missing_artifact",
+@pytest.mark.parametrize(("kind", "fault"), [
+    *( ("sameCommit", fault) for fault in (None, "wrong_repo", "missing_issue", "wrong_issue_type",
+       "wrong_commit", "wrong_run", "same_outcome", "missing_node", "bad_digest", "unrelated_signature",
+       "wrong_version", "incomplete_receipt", "missing_artifact", "wrong_triage_author", "wrong_triage_date",
+       "wrong_triage_issue", "missing_triage", "altered_triage") ),
+    ("prRepeat", None), ("prRepeat", "wrong_merge"), ("prRepeat", "wrong_tree"),
+    ("prRepeat", "wrong_pr"), ("prIndependent", None), ("prIndependent", "wrong_workflow"),
+    ("prIndependent", "no_dispatch"),
 ])
-def test_flaky_evidence_verifies_github_issue_run_and_exact_node(monkeypatch, fault):
+def test_flaky_evidence_verifies_github_issue_run_and_exact_node(monkeypatch, kind, fault):
     row = quarantine_row()
     reason = row["reason"]
+    reason["kind"] = kind
     prefix = f"repos/{QUARANTINE_REPO}"
     issue = {"number": 1, "labels": [{"name": "bug"}]}
-    responses = {f"{prefix}/issues/1": issue}
+    triage = {"id": 6, "html_url": f"{row['bug']}#issuecomment-6",
+              "user": {"id": 357558349, "type": "Bot", "login": "tree-publisher[bot]"},
+              "performed_via_github_app": {"slug": "tree-publisher"},
+              "body": flaky_quarantine_evidence._triage_text(1),
+              "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z"}
+    responses = {f"{prefix}/issues/1": issue, f"{prefix}/issues/comments/6": triage}
     for run_id, outcome in ((2, "passed"), (3, "failed")):
         artifact_id = reason[outcome + "Artifact"]
         commit = reason["commit"]
         run = {"id": run_id, "run_attempt": 1, "head_branch": "main", "event": "push",
                "head_repository": {"full_name": QUARANTINE_REPO}, "head_sha": commit,
                "path": ".github/workflows/ci.yml", "status": "completed",
-               "conclusion": "success" if outcome == "passed" else "failure"}
+               "conclusion": "success" if outcome == "passed" else "failure", "repository": {"id": 123}}
+        tested = commit
+        if kind != "sameCommit":
+            base = "b" * 40
+            tested = str(run_id) * 40
+            tree = ("a" if fault == "wrong_tree" and outcome == "passed" else "c") * 40
+            parents = [{"sha": base}, {"sha": commit}]
+            if fault == "wrong_merge" and outcome == "passed":
+                parents.reverse()
+            responses[f"{prefix}/commits/{tested}"] = {"sha": tested, "commit": {"tree": {"sha": tree}}, "parents": parents}
+            if kind == "prRepeat" or outcome == "failed":
+                run["event"] = "pull_request"
+                run["pull_requests"] = [{"number": 17 if fault == "wrong_pr" and outcome == "passed" else 18,
+                                         "head": {"sha": commit}, "base": {"sha": base, "ref": "main", "repo": {"id": 123}}}]
+            else:
+                run["event"] = "push" if fault == "no_dispatch" else "workflow_dispatch"
+                run["head_sha"] = tested
+                responses[f"{prefix}/contents/.github/workflows/ci.yml?ref={base}"] = {"sha": "e" * 40}
+                responses[f"{prefix}/contents/.github/workflows/ci.yml?ref={tested}"] = {
+                    "sha": ("f" if fault == "wrong_workflow" else "e") * 40,
+                }
         phases = [{"phase": phase, "outcome": "passed", "xfail": False} for phase in ("setup", "call", "teardown")]
         phases[1]["outcome"] = outcome
         if outcome == "failed":
@@ -307,7 +394,7 @@ def test_flaky_evidence_verifies_github_issue_run_and_exact_node(monkeypatch, fa
         python = "3.13.4" if outcome == "failed" and fault == "wrong_version" else "3.13.3"
         receipt = {"exitstatus": int(outcome == "failed"), "collected": [FLAKY_NODE],
                    "deselected": [], "collectionIssues": [], "reports": {FLAKY_NODE: phases},
-                   "provider": {"head": commit, "runId": str(run_id), "runAttempt": "1",
+                   "provider": {"head": tested, "runId": str(run_id), "runAttempt": "1",
                                 "job": "python-fast-run", "python": python}}
         if fault == "missing_node":
             receipt["reports"].clear()
@@ -319,14 +406,14 @@ def test_flaky_evidence_verifies_github_issue_run_and_exact_node(monkeypatch, fa
         responses[f"{prefix}/actions/runs/{run_id}"] = run
         responses[path] = {"id": artifact_id, "expired": False, "name": "python-fast-run-3.13-1",
                            "size_in_bytes": len(zip_bytes), "digest": "sha256:" + sha256(zip_bytes).hexdigest(),
-                           "workflow_run": {"id": run_id, "head_sha": commit}}
+                           "workflow_run": {"id": run_id, "head_sha": run["head_sha"]}}
         responses[f"{path}/zip"] = zip_bytes
     if fault == "wrong_repo":
         row["bug"] = "https://github.com/example/project/issues/1"
     elif fault == "missing_issue":
         responses.pop(f"{prefix}/issues/1")
     elif fault == "wrong_issue_type":
-        issue["labels"].clear()
+        issue["pull_request"] = {}
     elif fault == "wrong_commit":
         responses[f"{prefix}/actions/runs/3"]["head_sha"] = "b" * 40
     elif fault == "wrong_run":
@@ -335,6 +422,16 @@ def test_flaky_evidence_verifies_github_issue_run_and_exact_node(monkeypatch, fa
         responses[f"{prefix}/actions/artifacts/5"]["digest"] = "sha256:" + "0" * 64
     elif fault == "missing_artifact":
         responses.pop(f"{prefix}/actions/artifacts/5")
+    elif fault == "wrong_triage_author":
+        triage["user"]["id"] = 49699333
+    elif fault == "wrong_triage_date":
+        triage.update(created_at="2026-11-30T00:00:00Z", updated_at="2026-11-30T00:00:00Z")
+    elif fault == "wrong_triage_issue":
+        triage["html_url"] = f"https://github.com/{QUARANTINE_REPO}/issues/7#issuecomment-6"
+    elif fault == "altered_triage":
+        triage["updated_at"] = "2026-12-01T01:00:00Z"
+    elif fault == "missing_triage":
+        responses.pop(f"{prefix}/issues/comments/6")
 
     def fake_api(path, *, binary=False):
         if path not in responses:
@@ -349,6 +446,29 @@ def test_flaky_evidence_verifies_github_issue_run_and_exact_node(monkeypatch, fa
             flaky_quarantine_evidence.verify({FLAKY_NODE: row}, QUARANTINE_REPO)
     else:
         flaky_quarantine_evidence.verify({FLAKY_NODE: row}, QUARANTINE_REPO)
+
+
+@pytest.mark.parametrize(("field", "value"), [(None, None), ("kind", {"name": "Task"}),
+                                              ("priority", {"name": "Normal"}), ("owner", None), ("due", None)])
+def test_triage_attestation_reads_authoritative_board_fields(root, monkeypatch, field, value):
+    item = {"project": {"number": 1, "owner": {"login": "BalootX"}}, "kind": {"name": "Bug"},
+            "priority": {"name": "High"}, "owner": {"text": "synthetic-owner"}, "due": {"date": "2026-12-14"}}
+    if field:
+        item[field] = value
+
+    def fake_api(path, *, fields):
+        assert path == "graphql" and "issue=1" in fields
+        items = {"nodes": [item], "pageInfo": {"hasNextPage": False}}
+        return {"data": {"repository": {"issue": {"projectItems": items}}}}
+
+    monkeypatch.setattr(flaky_quarantine_evidence, "api", fake_api)
+    if field:
+        with pytest.raises(ValueError, match="High Bug with Owner and Due"):
+            flaky_quarantine_evidence.board_attestation(QUARANTINE_REPO, 1, root)
+    else:
+        assert flaky_quarantine_evidence.board_attestation(QUARANTINE_REPO, 1, root) == (
+            "Flaky quarantine triage v1: issue #1 is a High Bug with Owner and Due set."
+        )
 
 
 NO_QA_JOURNEY = "(!inputs.qa-journey || inputs.qa-journey == 'none')"

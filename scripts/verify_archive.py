@@ -382,7 +382,7 @@ def _validate_archive_file(result: dict, nodes: list[str], allowed: dict) -> Non
     if (execution["exitstatus"] != 0 or not selected
             or sorted(execution["collected"]) != sorted(selected)):
         raise ValueError("archive pytest collection differs from the packaged inventory")
-    validate_execution(execution, allowed, expected_deselections=deselected)
+    validate_execution(execution, allowed, expected_deselections=deselected, allow_quarantine=False)
 
 
 def validate_archive_python_check(
