@@ -951,7 +951,7 @@ def test_hosted_ci_contract(root):
     assert jobs["plan"]["if"] == jobs["preflight"]["if"]
     eligible = "(needs.scheduled-slot.result == 'skipped' || needs.scheduled-slot.outputs.slot)"
     full_inputs = "!inputs.viewer-seat-proof && " + NO_QA_JOURNEY
-    assert jobs["plan"]["if"] == "${{ !cancelled() && " + eligible + " && " + full_inputs + " }}"
+    assert " ".join(jobs["plan"]["if"].split()) == "${{ !cancelled() && " + eligible + " && " + full_inputs + " }}"
     assert jobs["plan"]["steps"][0]["with"]["fetch-depth"] == 2
     assert jobs["plan"]["steps"][-1]["env"] == {
         "PR_BASE": "${{ github.event.pull_request.base.sha }}",
@@ -997,7 +997,7 @@ def test_hosted_ci_contract(root):
     assert set(jobs) == expected_producers | {
         "ci-gate", "viewer-seat-proof", "qa-journey", "dev-runtime",
     }
-    assert jobs["ci-gate"]["if"] == "${{ always() && " + eligible + " && " + full_inputs + " }}"
+    assert " ".join(jobs["ci-gate"]["if"].split()) == "${{ always() && " + eligible + " && " + full_inputs + " }}"
     assert jobs["ci-gate"]["permissions"] == {"contents": "read", "pull-requests": "read"}
     review_step = next(step for step in jobs["ci-gate"]["steps"] if "GH_TOKEN" in step.get("env", {}))
     assert review_step["if"] == (
