@@ -129,7 +129,8 @@
         : !bound ? "POST_DOCUMENT_MISMATCH"
         : !desktop ? "TOUCH_SESSION" : null;
       return {
-        status: reason ? "HOLD" : "READY", reason, version, deadline_sha256, admit_margin_ms, target,
+        status: reason ? "HOLD" : "READY", reason, version, deadline_sha256, admit_margin_ms,
+        target: target ? {tab_id: target.tab_id, document_id: target.document_id, target_id: target.target_id} : null,
         expected_frames, armed_frames,
         expected_targets, armed_targets: armed_targets.sort(), max_touch_points, touch_emulation,
         post_frame_id, post_target_id: frames.get(post_frame_id)?.target_id ?? null,

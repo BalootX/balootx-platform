@@ -1,5 +1,6 @@
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
+import {readFileSync} from 'node:fs';
 import {expect, test, type Frame, type Locator, type Page} from '@playwright/test';
 
 const deadlineUtc = '2040-01-01T00:00:10Z';
@@ -14,8 +15,10 @@ type Target = {tab_id: string; document_id: string; target_id: string};
 type GuardEvent = {type: string; state: string; reason: string | null; blocked: boolean; remaining_ms: number; phase?: string};
 type Snapshot = {
   status: 'READY' | 'HOLD';
+  reason: string | null;
   version: number;
   deadline_sha256: string;
+  deadline_ms: number | null;
   admit_margin_ms: number;
   target: Target;
   expected_frames: string[];
@@ -28,6 +31,38 @@ type Snapshot = {
   max_touch_points: number;
   touch_emulation: boolean;
 };
+
+const sharedFixtures = new URL('../../../../../tests/fixtures/publishing_cutoff_handshake/', import.meta.url);
+
+function expectSharedHandshake(current: Snapshot, filename: string) {
+  const expected = JSON.parse(readFileSync(new URL(filename, sharedFixtures), 'utf8')) as Snapshot;
+  // Alias Chromium-generated IDs while preserving the independently compared frame and target relationships.
+  const frameIds = new Map(current.expected_frames.filter(key => !key.startsWith(`${current.post_frame_id}/`))
+    .map((key, index) => [key, `frame-${index + 1}/loader`]));
+  for (const key of current.expected_frames) {
+    if (key.startsWith(`${current.post_frame_id}/`)) frameIds.set(key, 'post-frame/loader');
+  }
+  const targetIds = new Map([
+    [current.target.tab_id, 'top-target'], [current.post_target_id, 'post-target'],
+  ]);
+  for (const target of current.expected_targets) {
+    if (!targetIds.has(target)) targetIds.set(target, 'embedded-target');
+  }
+  expect({
+    ...current,
+    expected_frames: current.expected_frames.map(key => frameIds.get(key)).sort(),
+    armed_frames: current.armed_frames.map(key => frameIds.get(key)).sort(),
+    expected_targets: current.expected_targets.map(key => targetIds.get(key)).sort(),
+    armed_targets: current.armed_targets.map(key => targetIds.get(key)).sort(),
+    post_frame_id: current.post_frame_id && 'post-frame',
+    post_target_id: current.post_target_id && 'post-target',
+    post_control_id: current.post_control_id && 'post-control',
+    target: {
+      tab_id: targetIds.get(current.target.tab_id), document_id: current.target.document_id && 'post-document',
+      target_id: current.target.target_id === current.post_control_id ? 'post-control' : 'stale-control',
+    },
+  }).toEqual({...expected, admit_margin_ms: filename.includes('/margin-') ? expected.admit_margin_ms : margin});
+}
 type CutoffHost = {
   readCutoffHandshake(page: Page, options: {
     target: Target; postControl: Locator; version: number; deadline_sha256: string;
@@ -308,6 +343,7 @@ test('blocks keyboard, synthetic touch, alternate click and both form methods', 
 test('counts Chromium OOPIF targets, binds the Post frame and re-arms on navigation', async ({page}) => {
   const frame = await openFixture(page);
   const before = await arm(page, frame);
+  expectSharedHandshake(before, 'valid.json');
   expect(before).toMatchObject({
     version: 1, deadline_sha256: digest, admit_margin_ms: margin, max_touch_points: 0, touch_emulation: false,
   });
@@ -383,6 +419,7 @@ test('allows desktop only and holds independently for capability or configured e
   expect(await snapshot(page, frame)).toMatchObject({status: 'READY', max_touch_points: 0, touch_emulation: false});
   const emulated = await snapshot(page, frame, {touch_emulation: true});
   expect(emulated).toMatchObject({status: 'HOLD', max_touch_points: 0, touch_emulation: true});
+  expectSharedHandshake(emulated!, 'invalid/touch-emulated.json');
   expect(await host.authorizeCutoffTarget(postButton(frame), emulated, token)).toBe(false);
 
   const context = await browser.newContext({hasTouch: true});
@@ -407,6 +444,7 @@ for (const invalid of [0, 30_001]) {
     const frame = await openFixture(page, false, script);
     const current = await snapshot(page, frame, {admit_margin_ms: invalid});
     expect(current).toMatchObject({status: 'HOLD', reason: 'ADMISSION_POLICY_MISMATCH'});
+    expectSharedHandshake(current!, invalid === 0 ? 'invalid/margin-zero.json' : 'invalid/margin-over-cap.json');
     expect(await host.authorizeCutoffTarget(postButton(frame), current, token)).toBe(false);
   });
 }
@@ -419,6 +457,8 @@ test('rejects another Post control in the same document', async ({page}) => {
   expect(await host.authorizeCutoffTarget(other, current, token)).toBe(false);
   await postButton(frame).evaluate(node => node.replaceWith(node.cloneNode(true)));
   expect(await host.authorizeCutoffTarget(postButton(frame), current, token)).toBe(false);
+  const stale = await snapshot(page, frame, {target_id: current!.target.target_id});
+  expectSharedHandshake(stale!, 'invalid/stale-control.json');
   const fresh = await arm(page, frame);
   expect(fresh.target.document_id).toBe(current!.target.document_id);
   expect(fresh.post_control_id).not.toBe(current!.post_control_id);
