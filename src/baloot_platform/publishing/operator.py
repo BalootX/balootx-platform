@@ -364,6 +364,8 @@ class PublishingPorts:
     grants: ProtectedGrantAuthority
     # Commit and read back the gate receipt under the independently verified execution pin.
     retain_execution_receipt: Callable[[LedgerUpdate, bytes], str]
+    # Return the update digest after the protected receipt service confirms durable UNKNOWN intake.
+    retain_unknown_receipt: Callable[[LedgerUpdate], str]
     # Both ports bind their receipts to the immutable hold digest.
     owner_cleared: Callable[[DayHold], bool]
     notify_master: Callable[[DayHold], bool]
@@ -468,7 +470,8 @@ def _has_capabilities(ports: PublishingPorts) -> bool:
         ports.dispatch_evidence, ports.post_evidence, ports.observe_read_only, getattr(ports.writer, "check_ready", None),
         getattr(ports.writer, "compare_and_append", None), getattr(ports.writer, "readback", None),
         getattr(ports.grants, "current_head_sha256", None), getattr(ports.grants, "read_verified", None),
-        ports.retain_execution_receipt, ports.owner_cleared, ports.notify_master, ports.revoke_grant, ports.alert,
+        ports.retain_execution_receipt, ports.retain_unknown_receipt,
+        ports.owner_cleared, ports.notify_master, ports.revoke_grant, ports.alert,
     ))
 
 
@@ -707,6 +710,24 @@ def _post_ack_hold(slot: LockedSlot, ports: PublishingPorts, intent: Intent) -> 
     return None if saved["clear"] else "ACCOUNT_HEALTH_HOLD"
 
 
+def _retain_unknown_receipt(slot: LockedSlot, ports: PublishingPorts, intent: Intent, terminal: Terminal) -> bool:
+    if terminal.status != "UNKNOWN":
+        return True
+    update = LedgerUpdate(intent, terminal, None)
+    update_sha = update.sha256
+    mark = {"update_sha256": update_sha}
+    try:
+        saved = slot.read("custody-unknown-intake")
+        if saved is None:
+            confirmed = ports.retain_unknown_receipt(update)
+            if type(confirmed) is not str or confirmed != update_sha:
+                return False
+            saved = slot.commit_once("custody-unknown-intake", mark).value
+        return saved == mark
+    except Exception:
+        return False
+
+
 def _resume(
     slot: LockedSlot, account: LockedSlot, ports: PublishingPorts, intent: Intent, terminal: Terminal | None,
 ) -> PublishResult:
@@ -734,17 +755,23 @@ def _resume(
     except Exception:
         reason = late_reason or "NATIVE_EVIDENCE_READBACK_UNCERTAIN"
         terminal = terminal or record_outcome(slot, intent, None, now, force_unknown=reason)
+        if not _retain_unknown_receipt(slot, ports, intent, terminal):
+            custody_status = "UNKNOWN"
         return PublishResult(terminal, custody_status=custody_status, hold_reason=reason, day_hold=day_hold)
     if terminal is None:
         terminal = record_outcome(slot, intent, None, now, force_unknown=late_reason or "INTERRUPTED_AFTER_INTENT")
+    intake_verified = _retain_unknown_receipt(slot, ports, intent, terminal)
+    if not intake_verified:
+        custody_status = "UNKNOWN"
     try:
         evidence = terminal.evidence
         withdrawal = (evidence is None or evidence.native_presses != 0) and _withdrawal(slot, intent, ports.approval)
         if terminal.status == "UNKNOWN":
             resolution = reconcile_unknown(slot, intent, ports.observe_read_only, lambda: _stamp(ports.clock))
-            if resolution is None:
+            if resolution is None or not intake_verified:
                 return PublishResult(
-                    terminal, custody_status=custody_status, hold_reason=late_reason or terminal.reason, day_hold=day_hold,
+                    terminal, resolution, custody_status=custody_status,
+                    hold_reason=late_reason or terminal.reason, day_hold=day_hold,
                 )
             health_hold = _post_ack_hold(slot, ports, intent) if resolution.status == "CONFIRMED" else None
             result = _write_custody(
@@ -890,13 +917,14 @@ def _dispatch(
         forced = "LATE_POSSIBLE"
     terminal = record_outcome(slot, intent, evidence, _stamp(ports.clock), force_unknown=forced)
     if terminal.status == "UNKNOWN":
+        custody_status = "NOT_REQUESTED" if _retain_unknown_receipt(slot, ports, intent, terminal) else "UNKNOWN"
         if terminal.evidence is not None and terminal.evidence.acknowledged is True:
             try:
                 _post_ack_hold(slot, ports, intent)
             except Exception:
                 reason = "LATE_POSSIBLE" if late else "ACCOUNT_HEALTH_UNCERTAIN"
-                return PublishResult(terminal, hold_reason=reason, day_hold=day_hold)
-        return PublishResult(terminal, hold_reason=terminal.reason, day_hold=day_hold)
+                return PublishResult(terminal, custody_status=custody_status, hold_reason=reason, day_hold=day_hold)
+        return PublishResult(terminal, custody_status=custody_status, hold_reason=terminal.reason, day_hold=day_hold)
     try:
         reason = _post_ack_hold(slot, ports, intent) if terminal.status == "CONFIRMED" else terminal.reason
     except Exception:

@@ -110,6 +110,7 @@ class Harness:
         self.writer = FixtureCustody()
         self.execution_receipts = []
         self.staged_updates = {}
+        self.unknown_receipts = {}
         self.gate_calls = 0
         self.mode = "success"
         self.native_calls = 0
@@ -253,6 +254,11 @@ class Harness:
         self.staged_updates[update.sha256] = update
         return sha256(committed).hexdigest()
 
+    def retain_unknown_receipt(self, update):
+        assert update.terminal.status == "UNKNOWN" and update.reconciliation is None
+        assert self.unknown_receipts.setdefault(update.sha256, update) == update
+        return update.sha256
+
     def notify_master(self, hold):
         self.master_alerts.add(hold.sha256)
         return True
@@ -282,6 +288,7 @@ class Harness:
                 master_issuer_sha256="3" * 64, current_head_sha256=self.grant_head, read_verified=self.read_grant,
             ),
             retain_execution_receipt=self.retain_execution_receipt,
+            retain_unknown_receipt=self.retain_unknown_receipt,
             owner_cleared=lambda hold: hold.sha256 in self.owner_clearances, notify_master=self.notify_master,
             revoke_grant=self.revoke, alert=self.alert,
         )
@@ -411,7 +418,9 @@ def test_denied_admission_has_zero_native_invocations(tmp_path, case):
     assert harness.native_calls == 0
 
 
-@pytest.mark.parametrize("missing", ["approval", "check_account_health", "dispatch_once", "writer", "revoke_grant"])
+@pytest.mark.parametrize("missing", [
+    "approval", "check_account_health", "dispatch_once", "writer", "revoke_grant", "retain_unknown_receipt",
+])
 def test_missing_required_capability_holds_before_dispatch(tmp_path, missing):
     harness = Harness(tmp_path)
     result = harness.run(**{missing: None})
@@ -557,6 +566,42 @@ def test_lost_writer_ack_holds_until_exact_readback_without_replay(tmp_path, mon
     harness.writer.readable = True
     assert harness.run().custody_verified
     assert harness.native_calls == harness.writer.calls == 1
+
+
+@pytest.mark.parametrize("failure", ["lost-ack", "wrong-update"])
+def test_native_unknown_reopens_original_protected_intake_without_ledger_append(tmp_path, failure):
+    harness = Harness(tmp_path)
+    harness.mode = "ack_lost"
+
+    def missing_ack(update):
+        harness.retain_unknown_receipt(update)
+        if failure == "lost-ack":
+            raise OSError("injected lost intake acknowledgement")
+        return "0" * 64
+
+    held = harness.run(retain_unknown_receipt=missing_ack)
+    assert held.terminal.status == "UNKNOWN" and held.custody_status == "UNKNOWN"
+    assert (harness.schedule.intent_id, "CUSTODY_UNKNOWN") in harness.alerts
+    original, = harness.unknown_receipts.values()
+    assert original.terminal == held.terminal and original.reconciliation is None
+    with harness.state.lock(harness.schedule.intent_id) as slot:
+        assert slot.read("custody-unknown-intake") is None
+
+    harness.resolve_read_only = True
+    unresolved = harness.run(retain_unknown_receipt=missing_ack)
+    assert unresolved.reconciliation.status == "CONFIRMED" and unresolved.custody_status == "UNKNOWN"
+    assert not harness.staged_updates
+    recovered = harness.run()
+    assert recovered.terminal == held.terminal and recovered.reconciliation == unresolved.reconciliation
+    assert list(harness.unknown_receipts.values()) == [original]
+    with harness.state.lock(harness.schedule.intent_id) as slot:
+        assert slot.read("custody-unknown-intake") == {"update_sha256": original.sha256}
+
+    def repeated_delivery(_):
+        pytest.fail("the verified UNKNOWN receipt was sent again")
+
+    assert harness.run(retain_unknown_receipt=repeated_delivery).terminal == held.terminal
+    assert harness.native_calls == 1 and harness.writer.calls == 0
 
 
 @pytest.mark.parametrize("next_slot_utc", ["2030-01-01T13:00:00Z", "2030-01-02T12:00:00Z"])
@@ -827,6 +872,16 @@ def test_standing_gate_uses_writer_golden_stdout(tmp_path, case_name, expected, 
     assert (result.admission is not None) == (expected == "ADMITTED")
 
 
+@pytest.mark.parametrize("observation", [
+    "2030-01-01T12:00:00Z", "2030-01-01T12:00:00.12345Z", "2030-01-01T12:00:00.1234567Z",
+    "2030-01-01T12:00:00.123456+00:00",
+])
+def test_standing_gate_request_requires_six_fractional_utc_digits(tmp_path, observation):
+    valid = gate_request_for(Harness(tmp_path))
+    with pytest.raises(ValueError):
+        replace(valid, studio_observed_at_utc=observation)
+
+
 @pytest.mark.parametrize(("exit_status", "expected"), [(2, "REFUSED"), (3, "UNCERTAIN"), (4, "ABSENT")])
 def test_standing_gate_command_holds_and_readback_absence(tmp_path, exit_status, expected):
     harness = Harness(tmp_path)
@@ -949,6 +1004,7 @@ def test_uncertain_gate_release_holds_durably_and_retains_original_readback(tmp_
     }
     assert harness.run().terminal == publication.terminal
     assert len(invocations) == 2 and harness.writer.calls == 0
+    assert not harness.unknown_receipts
 
 
 def test_gate_crash_blocks_next_slot_before_an_old_intent_is_reopened(tmp_path):
