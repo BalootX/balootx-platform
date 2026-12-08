@@ -46,14 +46,26 @@ def _run(
     subprocess.run(command, cwd=cwd, env=merged, check=True)
 
 
-def _clean_python_staging() -> None:
-    for path in (
-        ROOT / "build/lib",
-        *sorted((ROOT / "build").glob("bdist.*")),
-        ROOT / "src/baloot_platform.egg-info",
-        ROOT / "baloot_platform.egg-info",
-    ):
-        shutil.rmtree(path, ignore_errors=True)
+def _snapshot_packaging_inputs(destination: Path) -> None:
+    source_files = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "src/"],
+        cwd=ROOT,
+    )
+    required = (Path("pyproject.toml"), Path("LICENSE"), Path("THIRD-PARTY-NOTICES"))
+    paths = set(required)
+    paths.update(Path(os.fsdecode(name)) for name in source_files.split(b"\0") if name)
+    root = ROOT.resolve()
+    for relative in sorted(paths):
+        source = root / relative
+        if source.is_symlink() or not source.resolve().is_relative_to(root):
+            raise RuntimeError(f"packaging input escapes the source checkout: {relative}")
+        if not source.exists() and relative not in required:
+            continue  # A tracked deletion is part of the current working tree.
+        if not source.is_file():
+            raise RuntimeError(f"packaging input is not a regular file: {relative}")
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
 
 
 def _install_wheel(python: Path, wheel: Path, *, cwd: Path) -> None:
@@ -93,9 +105,13 @@ def main() -> None:
     }
     with tempfile.TemporaryDirectory(prefix="baloot-wheel-pair-") as temporary:
         pair_root = Path(temporary)
+        first_source, second_source = pair_root / "source-a", pair_root / "source-b"
+        _snapshot_packaging_inputs(first_source)
+        if _source_identity() != source_identity:
+            raise RuntimeError("source checkout changed while copying packaging inputs")
+        shutil.copytree(first_source, second_source)
         wheels: list[Path] = []
-        for label in ("a", "b"):
-            _clean_python_staging()
+        for label, source in (("a", first_source), ("b", second_source)):
             destination = pair_root / label
             destination.mkdir()
             _run(
@@ -110,6 +126,7 @@ def main() -> None:
                     "-w",
                     str(destination),
                 ],
+                cwd=source,
                 environment=environment,
             )
             wheel = next(destination.glob(f"baloot_platform-{VERSION}-*.whl"))
