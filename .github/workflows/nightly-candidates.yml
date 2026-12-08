@@ -55,7 +55,9 @@ jobs:
       - name: Install the locked Remotion dependencies
         timeout-minutes: 3
         working-directory: src/baloot_platform/video/remotion
-        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+        run: |
+          (cd "$GITHUB_WORKSPACE" && python -B -c 'from scripts.render_kickoff import project_nightly_checkout; project_nightly_checkout()')
+          npm ci --omit=dev --ignore-scripts --no-audit --no-fund
       - &ffmpeg-cache
         id: ffmpeg-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -150,6 +152,7 @@ jobs:
           digest-mismatch: error
       - name: Seal and verify the candidate pool
         run: |
+          python -B -c 'from scripts.render_kickoff import project_nightly_checkout; project_nightly_checkout()'
           python -m pip install .
           python -B -P scripts/nightly_candidates.py \
             --run-id "$GITHUB_RUN_ID" --source "$GITHUB_SHA" \

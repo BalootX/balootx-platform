@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 from functools import partial
 import json
 import os
@@ -51,12 +52,18 @@ def load_policy() -> dict:
     return policy
 
 
-def nightly_pool_path_matches(name: str, paths: list[str]) -> bool:
-    """Match a changed Git path against the validated nightly pickup policy."""
-    basename = name.rsplit("/", 1)[-1]
-    return any(
-        basename == path[3:] if path.startswith("**/") else name == path or name.startswith(f"{path}/")
+def source_path_is_excluded(name: str, paths: list[str]) -> bool:
+    """Apply the reviewed exclusions, preserving checkout attributes."""
+    return name.rsplit("/", 1)[-1] != ".gitattributes" and any(
+        name.count("/") == path.count("/") and fnmatchcase(name, path)
+        if "*" in path else name == path or name.startswith(f"{path}/")
         for path in paths
+    )
+
+
+def nightly_change_is_excluded(change: str, names: list[str], paths: list[str]) -> bool:
+    return bool(names) and change in ("modified", "removed", "changed", "unchanged") and all(
+        source_path_is_excluded(name, paths) for name in names
     )
 
 
@@ -88,7 +95,10 @@ class RenderSourceTreeMismatch(ValueError):
     pass
 
 
-def git(checkout: Path, *args: str, timeout: int, outside_repository: bool = False) -> str:
+def git(
+    checkout: Path, *args: str, timeout: int, outside_repository: bool = False,
+    input_text: str | None = None,
+) -> str:
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     env.update(
         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
@@ -104,12 +114,38 @@ def git(checkout: Path, *args: str, timeout: int, outside_repository: bool = Fal
             check=True,
             capture_output=True,
             text=True,
+            input=input_text,
             timeout=timeout,
         ).stdout.strip()
     except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
         if args[:2] == ("diff", "--quiet") and isinstance(exc, subprocess.CalledProcessError) and exc.returncode == 1:
             raise RenderContentMismatch("render source differs from public main; repin and rebuild") from exc
         raise ValueError(f"cannot verify render source with git {args[0]}") from exc
+
+
+def project_nightly_checkout(checkout: Path = TRUSTED_ROOT) -> None:
+    """Keep excluded files out of the hosted producer's working tree."""
+    policy = read_object(POLICY, "render kickoff policy")
+    schema = read_object(POLICY_SCHEMA, "render kickoff policy schema")
+    path_pattern = schema["$defs"]["repositoryPath"]["pattern"]
+    paths = policy["excludedPaths"]
+    if not isinstance(paths, list) or not all(
+        isinstance(path, str) and re.fullmatch(path_pattern, path) for path in paths
+    ):
+        raise ValueError("render kickoff policy has invalid source exclusions")
+
+    local_git = partial(git, checkout, timeout=policy["gitTimeoutSeconds"]["local"])
+    names = (entry.split("\t", 1)[1] for entry in local_git("ls-files", "--stage", "-z").split("\0") if entry)
+    excluded = sorted({name for name in names if source_path_is_excluded(name, paths)})
+    if any("\r" in name or "\n" in name for name in excluded):
+        raise ValueError("nightly checkout contains an exclusion that Git cannot encode")
+    # Sparse checkout patterns are rooted at the worktree and omit only
+    # the tracked files selected above. Leave the commit and index tree intact.
+    escapes = str.maketrans({char: "\\" + char for char in "\\*?[] "})
+    patterns = ["/*", *(f"!/{name.translate(escapes)}" for name in excluded)]
+    local_git("sparse-checkout", "set", "--no-cone", "--stdin", input_text="\n".join(patterns) + "\n")
+    if any(os.path.lexists(checkout / name) for name in excluded):
+        raise ValueError("excluded files remain in the nightly checkout")
 
 
 def verify_checkout(checkout: Path, source_head: str, source_tree: str, *, timeout: int) -> None:
@@ -181,7 +217,9 @@ def verify_source_freshness(
     if not isinstance(source_tree, str) or not SOURCE_SHA.fullmatch(source_tree):
         raise RenderSourceTreeMismatch("render source requires a full tree ID")
     timeouts = policy["gitTimeoutSeconds"]
-    paths = [".", *(f":(exclude,top,literal){path}" for path in policy["excludedPaths"])]
+    paths = [".", *(
+        f":(exclude,top,{'glob' if '*' in path else 'literal'}){path}" for path in policy["excludedPaths"]
+    )]
     local_git = partial(git, checkout, timeout=timeouts["local"])
     if local_git("rev-parse", "--is-shallow-repository") != "false":
         raise ValueError("render kickoff requires a complete Git history")

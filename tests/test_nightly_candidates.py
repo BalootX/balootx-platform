@@ -252,10 +252,25 @@ def github_comparison(source, main, source_tree):
         "merge_base_commit": {"sha": source},
         "commits": [{"sha": main}],
         "files": [
-            {"status": "added", "filename": "docs/pickup-copy-edit.md"},
-            {"status": "added", "filename": "requirements-docker.txt.notes"},
+            {"status": "modified", "filename": "DESIGN.md"},
+            {"status": "modified",
+             "filename": "src/baloot_platform/service/foundry_dashboard/e2e/foundry_ortools_operator.spec.ts"},
         ],
     }
+
+
+@pytest.mark.parametrize("path", [
+    "DESIGN.md",
+    "src/baloot_platform/service/foundry_dashboard/e2e/foundry_ortools_operator.spec.ts",
+    "tests/test_research_scenario_v4.py",
+])
+def test_public_pickup_allows_a_reviewed_nonproducing_change(monkeypatch, path):
+    source, main, tree = "a" * 40, "b" * 40, "c" * 40
+    comparison = github_comparison(source, main, tree)
+    comparison["files"] = [{"status": "modified", "filename": path}]
+    monkeypatch.setattr(picker, "gh", lambda *args: json.dumps(comparison).encode())
+    exclusions = render_kickoff.load_policy()["excludedPaths"]
+    assert picker.unchanged_pool_source_tree(source, main, exclusions) == tree
 
 
 @pytest.mark.parametrize(("override", "change", "error"), [
@@ -1667,7 +1682,11 @@ def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nig
     ("native/tests/native_tests.cpp", "NOT_CURRENT_MAIN"),
     ("src/.gitattributes", "NOT_CURRENT_MAIN"),
     ("assets/audio/voice_packs/ar_sa_baloot_v2_smooth/manifest.json", "NOT_CURRENT_MAIN"),
-    ("tests/test_research_scenario_v4.py", "NOT_CURRENT_MAIN"),
+    ("docs/nightly_defaults.json", "NOT_CURRENT_MAIN"),
+    ("tests/fixtures/nightly-input.json", "NOT_CURRENT_MAIN"),
+    ("unknown-new-top-level-path", "NOT_CURRENT_MAIN"),
+    ("new-test-under-reviewed-directory", "NOT_CURRENT_MAIN"),
+    ("tests/.gitattributes", "NOT_CURRENT_MAIN"),
     ("path-policy", "NOT_CURRENT_MAIN"),
     ("renamed-away", "NOT_CURRENT_MAIN"),
     ("behind", "NOT_MAIN_ANCESTOR"),
@@ -1685,10 +1704,13 @@ def test_public_pickup_holds_without_a_complete_safe_comparison(tmp_path, monkey
     elif case in {
         ".gitattributes", "native/tests/native_tests.cpp", "src/.gitattributes",
         "assets/audio/voice_packs/ar_sa_baloot_v2_smooth/manifest.json",
-        "tests/test_research_scenario_v4.py",
+        "docs/nightly_defaults.json", "tests/fixtures/nightly-input.json", "tests/.gitattributes",
     }:
         status = {"native/tests/native_tests.cpp": "removed", "src/.gitattributes": "added"}
         comparison["files"] = [{"status": status.get(case, "modified"), "filename": case}]
+    elif case in {"unknown-new-top-level-path", "new-test-under-reviewed-directory"}:
+        path = "new-producer-input.json" if case == "unknown-new-top-level-path" else "tests/test_new_input.py"
+        comparison["files"] = [{"status": "added", "filename": path}]
     elif case == "path-policy":
         comparison["files"] = [{"status": "modified", "filename": "scripts/render-kickoff.json"}]
     elif case == "renamed-away":

@@ -164,7 +164,7 @@ def valid_source_sha(value):
     return isinstance(value, str) and render_kickoff.SOURCE_SHA.fullmatch(value) is not None
 
 
-def unchanged_pool_source_tree(source, main, producing_paths):
+def unchanged_pool_source_tree(source, main, excluded_paths):
     """Verify the complete GitHub comparison for two distinct commits."""
     require(valid_source_sha(source) and valid_source_sha(main), "PUBLIC_POOL_COMPARE_UNAVAILABLE")
     endpoint = f"repos/{PUBLIC_REPO}/compare/{source}...{main}"
@@ -212,18 +212,19 @@ def unchanged_pool_source_tree(source, main, producing_paths):
             and file.get("status") in ("added", "removed", "modified", "renamed", "copied", "changed", "unchanged"),
             "PUBLIC_POOL_COMPARE_UNAVAILABLE",
         )
+        change = file["status"]
         names = [file.get("filename")]
-        if file.get("status") == "renamed" or "previous_filename" in file:
+        if change in ("renamed", "copied") or "previous_filename" in file:
             names.append(file.get("previous_filename"))
         for name in names:
             require(
                 isinstance(name, str) and all(part not in {"", ".", ".."} for part in name.split("/")),
                 "PUBLIC_POOL_COMPARE_UNAVAILABLE",
             )
-            require(
-                not render_kickoff.nightly_pool_path_matches(name, producing_paths),
-                "PUBLIC_POOL_NOT_CURRENT_MAIN",
-            )
+        require(
+            render_kickoff.nightly_change_is_excluded(change, names, excluded_paths),
+            "PUBLIC_POOL_NOT_CURRENT_MAIN",
+        )
     return base_tree
 
 
@@ -265,7 +266,7 @@ def fetch_public_pool(output, *, dispatch_run_id=None):
             source_binding = {
                 "schemaVersion": 2,
                 "sourceCommit": source,
-                "sourceTree": unchanged_pool_source_tree(source, main, policy["nightlyPoolPaths"]),
+                "sourceTree": unchanged_pool_source_tree(source, main, policy["excludedPaths"]),
             }
         record = {
             "runId": run["databaseId"],
