@@ -147,8 +147,11 @@ changed path, including both sides of a rename, is checked against
 directory. The checkout-attributes entry matches `.gitattributes` at any depth
 because Git can change the bytes of pinned inputs during checkout. Hosted
 preflight checks that the policy covers the nightly workflow's repository
-inputs, including the native configure tree and Remotion's complete public
-asset directory, which the bundler copies recursively. [Pickup policy](../scripts/render-kickoff.json)
+inputs, including the native configure tree, the active bundle's analysis and
+belief profiles, and Remotion's complete public asset directory, which the
+bundler copies recursively. The check follows explicit reads and imports of
+test files and treats test citations in research receipts as metadata.
+[Pickup policy](../scripts/render-kickoff.json)
 
 Pickup holds with `PUBLIC_POOL_NOT_CURRENT_MAIN` for a producing-path change,
 `PUBLIC_POOL_NOT_MAIN_ANCESTOR` for a non-ancestor, `PUBLIC_POOL_COMPARE_TRUNCATED`

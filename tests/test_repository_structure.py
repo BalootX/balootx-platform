@@ -157,8 +157,14 @@ def _python_checkout_references(path, source, modules):
             imports.add(imported)
             imports.update(f"{imported}.{alias.name}" for alias in node.names)
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            # Research receipts contain documentation links as metadata.
-            if not node.value.endswith(".md") and re.fullmatch(r"[\w./-]+", node.value):
+            # Research receipts cite documentation and test modules as evidence.
+            # Explicit file operations and imports below still count as inputs.
+            is_test_citation = re.fullmatch(r"tests/(?:[\w-]+/)*test_[\w-]+\.py", node.value)
+            if (
+                not is_test_citation
+                and not node.value.endswith(".md")
+                and re.fullmatch(r"[\w./-]+", node.value)
+            ):
                 references.add(node.value)
         elif isinstance(node, ast.Call) and node.args:
             target = node.args[0]
@@ -368,6 +374,40 @@ await fs.cp(path.join(checkout, "overlays"), output, {recursive: true});
 
     inputs = _nightly_checkout_inputs(tmp_path, set(files))
     assert {"inputs/media", "inputs/media/audio/track.txt", "overlays", "overlays/overlay.txt"} <= inputs
+
+
+def test_nightly_pickup_walk_distinguishes_test_citations_from_file_inputs(tmp_path):
+    files = {
+        ".github/workflows/nightly-candidates.yml": """
+jobs:
+  proof:
+    steps:
+      - run: python scripts/proof.py
+""",
+        "scripts/proof.py": """
+from pathlib import Path
+
+evidence = {"tests": ["tests/test_cited.py"]}
+Path("tests/test_direct.py").read_text()
+(Path.cwd() / "tests" / "test_joined.py").read_text()
+""",
+        "tests/test_cited.py": 'PROFILE = "configs/cited.yaml"\n',
+        "tests/test_direct.py": 'PROFILE = "configs/direct.yaml"\n',
+        "tests/test_joined.py": 'PROFILE = "configs/joined.yaml"\n',
+        "configs/cited.yaml": "enabled: true\n",
+        "configs/direct.yaml": "enabled: true\n",
+        "configs/joined.yaml": "enabled: true\n",
+    }
+    for path, content in files.items():
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    inputs = _nightly_checkout_inputs(tmp_path, set(files))
+    assert {
+        "tests/test_direct.py", "tests/test_joined.py", "configs/direct.yaml", "configs/joined.yaml",
+    } <= inputs
+    assert inputs.isdisjoint({"tests/test_cited.py", "configs/cited.yaml"})
 
 
 def test_workspace_root_is_the_repository_root(root: Path) -> None:
