@@ -12,8 +12,17 @@
   // The renderer's epoch estimate also travels across documents in the browsing context.
   const rendererAnchor = performance.timeOrigin + monotonicAnchor;
   const epochAnchor = Math.max(wallAnchor, rendererAnchor);
-  const random = crypto.getRandomValues(new Uint32Array(4));
-  const document_id = Array.from(random, word => word.toString(16).padStart(8, "0")).join("");
+  const random = crypto.getRandomValues.bind(crypto);
+  function identity() {
+    return Array.from(random(new Uint32Array(4)), word => word.toString(16).padStart(8, "0")).join("");
+  }
+  const document_id = identity();
+  const controlIds = new WeakMap();
+  function identify(control) {
+    if (control?.ownerDocument !== document || !control.isConnected) return null;
+    if (!controlIds.has(control)) controlIds.set(control, identity());
+    return {document_id, control_id: controlIds.get(control)};
+  }
   const observations = [];
   const clone = structuredClone.bind(window);
   let previousWall = wallAnchor;
@@ -29,7 +38,7 @@
     const remaining_ms = deadline_ms - Math.max(wall_ms, epochAnchor + elapsed);
     // Wall samples are integer milliseconds. Bracket each to detect an offset step between sparse reads.
     if (!Number.isFinite(remaining_ms) || wall_ms < previousWall || before < previousMonotonic
-        || wall_ms - previousWall + 1 < before - previousMonotonic) {
+        || wall_ms - previousWall < Math.floor(before - previousMonotonic)) {
       clockFault ??= "CLOCK_DISCONTINUITY";
     } else if (Math.abs(wall_ms - wallAnchor - elapsed) > drift_limit_ms
         || Math.abs(wall_ms - rendererAnchor - elapsed) > drift_limit_ms) {
@@ -42,7 +51,8 @@
   }
 
   function record(type, event_ms, clock) {
-    const near = Math.abs(clock.remaining_ms) <= uncertainty_ms;
+    const near = Math.abs(clock.remaining_ms) <= uncertainty_ms
+      || clock.reason === "EXPIRED" || clock.reason === "ADMISSION_MARGIN";
     if (near || clock.reason) {
       observations[observations.length] = {
         type, event_ms, ...clock, blocked: clock.reason !== null, state: near ? "NEAR_CUTOFF" : "BLOCKED",
@@ -52,18 +62,64 @@
 
   const stop = Function.call.bind(Event.prototype.stopImmediatePropagation);
   const prevent = Function.call.bind(Event.prototype.preventDefault);
-  function activationClock() {
+  const schedule = window.setTimeout.bind(window);
+  const activation = new Set([
+    "pointerdown", "pointerup", "mousedown", "mouseup", "touchstart", "touchend",
+    "click", "auxclick", "dblclick", "contextmenu", "keydown", "keyup", "keypress", "submit",
+  ]);
+  const admitted = new WeakMap();
+
+  function activationClock(bound) {
     const clock = observeClock();
-    clock.reason ??= authorizedControl?.isConnected ? null : "NOT_AUTHORIZED";
+    clock.reason ??= bound ? null : "NOT_AUTHORIZED";
     return clock;
+  }
+
+  function observeLate(event, phase) {
+    const clock = observeClock();
+    if (clock.remaining_ms <= 0) {
+      observations[observations.length] = {
+        type: event.type, event_ms: event.timeStamp, ...clock, phase, blocked: false, state: "LATE_POSSIBLE",
+      };
+      return true;
+    }
+    return false;
+  }
+
+  function trackCompletion(event, eventTarget) {
+    const progress = {late: false};
+    admitted.set(event, progress);
+    function atTarget(current) {
+      if (current !== event) return;
+      eventTarget.removeEventListener(event.type, atTarget);
+      progress.late = observeLate(event, "target") || progress.late;
+    }
+    eventTarget.addEventListener(event.type, atTarget);
+    // Later window listeners or an interrupted propagation path can outlast the bubble sample.
+    schedule(() => {
+      eventTarget.removeEventListener(event.type, atTarget);
+      admitted.delete(event);
+      if (!progress.late) observeLate(event, "after_dispatch");
+    }, 0);
+  }
+
+  function checkBubble(event) {
+    const progress = admitted.get(event);
+    if (progress) progress.late = observeLate(event, "bubble") || progress.late;
   }
 
   function checkEvent(event) {
     if (event.type.startsWith("key") && !["Enter", " ", "Spacebar"].includes(event.key)) return;
-    const clock = activationClock();
+    const path = event.composedPath();
+    const bound = authorizedControl?.isConnected && (path.includes(authorizedControl)
+      || (event.type === "submit" && event.target === authorizedControl.form
+          && (event.submitter == null || event.submitter === authorizedControl)));
+    const clock = activationClock(bound);
     if (clock.reason) {
       stop(event);
       prevent(event);
+    } else if (activation.has(event.type)) {
+      trackCompletion(event, path[0]);
     }
     record(event.type, event.timeStamp, clock);
   }
@@ -78,6 +134,9 @@
   for (const type of events) {
     window.addEventListener(type, checkEvent, {capture: true, passive: false});
   }
+  for (const type of activation) {
+    window.addEventListener(type, checkBubble);
+  }
 
   // submit() skips the submit event. requestSubmit() can run validation before it emits one.
   const form = HTMLFormElement.prototype;
@@ -85,9 +144,17 @@
     const invoke = Function.call.bind(form[type]);
     Object.defineProperty(form, type, {
       value: function (...args) {
-        const clock = activationClock();
-        record(`form.${type}`, null, clock);
-        if (!clock.reason) return invoke(this, ...args);
+        const bound = authorizedControl?.isConnected && this === authorizedControl.form
+          && (args[0] == null || args[0] === authorizedControl);
+        const clock = activationClock(bound);
+        const name = `form.${type}`;
+        record(name, null, clock);
+        if (clock.reason) return;
+        try {
+          return invoke(this, ...args);
+        } finally {
+          observeLate({type: name, timeStamp: null}, "form_return");
+        }
       },
     });
   }
@@ -98,9 +165,11 @@
         version, deadline_sha256, deadline_ms, admit_margin_ms, document_id,
         max_touch_points: navigator.maxTouchPoints, armed: observeClock().reason === null,
       }),
-      authorize: (token, expectedDocument, control) => {
+      identify,
+      authorize: (token, expectedDocument, expectedControl, control) => {
+        const current = identify(control);
         if (token !== authorization_token || document_id !== expectedDocument || authorizedControl !== null
-            || control?.ownerDocument !== document || !control.isConnected || navigator.maxTouchPoints !== 0
+            || !current || current.control_id !== expectedControl || navigator.maxTouchPoints !== 0
             || observeClock().reason) return false;
         authorizedControl = control;
         return true;

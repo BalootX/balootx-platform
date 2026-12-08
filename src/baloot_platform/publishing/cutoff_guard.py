@@ -44,4 +44,5 @@ def render_cutoff_init_script(deadline_utc: str, *, uncertainty_ms: int, authori
 
 def cutoff_handshake_script() -> str:
     """Return the Playwright host's handshake, authorization and outcome functions."""
-    return files(__package__).joinpath("cutoff_handshake.js").read_text(encoding="utf-8")
+    script = files(__package__).joinpath("cutoff_handshake.js").read_text(encoding="utf-8")
+    return f"{script}({guard_admit_margin_ms()})\n"
