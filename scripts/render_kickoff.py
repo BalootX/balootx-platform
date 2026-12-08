@@ -51,6 +51,15 @@ def load_policy() -> dict:
     return policy
 
 
+def nightly_pool_path_matches(name: str, paths: list[str]) -> bool:
+    """Match a changed Git path against the validated nightly pickup policy."""
+    basename = name.rsplit("/", 1)[-1]
+    return any(
+        basename == path[3:] if path.startswith("**/") else name == path or name.startswith(f"{path}/")
+        for path in paths
+    )
+
+
 def verify_worker_build(
     receipt_path: Path, source_head: str, source_tree: str, image_id: str
 ) -> str:

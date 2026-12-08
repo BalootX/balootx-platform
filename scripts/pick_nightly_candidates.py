@@ -206,8 +206,6 @@ def unchanged_pool_source_tree(source, main, producing_paths):
         and isinstance(commits[-1], dict) and commits[-1].get("sha") == main,
         "PUBLIC_POOL_COMPARE_UNAVAILABLE",
     )
-    paths = set(producing_paths)
-    prefixes = tuple(f"{path}/" for path in paths)
     for file in files:
         require(
             isinstance(file, dict)
@@ -222,7 +220,10 @@ def unchanged_pool_source_tree(source, main, producing_paths):
                 isinstance(name, str) and all(part not in {"", ".", ".."} for part in name.split("/")),
                 "PUBLIC_POOL_COMPARE_UNAVAILABLE",
             )
-            require(name not in paths and not name.startswith(prefixes), "PUBLIC_POOL_NOT_CURRENT_MAIN")
+            require(
+                not render_kickoff.nightly_pool_path_matches(name, producing_paths),
+                "PUBLIC_POOL_NOT_CURRENT_MAIN",
+            )
     return base_tree
 
 

@@ -144,7 +144,10 @@ commit must equal the observed protected `main` head or be its ancestor. For
 different commits, pickup uses GitHub Compare on the two pinned SHAs. Every
 changed path, including both sides of a rename, is checked against
 `nightlyPoolPaths`. Each entry matches an exact file or the contents of a
-directory. [Pickup policy](../scripts/render-kickoff.json)
+directory. The checkout-attributes entry matches `.gitattributes` at any depth
+because Git can change the bytes of pinned inputs during checkout. Hosted
+preflight checks that the policy covers the nightly workflow's repository
+inputs, including the native configure tree. [Pickup policy](../scripts/render-kickoff.json)
 
 Pickup holds with `PUBLIC_POOL_NOT_CURRENT_MAIN` for a producing-path change,
 `PUBLIC_POOL_NOT_MAIN_ANCESTOR` for a non-ancestor, `PUBLIC_POOL_COMPARE_TRUNCATED`
