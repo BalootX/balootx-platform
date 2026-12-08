@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from baloot_platform.video.render_bundle import RenderBundleV1
-from baloot_platform.video.media_validation import run_media_command
+from baloot_platform.video.media_probe import audio_stream_identity
+from baloot_platform.video.media_validation import run_media_command, stable_mp4, validate_audio_finishing
 from baloot_platform.video.remotion_renderer import _timestamp
 from baloot_platform.filesystem import atomic_write_text
 
@@ -46,11 +47,8 @@ def main() -> None:
         raise ValueError("decision render bundle verification failed")
     audio_finishing = json.loads(AUDIO_EVIDENCE.read_text(encoding="utf-8"))
     if (
-        audio_finishing.get("status") != "passed"
-        or audio_finishing.get("bundleSha256") != bundle.bundle_sha256
+        audio_finishing.get("bundleSha256") != bundle.bundle_sha256
         or audio_finishing.get("music") is not False
-        or audio_finishing.get("videoStreamPreserved") is not True
-        or audio_finishing.get("output", {}).get("sha256") != _sha(VIDEO)
     ):
         raise ValueError("decision audio-finishing evidence is missing or stale")
     timeline = bundle.value["timeline"]
@@ -78,23 +76,19 @@ def main() -> None:
         if not candidates:
             raise ValueError("ffprobe is required to verify decision media")
         ffprobe = str(candidates[0])
-    result = run_media_command(
-        [
-            ffprobe,
-            "-v",
-            "error",
-            "-count_frames",
-            "-show_entries",
-            "stream=index,codec_name,width,height,r_frame_rate,pix_fmt,color_space,color_primaries,color_transfer,sample_rate,channels,nb_read_frames:format=duration",
-            "-of",
-            "json",
-            str(VIDEO),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
+    with stable_mp4(VIDEO) as snapshot:
+        result = run_media_command(
+            [
+                ffprobe, "-v", "error", "-count_frames", "-show_entries",
+                "stream=index,codec_name,width,height,r_frame_rate,pix_fmt,color_space,color_primaries,"
+                "color_transfer,sample_rate,channels,channel_layout,nb_read_frames:format=duration",
+                "-of", "json", str(snapshot.path),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
     probe = json.loads(result.stdout)
     video_stream, audio_stream = probe["streams"]
     duration = float(probe["format"]["duration"])
@@ -114,6 +108,10 @@ def main() -> None:
         and audio_stream["channels"] == 2
     ):
         raise ValueError(f"decision media validation failed: {probe}")
+    validate_audio_finishing(
+        audio_finishing, video_sha256=snapshot.sha256, video_size=snapshot.size, bundle_sha256=bundle.bundle_sha256,
+        audio=audio_stream_identity(audio_stream),
+    )
 
     stills: dict[str, dict[str, object]] = {}
     for name in STILLS:
@@ -158,7 +156,7 @@ def main() -> None:
             "revealStartsAtFrame": segments["reveal"]["startFrame"],
             "continuationStartsAtFrame": segments["continuation"]["startFrame"],
         },
-        "video": {"bytes": VIDEO.stat().st_size, "sha256": _sha(VIDEO), "mediaProbe": probe},
+        "video": {"bytes": snapshot.size, "sha256": snapshot.sha256, "mediaProbe": probe},
         "audioFinishing": audio_finishing,
         "captions": captions_evidence,
         "stills": stills,

@@ -7,7 +7,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import stat
 import subprocess
 import sys
 import zipfile
@@ -33,7 +35,13 @@ from baloot_platform.release_scope import (
     SOURCE_SCOPE,
     source_pathspecs,
 )
-from baloot_platform.video.media_validation import validate_loudness
+from baloot_platform.video.media_validation import (
+    file_version,
+    stable_mp4,
+    validate_audio_finishing,
+    validate_media_loudness,
+    verify_snapshot_loudness,
+)
 
 try:
     from scripts.run_verifier_container import verify_receipt as verify_verifier_receipt
@@ -52,6 +60,7 @@ DEFAULT_CANDIDATES = ROOT / "private-inputs/strength-candidates.jsonl"
 DEFAULT_EXACT = ROOT / "release/exact-labels.json"
 DEFAULT_HOLDOUT = ROOT / "release/permanent-holdout.jsonl"
 DEFAULT_OUTPUT = ROOT / ".release-runtime/release/readiness.json"
+RELEASE_MEDIA_PROBE = "release/media-probe.json"
 
 REQUIRED_RELEASE_EVIDENCE = (
     "release/chrome-qa.json",
@@ -59,7 +68,7 @@ REQUIRED_RELEASE_EVIDENCE = (
     "release/exact-labels.json",
     "release/intelligence-benchmark.json",
     "release/license-inventory.json",
-    "release/media-probe.json",
+    RELEASE_MEDIA_PROBE,
     "release/performance-benchmark.json",
     "release/plugin-host.json",
     "release/rules-certification-candidate.json",
@@ -80,6 +89,7 @@ REQUIRED_RELEASE_MEDIA = (
     "outputs/professional-video-decision/manifest.json",
     "outputs/scene-preview/manifest.json",
 )
+RELEASE_MEDIA_INPUTS = (RELEASE_MEDIA_PROBE, *REQUIRED_RELEASE_MEDIA)
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -91,16 +101,29 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _artifact(root: Path, relative: str) -> dict[str, Any]:
+def _artifact(
+    root: Path,
+    relative: str,
+    *,
+    observed_versions: dict[str, tuple[int, ...]] | None = None,
+) -> dict[str, Any]:
     path = root / relative
-    if not path.is_file():
-        return {"path": relative, "status": "pending"}
-    return {
-        "path": relative,
-        "status": "passed",
-        "bytes": path.stat().st_size,
-        "sha256": _sha256(path),
-    }
+    try:
+        if not path.is_file():
+            return {"path": relative, "status": "pending"}
+        with path.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("release artifact is not a regular file")
+            version = file_version(info)
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if version != file_version(os.fstat(stream.fileno())) or version != file_version(path.stat()):
+                return {"path": relative, "status": "failed", "reason": "release artifact changed while hashing"}
+    except OSError:
+        return {"path": relative, "status": "failed", "reason": "could not read release artifact"}
+    if observed_versions is not None:
+        observed_versions[relative] = version
+    return {"path": relative, "status": "passed", "bytes": info.st_size, "sha256": digest}
 
 
 def _closed(value: Any, keys: set[str], label: str) -> dict[str, Any]:
@@ -109,7 +132,9 @@ def _closed(value: Any, keys: set[str], label: str) -> dict[str, Any]:
     return dict(value)
 
 
-def _bound_artifact(root: Path, value: Any, label: str) -> tuple[dict[str, Any], Path]:
+def _bound_artifact(
+    root: Path, value: Any, label: str, *, allow_missing: bool = False,
+) -> tuple[dict[str, Any], Path]:
     reference = _closed(value, {"path", "sha256"}, label)
     relative = reference["path"]
     expected = reference["sha256"]
@@ -117,21 +142,26 @@ def _bound_artifact(root: Path, value: Any, label: str) -> tuple[dict[str, Any],
         raise ValueError(f"{label} path must be repository-relative")
     if not isinstance(expected, str) or not _SHA256.fullmatch(expected):
         raise ValueError(f"{label} sha256 is invalid")
-    path = (root / relative).resolve()
     try:
-        canonical = path.relative_to(root.resolve()).as_posix()
-    except ValueError as exc:
-        raise ValueError(f"{label} path escapes the repository") from exc
-    if canonical != Path(relative).as_posix() or not path.is_file():
+        path = (root / relative).resolve()
+        try:
+            canonical = path.relative_to(root.resolve()).as_posix()
+        except ValueError as exc:
+            raise ValueError(f"{label} path escapes the repository") from exc
+        if canonical != Path(relative).as_posix():
+            raise ValueError(f"{label} is missing or non-canonical: {relative}")
+    except OSError as exc:
+        raise ValueError(f"could not read {label}") from exc
+    observed = _artifact(root, canonical)
+    if observed["status"] == "pending":
+        if allow_missing:
+            return observed, path
         raise ValueError(f"{label} is missing or non-canonical: {relative}")
-    actual = _sha256(path)
-    if actual != expected:
+    if observed["status"] == "failed":
+        raise ValueError(f"could not read {label}")
+    if observed["sha256"] != expected:
         raise ValueError(f"{label} hash substitution detected: {relative}")
-    return {
-        "path": canonical,
-        "bytes": path.stat().st_size,
-        "sha256": actual,
-    }, path
+    return {"path": canonical, "bytes": observed["bytes"], "sha256": expected}, path
 
 
 def _json_artifact(
@@ -197,13 +227,43 @@ def _agent_qualification_gate(root: Path, bundle) -> dict[str, Any]:
     }
 
 
-def _evidence_artifact(root: Path, relative: str) -> dict[str, Any]:
-    artifact = _artifact(root, relative)
+def _read_release_media_probe(root: Path, artifact: Mapping[str, Any]) -> dict[str, Any]:
+    raw = (root / RELEASE_MEDIA_PROBE).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != artifact["sha256"]:
+        raise ValueError("release media probe changed after inventory")
+    probe = json.loads(raw.decode("utf-8"))
+    if not isinstance(probe, dict):
+        raise ValueError("release media probe must be a JSON object")
+    if probe.get("schemaVersion") != 2 or probe.get("status") != "passed":
+        raise ValueError("media probe is not the accepted schema or status")
+    media = probe.get("media")
+    if not isinstance(media, list) or not media:
+        raise ValueError("media probe has no release media")
+    for item in media:
+        if not isinstance(item, dict):
+            raise ValueError("media probe entry must be an object")
+        metadata = item.get("mediaProbe")
+        if not isinstance(metadata, dict) or not isinstance(metadata.get("video"), dict):
+            raise ValueError("media probe entry must declare mediaProbe and video objects")
+    return probe
+
+
+def _evidence_artifact(
+    root: Path,
+    relative: str,
+    *,
+    observed_versions: dict[str, tuple[int, ...]] | None = None,
+) -> dict[str, Any]:
+    artifact = _artifact(root, relative, observed_versions=observed_versions)
     if artifact["status"] != "passed":
         return artifact
     path = root / relative
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = (
+            _read_release_media_probe(root, artifact)
+            if relative == RELEASE_MEDIA_PROBE
+            else json.loads(path.read_text(encoding="utf-8"))
+        )
         if relative.endswith("sbom.cdx.json"):
             valid = value.get("bomFormat") == "CycloneDX" and bool(
                 value.get("components")
@@ -282,24 +342,49 @@ def _evidence_artifact(root: Path, relative: str) -> dict[str, Any]:
                 from generate_security_report import verify as verify_security
             verify_security(value, root=root)
             valid = True
-        elif relative == "release/media-probe.json":
-            media = value.get("media")
-            if not isinstance(media, list) or not media:
-                raise ValueError("media probe has no release media")
-            for item in media:
-                if not isinstance(item, dict):
-                    raise ValueError("media probe entry must be an object")
-                validate_loudness(item.get("loudness"))
-            valid = value.get("status") == "passed"
+        elif relative == RELEASE_MEDIA_PROBE:
+            remaining = {path for path in REQUIRED_RELEASE_MEDIA if path.endswith(".mp4")}
+            missing = False
+            for item in value["media"]:
+                expected_size = item.get("bytes")
+                if type(expected_size) is not int or expected_size < 1:
+                    raise ValueError("release media probe MP4 size is invalid")
+                bound, video = _bound_artifact(
+                    root, {"path": item.get("path"), "sha256": item.get("sha256")},
+                    "release media probe MP4",
+                    allow_missing=True,
+                )
+                if bound["path"] not in remaining:
+                    raise ValueError("media probe has an unexpected or duplicate release MP4")
+                remaining.remove(bound["path"])
+                if bound.get("status") == "pending":
+                    missing = True
+                    continue
+                with stable_mp4(video) as snapshot:
+                    measured = verify_snapshot_loudness(
+                        snapshot, repository_root=root, media_probe=item.get("mediaProbe"),
+                        video_sha256=bound["sha256"],
+                    )
+                    validate_media_loudness(
+                        item, video_sha256=snapshot.sha256, video_size=snapshot.size,
+                        audio=measured["audioStream"], measured=measured,
+                    )
+                    if expected_size != snapshot.size:
+                        raise ValueError("release media probe MP4 size mismatch")
+            if remaining:
+                raise ValueError("media probe is missing a required release MP4")
+            if missing:
+                return {**artifact, "status": "pending"}
+            valid = True
         else:
             valid = value.get("status") == "passed"
         if not valid:
             raise ValueError("artifact does not declare an accepted evidence status")
-    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+    except (OSError, TypeError, ValueError) as exc:
         return {
             **artifact,
             "status": "failed",
-            "reason": str(exc),
+            "reason": "could not read release evidence" if isinstance(exc, OSError) else str(exc),
         }
     return artifact
 
@@ -538,29 +623,77 @@ def _holdout_gate(
     }
 
 
-def _media_gate(root: Path, width: int, height: int) -> dict[str, Any]:
-    artifacts = [_artifact(root, relative) for relative in REQUIRED_RELEASE_MEDIA]
-    probe_path = root / "release/media-probe.json"
-    invalid: list[str] = []
-    if probe_path.is_file():
+def _release_media_versions(root: Path) -> dict[str, tuple[int, ...] | None]:
+    versions = {}
+    for relative in RELEASE_MEDIA_INPUTS:
         try:
-            probe = json.loads(probe_path.read_text(encoding="utf-8"))
-            if probe.get("schemaVersion") != 2 or probe.get("status") != "passed":
-                raise ValueError("media probe is not the accepted schema or status")
-            media = list(probe.get("media") or ())
-            if not media:
-                invalid.append("media probe has no release media")
-            for item in media:
-                video = dict((item.get("mediaProbe") or {}).get("video") or {})
+            info = (root / relative).stat()
+            versions[relative] = file_version(info) if stat.S_ISREG(info.st_mode) else None
+        except FileNotFoundError:
+            versions[relative] = None
+        except OSError:
+            continue
+    return versions
+
+
+def _media_gate(
+    root: Path,
+    width: int,
+    height: int,
+    *,
+    probe_evidence: Mapping[str, Any],
+    initial_versions: Mapping[str, tuple[int, ...] | None],
+    observed_versions: dict[str, tuple[int, ...]],
+) -> dict[str, Any]:
+    artifacts = [
+        _artifact(root, relative, observed_versions=observed_versions)
+        for relative in REQUIRED_RELEASE_MEDIA
+    ]
+    invalid: list[str] = []
+    try:
+        if probe_evidence["status"] == "failed":
+            raise ValueError(probe_evidence["reason"])
+        if "sha256" in probe_evidence:
+            probe = _read_release_media_probe(root, probe_evidence)
+            by_path = {item["path"]: item for item in artifacts}
+            for item in probe["media"]:
+                artifact = by_path[item["path"]]
+                if artifact["status"] == "passed" and (
+                    artifact.get("sha256"), artifact.get("bytes"),
+                ) != (
+                    item["sha256"], item["bytes"],
+                ):
+                    artifact.update(
+                        status="failed", reason="release MP4 differs from measured evidence",
+                    )
+                video = item["mediaProbe"]["video"]
                 if (int(video.get("width", 0)), int(video.get("height", 0))) != (
                     width,
                     height,
                 ):
                     invalid.append(str(item.get("path", "unknown")))
-        except (json.JSONDecodeError, TypeError, ValueError) as exc:
-            invalid.append(f"invalid media probe: {exc}")
-    pending = [item["path"] for item in artifacts if item["status"] != "passed"]
-    status = "failed" if invalid else ("pending" if pending else "passed")
+    except OSError:
+        invalid.append("could not read release media probe")
+    except (OverflowError, TypeError, ValueError) as exc:
+        invalid.append(f"invalid media probe: {exc}")
+    # Bind the complete input set to the open files actually hashed.
+    final_versions = _release_media_versions(root)
+    changed = {
+        path for path in RELEASE_MEDIA_INPUTS
+        if path not in initial_versions or path not in final_versions
+        or initial_versions[path] != final_versions[path]
+        or initial_versions[path] != observed_versions.get(path)
+    }
+    if RELEASE_MEDIA_PROBE in changed:
+        invalid.append("release media probe changed during readiness verification")
+    for item in artifacts:
+        if item["path"] in changed and item["status"] != "failed":
+            item.update(status="failed", reason="release artifact changed during readiness verification")
+    invalid.extend(item["path"] for item in artifacts if item["status"] == "failed")
+    pending = [item["path"] for item in artifacts if item["status"] == "pending"]
+    status = "failed" if invalid else (
+        "pending" if pending or probe_evidence["status"] == "pending" else "passed"
+    )
     return {
         "status": status,
         "requiredAspectRatio": "9:16",
@@ -773,10 +906,17 @@ def _variant_handoff(
         raise ValueError(
             f"variant {variant_id} video is not bound to its qualified result"
         )
-    audio_finishing = manifest.get("audioFinishing")
-    validate_loudness(
-        audio_finishing.get("loudness") if isinstance(audio_finishing, dict) else None
-    )
+    with stable_mp4(video_path) as snapshot:
+        if video_artifact["bytes"] != snapshot.size:
+            raise ValueError(f"variant {variant_id} video size differs from its verified snapshot")
+        measured = verify_snapshot_loudness(
+            snapshot, repository_root=root, media_probe=manifest.get("mediaProbe"),
+            video_sha256=video_artifact["sha256"],
+        )
+        validate_audio_finishing(
+            manifest.get("audioFinishing"), video_sha256=snapshot.sha256, video_size=snapshot.size,
+            bundle_sha256=manifest.get("bundleSha256"), audio=measured["audioStream"], measured=measured,
+        )
     seen_ids.add(variant_id)
     seen_results.add(result_hash)
     seen_videos.add(video_artifact["sha256"])
@@ -1120,6 +1260,13 @@ def collect_readiness(
         int(governance["minimum_positions"]),
         root=root,
     )
+    initial_media_versions = _release_media_versions(root)
+    observed_media_versions: dict[str, tuple[int, ...]] = {}
+    evidence = [
+        _evidence_artifact(root, relative, observed_versions=observed_media_versions)
+        for relative in REQUIRED_RELEASE_EVIDENCE
+    ]
+    media_probe = next(item for item in evidence if item["path"] == RELEASE_MEDIA_PROBE)
     gates = {
         "sourceFreeze": _source_gate(root),
         "agentQualification": _agent_qualification_gate(root, bundle),
@@ -1135,15 +1282,15 @@ def collect_readiness(
         ),
         "releaseEvidence": {
             "status": "passed",
-            "artifacts": [
-                _evidence_artifact(root, relative)
-                for relative in REQUIRED_RELEASE_EVIDENCE
-            ],
+            "artifacts": evidence,
         },
         "releaseMedia": _media_gate(
             root,
             int(video["render"]["width"]),
             int(video["render"]["height"]),
+            probe_evidence=media_probe,
+            initial_versions=initial_media_versions,
+            observed_versions=observed_media_versions,
         ),
     }
     evidence_missing = [

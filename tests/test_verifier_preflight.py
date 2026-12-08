@@ -401,7 +401,7 @@ def test_verifier_delivery_uses_current_version_and_retries_apt() -> None:
     assert all('"${wheel_path}[${VERIFIER_EXTRAS}]"' in stage for stage in (test_stage, verifier_stage))
     assert " cmake ninja-build git ffmpeg " in build_stage
     assert (
-        "apt-get install -y --no-install-recommends git"
+        "apt-get install -y --no-install-recommends git ffmpeg "
         in verifier_stage.split("COPY --from=build", 1)[0]
     )
     runtime_stage = dockerfile.split("FROM python-base AS runtime", 1)[1].split(

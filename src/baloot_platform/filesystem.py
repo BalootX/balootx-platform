@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+import os
+from pathlib import Path
+import tempfile
+from typing import BinaryIO
 
 
 @contextmanager
@@ -32,6 +34,30 @@ def _replace(source: Path, destination: Path) -> None:
             None,
             getattr(exc, "winerror", None),
         ) from None
+
+
+def acquire_file_lock(path: Path) -> BinaryIO:
+    """Acquire an exclusive lock that the OS releases when the handle closes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+b")
+    try:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"0")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        handle.close()
+        raise
+    return handle
 
 
 def atomic_write_text(

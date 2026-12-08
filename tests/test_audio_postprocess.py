@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from array import array
@@ -165,12 +167,13 @@ def test_peak_control_reduces_transients_using_frozen_audio_targets(tmp_path: Pa
 
 @pytest.mark.parametrize(("integrated_lufs", "target_lufs"), [(-21.3, -19.4), (-19.4, -19.3)])
 def test_failed_audio_validation_does_not_replace_the_source_media(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, integrated_lufs: float, target_lufs: float
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, integrated_lufs: float, target_lufs: float,
+    encoded_aac_receipt,
 ) -> None:
     video = tmp_path / "source.mp4"
     evidence = tmp_path / "source.audio.json"
     video.write_bytes(b"approved-source-media")
-    evidence.write_text("approved-evidence\n", encoding="utf-8")
+    evidence.write_text('{"status":"pending"}\n', encoding="utf-8")
     plan = {
         "seedDerivationVersion": 2,
         "targetLufs": -18.0,
@@ -199,9 +202,8 @@ def test_failed_audio_validation_does_not_replace_the_source_media(
             "colorTransfer": "bt709",
             "decodedFrames": 60,
         },
-        "audio": {"codec": "aac", "sampleRate": 48_000, "channels": 2},
+        "audio": encoded_aac_receipt("")["audioStream"],
     }
-    loudness_calls = 0
 
     def fake_foley(_plan, destination: Path):
         destination.write_bytes(b"foley")
@@ -213,19 +215,18 @@ def test_failed_audio_validation_does_not_replace_the_source_media(
             output.write_bytes(b"candidate-media")
         return SimpleNamespace(returncode=0)
 
-    def fake_loudness(*_args, **_kwargs):
-        nonlocal loudness_calls
-        loudness_calls += 1
-        if loudness_calls == 1:
-            return _measurement()
-        return _measurement(integrated_lufs=integrated_lufs, target_lufs=target_lufs)
+    def fake_encoded_loudness(path, **_kwargs):
+        return encoded_aac_receipt(
+            audio_postprocess._sha256(path), integratedLufs=integrated_lufs, targetLufs=target_lufs,
+        )
 
     monkeypatch.setattr(audio_postprocess, "build_audio_cue_plan", lambda _bundle: plan)
     monkeypatch.setattr(audio_postprocess, "generate_original_foley", fake_foley)
     monkeypatch.setattr(audio_postprocess, "media_tool", lambda *_args: Path("tool"))
     monkeypatch.setattr(audio_postprocess, "probe_media", lambda *_args, **_kwargs: valid_probe)
     monkeypatch.setattr(audio_postprocess, "run_media_command", fake_media_command)
-    monkeypatch.setattr(audio_postprocess, "probe_loudness", fake_loudness)
+    monkeypatch.setattr(audio_postprocess, "probe_loudness", lambda *_args, **_kwargs: _measurement())
+    monkeypatch.setattr(audio_postprocess, "probe_encoded_loudness", fake_encoded_loudness)
     monkeypatch.setattr(audio_postprocess, "_peak_controlled_mix", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(audio_postprocess, "_video_stream_sha256", lambda *_args, **_kwargs: "video-stream")
 
@@ -238,11 +239,18 @@ def test_failed_audio_validation_does_not_replace_the_source_media(
         )
 
     assert video.read_bytes() == b"approved-source-media"
-    assert evidence.read_text(encoding="utf-8") == "approved-evidence\n"
+    assert evidence.read_text(encoding="utf-8") == '{"status":"pending"}\n'
 
 
+@pytest.mark.parametrize(("dynamic", "interruption"), [
+    pytest.param(True, None, id="dynamic-loudnorm"),
+    pytest.param(False, None, id="linear-gain"),
+    pytest.param(False, "sidecar", id="sidecar-write-failure"),
+    pytest.param(False, "before-video", id="interrupt-before-mp4-swap"),
+    pytest.param(False, "after-video", id="interrupt-after-mp4-swap"),
+])
 def test_failed_post_encode_audio_is_normalized_until_admission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoded_aac_receipt, dynamic: bool, interruption,
 ) -> None:
     video = tmp_path / "source.mp4"
     evidence_path = tmp_path / "source.audio.json"
@@ -276,26 +284,29 @@ def test_failed_post_encode_audio_is_normalized_until_admission(
             "colorTransfer": "bt709",
             "decodedFrames": 60,
         },
-        "audio": {"codec": "aac", "sampleRate": 48_000, "channels": 2},
+        "audio": encoded_aac_receipt("")["audioStream"],
     }
     commands: list[list[str]] = []
-    measurements = iter(
-        (
-            _measurement(),
-            _measurement(integrated_lufs=-20.2, true_peak_dbtp=0.31, target_lufs=-19.4),
-            _measurement(integrated_lufs=-20.47, true_peak_dbtp=0.75, target_lufs=-19.4),
-            _measurement(integrated_lufs=-19.4, true_peak_dbtp=-1.72, target_lufs=-19.4),
-        )
-    )
+    rejected = [(-20.2, 0.31), (-20.47, 0.75)] if dynamic else [(-20.95, -2.0)]
+    measurements = iter([*rejected, (-19.4, -1.72)])
+    foley_calls = 0
 
     def fake_media_command(command: list[str], **_kwargs):
         commands.append(command)
         output = Path(command[-1])
         if output.suffix in {".wav", ".mp4"}:
-            output.write_bytes(b"candidate-media")
+            output.write_bytes(output.name.encode("ascii"))
         return SimpleNamespace(returncode=0)
 
+    def fake_encoded_loudness(path, **_kwargs):
+        integrated, peak = next(measurements)
+        return encoded_aac_receipt(
+            audio_postprocess._sha256(path), integratedLufs=integrated, truePeakDbtp=peak,
+        )
+
     def fake_foley(_plan, destination: Path):
+        nonlocal foley_calls
+        foley_calls += 1
         destination.write_bytes(b"foley")
         return {"sha256": "foley", "bytes": 5}
 
@@ -309,26 +320,73 @@ def test_failed_post_encode_audio_is_normalized_until_admission(
     monkeypatch.setattr(
         audio_postprocess,
         "probe_loudness",
-        lambda *_args, **_kwargs: next(measurements),
+        lambda *_args, **_kwargs: _measurement(),
     )
+    monkeypatch.setattr(audio_postprocess, "probe_encoded_loudness", fake_encoded_loudness)
     monkeypatch.setattr(audio_postprocess, "_peak_controlled_mix", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         audio_postprocess,
         "_video_stream_sha256",
-        lambda *_args, **_kwargs: "video-stream",
+        lambda *_args, **_kwargs: "a" * 64,
+    )
+    monkeypatch.setattr(
+        audio_postprocess, "verify_snapshot_loudness",
+        lambda snapshot, **_kwargs: encoded_aac_receipt(
+            snapshot.sha256, integratedLufs=-19.4, truePeakDbtp=-1.72,
+        ),
     )
 
-    result = audio_postprocess.finish_remotion_audio(
-        video,
-        bundle,
-        repository_root=tmp_path,
-        evidence_path=evidence_path,
-    )
+    def finish():
+        return audio_postprocess.finish_remotion_audio(
+            video, bundle, repository_root=tmp_path, evidence_path=evidence_path,
+        )
 
-    assert result["postEncodeLoudnessGainDb"] == 1.07
+    if interruption:
+        previous_evidence = b'{"status":"pending"}'
+        evidence_path.write_bytes(previous_evidence)
+        original_replace = os.replace
+
+        def interrupted_replace(source, destination):
+            target = Path(destination)
+            if interruption == "sidecar" and target == evidence_path:
+                assert json.loads(Path(source).read_bytes())["status"] == "passed"
+                raise OSError("synthetic sidecar commit failure")
+            if interruption == "before-video" and target == video:
+                raise KeyboardInterrupt
+            original_replace(source, destination)
+            if interruption == "after-video" and target == video:
+                raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(audio_postprocess.os, "replace", interrupted_replace)
+            exception = OSError if interruption == "sidecar" else KeyboardInterrupt
+            with pytest.raises(exception):
+                finish()
+        if interruption == "sidecar":
+            assert evidence_path.read_bytes() == previous_evidence
+        else:
+            sealed = json.loads(evidence_path.read_bytes())
+            assert (sealed["output"]["sha256"] == audio_postprocess._sha256(video)) is (
+                interruption == "after-video"
+            )
+        if interruption != "after-video":
+            assert video.read_bytes() == b"source-media"
+            measurements = iter([*rejected, (-19.4, -1.72)])
+            commands.clear()
+
+    result = finish()
+    assert foley_calls == (2 if interruption in {"sidecar", "before-video"} else 1)
+
+    assert result["postEncodeLoudnessGainDb"] == (1.07 if dynamic else 0.15)
     assert result["seedDerivationVersion"] == 2
-    assert result["postEncodeTruePeakTrimDb"] == -2.27
-    assert len(result["postEncodeCorrections"]) == 2
+    assert result["postEncodeTruePeakTrimDb"] == (-2.27 if dynamic else 0)
+    corrections = result["postEncodeCorrections"]
+    assert len(corrections) == len(rejected)
+    assert [row["kind"] for row in corrections] == (
+        ["dynamic_loudnorm", "dynamic_loudnorm"] if dynamic else ["bounded_linear_gain"]
+    )
+    input_hashes = {row["input"]["videoSha256"] for row in corrections}
+    assert len(input_hashes | {result["loudness"]["videoSha256"]}) == len(rejected) + 1
     assert result["loudness"]["integratedLufs"] == -19.4
     assert result["loudness"]["truePeakDbtp"] == -1.72
     loudnorm_commands = [
@@ -336,7 +394,7 @@ def test_failed_post_encode_audio_is_normalized_until_admission(
         for command in commands
         if any("loudnorm=I=" in argument for argument in command)
     ]
-    assert len(loudnorm_commands) == 3
+    assert len(loudnorm_commands) == (3 if dynamic else 1)
     filters = [
         argument
         for command in loudnorm_commands
@@ -344,8 +402,14 @@ def test_failed_post_encode_audio_is_normalized_until_admission(
         if "loudnorm=I=" in argument
     ]
     assert "measured_I=-27.4" in filters[0]
-    assert filters[1].startswith("loudnorm=I=-19.4:TP=-4.33:LRA=11:linear=false:")
-    assert filters[2].startswith("loudnorm=I=-19.4:TP=-4.77:LRA=11:linear=false:")
+    if dynamic:
+        assert filters[1].startswith("loudnorm=I=-19.4:TP=-4.33:LRA=11:linear=false:")
+        assert filters[2].startswith("loudnorm=I=-19.4:TP=-4.77:LRA=11:linear=false:")
+    else:
+        assert any("volume=0.15dB" in command for command in commands)
     assert result["videoStreamPreserved"] is True
-    assert video.read_bytes() == b"candidate-media"
+    assert video.read_bytes() == f"post-encode-normalized-{len(rejected)}.mp4".encode("ascii")
+    assert result["loudness"]["videoSha256"] == audio_postprocess._sha256(video)
     assert evidence_path.is_file()
+    assert finish() == result
+    assert foley_calls == (2 if interruption in {"sidecar", "before-video"} else 1)

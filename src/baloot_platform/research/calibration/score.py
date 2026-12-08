@@ -155,3 +155,9 @@ def engine_interest_rank_key_v1(card):
     parts = card["parts"]
     return (-fsum(parts.values()), -parts["S"], -parts["D"], abs(card["difficultyPrior"] - 50),
             card["mechanismFrequency"] or 0, card["exactStateId"])
+
+
+def engine_interest_base_meets_floor_v1(card):
+    """Check whether the full-precision base can reach the score floor without variety."""
+    base = fsum(value for name, value in card["parts"].items() if name != "V")
+    return base >= _POLICY["minimumScore"]

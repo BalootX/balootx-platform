@@ -31698,6 +31698,8 @@
     },
     "/api/v1/friends": {
       "get": {
+        "deprecated": true,
+        "description": "Use `GET /api/v2/friends`. Successful responses include `Deprecation` and `Link` headers.",
         "operationId": "friends_api_v1_friends_get",
         "responses": {
           "200": {
@@ -31706,7 +31708,23 @@
                 "schema": {}
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "Deprecation": {
+                "description": "Deprecation date as an RFC 9745 structured date.",
+                "example": "@1796256000",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Link": {
+                "description": "Link to the matching v2 read with the successor-version relation.",
+                "example": "</api/v2/friends>; rel=\"successor-version\"",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "summary": "Friends",
@@ -31717,6 +31735,8 @@
     },
     "/api/v1/friends/requests": {
       "get": {
+        "deprecated": true,
+        "description": "Use `GET /api/v2/friends/requests`. Successful responses include `Deprecation` and `Link` headers.",
         "operationId": "friend_requests_api_v1_friends_requests_get",
         "responses": {
           "200": {
@@ -31725,7 +31745,23 @@
                 "schema": {}
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "Deprecation": {
+                "description": "Deprecation date as an RFC 9745 structured date.",
+                "example": "@1796256000",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Link": {
+                "description": "Link to the matching v2 read with the successor-version relation.",
+                "example": "</api/v2/friends/requests>; rel=\"successor-version\"",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "summary": "Friend Requests",
