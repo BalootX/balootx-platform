@@ -3,13 +3,14 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from hashlib import sha256
 import json
+from pathlib import Path
 from threading import Event
 
 import pytest
 
 from baloot_platform.publishing.contracts import SlotHandoff, derive_intent_id
 from baloot_platform.publishing.operator import (
-    PublishingPorts, ScheduledSlot, SealedSlot, StandingDecision, publish_slot,
+    LiveSlot, PublishingPorts, ScheduledSlot, SealedSlot, StandingDecision, publish_slot,
 )
 from baloot_platform.publishing.outcome import DispatchEvidence, FileSlotState, LedgerReadback, PostProof, ResolutionEvidence
 
@@ -58,6 +59,7 @@ class Harness:
             day_pack_sha256="b" * 64, packet_id="1200-000000001-01",
             clip_sha256="c" * 64, caption_sha256="d" * 64, authority_sha256="e" * 64,
             grant_sha256="f" * 64, grant_expires_utc="2030-01-01T18:02:00Z",
+            last_approved_deadline_utc="2030-01-01T18:02:00Z",
             document_sha256="2" * 64, permalink_prefix="https://example.test/post/",
             gate_invocation_sha256="3" * 64, gate_script_sha256="4" * 64, gate_policy_sha256="6" * 64,
             gate_evidence_sha256="8" * 64, gate_input_sha256={"fixture": "8" * 64}, ledger_preimage_sha256="5" * 64,
@@ -95,7 +97,10 @@ class Harness:
         self.events = []
         self.checkpoints = []
         self.denied_checkpoints = set()
-        self.live = True
+        self.live = LiveSlot(
+            self.schedule.account_binding_sha256, self.sealed.document_sha256, self.sealed.clip_sha256,
+            self.sealed.caption_sha256, self.sealed.grant_sha256, self.sealed.ledger_preimage_sha256, True,
+        )
         self.approved = True
         self.edge_approved = True
         self.withdrawn = False
@@ -224,7 +229,9 @@ def test_held_gate_has_no_intent_or_native_capability(tmp_path, decision, status
     assert harness.native_calls == harness.writer.calls == 0
 
 
-@pytest.mark.parametrize("change", ["wire", "account", "clip", "caption", "response", "audit", "exit", "invocation"])
+@pytest.mark.parametrize("change", [
+    "wire", "account", "clip", "caption", "response", "audit", "exit", "invocation", "grant-extended",
+])
 def test_rejects_unmatched_scheduled_route_and_standing_decision(tmp_path, change):
     harness = Harness(tmp_path)
     handoff = harness.handoff
@@ -236,6 +243,8 @@ def test_rejects_unmatched_scheduled_route_and_standing_decision(tmp_path, chang
         handoff = replace(handoff, account_binding_sha256=binding, intent_id=derive_intent_id(binding, handoff.slot_utc))
     elif change in {"clip", "caption"}:
         handoff = replace(handoff, **{f"{change}_sha256": "9" * 64})
+    elif change == "grant-extended":
+        harness.sealed = replace(harness.sealed, grant_expires_utc="2030-01-01T19:00:00Z")
     else:
         field, value = {
             "response": ("output", harness.decision.output.replace(b"1200-", b"1300-")),
@@ -252,7 +261,10 @@ def test_rejects_unmatched_scheduled_route_and_standing_decision(tmp_path, chang
     assert harness.native_calls == 0
 
 
-@pytest.mark.parametrize("case", ["stale-ledger", "writer-role", "account-hold", "withdrawn", "wrong-document"])
+@pytest.mark.parametrize("case", [
+    "stale-ledger", "writer-role", "account-hold", "withdrawn", "wrong-document", "wrong-account",
+    "changed-composer", "unresolved-predecessor", "revoked-grant",
+])
 def test_denied_admission_has_zero_native_invocations(tmp_path, case):
     harness = Harness(tmp_path)
     if case == "account-hold":
@@ -261,8 +273,17 @@ def test_denied_admission_has_zero_native_invocations(tmp_path, case):
         harness.writer.ready = False
     elif case == "withdrawn":
         harness.approved = False
+    elif case == "revoked-grant":
+        harness.live = None
     else:
-        harness.live = False
+        field, value = {
+            "stale-ledger": ("ledger_preimage_sha256", "9" * 64),
+            "wrong-document": ("document_sha256", "9" * 64),
+            "wrong-account": ("account_binding_sha256", "9" * 64),
+            "changed-composer": ("caption_sha256", "9" * 64),
+            "unresolved-predecessor": ("prior_slots_resolved", False),
+        }[case]
+        harness.live = replace(harness.live, **{field: value})
     result = harness.run()
     assert result.hold_reason == "DISPATCH_ADMISSION_HELD"
     assert result.terminal.status == "NOT_POSTED"
@@ -353,8 +374,9 @@ def test_repacketized_restart_reconciles_only_the_original_intent(tmp_path):
     first = harness.run()
     harness.resolve_read_only = True
     harness.now = datetime.fromisoformat("2030-01-01T12:10:00Z")
-    original = harness.run()
     replaced = harness.run(replace(harness.handoff, packet_id="1200-000000002-02"))
+    assert harness.writer.calls == 0
+    original = harness.run()
     assert first.terminal == original.terminal == replaced.terminal
     assert first.terminal.status == "UNKNOWN"
     assert original.reconciliation.status == "CONFIRMED"
@@ -386,3 +408,45 @@ def test_lost_writer_ack_holds_until_exact_readback_without_replay(tmp_path):
     harness.writer.readable = True
     assert harness.run().custody_verified
     assert harness.native_calls == harness.writer.calls == 1
+
+
+@pytest.mark.parametrize(("packet_id", "reason"), [
+    ("1200-000000001-01", "NEVER_POST"),
+    ("1200-00000000１-01", "INVALID_HANDOFF"),
+])
+def test_gate_hold_with_malformed_packet_uses_trusted_refusal_key(tmp_path, packet_id, reason):
+    harness = Harness(tmp_path)
+    wire = json.loads(harness.handoff.to_json())
+    wire.update(packet_id=packet_id, gate_decision="NEVER_POST", gate_audit_row_id=None, gate_audit_sha256=None)
+    result = harness.run(wire=json.dumps(wire))
+    assert result.hold_reason == reason
+    receipt = tmp_path / f"{harness.schedule.intent_id}.terminal.json"
+    assert json.loads(receipt.read_bytes())["intent_id"] == harness.schedule.intent_id
+    assert json.loads(receipt.read_bytes())["reason"] == reason
+    assert not list(tmp_path.glob("*.intent.json"))
+    assert harness.native_calls == 0
+
+
+@pytest.mark.parametrize("record", ["intent", "terminal"])
+def test_linked_record_with_lost_readback_cannot_trigger_replay(tmp_path, monkeypatch, record):
+    harness = Harness(tmp_path)
+    original = Path.read_bytes
+
+    def interrupted_readback(path):
+        if path.name.endswith(f".{record}.json") and path.exists():
+            raise OSError("injected lost readback after link")
+        return original(path)
+
+    with monkeypatch.context() as faults:
+        faults.setattr(Path, "read_bytes", interrupted_readback)
+        result = harness.run()
+        assert result.hold_reason in ("INTENT_READBACK_UNCERTAIN", "OPERATOR_STATE_UNCERTAIN")
+    assert harness.writer.calls == 0
+    assert list(tmp_path.glob(f"*.{record}.json"))
+    restored = harness.run()
+    assert harness.native_calls == 1
+    if record == "intent":
+        assert harness.events == [] and restored.terminal.status == "UNKNOWN"
+    else:
+        assert harness.events == ["press", "release"]
+        assert restored.terminal.status == "CONFIRMED" and restored.custody_verified

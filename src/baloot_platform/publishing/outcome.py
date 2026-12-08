@@ -432,7 +432,7 @@ class CustodyWriter(Protocol):
         ...
 
 
-def sync_custody(slot: LockedSlot, writer: CustodyWriter, update: LedgerUpdate) -> bool:
+def sync_custody(slot: LockedSlot, writer: CustodyWriter, update: LedgerUpdate, *, read_only: bool = False) -> bool:
     """After an uncertain write, read by the same key without another append invocation."""
     _require_intent(slot, update.intent)
     if load_terminal(slot, update.intent) != update.terminal:
@@ -454,7 +454,7 @@ def sync_custody(slot: LockedSlot, writer: CustodyWriter, update: LedgerUpdate) 
     if attempt is not None and attempt != mark:
         raise ValueError("custody attempt binding mismatch")
     proof = writer.readback(update)
-    if proof is None and attempt is None:
+    if proof is None and attempt is None and not read_only:
         claim = slot.commit_once("custody-attempt", mark)
         if claim.value != mark:
             raise OSError("custody attempt readback mismatch")

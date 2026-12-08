@@ -52,6 +52,7 @@ class SealedSlot:
     authority_sha256: str
     grant_sha256: str
     grant_expires_utc: str
+    last_approved_deadline_utc: str
     document_sha256: str
     permalink_prefix: str
     gate_invocation_sha256: str
@@ -64,6 +65,17 @@ class SealedSlot:
     studio_observed_at_utc: str
     committed_audit_sha256: str
     target: object
+
+
+@dataclass(frozen=True, slots=True)
+class LiveSlot:
+    account_binding_sha256: str
+    document_sha256: str
+    clip_sha256: str
+    caption_sha256: str
+    grant_sha256: str
+    ledger_preimage_sha256: str
+    prior_slots_resolved: bool
 
 
 class ApprovalProof(Protocol):
@@ -100,7 +112,8 @@ class PublishingPorts:
     clock: Clock
     state: SlotState
     sealed_inputs: Callable[[ScheduledSlot], SealedSlot | None]
-    verify_live: Callable[[Intent], bool]  # Grant, previous slots, current ledger and owned input/document readbacks.
+    # This port supplies readbacks from an owned document and an active grant.
+    verify_live: Callable[[Intent], LiveSlot | None]
     check_account_health: Callable[[SlotHandoff, Checkpoint], bool]
     approval: ApprovalAuthority
     dispatch_once: DispatchOnce
@@ -141,6 +154,15 @@ def _fresh(proof: ApprovalProof | None, handoff: SlotHandoff, clock: Clock) -> b
     return timedelta(0) <= observed_time(_stamp(clock)) - read_at <= _APPROVAL_MAX_AGE
 
 
+def _live_matches(ports: PublishingPorts, intent: Intent) -> bool:
+    handoff = intent.handoff
+    live = ports.verify_live(intent)
+    return live is not None and live.prior_slots_resolved is True and live == LiveSlot(
+        handoff.account_binding_sha256, intent.document_sha256, handoff.clip_sha256, handoff.caption_sha256,
+        intent.grant_sha256, intent.ledger_preimage_sha256, True,
+    )
+
+
 def _join_release(handoff: SlotHandoff, sealed: SealedSlot, decision: StandingDecision, now: str) -> bool:
     audit_bytes = decision.committed_audit
     if (
@@ -148,7 +170,8 @@ def _join_release(handoff: SlotHandoff, sealed: SealedSlot, decision: StandingDe
         or sha256(audit_bytes).hexdigest() != handoff.gate_audit_sha256
         or sealed.committed_audit_sha256 != handoff.gate_audit_sha256
         or sealed.gate_invocation_sha256 != decision.invocation_sha256
-        or observed_time(sealed.grant_expires_utc) < parse_utc(handoff.deadline_utc)
+        or sealed.grant_expires_utc != sealed.last_approved_deadline_utc
+        or parse_utc(sealed.grant_expires_utc) < parse_utc(handoff.deadline_utc)
         or (handoff.day_pack_sha256, handoff.packet_id, handoff.clip_sha256, handoff.caption_sha256,
             handoff.approval_authority_sha256)
         != (sealed.day_pack_sha256, sealed.packet_id, sealed.clip_sha256, sealed.caption_sha256,
@@ -233,9 +256,10 @@ def _withdrawal(slot: LockedSlot, intent: Intent, approval: ApprovalAuthority) -
 def _write_custody(
     slot: LockedSlot, ports: PublishingPorts, intent: Intent, terminal: Terminal,
     reconciliation: Reconciliation | None = None, hold_reason: str | None = None,
+    *, read_only: bool = False,
 ) -> PublishResult:
     try:
-        verified = sync_custody(slot, ports.writer, LedgerUpdate(intent, terminal, reconciliation))
+        verified = sync_custody(slot, ports.writer, LedgerUpdate(intent, terminal, reconciliation), read_only=read_only)
     except Exception:
         verified = False
     return PublishResult(terminal, reconciliation, verified, hold_reason or (None if verified else "CUSTODY_UNCERTAIN"))
@@ -255,7 +279,7 @@ def _post_ack_hold(slot: LockedSlot, ports: PublishingPorts, intent: Intent) -> 
 
 
 def _resume(
-    slot: LockedSlot, ports: PublishingPorts, intent: Intent, terminal: Terminal | None,
+    slot: LockedSlot, ports: PublishingPorts, intent: Intent, terminal: Terminal | None, *, read_only: bool,
 ) -> PublishResult:
     now = _stamp(ports.clock)
     if terminal is None:
@@ -270,16 +294,19 @@ def _resume(
             health_hold = _post_ack_hold(slot, ports, intent) if resolution.status == "CONFIRMED" else None
             return _write_custody(
                 slot, ports, intent, terminal, resolution, "LATE_WITHDRAWAL" if withdrawal else health_hold,
+                read_only=read_only,
             )
         if withdrawal:
             # Retain the known terminal. The observation can only read the platform.
             ports.observe_read_only(intent, terminal)
-            return PublishResult(terminal, hold_reason="LATE_WITHDRAWAL")
+            return _write_custody(slot, ports, intent, terminal, hold_reason="LATE_WITHDRAWAL", read_only=True)
         if terminal.status == "CONFIRMED":
-            return _write_custody(slot, ports, intent, terminal, hold_reason=_post_ack_hold(slot, ports, intent))
+            return _write_custody(
+                slot, ports, intent, terminal, hold_reason=_post_ack_hold(slot, ports, intent), read_only=read_only,
+            )
     except Exception:
         return PublishResult(terminal, hold_reason="RECONCILIATION_UNCERTAIN")
-    return _write_custody(slot, ports, intent, terminal, hold_reason=terminal.reason)
+    return _write_custody(slot, ports, intent, terminal, hold_reason=terminal.reason, read_only=read_only)
 
 
 def _dispatch(slot: LockedSlot, ports: PublishingPorts, intent: Intent, target: object) -> PublishResult:
@@ -311,7 +338,7 @@ def _dispatch(slot: LockedSlot, ports: PublishingPorts, intent: Intent, target: 
             if (
                 not _fresh(proof, handoff, ports.clock)
                 or not _in_window(handoff, _stamp(ports.clock))
-                or ports.verify_live(intent) is not True
+                or not _live_matches(ports, intent)
                 or (event == "press" and ports.check_account_health(handoff, "before_submit") is not True)
                 or not _in_window(handoff, _stamp(ports.clock))
                 or ("press", "release")[len(events):] != remaining
@@ -357,6 +384,11 @@ def _dispatch(slot: LockedSlot, ports: PublishingPorts, intent: Intent, target: 
         forced = "POST_DISPATCH_EVIDENCE_UNCERTAIN"
     terminal = record_outcome(slot, intent, evidence, _stamp(ports.clock), force_unknown=forced)
     if terminal.status == "UNKNOWN":
+        if terminal.evidence is not None and terminal.evidence.acknowledged is True:
+            try:
+                _post_ack_hold(slot, ports, intent)
+            except Exception:
+                return PublishResult(terminal, hold_reason="ACCOUNT_HEALTH_UNCERTAIN")
         return PublishResult(terminal, hold_reason=terminal.reason)
     try:
         reason = _post_ack_hold(slot, ports, intent) if terminal.status == "CONFIRMED" else terminal.reason
@@ -374,11 +406,11 @@ def _publish_locked(
     if intent is not None:
         if intent.handoff.intent_id != slot.intent_id:
             raise ValueError("intent stored under the wrong slot key")
-        result = _resume(slot, ports, intent, terminal)
         try:
             same_handoff = SlotHandoff.from_json(payload) == intent.handoff
         except ValueError:
             same_handoff = False
+        result = _resume(slot, ports, intent, terminal, read_only=not same_handoff)
         if not same_handoff:
             return PublishResult(result.terminal, result.reconciliation, result.custody_verified, "HANDOFF_CHANGED")
         return result
@@ -417,7 +449,7 @@ def _publish_locked(
         ready = (
             _fresh(proof, handoff, ports.clock)
             and ports.check_account_health(handoff, "admission") is True
-            and ports.verify_live(intent) is True
+            and _live_matches(ports, intent)
             and ports.writer.check_ready(slot.intent_id, sealed.ledger_preimage_sha256) is True
             and sealed.target is not None
         )

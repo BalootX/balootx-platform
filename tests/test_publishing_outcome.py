@@ -1,0 +1,279 @@
+from contextlib import contextmanager
+from dataclasses import asdict, replace
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+from stat import S_ISDIR
+
+import pytest
+
+from baloot_platform.publishing import outcome
+from baloot_platform.publishing.contracts import SlotHandoff, derive_intent_id
+from baloot_platform.publishing.outcome import (
+    DispatchEvidence, FileSlotState, Intent, LedgerReadback, LedgerUpdate, PostProof, ResolutionEvidence,
+    load_terminal, reconcile_unknown, record_outcome, sync_custody,
+)
+
+
+OPEN = "2030-01-01T12:00:00Z"
+EMITTED = "2030-01-01T12:00:05Z"
+ACK = "2030-01-01T12:00:07Z"
+LATER = "2030-01-01T12:03:00Z"
+
+
+def ledger_bytes(rows):
+    return json.dumps({"schemaVersion": 1, "records": rows}, sort_keys=True).encode()
+
+
+@pytest.fixture
+def intent():
+    handoff = SlotHandoff(
+        schema_version=1, slot_utc=OPEN, deadline_utc="2030-01-01T12:02:00Z", account_binding_sha256="a" * 64,
+        day_pack_sha256="b" * 64, packet_id="1200-000000001-01", clip_sha256="c" * 64, caption_sha256="d" * 64,
+        gate_decision="RELEASED", gate_audit_row_id="e" * 32, gate_audit_sha256="f" * 64,
+        approval_authority_sha256="1" * 64, intent_id=derive_intent_id("a" * 64, OPEN),
+    )
+    return Intent(
+        handoff, "2" * 64, "3" * 64, "4" * 64, sha256(ledger_bytes([])).hexdigest(), "https://example.test/post/", OPEN,
+    )
+
+
+def evidence_for(intent, *, presses=1, pairs=1, ack=True, observed=ACK, with_post=True):
+    post = None
+    if with_post:
+        post_id = "2" * 19
+        post = PostProof(post_id, intent.permalink_prefix + post_id, intent.handoff.account_binding_sha256,
+                         intent.handoff.caption_sha256)
+    return DispatchEvidence(intent.sha256, "5" * 64, presses, pairs, ack, EMITTED, observed, post)
+
+
+def claim(slot, intent):
+    readback = slot.commit_once("intent", asdict(intent))
+    assert readback.created
+    assert readback.value == asdict(intent)
+
+
+class FixtureLedger:
+    """Synthetic canonical snapshot and exact readback for the custody port."""
+
+    def __init__(self):
+        self.snapshot = ledger_bytes([])
+        self.imported = {}
+        self.calls = 0
+
+    def check_ready(self, intent_id, expected_ledger_sha256):
+        return sha256(self.snapshot).hexdigest() == expected_ledger_sha256
+
+    def compare_and_append(self, update):
+        self.calls += 1
+        intent = update.intent
+        key = intent.handoff.intent_id
+        effective = update.reconciliation or update.terminal
+        proof = effective.observation if update.reconciliation else effective.evidence
+        if self.readback(update) is not None:
+            return
+        rows = json.loads(self.snapshot)["records"]
+        post = proof.post
+        if post is not None and any(row["id"] == post.post_id for row in rows):
+            raise ValueError("post identity conflict")
+        if sha256(self.snapshot).hexdigest() != intent.ledger_preimage_sha256:
+            raise ValueError("stale preimage")
+        new_row = {
+            "platform": "TikTok", "status": effective.status, "slotUtc": intent.handoff.slot_utc,
+            "artifactSha256": intent.handoff.clip_sha256, "captionSha256": intent.handoff.caption_sha256,
+            "id": None if post is None else post.post_id, "url": None if post is None else post.url,
+            "nativeSubmitPressPairs": proof.native_press_pairs,
+        }
+        self.snapshot = ledger_bytes([*rows, new_row])
+        self.imported[key] = (update.sha256, new_row)
+
+    def readback(self, update):
+        stored = self.imported.get(update.intent.handoff.intent_id)
+        if stored is None:
+            return None
+        digest, row = stored
+        if digest != update.sha256 or json.loads(self.snapshot)["records"].count(row) != 1:
+            raise ValueError("committed row differs")
+        return LedgerReadback(digest, sha256(self.snapshot).hexdigest())
+
+
+def test_first_durable_terminal_wins_and_requires_matching_intent(tmp_path, intent):
+    with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
+        with pytest.raises(ValueError, match="durable intent"):
+            record_outcome(slot, intent, evidence_for(intent), ACK)
+        claim(slot, intent)
+        first = record_outcome(slot, intent, evidence_for(intent), ACK)
+        assert first.status == "CONFIRMED"
+        zero = evidence_for(intent, presses=0, pairs=0, ack=False, with_post=False)
+        assert record_outcome(slot, intent, zero, LATER) == first
+    with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
+        terminal = load_terminal(slot, intent)
+        assert terminal == first and terminal.gate_audit_sha256 == intent.handoff.gate_audit_sha256
+        assert terminal.intent_sha256 == intent.sha256 and terminal.evidence.post.url.startswith(intent.permalink_prefix)
+
+
+@pytest.mark.parametrize("change", ["account", "caption", "url", "ack", "intent", "late", "partial"])
+def test_confirmation_requires_scoped_pair_acknowledgement_and_exact_post(tmp_path, intent, change):
+    proof = evidence_for(intent)
+    if change in {"account", "caption", "url"}:
+        field = {"account": "account_binding_sha256", "caption": "caption_sha256", "url": "url"}[change]
+        proof = replace(proof, post=replace(proof.post, **{field: "0" * 64}))
+    else:
+        field, value = {
+            "ack": ("acknowledged", None), "intent": ("intent_sha256", "8" * 64),
+            "late": ("observed_at_utc", LATER), "partial": ("native_press_pairs", 0),
+        }[change]
+        proof = replace(proof, **{field: value})
+    with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
+        claim(slot, intent)
+        assert record_outcome(slot, intent, proof, LATER).status == "UNKNOWN"
+
+
+def test_unknown_keeps_first_bytes_and_adds_attributed_read_only_receipt(tmp_path, intent):
+    state = FileSlotState(tmp_path)
+    with state.lock(intent.handoff.intent_id) as slot:
+        claim(slot, intent)
+        first = record_outcome(slot, intent, evidence_for(intent, ack=None, with_post=False), ACK)
+        assert first.status == "UNKNOWN"
+        assert reconcile_unknown(slot, intent, lambda *_: None, lambda: LATER) is None
+        writer = FixtureLedger()
+        with pytest.raises(ValueError, match="verified reconciliation"):
+            sync_custody(slot, writer, LedgerUpdate(intent, first, None))
+        assert writer.calls == 0
+    terminal_file = next(tmp_path.glob("*.terminal.json"))
+    first_bytes = terminal_file.read_bytes()
+    with state.lock(intent.handoff.intent_id) as slot:
+        proof = evidence_for(intent, observed=LATER, ack=None)
+        resolution = reconcile_unknown(slot, intent, lambda *_: ResolutionEvidence("5" * 64, proof), lambda: LATER)
+        assert resolution.status == "CONFIRMED"
+        assert resolution.unknown_sha256 == first.sha256
+        assert resolution.observer_sha256 == "5" * 64
+        assert reconcile_unknown(slot, intent, lambda *_: pytest.fail("repeated observation"), lambda: LATER) == resolution
+        writer = FixtureLedger()
+        assert sync_custody(slot, writer, LedgerUpdate(intent, first, resolution))
+        assert len(json.loads(writer.snapshot)["records"]) == 1
+    assert terminal_file.read_bytes() == first_bytes
+
+
+@pytest.mark.parametrize("press_observed", [False, True])
+def test_later_zero_press_proof_cannot_erase_a_known_press(tmp_path, intent, press_observed):
+    with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
+        claim(slot, intent)
+        proof = evidence_for(intent, presses=1, pairs=0, ack=None, with_post=False) if press_observed else None
+        terminal = record_outcome(slot, intent, proof, ACK)
+        assert terminal.status == "UNKNOWN"
+        zero = evidence_for(intent, presses=0, pairs=0, ack=False, observed=LATER, with_post=False)
+        resolved = reconcile_unknown(slot, intent, lambda *_: ResolutionEvidence("5" * 64, zero), lambda: LATER)
+        if press_observed:
+            assert resolved is None
+        else:
+            assert resolved.status == "NOT_POSTED"
+            assert resolved.observation.post is None
+
+
+def test_repeated_ledger_import_and_conflicting_post_id(tmp_path, intent):
+    writer = FixtureLedger()
+    state = FileSlotState(tmp_path)
+    with state.lock(intent.handoff.intent_id) as slot:
+        claim(slot, intent)
+        first = record_outcome(slot, intent, evidence_for(intent), ACK)
+        update = LedgerUpdate(intent, first, None)
+        assert sync_custody(slot, writer, update)
+        assert sync_custody(slot, writer, update)
+    rows = json.loads(writer.snapshot)["records"]
+    assert writer.calls == len(rows) == 1
+    with state.lock(intent.handoff.intent_id) as slot:
+        stale = replace(intent, ledger_preimage_sha256="9" * 64)
+        with pytest.raises(ValueError, match="durable intent"):
+            sync_custody(slot, writer, LedgerUpdate(stale, first, None))
+    conflicting_handoff = replace(
+        intent.handoff, account_binding_sha256="9" * 64, intent_id=derive_intent_id("9" * 64, OPEN),
+    )
+    conflicting_intent = replace(
+        intent, handoff=conflicting_handoff, ledger_preimage_sha256=sha256(writer.snapshot).hexdigest(),
+    )
+    with state.lock(conflicting_handoff.intent_id) as slot:
+        claim(slot, conflicting_intent)
+        conflict = record_outcome(slot, conflicting_intent, evidence_for(conflicting_intent), ACK)
+        assert conflict.status == "CONFIRMED"
+        conflicting_update = LedgerUpdate(conflicting_intent, conflict, None)
+        with pytest.raises(ValueError, match="post identity conflict"):
+            sync_custody(slot, writer, conflicting_update)
+        assert sync_custody(slot, writer, conflicting_update) is False
+    assert writer.calls == 2
+    assert json.loads(writer.snapshot)["records"] == rows
+
+
+def test_crash_after_custody_attempt_link_reopens_read_only(tmp_path, intent, monkeypatch):
+    writer = FixtureLedger()
+    state = FileSlotState(tmp_path)
+    commit = outcome._FileSlot.commit_once
+
+    def interrupt_custody_commit(slot, record, value):
+        saved = commit(slot, record, value)
+        if record == "custody-attempt":
+            raise OSError("injected interrupt after attempt commit")
+        return saved
+
+    with state.lock(intent.handoff.intent_id) as slot:
+        claim(slot, intent)
+        terminal = record_outcome(slot, intent, evidence_for(intent), ACK)
+        update = LedgerUpdate(intent, terminal, None)
+        with monkeypatch.context() as faults:
+            faults.setattr(outcome._FileSlot, "commit_once", interrupt_custody_commit)
+            with pytest.raises(OSError, match="injected interrupt"):
+                sync_custody(slot, writer, update)
+    with state.lock(intent.handoff.intent_id) as slot:
+        assert sync_custody(slot, writer, update) is False
+        assert writer.calls == 0
+
+
+@pytest.mark.parametrize("boundary", ["write", "file-fsync", "link", "directory-fsync", "readback"])
+def test_file_commit_refuses_partial_receipt_and_reopens_after_fault(tmp_path, intent, monkeypatch, boundary):
+    state = FileSlotState(tmp_path)
+    original_tempfile = outcome.NamedTemporaryFile
+    original_fsync = os.fsync
+    original_read_bytes = Path.read_bytes
+
+    @contextmanager
+    def short_write(*args, **kwargs):
+        with original_tempfile(*args, **kwargs) as stream:
+            stream.write = lambda payload: len(payload) - 1
+            yield stream
+
+    def injected_fsync(fd):
+        directory = S_ISDIR(os.fstat(fd).st_mode)
+        if (boundary == "file-fsync" and not directory) or (
+            boundary == "directory-fsync" and directory and list(tmp_path.glob("*.intent.json"))
+        ):
+            raise OSError("injected fsync failure")
+        return original_fsync(fd)
+
+    def failed_link(*args):
+        raise OSError("injected link failure")
+
+    def unreadable(path):
+        if path.name.endswith(".intent.json"):
+            raise OSError("injected readback failure")
+        return original_read_bytes(path)
+
+    with state.lock(intent.handoff.intent_id) as slot:
+        with monkeypatch.context() as faults:
+            if boundary == "write":
+                faults.setattr(outcome, "NamedTemporaryFile", short_write)
+            elif boundary in {"file-fsync", "directory-fsync"}:
+                faults.setattr(os, "fsync", injected_fsync)
+            elif boundary == "link":
+                faults.setattr(os, "link", failed_link)
+            else:
+                faults.setattr(Path, "read_bytes", unreadable)
+            with pytest.raises(OSError):
+                slot.commit_once("intent", asdict(intent))
+    with state.lock(intent.handoff.intent_id) as slot:
+        if boundary in {"directory-fsync", "readback"}:
+            assert slot.read("intent") == asdict(intent)
+            assert not slot.commit_once("intent", asdict(intent)).created
+        else:
+            assert slot.read("intent") is None
+            claim(slot, intent)
