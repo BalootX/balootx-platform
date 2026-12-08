@@ -8,6 +8,7 @@ import sys
 from time import monotonic, sleep
 
 
+SNAPSHOT_BUDGET_SECONDS = 1.0
 EXECUTABLE_LABELS = frozenset({"python.exe", "pythonw.exe", "python3.exe", "py.exe", "pyw.exe", "other"})
 _WIN32_LOOKUP_ERRORS = {
     5: "access-denied",  # ERROR_ACCESS_DENIED
@@ -152,7 +153,7 @@ class LauncherFixtureJob:
             "terminated": self._accounting.terminated,
         }
 
-    def _member_pids(self):
+    def _member_pids(self, deadline):
         from ctypes import Structure, byref, c_size_t, sizeof
         from ctypes.wintypes import DWORD
 
@@ -162,6 +163,8 @@ class LauncherFixtureJob:
                 _fields_ = [("assigned", DWORD), ("listed", DWORD), ("pids", c_size_t * capacity)]
 
             processes = ProcessIdList()
+            if monotonic() >= deadline:
+                raise TimeoutError("Fixture snapshot budget exhausted before reading the process list")
             try:
                 self._query(self._handle, 3, byref(processes), sizeof(processes), None)  # JobObjectBasicProcessIdList
             except OSError as error:
@@ -176,20 +179,31 @@ class LauncherFixtureJob:
     def snapshot(self):
         """Capture membership and look up identities before starting cleanup."""
         started = monotonic()
+        deadline = started + SNAPSHOT_BUDGET_SECONDS
         outcome = {"snapshotStartedAt": started, "snapshotErrors": []}
+        # These local Win32 calls query kernel metadata or open/close handles without
+        # waiting for a process to exit or requiring it to respond.
         # Accounting is informational. The PID list carries its own count from the same query.
         try:
             outcome["before"] = self._counts()
         except OSError:
             outcome["snapshotErrors"].append("accounting-query")
         try:
-            assigned, pids = self._member_pids()
+            assigned, pids = self._member_pids(deadline)
         except (OSError, ValueError) as error:
             outcome["snapshotErrors"].append(f"process-list:{type(error).__name__}")
         else:
             outcome["assignedProcessesBeforeStop"] = assigned
             outcome["memberPidsBeforeStop"] = pids
-            outcome["memberIdentitiesBeforeStop"] = [self._read_identity(pid) for pid in pids]
+            rows = []
+            for pid in pids:
+                if monotonic() < deadline:
+                    row = self._read_identity(pid)
+                    if monotonic() <= deadline:
+                        rows.append(row)
+                        continue
+                rows.append({"pid": pid, "status": "budget-exceeded"})
+            outcome["memberIdentitiesBeforeStop"] = rows
         outcome["snapshotSeconds"] = monotonic() - started
         return outcome
 
@@ -211,7 +225,8 @@ class LauncherFixtureJob:
                 continue
             roles[pid] = role
         for row in snapshot.get("memberIdentitiesBeforeStop", ()):
-            row["role"] = roles.get(row["pid"], "unexpected")
+            if row["status"] != "budget-exceeded":
+                row["role"] = roles.get(row["pid"], "unexpected")
 
     def stop(self, process, deadline):
         outcome = {"method": "fixture_job", "errors": []}

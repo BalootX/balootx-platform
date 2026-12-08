@@ -14,13 +14,20 @@ from test_local_cpu_launcher import (
     _trace_launcher,
 )
 
+_SNAPSHOT_CLEANUP_MARGIN_SECONDS = 0.1
+
 
 @pytest.mark.skipif(
     os.name != "nt" or not os.environ.get("BALOOT_LAUNCHER_TRACE_DIR"), reason="Hosted Windows launcher diagnostic",
 )
 @pytest.mark.parametrize("case", ["launcher-running", "descendant-holds-stdout"])
 def test_trace_launcher_distinguishes_timeout_states(case):
-    from scripts.windows_launcher_timeout_fixture import EXECUTABLE_LABELS, UNRESOLVED_ERRORS, LauncherFixtureJob
+    from scripts.windows_launcher_timeout_fixture import (
+        EXECUTABLE_LABELS,
+        SNAPSHOT_BUDGET_SECONDS,
+        UNRESOLVED_ERRORS,
+        LauncherFixtureJob,
+    )
 
     root = Path(__file__).resolve().parents[1]
     trace_dir = Path(os.environ["BALOOT_LAUNCHER_TRACE_DIR"]) / "controlled" / case
@@ -45,9 +52,6 @@ def test_trace_launcher_distinguishes_timeout_states(case):
     assert all(start <= eof <= cleanup["finishedAt"] for eof in evidence["afterCleanupPipeEof"].values())
     assert cleanup["startedAt"] <= evidence["afterCleanupPipeEof"]["stdout"]
     assert not cleanup["snapshotErrors"], cleanup
-    snapshot_started, snapshot_seconds = cleanup["snapshotStartedAt"], cleanup["snapshotSeconds"]
-    assert 0 <= snapshot_seconds <= 1.0, cleanup
-    assert deadline <= snapshot_started <= snapshot_started + snapshot_seconds <= cleanup["startedAt"]
     assert cleanup["after"]["active"] == 0
     member_pids = cleanup["memberPidsBeforeStop"]
     assert member_pids == sorted(set(member_pids)) and all(pid > 0 for pid in member_pids)
@@ -61,9 +65,11 @@ def test_trace_launcher_distinguishes_timeout_states(case):
     assert [row["pid"] for row in rows] == member_pids
     assert len(member_pids) == cleanup["assignedProcessesBeforeStop"]
     role_by_pid = {identity["pid"]: name for name, identity in roles.items()}
-    roles_in_snapshot = {row["role"] for row in rows}
     for row in rows:
-        assert row["role"] == role_by_pid.get(row["pid"], "unexpected"), row
+        if row["status"] == "budget-exceeded":
+            assert set(row) == {"pid", "status"}, row
+            continue
+        assert row.get("role") == role_by_pid.get(row["pid"], "unexpected"), row
         fields = {"pid", "role", "status"}
         if row["status"] == "resolved":
             assert set(row) == fields | {"parentPid", "created", "executable"}, row
@@ -75,16 +81,23 @@ def test_trace_launcher_distinguishes_timeout_states(case):
         else:
             assert row["status"] == "not-in-job" and set(row) == fields, row
 
+    resolved_role_pids = {(row["role"], row["pid"]) for row in rows if row["status"] == "resolved"}
     if case == "launcher-running":
         assert evidence["exitTiming"] == "running_at_deadline" and evidence["sampleExitCode"] is None
         assert evidence["exitObservation"] is None and evidence["pipeEof"]["stderr"] is None
+        assert ("launcher", roles["launcher"]["pid"]) in resolved_role_pids, rows
         assert {evidence["launcherPid"], roles["launcher"]["pid"]} <= set(member_pids)
-        assert "launcher" in roles_in_snapshot
         assert cleanup["rootExitCode"] == 1
     else:
         assert evidence["exitTiming"] == "observer_by_deadline" and evidence["sampleExitCode"] == 0
         assert start <= evidence["exitObservation"]["at"] <= deadline and evidence["exitObservation"]["code"] == 0
         assert start <= evidence["pipeEof"]["stderr"] <= deadline
+        assert ("descendant", roles["descendant"]["pid"]) in resolved_role_pids, rows
         assert {roles["launcher"]["spawnedPid"], roles["descendant"]["pid"]} <= set(member_pids)
-        assert "descendant" in roles_in_snapshot
         assert cleanup["rootExitCode"] == 0
+
+    snapshot_started = cleanup["snapshotStartedAt"]
+    snapshot_finished = snapshot_started + cleanup["snapshotSeconds"]
+    snapshot_deadline = snapshot_started + SNAPSHOT_BUDGET_SECONDS
+    assert deadline <= snapshot_started <= snapshot_finished <= snapshot_deadline, cleanup
+    assert snapshot_finished <= cleanup["startedAt"] <= snapshot_deadline + _SNAPSHOT_CLEANUP_MARGIN_SECONDS, cleanup
