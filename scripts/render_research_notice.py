@@ -92,23 +92,34 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def _css_px(css: str, selector: str, prop: str, index: int = 0) -> int:
+def _css_value(css: str, selector: str, prop: str) -> str:
     rule = re.search(rf"(?:^|\n){re.escape(selector)} \{{([^}}]*)\}}", css)
-    value = rule and re.search(rf"(?:^|;|\s){prop}:\s*([^;]+);", rule.group(1))
+    value = rule and re.search(rf"(?:^|;)\s*{prop}:\s*([^;]+);", rule.group(1))
     if not value:
         raise ValueError(f"notice layout rule is missing: {selector} {prop}")
-    return int(re.findall(r"(\d+)px", value.group(1))[index])
+    return value.group(1).strip()
 
 
-def notice_sentence_fit(text: str) -> dict[str, int]:
+def _css_px(css: str, selector: str, prop: str) -> int:
+    value = re.fullmatch(r"(\d+)px", _css_value(css, selector, prop))
+    if not value:
+        raise ValueError(f"notice layout rule must give a pixel value: {selector} {prop}")
+    return int(value.group(1))
+
+
+def notice_sentence_fit(value: dict) -> dict[str, int]:
     """Measure the notice sentence (shaped Arabic) against the band's text column."""
     css = STYLE.read_text(encoding="utf-8")
     sentence = ".rhead-text .notice-sentence"
-    if not re.search(rf"{re.escape(sentence)} \{{[^}}]*white-space:\s*nowrap", css):
+    if _css_value(css, sentence, "white-space") != "nowrap":
         raise ValueError("notice sentence must stay on one line")
+    insets = value["presentation"]["safe_areas"]
+    text = value["localizations"]["video.notice.sentence"]
     available = (
-        _css_px(css, ".rhead", "width")
-        - 2 * _css_px(css, ".rhead", "padding", -1)  # horizontal padding is the last value
+        value["render"]["width"]
+        - insets["left_px"]
+        - insets["right_px"]
+        - 2 * _css_px(css, ".rhead", "padding-inline")
         - _css_px(css, ".rhead-icon", "width")
         - _css_px(css, ".rhead", "gap")
     )
@@ -268,7 +279,12 @@ def validate_notice_bundle(
     seconds = {stage: row["durationFrames"] / fps for stage, row in segments.items()}
     lifecycle = _lifecycle(value)
     shown_score = ("cardGamePoints", "projectPoints", "balootPoints", "awardedPoints")
-    fit = notice_sentence_fit(value["localizations"]["video.notice.sentence"])
+    fit = notice_sentence_fit(value)
+    if fit["widthPx"] > fit["availablePx"]:
+        raise ValueError(
+            f"research notice sentence is {fit['widthPx']} px wide at {fit['fontPx']} px, "
+            f"exceeding its {fit['availablePx']} px text column"
+        )
     if not (
         bundle.verify()
         and source["qualificationStatus"] == "qualified"
@@ -301,7 +317,6 @@ def validate_notice_bundle(
         and not any(cue.get("assetId") == "voice-explanation" for cue in value.get("audioCues") or ())
         and value["presentation"]["majlis"]["research_notice"] is True
         and value["presentation"]["majlis"]["id_box"] == "number"
-        and fit["widthPx"] <= fit["availablePx"]
         and len(set(value["identity"]["players"].values())) == 4
     ):
         raise ValueError("research notice requires the qualified, exact synthetic critical decision")
@@ -597,7 +612,7 @@ def main(
         "caption": CAPTION,
         "headerText": {
             "sentence": bundle.value["localizations"]["video.notice.sentence"],
-            "fit": notice_sentence_fit(bundle.value["localizations"]["video.notice.sentence"]),
+            "fit": notice_sentence_fit(bundle.value),
             "note": "Design band styling; publish-safe text instead of the audit-only wording.",
         },
         "justificationShown": False,

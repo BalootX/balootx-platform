@@ -12,6 +12,7 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
   const {width, height, fps} = props.bundle.render;
   const pulse = overlapFrame === undefined ? 0 : Math.max(0, 1 - Math.abs(frame - overlapFrame) / (fps / 2));
   const [countdown, setCountdown] = React.useState<string | null>(null);
+  const [noticeText, setNoticeText] = React.useState<string | null>(null);
   const [safeAreaGeometry, setSafeAreaGeometry] = React.useState<string | null>(null);
   const [captureHandle] = React.useState(() => delayRender("measure synthetic clip safe area"));
   React.useLayoutEffect(() => {
@@ -63,6 +64,21 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
         collectionProgress: Number(trick.dataset.collectionProgress),
         cardIds: Array.from(trick.querySelectorAll<HTMLElement>(".played.card"), card => card.dataset.cardId),
       };
+      const notice = root.querySelector<HTMLElement>(".rhead.research-notice");
+      const icon = notice?.querySelector(".rhead-icon");
+      const sentence = notice?.querySelector(".notice-sentence");
+      if (!notice || !icon || !sentence) throw new Error("synthetic clip notice is unmeasured");
+      const bandStyle = getComputedStyle(notice);
+      const textStyle = getComputedStyle(sentence);
+      const textRange = document.createRange();
+      textRange.selectNodeContents(sentence);
+      setNoticeText(JSON.stringify({
+        availablePx: notice.clientWidth - parseFloat(bandStyle.paddingLeft) - parseFloat(bandStyle.paddingRight)
+          - icon.getBoundingClientRect().width * scaleX - parseFloat(bandStyle.columnGap),
+        widthPx: textRange.getBoundingClientRect().width * scaleX,
+        fontPx: parseFloat(textStyle.fontSize),
+        whiteSpace: textStyle.whiteSpace,
+      }));
       setSafeAreaGeometry(JSON.stringify({bounds, essential, trickState}));
     };
     void capture().catch(cancelRender);
@@ -74,6 +90,7 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
     <ProfessionalDecisionClip {...props} />
     {pulse > 0 && <style>{`.decision-prompt { top: calc(var(--prompt-top) + ${pulse} * (var(--safe-top) + 12px - var(--prompt-top))); }`}</style>}
     {countdown !== null && <Artifact filename="countdown.txt" content={countdown} />}
+    {noticeText !== null && <Artifact filename="notice-text.json" content={noticeText} />}
     {safeAreaGeometry !== null && <Artifact filename="safe-area-geometry.json" content={safeAreaGeometry} />}
   </>;
 };
