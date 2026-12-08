@@ -238,11 +238,11 @@ The [viewer-seat workflow](.github/workflows/viewer-seat-proof.yml) can run the 
 
 ### Scheduled shadow slot preparation
 
-Run the [shadow builder's slot command](scripts/build_nightly_shadow_day.py) in the offline receiving environment at each of the four times in the approved reference manifest. The schedule time zone is `UTC`. Stage the dated nightly pick, its pool and the matching `PASS` shadow day before the first slot. Supply the shadow `SHA256SUMS.txt` digest from the trusted receiving handoff. Keep those inputs read-only, with stable paths, for the day. Use the same pinned gate, policy, caption and location inputs as the shadow builder and mount the current canonical ledger read-only.
+Run the [shadow builder's slot command](scripts/build_nightly_shadow_day.py) in the offline receiving environment. The [UTC timer schedule](scripts/nightly-shadow-schedule.json) sealed by the deployed Git revision owns the start and deadline for each key. Generate the timer from those rows. Stage the dated nightly pick, its pool and the matching `PASS` shadow day before the first slot. Supply the shadow `SHA256SUMS.txt` digest from the trusted receiving handoff. Keep those inputs read-only, with stable paths, for the day. Use the same pinned gate, policy, caption and location inputs as the shadow builder and mount the current canonical ledger read-only.
 
 ```sh
 python -B -m scripts.build_nightly_shadow_day \
-  --prepare-slot "$SLOT_UTC" --deadline-utc "$DEADLINE_UTC" \
+  --prepare-slot "$SLOT_UTC" \
   --day-index "$DAY_INDEX" --pick "$PICK" \
   --shadow-day "$SHADOW_DAY" --shadow-seal-sha "$SHADOW_SEAL_SHA" \
   --reference "$REFERENCE" --reference-sha "$REFERENCE_SHA" \
@@ -253,9 +253,9 @@ python -B -m scripts.build_nightly_shadow_day \
 
 Use the same pre-created private `SLOT_RECORDS` directory across runs. A clip must pass at least one sealed combination for the exact slot and pass the current canonical history screen. A verified TikTok post with no explicit slot occupies the slot if its verified post time falls between the scheduled start and the deadline, exclusive of the deadline. A range that crosses either boundary leaves occupancy uncertain.
 
-The command binds the resolved canonical ledger and its digest on read, then checks the snapshot across the private intent link and records the validation completion time. It checks the snapshot and deadline again before publishing the completed `.json` receipt. An interrupted run with only a `.pending` intent resolves to `UNKNOWN` on restart.
+The command syncs the staged receipt, links it and syncs the record directory. It then re-reads the bound ledger digest, checks UTC ordering and the deadline, and links a synced commit record after validating the snapshot again. Read the outcome after the command exits. Reuse requires the receipt digest, authoritative schedule and post-link ledger digest to match the durable `.commit` record. An uncommitted or mismatched receipt is preserved, and a synced `.unknown.json` recovery record takes precedence.
 
-Use a persistent UTC calendar timer with triggers at the scheduled starts and original deadlines. On each activation, reconcile every expired slot in the configured schedule, including earlier UTC dates, using `--reconcile-slot "$SLOT_UTC" --deadline-utc "$DEADLINE_UTC" --output "$SLOT_RECORDS"`. Reconciliation preserves completed receipts and writes `UNKNOWN` for a missed slot, including when the nightly artifacts are unavailable. The service may prepare the current slot only during its original window. Collect all receipts even when a slot command returns nonzero.
+Use a persistent UTC calendar timer with triggers at the scheduled starts and deadlines. On each activation, reconcile every expired slot in the configured schedule, including earlier UTC dates, using `--reconcile-slot "$SLOT_UTC" --output "$SLOT_RECORDS"`. Reconciliation preserves committed receipts and writes `UNKNOWN` for a missed slot, including when the nightly artifacts are unavailable. The service may prepare the current slot only during its sealed window. Collect each authoritative outcome even when a slot command returns nonzero.
 
 `PREPARED` binds the exact clip digest, slot, branch and evidence. `SKIP` records the no-post reason. `UNKNOWN` covers unverified inputs or history and an exceeded deadline. A repeated invocation validates and reads the existing record for that UTC slot, including an `UNKNOWN`. JSON logs identify the run and slot. `PREPARED` and `SKIP` exit zero. `UNKNOWN` and failures to write a record exit nonzero.
 
