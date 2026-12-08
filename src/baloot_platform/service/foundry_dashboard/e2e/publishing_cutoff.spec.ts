@@ -1,7 +1,8 @@
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
-import {writeFile} from 'node:fs/promises';
+import {mkdir, writeFile} from 'node:fs/promises';
+import {dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {expect, test, type Frame, type Locator, type Page} from '@playwright/test';
 
@@ -37,8 +38,7 @@ type Snapshot = {
 
 const sharedFixtures = new URL('../../../../../tests/fixtures/publishing_cutoff_handshake/', import.meta.url);
 
-function expectSharedHandshake(current: Snapshot, filename: string) {
-  const expected = JSON.parse(readFileSync(new URL(filename, sharedFixtures), 'utf8')) as Snapshot;
+function normalizeHandshake(current: Snapshot): Snapshot {
   // Alias Chromium-generated IDs while preserving the independently compared frame and target relationships.
   const frameIds = new Map(current.expected_frames.filter(key => !key.startsWith(`${current.post_frame_id}/`))
     .map((key, index) => [key, `frame-${index + 1}/loader`]));
@@ -51,20 +51,38 @@ function expectSharedHandshake(current: Snapshot, filename: string) {
   for (const target of current.expected_targets) {
     if (!targetIds.has(target)) targetIds.set(target, 'embedded-target');
   }
-  expect({
+  return {
     ...current,
-    expected_frames: current.expected_frames.map(key => frameIds.get(key)).sort(),
-    armed_frames: current.armed_frames.map(key => frameIds.get(key)).sort(),
-    expected_targets: current.expected_targets.map(key => targetIds.get(key)).sort(),
-    armed_targets: current.armed_targets.map(key => targetIds.get(key)).sort(),
+    expected_frames: current.expected_frames.map(key => frameIds.get(key)!).sort(),
+    armed_frames: current.armed_frames.map(key => frameIds.get(key)!).sort(),
+    expected_targets: current.expected_targets.map(key => targetIds.get(key)!).sort(),
+    armed_targets: current.armed_targets.map(key => targetIds.get(key)!).sort(),
     post_frame_id: current.post_frame_id && 'post-frame',
     post_target_id: current.post_target_id && 'post-target',
     post_control_id: current.post_control_id && 'post-control',
     target: {
-      tab_id: targetIds.get(current.target.tab_id), document_id: current.target.document_id && 'post-document',
+      tab_id: targetIds.get(current.target.tab_id)!, document_id: current.target.document_id && 'post-document',
       target_id: current.target.target_id === current.post_control_id ? 'post-control' : 'stale-control',
     },
-  }).toEqual({...expected, admit_margin_ms: filename.includes('/margin-') ? expected.admit_margin_ms : margin});
+  };
+}
+
+async function recordHandshakeFixture(filename: string, emitted: Record<string, unknown>) {
+  const expectedBytes = readFileSync(new URL(filename, sharedFixtures), 'utf8');
+  const expected = JSON.parse(expectedBytes);
+  expect(emitted, filename).toStrictEqual(expected);
+
+  // Order keys by the shared encoding after checking that the emitter supplied exactly that shape.
+  const ordered = Object.fromEntries(Object.keys(expected).map(key => [key, emitted[key]]));
+  const bytes = `${JSON.stringify(ordered, null, 2)}\n`;
+  expect(bytes, filename).toBe(expectedBytes);
+  const output = test.info().outputPath('publishing-cutoff-handshake', filename);
+  await mkdir(dirname(output), {recursive: true});
+  await writeFile(output, bytes);
+}
+
+function expectSharedHandshake(current: Snapshot, filename: string) {
+  return recordHandshakeFixture(filename, normalizeHandshake(current));
 }
 type CutoffHost = {
   readCutoffHandshake(page: Page, options: {
@@ -211,12 +229,22 @@ async function openFixture(page: Page, missingGuard = false, injectedScript = in
 async function snapshot(page: Page, frame: Frame, overrides: {
   version?: number; deadline_sha256?: string; admit_margin_ms?: number; touch_emulation?: boolean;
   document_id?: string; target_id?: string;
-} = {}) {
+} = {}, afterReadPostControl?: () => Promise<void>) {
   const root = await page.context().newCDPSession(page);
   const {targetInfo} = await root.send('Target.getTargetInfo');
   await root.detach();
   const postControl = postButton(frame);
   const control = await postControl.evaluate(node => window.__balootCutoffGuard?.identify(node));
+  if (afterReadPostControl) {
+    const evaluate = postControl.evaluate.bind(postControl);
+    postControl.evaluate = new Proxy(evaluate, {
+      apply: async (method, _receiver, args) => {
+        const result = await Reflect.apply(method, postControl, args);
+        await afterReadPostControl();
+        return result;
+      },
+    });
+  }
   const {document_id = control?.document_id ?? 'missing', target_id = control?.control_id ?? 'missing', ...expected} = overrides;
   return host.readCutoffHandshake(page, {
     target: {tab_id: targetInfo.targetId, document_id, target_id},
@@ -393,7 +421,7 @@ test('blocks keyboard, synthetic touch, alternate click and both form methods', 
 test('counts Chromium OOPIF targets, binds the Post frame and re-arms on navigation', async ({page}) => {
   const frame = await openFixture(page);
   const before = await arm(page, frame);
-  expectSharedHandshake(before, 'valid.json');
+  await expectSharedHandshake(before, 'valid.json');
   expect(before).toMatchObject({
     version: 1, deadline_sha256: digest, admit_margin_ms: margin, max_touch_points: 0, touch_emulation: false,
   });
@@ -421,6 +449,17 @@ test('counts Chromium OOPIF targets, binds the Post frame and re-arms on navigat
   expect(await events(frame)).toEqual([]);
 });
 
+test('collects the topology-change refusal during live Post identity readback', async ({page}) => {
+  const frame = await openFixture(page);
+  const current = await snapshot(page, frame, {}, async () => {
+    const attached = page.waitForEvent('frameattached');
+    await page.evaluate(() => document.body.append(document.createElement('iframe')));
+    await attached;
+  });
+  expect(current).toMatchObject({status: 'HOLD', reason: 'FRAME_TOPOLOGY_CHANGED'});
+  await expectSharedHandshake(current!, 'invalid/frame-topology-changed.json');
+});
+
 test('holds with zero host presses for an unarmed OOPIF or mismatched handshake', async ({page}) => {
   const frame = await openFixture(page, true);
   let presses = 0;
@@ -431,7 +470,8 @@ test('holds with zero host presses for an unarmed OOPIF or mismatched handshake'
     }
   };
   const missing = await snapshot(page, frame);
-  expect(missing).toMatchObject({status: 'HOLD', post_frame_id: null});
+  expect(missing).toMatchObject({status: 'HOLD', reason: 'INCOMPLETE_GUARD', post_frame_id: null});
+  expect(missing!.armed_frames).toHaveLength(2);
   expect(missing!.expected_targets).toHaveLength(3);
   expect(missing!.armed_targets).toHaveLength(2);
   await tryPress(missing);
@@ -441,17 +481,36 @@ test('holds with zero host presses for an unarmed OOPIF or mismatched handshake'
   expect(await events(frame)).toContain('post');
 
   await frame.goto(`${leafUrl}?rearmed`);
+  const baseline = await snapshot(page, frame);
+  expect(baseline?.status).toBe('READY');
+  const ready = normalizeHandshake(baseline!);
+  // Vary each census field independently after observing the corresponding real refusal.
+  await recordHandshakeFixture('invalid/frames-unarmed.json', {
+    ...ready, status: missing!.status, reason: missing!.reason,
+    armed_frames: ready.armed_frames.filter(key => !key.startsWith(`${ready.post_frame_id}/`)),
+  });
+
   const listFrames = page.frames.bind(page);
   try {
     page.frames = () => listFrames().filter(candidate => candidate !== frame);
     const unseen = await snapshot(page, frame);
-    expect(unseen).toMatchObject({status: 'HOLD'});
+    expect(unseen).toMatchObject({status: 'HOLD', reason: 'INCOMPLETE_GUARD'});
     expect(unseen!.expected_targets).toHaveLength(3);
     expect(unseen!.armed_targets).toHaveLength(2);
+    await recordHandshakeFixture('invalid/targets-unarmed.json', {
+      ...ready, status: unseen!.status, reason: unseen!.reason,
+      armed_targets: ready.armed_targets.filter(key => key !== ready.post_target_id),
+    });
     await tryPress(unseen);
   } finally {
     page.frames = listFrames;
   }
+  // Derive deliberately malformed wire objects from the collector's actual READY reply.
+  const {deadline_ms: deadlineMs, ...missingField} = ready;
+  expect(deadlineMs).toBe(deadline);
+  await recordHandshakeFixture('invalid/missing-field.json', missingField);
+  await recordHandshakeFixture('invalid/unknown-field.json', {...ready, unexpected: true});
+  await recordHandshakeFixture('invalid/wrong-deadline-digest.json', {...ready, deadline_sha256: '0'.repeat(64)});
   for (const mismatch of [
     {deadline_sha256: '0'.repeat(64)}, {version: 2}, {admit_margin_ms: 0}, {admit_margin_ms: 30_001},
     {admit_margin_ms: margin + 1}, {document_id: '0'.repeat(32)}, {target_id: '0'.repeat(32)},
@@ -469,7 +528,7 @@ test('allows desktop only and holds independently for capability or configured e
   expect(await snapshot(page, frame)).toMatchObject({status: 'READY', max_touch_points: 0, touch_emulation: false});
   const emulated = await snapshot(page, frame, {touch_emulation: true});
   expect(emulated).toMatchObject({status: 'HOLD', max_touch_points: 0, touch_emulation: true});
-  expectSharedHandshake(emulated!, 'invalid/touch-emulated.json');
+  await expectSharedHandshake(emulated!, 'invalid/touch-emulated.json');
   expect(await host.authorizeCutoffTarget(postButton(frame), emulated, token)).toBe(false);
 
   const context = await browser.newContext({hasTouch: true});
@@ -479,6 +538,7 @@ test('allows desktop only and holds independently for capability or configured e
     const capable = await snapshot(touchPage, touchFrame);
     expect(capable).toMatchObject({status: 'HOLD', touch_emulation: false});
     expect(capable!.max_touch_points).toBeGreaterThan(0);
+    await expectSharedHandshake(capable!, 'invalid/touch-capable.json');
     expect(await host.authorizeCutoffTarget(postButton(touchFrame), capable, token)).toBe(false);
     await click(touchFrame);
     expect(await events(touchFrame)).toEqual([]);
@@ -494,7 +554,7 @@ for (const invalid of [0, 30_001]) {
     const frame = await openFixture(page, false, script);
     const current = await snapshot(page, frame, {admit_margin_ms: invalid});
     expect(current).toMatchObject({status: 'HOLD', reason: 'ADMISSION_POLICY_MISMATCH'});
-    expectSharedHandshake(current!, invalid === 0 ? 'invalid/margin-zero.json' : 'invalid/margin-over-cap.json');
+    await expectSharedHandshake(current!, invalid === 0 ? 'invalid/margin-zero.json' : 'invalid/margin-over-cap.json');
     expect(await host.authorizeCutoffTarget(postButton(frame), current, token)).toBe(false);
   });
 }
@@ -508,7 +568,7 @@ test('rejects another Post control in the same document', async ({page}) => {
   await postButton(frame).evaluate(node => node.replaceWith(node.cloneNode(true)));
   expect(await host.authorizeCutoffTarget(postButton(frame), current, token)).toBe(false);
   const stale = await snapshot(page, frame, {target_id: current!.target.target_id});
-  expectSharedHandshake(stale!, 'invalid/stale-control.json');
+  await expectSharedHandshake(stale!, 'invalid/stale-control.json');
   const fresh = await arm(page, frame);
   expect(fresh.target.document_id).toBe(current!.target.document_id);
   expect(fresh.post_control_id).not.toBe(current!.post_control_id);
