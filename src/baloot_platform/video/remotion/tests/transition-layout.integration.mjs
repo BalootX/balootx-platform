@@ -45,6 +45,11 @@ for (const {phase} of steady) {
 assert.ok(overlapFrame !== undefined, "fixture requires a question countdown change");
 assert.ok(steady.every(({frame}) => Math.abs(frame - overlapFrame) >= fps / 2),
   "steady samples must fall outside the fixture's motion");
+for (const phase of ["setup", "replay", "outcome"]) {
+  const segment = bundleData.timeline.segments.find(({stage}) => stage === phase);
+  assert.ok(segment, `fixture must contain ${phase}`);
+  addFrame(phase, segment.startFrame + Math.floor(segment.durationFrames / 2), "additional-checkpoint");
+}
 
 const layoutBinding = {
   mode: "qualification",
@@ -64,8 +69,11 @@ const serveUrl = await bundle({
 const chromiumOptions = {enableMultiProcessOnLinux: true};
 const browser = await openBrowser("chrome", {chromiumOptions});
 
-async function measure(name, frames, motionFrame) {
-  const fixtureProps = motionFrame === undefined ? {} : {overlapFrame: motionFrame};
+async function measure(name, frames, {motionFrame, compositionScale} = {}) {
+  const fixtureProps = {
+    ...(motionFrame === undefined ? {} : {overlapFrame: motionFrame}),
+    ...(compositionScale === undefined ? {} : {compositionScale}),
+  };
   const inputProps = {bundle: bundleData, reducedMotion: false, capturePlaybackDom: true, layoutBinding, ...fixtureProps};
   const composition = await selectComposition({
     serveUrl, id: "SyntheticDecisionClip", inputProps, chromiumOptions, puppeteerInstance: browser,
@@ -92,7 +100,7 @@ async function measure(name, frames, motionFrame) {
         if (checkpoint.expectedCountdown !== undefined) {
           assert.equal(row.countdownText, checkpoint.expectedCountdown, `rendered countdown at frame ${frame}`);
         }
-        row.validation = checkLayoutGeometry(geometry, {...checkpoint, width, height, playDecision: decisionKind === "play",
+        row.validation = checkLayoutGeometry(geometry, {...checkpoint, width, height,
           binding, presentation: bundleData.presentation}, table);
       } catch (error) {
         row.validation = error.validation ?? {status: "failed", error: String(error)};
@@ -110,7 +118,7 @@ try {
   const decisionRows = await measure("decision-clip", decisionFrames);
   const oldFrames = steady.map(({frame}) => checkpoints.get(frame));
   const measured = await measure(
-    "moving-overlap", [...oldFrames, checkpoints.get(overlapFrame)], overlapFrame,
+    "moving-overlap", [...oldFrames, checkpoints.get(overlapFrame)], {motionFrame: overlapFrame},
   );
   const baseline = measured.slice(0, -1);
   const transition = measured.at(-1);
@@ -123,6 +131,18 @@ try {
 
   assert.deepEqual(decisionRows.filter(({validation}) => validation.status !== "passed"), [],
     "decision-clip geometry failed; see decision-clip-layout-evidence.json");
+  assert.ok(decisionRows.find(({phase}) => phase === "setup").geometry.expectedVisible.callouts > 0,
+    "setup checkpoint must exercise a required callout");
+  assert.equal(decisionRows.find(({phase}) => phase === "outcome").geometry.expectedVisible.outcomeOverlay, 1,
+    "outcome checkpoint must exercise the terminal ledger");
+
+  const [scaled] = await measure("scaled-safe-edge", [steady[0]], {compositionScale: 0.5});
+  assert.equal(scaled.validation.status, "passed", JSON.stringify(scaled.validation));
+  assert.equal(scaled.geometry.rootRect.width, width / 2);
+  assert.equal(scaled.geometry.rootRect.height, height / 2);
+  const [notice] = scaled.geometry.roles.researchNotice.items;
+  const {left_px, top_px, right_px} = bundleData.presentation.safe_areas;
+  assert.deepEqual([notice.left, notice.top, notice.right], [left_px, top_px, width - right_px]);
 } finally {
   await browser.close({silent: true});
 }

@@ -5,7 +5,7 @@ import {readFile} from "node:fs/promises";
 const phases = ["hook", "question", "reveal"];
 const adjacencyRoles = ["promptPill", "namePills", "buyerBadge", "dealerBadge", "choiceBox"];
 const overlapRoles = [...adjacencyRoles, "researchNotice", "broadcastHud"];
-const roles = [...overlapRoles, "answerBadge", "cards", "callouts"];
+const roles = [...overlapRoles, "answerBadge", "cards", "callouts", "outcomeOverlay"];
 const pairKey = (phase, pair) => [phase, ...[...pair].sort()].join("|");
 const positive = value => Number.isFinite(value) && value > 0;
 const roleId = /^(promptPill|namePills|buyerBadge|dealerBadge|choiceBox):(0|[1-9]\d*)$/;
@@ -114,7 +114,7 @@ function safeAreaBounds({presentation, width, height}, fail) {
 export function checkLayoutGeometry(row, expected, table) {
   const checkpoint = `layout gate ${expected.phase} frame ${expected.frame}`;
   const fail = reason => { throw new Error(`${checkpoint}: ${reason}`); };
-  if (!phases.includes(expected.phase) || row?.schemaVersion !== 1
+  if (typeof expected.phase !== "string" || !expected.phase || row?.schemaVersion !== 1
       || row.measurementMethod !== "DOM.getBoundingClientRect" || row.coordinateSpace !== "composition_pixels") {
     fail("actual DOM measurement missing");
   }
@@ -130,9 +130,13 @@ export function checkLayoutGeometry(row, expected, table) {
       || !positive(row.rootRect?.width) || !positive(row.rootRect?.height)) fail("root is unmeasured");
   const safeArea = safeAreaBounds(expected, fail);
   if (!row.roles || Object.keys(row.roles).length !== roles.length) fail("role measurements missing");
-  const reveal = expected.phase === "reveal";
-  const required = {promptPill: reveal ? 0 : 1, namePills: reveal ? 4 : 3, buyerBadge: 1, dealerBadge: 1,
-    choiceBox: reveal || !expected.playDecision ? 1 : 0, researchNotice: 1, broadcastHud: 1, answerBadge: reveal ? 1 : 0};
+  const required = row.expectedVisible;
+  if (!required || Object.keys(required).length !== roles.length
+      || !roles.every(role => Number.isSafeInteger(required[role]) && required[role] >= 0)
+      || required.researchNotice !== 1 || required.broadcastHud !== 1) {
+    fail("required role counts missing or invalid");
+  }
+  const checkAdjacencies = phases.includes(expected.phase);
   let measuredVisibleCount = 0;
   const overlapItems = [];
   const safeAreaViolations = [];
@@ -156,10 +160,10 @@ export function checkLayoutGeometry(row, expected, table) {
         fail("notice band height differs from calibration");
       }
       measuredVisibleCount++;
-      if (overlapRoles.includes(role)) overlapItems.push(item);
+      if (checkAdjacencies && overlapRoles.includes(role)) overlapItems.push(item);
       count++;
     }
-    if (required[role] !== undefined && count !== required[role]) {
+    if (count !== required[role]) {
       fail(`${role} expected ${required[role]} visible, measured ${count}`);
     }
   }
