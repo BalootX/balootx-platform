@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from urllib.parse import quote
 from zipfile import BadZipFile, ZipFile
 
 from jsonschema import Draft202012Validator
@@ -354,7 +355,7 @@ def live_pr_fields(event, *, repo=None):
         raise ScreenError("GitHub did not return live pull request text for the checked head and base.") from exc
 
 
-def screen_content(base, commits, event_name, event, candidate):
+def screen_content(base, commits, event_name, candidate, pr_fields):
     rules, denied_hashes = load_content_policy(base)
     hits = Counter()
 
@@ -382,34 +383,28 @@ def screen_content(base, commits, event_name, event, candidate):
                 if text is not None:
                     for added in added_content(text, encoding, old_mode, old_blob, new_blob):
                         check("text", added)
-    fields = None
-    if event_name == "pull_request":
-        fields = live_pr_fields(event)
-        for field in fields:
-            check("text", field or "")
+    for field in pr_fields:
+        check("text", field or "")
     if hits:
         counts = ", ".join(f"{name}={count}" for name, count in sorted(hits.items()))
         raise ScreenError(f"Content screening refused changes. Match counts {counts}.")
     print(f"Screened {len(entries)} changed path records with zero content matches.")
-    return fields
 
 
-def publish_binding(event, base, fields):
-    if live_pr_fields(event) != fields:
-        raise ScreenError("The pull request text changed during privacy screening.")
+def write_binding(event, base, fields):
     pr = event["pull_request"]
     head = commit_sha(pr["head"]["sha"])
     binding = privacy_binding(os.environ["GITHUB_REPOSITORY"], event["number"], pr["base"]["ref"], base, head, *fields)
     path = Path(os.environ["RUNNER_TEMP"]) / "privacy-binding.json"
     path.write_text(json.dumps({"binding": binding}), encoding="utf-8")
-    with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-        output.write(f"binding={binding}\n")
 
 
-def screen(event_name, event, candidate):
+def screen(event_name, event, candidate, *, admission=False):
     trusted_pr = event_name == "pull_request_target"
     if trusted_pr:
         event_name = "pull_request"
+    if admission and event_name != "pull_request":
+        raise ScreenError("PR privacy admission requires a pull request event.")
     base, revisions = event_scope(event_name, event, candidate)
     if base is None:
         print("Screened 0 commits. The branch was deleted.")
@@ -462,9 +457,12 @@ def screen(event_name, event, candidate):
             failures.append(f"Commit {sha} message: use listed no-reply addresses for attribution.")
     if failures:
         raise ScreenError("\n".join(failures))
-    fields = screen_content(base, commits, event_name, event, candidate)
+    fields = live_pr_fields(event) if event_name == "pull_request" else ()
+    screen_content(base, commits, event_name, candidate, fields)
+    if (admission or trusted_pr) and live_pr_fields(event) != fields:
+        raise ScreenError("The pull request text changed during privacy screening.")
     if trusted_pr:
-        publish_binding(event, base, fields)
+        write_binding(event, base, fields)
     print(f"Screened {len(commits)} commits using the policy at {base}.")
 
 
@@ -505,6 +503,16 @@ def verify_binding(repo, number, reviewed_head, run_id):
     fields = live_pr_fields({"number": number, "pull_request": pr}, repo=repo)
     if receipt != {"binding": privacy_binding(repo, number, base_ref, base, head, *fields)}:
         raise ScreenError("The PR head, base or live text differs from the trusted privacy receipt.")
+    rules = json.loads(github_bytes(f"{endpoint}/rules/branches/{quote(base_ref, safe='')}"))
+    if not any(
+        rule["type"] == "required_status_checks"
+        and rule["parameters"]["strict_required_status_checks_policy"] is True
+        and any(check["context"] == "ci-gate" for check in rule["parameters"]["required_status_checks"])
+        for rule in rules
+    ):
+        raise ScreenError("A privacy-verified squash requires an up-to-date branch enforced by the ci-gate ruleset.")
+    if live_pr_fields({"number": number, "pull_request": pr}, repo=repo) != fields:
+        raise ScreenError("The pull request text changed during privacy verification.")
     # The admission caller can pass this exact screened text to the squash API.
     return {"sha": head, "commit_title": fields[0], "commit_message": fields[1] or "", "merge_method": "squash"}
 
@@ -519,7 +527,7 @@ if __name__ == "__main__":
             print("Verified the trusted PR privacy receipt.")
         elif len(sys.argv) == 1:
             screen(os.environ["GITHUB_EVENT_NAME"], json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()),
-                   os.environ["GITHUB_SHA"])
+                   os.environ["GITHUB_SHA"], admission=os.environ.get("PRIVACY_ADMISSION") == "1")
         else:
             raise ScreenError("Use --verify-pr with a repository, PR number, reviewed head, run ID and new output file.")
     except ScreenError as exc:

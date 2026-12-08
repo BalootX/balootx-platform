@@ -1,12 +1,10 @@
 name: Commit privacy screening
+run-name: Commit privacy screen
 
 on:
   push:
     branches: ['**', '!main']
   workflow_call:
-    outputs:
-      binding:
-        value: ${{ jobs.screen.outputs.binding }}
 
 permissions:
   contents: read
@@ -23,15 +21,12 @@ jobs:
       group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}1
       queue: max
     timeout-minutes: 5
-    outputs:
-      binding: ${{ steps.evaluate.outputs.binding }}
     steps:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
       - run: python -I -m pip install 'jsonschema>=4.23'
       - name: Run the evaluator from the trusted base
-        id: evaluate
         shell: bash
         env:
           GROUP_BASE: ${{ github.event.merge_group.base_sha }}
