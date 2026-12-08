@@ -296,11 +296,12 @@ def test_checker_reconciles_an_expired_older_ticket_after_the_next_slot_is_due(l
     assert sweep(api, crashed_at + timedelta(minutes=1), dispatch=False)[0]["outcome"] == "pending"
     now = crashed_at + fallback.GRACE
     rows = sweep(api, now, lookback=lookback)
-    assert rows[0] == fallback.decision(SLOT, "released")
     if lookback == 24:
+        assert rows[0] == fallback.decision(SLOT, "released")
         assert api.dispatch_slots == [SLOT]
         assert api.claim(SLOT)[0] != older
     else:
+        assert rows[0] == fallback.decision(SLOT, "pruned", ref=fallback.slot_ref(SLOT))
         assert api.dispatch_slots == [LATER]
         assert api.claim(SLOT) is None
 
@@ -315,6 +316,93 @@ def test_checker_reopens_an_older_bound_owner_after_the_next_slot_is_due():
     assert rows[0] == fallback.decision(SLOT, "released", 100)
     assert api.dispatch_slots == [SLOT]
     assert api.claim(SLOT)[0] != original
+
+
+@pytest.mark.parametrize("http_status", [404, 410, 503])
+def test_unavailable_owner_evidence_keeps_that_slot_closed_and_other_slots_proceed(monkeypatch, http_status):
+    api = FakeGitHub()
+    original = native(api, 100)
+
+    def unavailable(claim):
+        assert claim.run_id == 100
+        raise subprocess.CalledProcessError(1, ["gh"], stderr=f"gh: HTTP {http_status}")
+
+    monkeypatch.setattr(api, "attempt", unavailable)
+    rows = sweep(api, LATER + fallback.GRACE)
+    assert rows[0] == {"level": "warning", "outcome": "evidence-unavailable", "ref": fallback.slot_ref(SLOT),
+                       "slot": fallback.slot_title(SLOT), "error": "CalledProcessError"}
+    assert len(rows) == 2
+    assert api.claim(SLOT)[0] == original
+    assert api.dispatch_slots == [LATER]
+
+
+def test_unavailable_ref_commit_keeps_that_slot_closed_and_other_slots_proceed(monkeypatch):
+    api = FakeGitHub()
+    original = native(api, 100)
+    read = api.read
+
+    def unavailable_commit(path, *args, **kwargs):
+        if path == f"git/commits/{original}":
+            raise subprocess.TimeoutExpired(["gh"], 20)
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(api, "read", unavailable_commit)
+    rows = sweep(api, LATER + fallback.GRACE)
+    assert [row["outcome"] for row in rows] == ["evidence-unavailable", "dispatched"]
+    assert api.refs[fallback.slot_ref(SLOT)] == original
+    assert api.dispatch_slots == [LATER]
+
+
+def test_expired_history_is_pruned_by_exact_sha_without_reading_owner_evidence(monkeypatch):
+    api = FakeGitHub()
+    original = native(api, 100)
+    monkeypatch.setattr(api, "read_claim", lambda row: pytest.fail("read the expired claim"))
+    swap = api.replace_claim
+
+    def prune(slot, expected, owner=None):
+        assert (slot, expected, owner) == (SLOT, original, None)
+        return swap(slot, expected)
+
+    monkeypatch.setattr(api, "replace_claim", prune)
+    now = LATER + fallback.GRACE
+    assert sweep(api, now, lookback=1, dispatch=False)[0]["outcome"] == "would-prune"
+    assert api.refs[fallback.slot_ref(SLOT)] == original
+    assert sweep(api, now, lookback=1)[0]["outcome"] == "pruned"
+    assert api.claim(SLOT) is None
+    assert api.dispatch_slots == [LATER]
+
+
+def test_expired_dispatches_keep_a_durable_attempt_count_and_newer_slots_proceed():
+    api = FakeGitHub()
+    first_check = LATER + fallback.GRACE
+    assert sweep(api, first_check)[0] == fallback.decision(SLOT, "dispatched", 101)
+    assert api.claim(SLOT)[1].dispatch_attempts == 1
+    sweep(api, first_check + fallback.GRACE)
+    assert api.claim(SLOT)[1].dispatch_attempts == 2
+    rows = sweep(api, first_check + 2 * fallback.GRACE)
+    assert rows[1] == fallback.decision(SLOT, "abandoned", dispatchAttempts=2)
+    assert api.claim(SLOT)[1].open_slot
+    assert api.dispatch_slots == [SLOT, SLOT, LATER]
+    assert sweep(api, first_check + 2 * fallback.GRACE)[0]["outcome"] == "abandoned"
+    assert api.dispatch_slots == [SLOT, SLOT, LATER]
+
+
+def test_failed_app_admission_cleanup_preserves_the_dispatch_attempt(monkeypatch):
+    api = FakeGitHub()
+    assert check(api) == ("dispatched", 101)
+    reservation = fallback.admit_run(api, SLOT, HEAD, DUE, 101, 1, api.posts[0])
+    assert reservation
+    for key, value in {"CI_SLOT": fallback.timestamp(SLOT), "CI_RESERVATION": reservation,
+                       "GITHUB_RUN_ID": "101", "GITHUB_RUN_ATTEMPT": "1"}.items():
+        monkeypatch.setenv(key, value)
+    fallback.release(api)
+    marker = api.claim(SLOT)[1]
+    assert marker.open_slot and marker.dispatch_attempts == 1
+    rows = list(fallback.check_slots(api, TIMES, DUE, HEAD, lookback_hours=1, max_dispatches=1,
+                                    max_attempts=1, dispatch=True))
+    assert rows == [fallback.decision(SLOT, "abandoned", dispatchAttempts=1)]
+    assert native(api, 102)
+    assert api.claim(SLOT)[1].dispatch_attempts == 1
 
 
 @pytest.mark.parametrize("head,suite_finished", [(HEAD, True), (OTHER_HEAD, True), (HEAD, False)])

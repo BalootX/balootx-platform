@@ -2,7 +2,7 @@
 
 import argparse
 import base64
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -24,6 +24,8 @@ SUITE_JOB = "Nightly full suite result"
 GRACE = timedelta(minutes=30)
 DEFAULT_LOOKBACK_HOURS = 24
 DEFAULT_MAX_DISPATCHES = 1
+DEFAULT_MAX_ATTEMPTS = 2
+REF_ERRORS = (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, RuntimeError)
 
 
 def timestamp(instant):
@@ -45,6 +47,14 @@ def slot_ref(slot):
     return f"{SLOT_REFS}/{slot.strftime('%Y%m%dT%H%M%SZ')}"
 
 
+def ref_slot(ref):
+    value = ref.removeprefix(f"{SLOT_REFS}/")
+    slot = datetime.strptime(value, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+    if slot_ref(slot) != ref:
+        raise ValueError("invalid scheduled slot ref name")
+    return slot
+
+
 def is_sha(value):
     return isinstance(value, str) and len(value) == 40 and all(char in "0123456789abcdef" for char in value)
 
@@ -58,6 +68,8 @@ class Claim:
     run_id: int | None = None
     attempt: int | None = None
     covered_by: str | None = None
+    dispatch_attempts: int = 0
+    open_slot: bool = False
 
     def __post_init__(self):
         parse_timestamp(self.slot)
@@ -73,16 +85,25 @@ class Claim:
             self.run_id is None or parse_timestamp(self.covered_by) <= parse_timestamp(self.slot)
         ):
             raise ValueError("scheduled slot coverage requires a later owning run")
+        if type(self.dispatch_attempts) is not int or self.dispatch_attempts < 0:
+            raise ValueError("invalid slot dispatch attempt count")
+        if type(self.open_slot) is not bool or (self.open_slot and (self.run_id is not None or not self.dispatch_attempts)):
+            raise ValueError("invalid open slot reservation")
 
     def message(self):
         record = asdict(self)
         if self.covered_by is None:
             del record["covered_by"]
+        if not self.dispatch_attempts:
+            del record["dispatch_attempts"]
+        if not self.open_slot:
+            del record["open_slot"]
         return json.dumps({"version": 1, **record}, sort_keys=True)
 
 
-def new_claim(slot, head, now, run_id=None, attempt=None):
-    return Claim(timestamp(slot), head, timestamp(now), uuid4().hex, run_id, attempt)
+def new_claim(slot, head, now, run_id=None, attempt=None, *, dispatch_attempts=0):
+    return Claim(timestamp(slot), head, timestamp(now), uuid4().hex, run_id, attempt,
+                 dispatch_attempts=dispatch_attempts)
 
 
 def indented_block(lines, key, indent):
@@ -156,56 +177,97 @@ def decision(slot, outcome, run_id=None, **details):
     return {"slot": slot_title(slot), "outcome": outcome, "runId": run_id, **details}
 
 
-def check_slots(api, times, now, head, *, lookback_hours, max_dispatches, dispatch=False):
+def check_slots(api, times, now, head, *, lookback_hours, max_dispatches,
+                max_attempts=DEFAULT_MAX_ATTEMPTS, dispatch=False):
     """Reconcile every reservation before filling due slots under the pass budget."""
     occupied = {}
+    open_slots = {}
     latest_test = None
-    for sha, claim in api.claims():
-        slot = parse_timestamp(claim.slot)
-        state = claim_state(api, claim, now)
-        if state == "releasable":
-            if not dispatch:
-                yield decision(slot, "would-release", claim.run_id)
+    cutoff = now - timedelta(hours=lookback_hours)
+    for row in api.claim_refs():
+        ref = row["ref"]
+        slot = None
+        try:
+            slot = ref_slot(ref)
+            sha = ref_sha(row)
+            if slot < cutoff:
+                outcome = "would-prune"
+                if dispatch:
+                    outcome = "pruned" if api.replace_claim(slot, sha) else "contended"
+                yield decision(slot, outcome, ref=ref)
                 continue
-            if api.replace_claim(slot, sha):
-                yield decision(slot, "released", claim.run_id)
+            _, claim = api.read_claim(row)
+            state = claim_state(api, claim, now)
+            if state == "releasable":
+                result = reopen_claim(api, slot, sha, claim) if dispatch else sha
+                if result:
+                    yield decision(slot, "released" if dispatch else "would-release", claim.run_id)
+                    if claim.dispatch_attempts:
+                        open_slots[slot] = result, claim.dispatch_attempts
+                    continue
+                state = "contended"
+            if state == "open":
+                open_slots[slot] = sha, claim.dispatch_attempts
                 continue
-            state = "contended"
-        occupied[slot] = state, claim
-        if state == "tested" and claim.head == head and (latest_test is None or slot > latest_test[0]):
-            latest_test = slot, claim
+            occupied[slot] = state, claim
+            if state == "tested" and claim.head == head and (latest_test is None or slot > latest_test[0]):
+                latest_test = slot, claim
+        except REF_ERRORS as error:
+            if slot is not None:
+                occupied[slot] = "evidence-unavailable", None
+            yield {"level": "warning", "outcome": "evidence-unavailable", "ref": ref,
+                   "slot": slot_title(slot) if slot is not None else None, "error": type(error).__name__}
 
     dispatches = 0
     for slot in due_slots(times, now, lookback_hours):
         if slot in occupied:
             state, claim = occupied[slot]
+            if claim is None:
+                continue  # The warning above is the decision for this slot.
             if state == "covered-by-later":
                 yield decision(slot, state, claim.run_id, coveredBy=claim.covered_by, head=claim.head)
             else:
                 yield decision(slot, "exists" if state in ("admitted", "tested") else state, claim.run_id)
             continue
+        expected, attempts = open_slots.get(slot, (None, 0))
         if latest_test is not None and latest_test[0] > slot:
-            yield record_coverage(api, slot, now, latest_test[1], dispatch)
+            yield record_coverage(api, slot, now, latest_test[1], dispatch, expected=expected)
+            continue
+        if attempts >= max_attempts:
+            yield decision(slot, "abandoned", dispatchAttempts=attempts)
             continue
         if dispatches >= max_dispatches:
             yield decision(slot, "dispatch-cap")
             continue
-        result = dispatch_slot(api, slot, head, now) if dispatch else decision(slot, "missing")
+        result = (dispatch_slot(api, slot, head, now, expected=expected, attempts=attempts)
+                  if dispatch else decision(slot, "missing"))
         if result["outcome"] in ("missing", "dispatched"):
             dispatches += 1
         yield result
 
 
-def record_coverage(api, slot, now, later, dispatch):
+def reserve(api, slot, claim, expected=None):
+    return api.create_claim(slot, claim) if expected is None else api.replace_claim(slot, expected, claim)
+
+
+def reopen_claim(api, slot, sha, claim):
+    marker = None
+    if claim.dispatch_attempts:
+        marker = replace(claim, run_id=None, attempt=None, nonce=uuid4().hex, open_slot=True)
+    return api.replace_claim(slot, sha, marker)
+
+
+def record_coverage(api, slot, now, later, dispatch, *, expected=None):
     claim = Claim(timestamp(slot), later.head, timestamp(now), uuid4().hex, later.run_id, later.attempt, later.slot)
-    if dispatch and api.create_claim(slot, claim) is None:
+    if dispatch and not reserve(api, slot, claim, expected):
         return decision(slot, "contended")
     return decision(slot, "covered-by-later", later.run_id, coveredBy=later.slot, head=later.head)
 
 
-def dispatch_slot(api, slot, head, now):
-    sha = api.create_claim(slot, new_claim(slot, head, now))
-    if sha is None:
+def dispatch_slot(api, slot, head, now, *, expected=None, attempts=0):
+    claim = new_claim(slot, head, now, dispatch_attempts=attempts + 1)
+    sha = reserve(api, slot, claim, expected)
+    if not sha:
         return decision(slot, "contended")
     # A lost response leaves this one dispatch ticket live until it is claimed or expires.
     return decision(slot, "dispatched", api.dispatch(slot, sha))
@@ -222,14 +284,22 @@ def resolve_slot(run, times, app_id, requested_slot=""):
 
 def admit_run(api, slot, head, now, run_id, attempt, ticket=""):
     if not ticket:
-        return api.create_claim(slot, new_claim(slot, head, now, run_id, attempt))
+        owner = new_claim(slot, head, now, run_id, attempt)
+        reservation = api.create_claim(slot, owner)
+        if reservation:
+            return reservation
+        existing = api.claim(slot)
+        if existing is not None and existing[1].open_slot:
+            sha, marker = existing
+            return api.replace_claim(slot, sha, replace(owner, dispatch_attempts=marker.dispatch_attempts))
+        return None
     existing = api.claim(slot)
-    if existing is None or existing[0] != ticket or existing[1].run_id is not None:
+    if existing is None or existing[0] != ticket or existing[1].run_id is not None or existing[1].open_slot:
         return None
     claim = existing[1]
     if ticket_expired(claim, now):
         return None
-    owner = Claim(claim.slot, head, claim.created_at, claim.nonce, run_id, attempt)
+    owner = replace(claim, head=head, run_id=run_id, attempt=attempt)
     return api.replace_claim(slot, ticket, owner)
 
 
@@ -247,6 +317,8 @@ def ticket_expired(claim, now):
 def claim_state(api, claim, now):
     if claim.covered_by is not None:
         return "covered-by-later"
+    if claim.open_slot:
+        return "open"
     if claim.run_id is None:
         return "releasable" if ticket_expired(claim, now) else "pending"
     run = api.attempt(claim)
@@ -286,9 +358,17 @@ def can_release(run, admission, jobs):
 def gh(*args, payload=None):
     result = subprocess.run(
         ["gh", *args], input=json.dumps(payload) if payload is not None else None,
-        text=True, stdout=subprocess.PIPE, timeout=20, check=True,
+        text=True, capture_output=True, timeout=20, check=True,
     )
     return json.loads(result.stdout)
+
+
+def ref_sha(row):
+    obj = row["object"]
+    sha = obj["sha"]
+    if obj["type"] != "commit" or not is_sha(sha):
+        raise ValueError("GitHub returned an invalid scheduled slot ref target")
+    return sha
 
 
 class GitHub:
@@ -333,7 +413,7 @@ class GitHub:
             raise RuntimeError(f"GitHub did not return a commit reservation for {slot_title(slot)}")
         return self.read_claim(response)
 
-    def claims(self):
+    def claim_refs(self):
         prefix = f"{SLOT_REFS.removeprefix('refs/')}/"
         pages = self.read(f"git/matching-refs/{prefix}", "--paginate", "--slurp")
         if not pages or any(not isinstance(page, list) for page in pages):
@@ -341,16 +421,15 @@ class GitHub:
         refs = [row for page in pages for row in page]
         if len({row["ref"] for row in refs}) != len(refs):
             raise RuntimeError("GitHub returned duplicate scheduled slot refs")
-        return (self.read_claim(row) for row in refs)
+        return refs
 
     def read_claim(self, row):
-        ref, obj = row["ref"], row["object"]
-        sha = obj["sha"]
-        if obj["type"] != "commit" or not is_sha(sha) or not ref.startswith(f"{SLOT_REFS}/"):
-            raise RuntimeError("GitHub returned an invalid scheduled slot ref")
+        ref, sha = row["ref"], ref_sha(row)
         record = json.loads(self.read(f"git/commits/{sha}")["message"])
         if record.pop("version") != 1 or ref != slot_ref(parse_timestamp(record["slot"])):
             raise ValueError("scheduled slot reservation does not match its ref")
+        if record["run_id"] is None and "dispatch_attempts" not in record:
+            record["dispatch_attempts"] = 1  # An unbound legacy reservation was a dispatch ticket.
         return sha, Claim(**record)
 
     def create_claim(self, slot, claim):
@@ -383,7 +462,7 @@ class GitHub:
                                capture_output=True, timeout=20, check=True)
                 new_sha = subprocess.check_output(
                     [*git, "-c", f"user.name={author['name']}", "-c", f"user.email={author['email']}",
-                     "commit-tree", f"{owner.head}^{{tree}}", "-p", expected, "-m", owner.message()],
+                     "commit-tree", f"{expected}^{{tree}}", "-p", expected, "-m", owner.message()],
                     text=True, stderr=subprocess.PIPE, timeout=10,
                 ).strip()
                 if not is_sha(new_sha):
@@ -486,7 +565,7 @@ def release(api):
     claim = existing[1]
     if (claim.run_id, claim.attempt) != current_attempt():
         raise RuntimeError("reservation belongs to a different Actions attempt")
-    api.replace_claim(slot, expected)
+    reopen_claim(api, slot, expected, claim)
 
 
 def report_slots(api, args):
@@ -498,7 +577,7 @@ def report_slots(api, args):
     now = datetime.now(timezone.utc)
     for result in check_slots(
         api, times, now, head, lookback_hours=args.lookback_hours,
-        max_dispatches=args.max_dispatches, dispatch=args.dispatch,
+        max_dispatches=args.max_dispatches, max_attempts=args.max_attempts_per_slot, dispatch=args.dispatch,
     ):
         print(json.dumps(result), flush=True)
 
@@ -522,6 +601,8 @@ def main():
                         help="age of the oldest slot eligible for fallback (default: %(default)s)")
     parser.add_argument("--max-dispatches", type=positive_int, default=DEFAULT_MAX_DISPATCHES,
                         help="maximum App dispatches in one checker pass (default: %(default)s)")
+    parser.add_argument("--max-attempts-per-slot", type=positive_int, default=DEFAULT_MAX_ATTEMPTS,
+                        help="maximum App dispatch attempts for one slot (default: %(default)s)")
     args = parser.parse_args()
     if not os.environ.get("GH_TOKEN"):
         parser.error("run the checker through the project App helper to provide GH_TOKEN")
