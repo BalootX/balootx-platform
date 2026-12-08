@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["schemaVersion", "image", "command", "schedule", "mounts"],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "image": {
+      "type": "object",
+      "required": ["sourceEvent", "sourceRef", "sourceRunConclusion", "signerWorkflow", "artifactName", "archive", "attestationBundle", "attestationSubject", "attestationIdentity", "imageTag", "archiveConfig", "localImageId", "pullPolicy"],
+      "additionalProperties": false,
+      "properties": {
+        "sourceEvent": {"const": "push"},
+        "sourceRef": {"const": "refs/heads/main"},
+        "sourceRunConclusion": {"const": "success"},
+        "signerWorkflow": {"const": ".github/workflows/ci.yml"},
+        "artifactName": {"type": "string", "pattern": "^dev-runtime-\\{sourceSha\\}-\\{runAttempt\\}$"},
+        "archive": {"$ref": "#/$defs/fileName"},
+        "attestationBundle": {"$ref": "#/$defs/fileName"},
+        "attestationSubject": {"$ref": "#/$defs/fileName"},
+        "attestationIdentity": {"const": ["repository", "sourceEvent", "sourceRef", "sourceSha", "signerWorkflow", "signerSha", "runId", "runAttempt"]},
+        "imageTag": {"type": "string", "pattern": "^[a-z0-9-]+:\\{sourceSha\\}$"},
+        "archiveConfig": {"const": "manifest.json[].Config"},
+        "localImageId": {"const": "sha256:{archiveConfigSha256}"},
+        "pullPolicy": {"const": "never"}
+      }
+    },
+    "command": {
+      "type": "object",
+      "required": ["workingDirectory", "prepareArgv", "acceptArgv", "acceptStdin", "acceptInputMode", "acceptanceRequired"],
+      "additionalProperties": false,
+      "properties": {
+        "workingDirectory": {"const": "/app"},
+        "prepareArgv": {"$ref": "#/$defs/argv"},
+        "acceptArgv": {"$ref": "#/$defs/argv"},
+        "acceptStdin": {"const": "prepare.stdout"},
+        "acceptInputMode": {"const": "verbatim"},
+        "acceptanceRequired": {"const": true}
+      }
+    },
+    "schedule": {
+      "type": "object",
+      "required": ["source", "timeZone", "slotsPerDay", "slotKeyUtc", "deadlineUtc", "deadlineExclusive", "deduplicationKey"],
+      "additionalProperties": false,
+      "properties": {
+        "source": {"type": "string", "pattern": "^scripts/[a-z0-9-]+[.]json$"},
+        "timeZone": {"const": "UTC"},
+        "slotsPerDay": {"const": 4},
+        "slotKeyUtc": {"const": "{utcDate}T{start}:00Z"},
+        "deadlineUtc": {"const": "{utcDate}T{deadline}:00Z"},
+        "deadlineExclusive": {"const": true},
+        "deduplicationKey": {"const": "{slotUtc}"}
+      }
+    },
+    "mounts": {
+      "type": "object",
+      "required": ["inputs", "records", "authority"],
+      "additionalProperties": false,
+      "properties": {
+        "inputs": {
+          "type": "object",
+          "required": ["target", "access", "owner"],
+          "additionalProperties": false,
+          "properties": {
+            "target": {"$ref": "#/$defs/mountTarget"},
+            "access": {"const": "ro"},
+            "owner": {"const": "input-custodian"}
+          }
+        },
+        "records": {"$ref": "#/$defs/privateMount"},
+        "authority": {"$ref": "#/$defs/privateMount"}
+      }
+    }
+  },
+  "$defs": {
+    "fileName": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]+$"},
+    "argv": {"type": "array", "minItems": 5, "items": {"type": "string", "minLength": 1}},
+    "mountTarget": {"type": "string", "pattern": "^/(run|var/lib)/[a-z0-9-]+$"},
+    "privateMount": {
+      "type": "object",
+      "required": ["target", "access", "owner", "mode", "persistent"],
+      "additionalProperties": false,
+      "properties": {
+        "target": {"$ref": "#/$defs/mountTarget"},
+        "access": {"const": "rw"},
+        "owner": {"const": "service"},
+        "mode": {"const": "0700"},
+        "persistent": {"const": true}
+      }
+    }
+  }
+}

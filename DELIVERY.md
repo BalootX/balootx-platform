@@ -1,4 +1,4 @@
-Follows engineering standard r51.
+Follows engineering standard r53.
 
 # BalootX delivery
 
@@ -154,6 +154,16 @@ Report exposures through [SECURITY.md](SECURITY.md). Include public issue, PR an
 ## Dev build
 
 After a green protected main push, the [CI workflow](.github/workflows/ci.yml) packages the tested Foundry build in the existing API runtime image. It downloads the exact Foundry artifact ID reported by `ci-gate`, including a successful Foundry upload carried forward from the same workflow run. It waits for the container health check, then verifies health, readiness and a served Foundry asset through the published port with disposable synthetic data. It attests and retains the exact image archive and verification bundle once the smoke checks pass. PR, merge-group and diagnostic runs publish no dev runtime. Verify the archive attestation and its exact successful source run before receiving it.
+
+### Nightly slot receiving
+
+Use the [receiving contract](scripts/nightly-slot-receiver.json) and validate it against its [schema](scripts/nightly-slot-receiver.schema.json) before launch. Resolve the schedule from the same source revision as the image. Each UTC window supplies its own full slot key and exclusive deadline. Key scheduling and record reuse by that slot across restarts. A late activation has no live preparation authority.
+
+Select the dev-runtime artifact from the successful protected main push run and attempt for the selected merge SHA. Before loading, verify the bundle against the archive's subject name and SHA-256, the contract's provenance claims and the selected source run. In the verified archive's Docker manifest, require a single entry for the expected tag and hash the raw image configuration bytes referenced by that entry. Load with `docker image load`, inspect the loaded tag and require its ID to match the resulting config digest. Launch by that local ID under the contract's pull policy. Hold on missing, ambiguous or mismatched evidence.
+
+Expand each argument as one token. Resolve evidence paths relative to the read-only input mount, preserving the staged pick and pool layout and the canonical ledger path. The receiving handoff supplies the day index and evidence digests. Pre-create separate private persistent record and authority directories outside the checkout, with ownership mapped to the effective container service identity. Give record consumers access through the record handoff and reserve authority access for the service under canonical ledger custody.
+
+Run preparation once per due slot and pipe its stdout directly into acceptance with the same two persistent mounts. Keep container stdin open and use a byte stream without a TTY. A live `PREPARED` result counts only when acceptance succeeds for that invocation. Acceptance checks the saved admission against both the boot clock and UTC deadline. Preserve `SKIP` and `UNKNOWN` outcomes and keep all outputs under `NEVER_POST` until standing admission at operator handoff.
 
 ## Work scheduling
 

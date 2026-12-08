@@ -2,6 +2,11 @@
   "schemaVersion": 3,
   "version": "21.1.0",
   "authorities": {
+    "nightlySlotReceiver": {
+      "owner": "scripts/nightly-slot-receiver.json",
+      "schema": "scripts/nightly-slot-receiver.schema.json",
+      "duplicateAuthorityAllowed": false
+    },
     "runtimeConfiguration": {
       "owner": "baloot_platform.configuration.VersionedConfigurationService",
       "store": "baloot_platform.configuration.SQLiteConfigurationStore or PostgresConfigurationStore",
