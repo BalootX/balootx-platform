@@ -1,10 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,7 +13,9 @@ from baloot_platform.publishing.contracts import SlotHandoff, derive_intent_id
 from baloot_platform.publishing.operator import (
     LiveSlot, PublishingPorts, ScheduledSlot, SealedSlot, StandingDecision, publish_slot,
 )
-from baloot_platform.publishing.outcome import DispatchEvidence, FileSlotState, LedgerReadback, PostProof, ResolutionEvidence
+from baloot_platform.publishing.outcome import (
+    DispatchEvidence, FileSlotState, LedgerReadback, PostProof, ResolutionEvidence, VerifiedAbsence,
+)
 
 
 class SimulatedCrash(BaseException):
@@ -47,7 +50,7 @@ class FixtureCustody:
     def readback(self, update):
         if not self.readable:
             raise OSError("injected readback outage")
-        return self.committed
+        return self.committed or VerifiedAbsence.ABSENT
 
 
 class Harness:
@@ -72,6 +75,7 @@ class Harness:
             "packetId": self.sealed.packet_id, "slotUtc": self.schedule.slot_utc,
             "mp4Sha256": self.sealed.clip_sha256, "captionSha256": self.sealed.caption_sha256,
             "canonicalLedgerSha256": self.sealed.ledger_preimage_sha256,
+            "ledgerReadbackSha256": self.sealed.ledger_preimage_sha256,
             "gateScriptSha256": self.sealed.gate_script_sha256, "policySha256": self.sealed.gate_policy_sha256,
             "evidenceExpectedSha256": self.sealed.gate_evidence_sha256, "inputSha256": self.sealed.gate_input_sha256,
             "studioPostId": self.sealed.studio_post_id, "studioObservedAtUtc": self.sealed.studio_observed_at_utc,
@@ -92,9 +96,11 @@ class Harness:
             intent_id=self.schedule.intent_id,
         )
         self.writer = FixtureCustody()
+        self.execution_receipts = []
         self.mode = "success"
         self.native_calls = 0
         self.events = []
+        self.native_receipts = {}
         self.checkpoints = []
         self.denied_checkpoints = set()
         self.live = LiveSlot(
@@ -106,6 +112,8 @@ class Harness:
         self.withdrawn = False
         self.revoked = []
         self.alerts = []
+        self.master_alerts = set()
+        self.owner_clearances = set()
         self.observations = 0
         self.resolve_read_only = False
         self.claimed = Event()
@@ -133,10 +141,13 @@ class Harness:
 
     def dispatch(self, handoff, *, target, claim_intent, clock, transport):
         self.native_calls += 1
+        authorize, hold_day = transport
         if self.mode == "crash_before_intent":
             raise SimulatedCrash()
         if not claim_intent(handoff, target):
             return "UNKNOWN"
+        assert clock().utc == self.now
+        self.record_evidence(handoff.intent_id, None, "CLOCK_VERIFIED")
         assert not claim_intent(handoff, target)
         assert any(self.state.root.glob("*.intent.json"))
         if self.mode == "crash_after_intent":
@@ -144,15 +155,29 @@ class Harness:
         if self.mode == "concurrent":
             self.claimed.set()
             assert self.continue_dispatch.wait(5)
-        if not transport("press", lambda digest: self.emit("press", digest)):
+        if not authorize("press", lambda digest: self.emit("press", digest)):
+            self.record_evidence(handoff.intent_id, "press", "GUARD_BLOCKED")
             return 0
+        self.record_evidence(handoff.intent_id, "press", "ENQUEUED")
         if self.mode == "partial":
             self.now = datetime.fromisoformat(handoff.deadline_utc)
-        if not transport("release", lambda digest: self.emit("release", digest)):
+        if not authorize("release", lambda digest: self.emit("release", digest)):
+            self.record_evidence(handoff.intent_id, "release", "GUARD_BLOCKED")
             return "UNKNOWN"
+        self.record_evidence(handoff.intent_id, "release", "ENQUEUED")
+        if self.mode in {"late", "late_crash"}:
+            self.record_evidence(handoff.intent_id, "release", "LATE_POSSIBLE")
+            if self.mode == "late_crash":
+                raise SimulatedCrash()
+            assert hold_day()
         if self.mode == "crash_after_dispatch":
             raise SimulatedCrash()
         return "UNKNOWN"
+
+    def record_evidence(self, key, event, state):
+        receipt = SimpleNamespace(event=event, state=state, utc=self.now, monotonic=timedelta(0),
+                                  frame_id="fixture-frame", guard_log_ref="fixture-guard-log")
+        self.native_receipts.setdefault(key, []).append(receipt)
 
     def emit(self, event, digest):
         assert digest == self.handoff.approval_authority_sha256
@@ -187,12 +212,33 @@ class Harness:
         self.alerts.append((key, reason))
         return True
 
+    def retain_execution_receipt(self, update, raw):
+        packet = self.state.root / update.intent.handoff.packet_id
+        evidence = packet / "evidence"
+        evidence.mkdir(parents=True, exist_ok=True)
+        root_pin = packet / "ROOT-EXECUTION-PIN.json"
+        root_pin.write_text(json.dumps({"packetId": update.intent.handoff.packet_id, "intentSha256": update.intent.sha256}))
+        receipt = evidence / "terminal.json"
+        receipt.write_bytes(raw)
+        committed = receipt.read_bytes()
+        self.execution_receipts.append(json.loads(committed))
+        return sha256(committed).hexdigest()
+
+    def notify_master(self, hold):
+        self.master_alerts.add(hold.sha256)
+        return True
+
     def ports(self, **changes):
         ports = PublishingPorts(
-            clock=lambda: self.now, state=self.state, sealed_inputs=lambda schedule: self.sealed,
+            clock=lambda: self.now, native_clock=lambda: SimpleNamespace(
+                utc=self.now, monotonic=timedelta(0), continuity_id="fixture-clock",
+            ), state=self.state, sealed_inputs=lambda schedule: self.sealed,
             verify_live=lambda intent: self.live, check_account_health=self.health, approval=self,
-            dispatch_once=self.dispatch, guarded_transport=lambda intent, authorize: authorize,
-            dispatch_evidence=self.dispatch_proof, observe_read_only=self.observe, writer=self.writer,
+            dispatch_once=self.dispatch, guarded_transport=lambda intent, authorize, hold: (authorize, hold),
+            dispatch_evidence=lambda key: self.native_receipts.get(key, ()), post_evidence=self.dispatch_proof,
+            observe_read_only=self.observe, writer=self.writer,
+            retain_execution_receipt=self.retain_execution_receipt,
+            owner_cleared=lambda hold: hold.sha256 in self.owner_clearances, notify_master=self.notify_master,
             revoke_grant=self.revoke, alert=self.alert,
         )
         return replace(ports, **changes)
@@ -309,6 +355,11 @@ def test_live_guard_proves_zero_and_preserves_terminal(tmp_path, checkpoint):
     assert result.terminal.status == "NOT_POSTED"
     assert result.terminal.evidence.native_presses == result.terminal.evidence.native_press_pairs == 0
     assert result.custody_verified
+    assert harness.execution_receipts == [{
+        "platform": "TikTok", "slotUtc": harness.handoff.slot_utc, "packetId": harness.handoff.packet_id,
+        "status": "NOT_POSTED", "utc": harness.stamp(), "artifactSha256": harness.handoff.clip_sha256,
+        "captionSha256": harness.handoff.caption_sha256, "nativeSubmitPresses": 0, "nativeSubmitPressPairs": 0,
+    }]
     assert harness.run() == result
     assert harness.events == []
     assert harness.native_calls == harness.writer.calls == 1
@@ -380,8 +431,8 @@ def test_repacketized_restart_reconciles_only_the_original_intent(tmp_path):
     assert first.terminal == original.terminal == replaced.terminal
     assert first.terminal.status == "UNKNOWN"
     assert original.reconciliation.status == "CONFIRMED"
-    assert original.custody_verified and replaced.hold_reason == "HANDOFF_CHANGED"
-    assert harness.native_calls == harness.writer.calls == 1
+    assert original.custody_status == "UNKNOWN" and replaced.hold_reason == "HANDOFF_CHANGED"
+    assert harness.native_calls == 1 and harness.writer.calls == 0
 
 
 def test_late_withdrawal_preserves_unknown_and_reconciles_read_only(tmp_path):
@@ -394,17 +445,21 @@ def test_late_withdrawal_preserves_unknown_and_reconciles_read_only(tmp_path):
     harness.now = datetime.fromisoformat("2030-01-01T12:10:00Z")
     result = harness.run()
     assert result.terminal == first.terminal and result.reconciliation.status == "CONFIRMED"
-    assert result.hold_reason == "LATE_WITHDRAWAL" and result.custody_verified
-    assert harness.native_calls == harness.writer.calls == 1
+    assert result.hold_reason == "LATE_WITHDRAWAL" and result.custody_status == "UNKNOWN"
+    assert harness.native_calls == 1 and harness.writer.calls == 0
 
 
-def test_lost_writer_ack_holds_until_exact_readback_without_replay(tmp_path):
+@pytest.mark.parametrize("health_hold", [False, True])
+def test_lost_writer_ack_holds_until_exact_readback_without_replay(tmp_path, health_hold):
     harness = Harness(tmp_path)
     harness.writer.lose_ack = True
+    if health_hold:
+        harness.denied_checkpoints.add("after_ack")
     first = harness.run()
-    assert first.terminal.status == "CONFIRMED" and first.hold_reason == "CUSTODY_UNCERTAIN"
-    assert not first.custody_verified
-    assert harness.run().hold_reason == "CUSTODY_UNCERTAIN"
+    assert first.terminal.status == "CONFIRMED" and first.custody_status == "UNKNOWN"
+    assert first.hold_reason == ("ACCOUNT_HEALTH_HOLD" if health_hold else "CUSTODY_UNKNOWN")
+    assert (harness.schedule.intent_id, "CUSTODY_UNKNOWN") in harness.alerts
+    assert harness.run().custody_status == "UNKNOWN"
     harness.writer.readable = True
     assert harness.run().custody_verified
     assert harness.native_calls == harness.writer.calls == 1
@@ -449,4 +504,38 @@ def test_linked_record_with_lost_readback_cannot_trigger_replay(tmp_path, monkey
         assert harness.events == [] and restored.terminal.status == "UNKNOWN"
     else:
         assert harness.events == ["press", "release"]
-        assert restored.terminal.status == "CONFIRMED" and restored.custody_verified
+        assert restored.terminal.status == "CONFIRMED" and restored.custody_status == "UNKNOWN"
+        assert harness.writer.calls == 0
+
+
+@pytest.mark.parametrize("mode", ["late", "late_crash"])
+def test_native_late_receipt_holds_rest_of_day_and_never_replays(tmp_path, mode):
+    harness = Harness(tmp_path)
+    harness.mode = mode
+    if mode == "late_crash":
+        with pytest.raises(SimulatedCrash):
+            harness.run()
+    else:
+        assert harness.run().terminal.status == "UNKNOWN"
+    harness.resolve_read_only = True
+    result = harness.run()
+    assert result.terminal.status == "UNKNOWN"
+    assert result.hold_reason == "LATE_POSSIBLE"
+    assert result.reconciliation.status == "CONFIRMED"
+    assert (harness.schedule.intent_id, "LATE_POSSIBLE") in harness.alerts
+    assert result.day_hold.sha256 in harness.master_alerts
+    next_slot = ScheduledSlot(harness.schedule.account_binding_sha256, "2030-01-01T18:00:00Z")
+    held = publish_slot(next_slot, b"{}", None, ports=harness.ports())
+    assert held.hold_reason == "DAY_HELD_LATE_POSSIBLE"
+    assert held.day_hold == result.day_hold
+    assert harness.native_calls == 1 and harness.writer.calls == 0
+
+    harness.state = FileSlotState(tmp_path)
+    tomorrow = ScheduledSlot(harness.schedule.account_binding_sha256, "2030-01-02T12:00:00Z")
+    held = publish_slot(tomorrow, b"{}", None, ports=harness.ports())
+    assert held.hold_reason == "DAY_HELD_LATE_POSSIBLE"
+    assert held.day_hold == result.day_hold
+    harness.owner_clearances.add(result.day_hold.sha256)
+    cleared = publish_slot(tomorrow, b"{}", None, ports=harness.ports())
+    assert cleared.hold_reason == "INVALID_HANDOFF"
+    assert len(list(tmp_path.glob("*.day-hold-*.json"))) == 1

@@ -1,18 +1,23 @@
 """Run the protected publishing handoff with explicit runtime capabilities."""
 
-from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from .contracts import SlotHandoff, _unique_members, derive_intent_id, parse_utc
 from .outcome import (
-    CustodyWriter, DispatchEvidence, Intent, LedgerUpdate, LockedSlot, Reconciliation, ResolutionEvidence,
-    SlotBusy, SlotState, Terminal, is_digest, load_terminal, observed_time, reconcile_unknown, record_outcome,
+    CustodyWriter, DayHold, DispatchEvidence, Intent, LedgerUpdate, LockedSlot, Reconciliation, ResolutionEvidence,
+    SlotBusy, SlotState, Terminal, history_receipt, is_digest, load_terminal, observed_time, reconcile_unknown, record_outcome,
     record_refusal, sync_custody,
 )
+
+if TYPE_CHECKING:
+    from .native_submit import ClockReading, NativeEventEvidence, NativeTarget, NativeTransport
 
 
 Clock = Callable[[], datetime]
@@ -31,6 +36,10 @@ class ScheduledSlot:
     @property
     def intent_id(self) -> str:
         return derive_intent_id(self.account_binding_sha256, self.slot_utc)
+
+    @property
+    def account_hold_key(self) -> str:
+        return sha256(f"balootx/tiktok/day-hold/v1|{self.account_binding_sha256}".encode("ascii")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,7 +73,7 @@ class SealedSlot:
     studio_post_id: str
     studio_observed_at_utc: str
     committed_audit_sha256: str
-    target: object
+    target: NativeTarget
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,14 +111,16 @@ class ApprovalAuthority(Protocol):
 
 class DispatchOnce(Protocol):
     def __call__(
-        self, handoff: SlotHandoff, *, target: object,
-        claim_intent: Callable[[SlotHandoff, object], bool], clock: Clock, transport: object,
+        self, handoff: SlotHandoff, *, target: NativeTarget,
+        claim_intent: Callable[[SlotHandoff, NativeTarget], bool],
+        clock: Callable[[], ClockReading], transport: NativeTransport,
     ) -> Literal[0, "UNKNOWN"]: ...
 
 
 @dataclass(frozen=True, slots=True)
 class PublishingPorts:
     clock: Clock
+    native_clock: Callable[[], ClockReading]
     state: SlotState
     sealed_inputs: Callable[[ScheduledSlot], SealedSlot | None]
     # This port supplies readbacks from an owned document and an active grant.
@@ -117,10 +128,17 @@ class PublishingPorts:
     check_account_health: Callable[[SlotHandoff, Checkpoint], bool]
     approval: ApprovalAuthority
     dispatch_once: DispatchOnce
-    guarded_transport: Callable[[Intent, AuthorizeEvent], object]
-    dispatch_evidence: Callable[[Intent], DispatchEvidence | None]
+    guarded_transport: Callable[[Intent, AuthorizeEvent, Callable[[], bool]], NativeTransport]
+    # Reopen the transport's durable records directly, keyed by its intent ID.
+    dispatch_evidence: Callable[[str], Sequence[NativeEventEvidence]]
+    post_evidence: Callable[[Intent], DispatchEvidence | None]
     observe_read_only: Callable[[Intent, Terminal], ResolutionEvidence | None]
     writer: CustodyWriter
+    # Commit and read back the gate receipt under the independently verified execution pin.
+    retain_execution_receipt: Callable[[LedgerUpdate, bytes], str]
+    # Both ports bind their receipts to the immutable hold digest.
+    owner_cleared: Callable[[DayHold], bool]
+    notify_master: Callable[[DayHold], bool]
     revoke_grant: Callable[[ScheduledSlot, str], bool]
     alert: Callable[[str, str], bool]
 
@@ -129,9 +147,14 @@ class PublishingPorts:
 class PublishResult:
     terminal: Terminal | None
     reconciliation: Reconciliation | None = None
-    custody_verified: bool = False
+    custody_status: Literal["NOT_REQUESTED", "VERIFIED", "UNKNOWN", "REFUSED"] = "NOT_REQUESTED"
     hold_reason: str | None = None
     hold_notification_verified: bool = False
+    day_hold: DayHold | None = None
+
+    @property
+    def custody_verified(self) -> bool:
+        return self.custody_status == "VERIFIED"
 
 
 def _stamp(clock: Clock) -> str:
@@ -190,6 +213,7 @@ def _join_release(handoff: SlotHandoff, sealed: SealedSlot, decision: StandingDe
         "mp4Sha256": handoff.clip_sha256,
         "captionSha256": handoff.caption_sha256,
         "canonicalLedgerSha256": sealed.ledger_preimage_sha256,
+        "ledgerReadbackSha256": sealed.ledger_preimage_sha256,
         "gateScriptSha256": sealed.gate_script_sha256,
         "policySha256": sealed.gate_policy_sha256,
         "evidenceExpectedSha256": sealed.gate_evidence_sha256,
@@ -209,13 +233,13 @@ def _join_release(handoff: SlotHandoff, sealed: SealedSlot, decision: StandingDe
 
 def _has_capabilities(ports: PublishingPorts) -> bool:
     return all(callable(capability) for capability in (
-        ports.clock, getattr(ports.state, "lock", None), ports.sealed_inputs, ports.verify_live,
+        ports.clock, ports.native_clock, getattr(ports.state, "lock", None), ports.sealed_inputs, ports.verify_live,
         ports.check_account_health, getattr(ports.approval, "verify_current_approval", None),
         getattr(ports.approval, "dispatch_with_current_approval", None),
         getattr(ports.approval, "withdrawal_after_dispatch", None), ports.dispatch_once, ports.guarded_transport,
-        ports.dispatch_evidence, ports.observe_read_only, getattr(ports.writer, "check_ready", None),
+        ports.dispatch_evidence, ports.post_evidence, ports.observe_read_only, getattr(ports.writer, "check_ready", None),
         getattr(ports.writer, "compare_and_append", None), getattr(ports.writer, "readback", None),
-        ports.revoke_grant, ports.alert,
+        ports.retain_execution_receipt, ports.owner_cleared, ports.notify_master, ports.revoke_grant, ports.alert,
     ))
 
 
@@ -224,11 +248,23 @@ def _hold(ports: PublishingPorts, schedule: ScheduledSlot, result: PublishResult
         revoked = ports.revoke_grant(schedule, reason) is True
     except Exception:
         revoked = False
-    try:
-        notified = ports.alert(schedule.intent_id, reason) is True
-    except Exception:
-        notified = False
-    return PublishResult(result.terminal, result.reconciliation, result.custody_verified, reason, revoked and notified)
+    reasons = {reason}
+    if result.custody_status in ("UNKNOWN", "REFUSED"):
+        reasons.add(f"CUSTODY_{result.custody_status}")
+    notified = True
+    for item in sorted(reasons):
+        try:
+            if ports.alert(schedule.intent_id, item) is not True:
+                notified = False
+        except Exception:
+            notified = False
+    if result.day_hold is not None:
+        try:
+            if ports.notify_master(result.day_hold) is not True:
+                notified = False
+        except Exception:
+            notified = False
+    return replace(result, hold_reason=reason, hold_notification_verified=revoked and notified)
 
 
 def _refusal(
@@ -237,6 +273,20 @@ def _refusal(
     return PublishResult(
         record_refusal(slot, handoff, _stamp(ports.clock), reason, uncertain=uncertain), hold_reason=reason,
     )
+
+
+def _hold_late_day(account: LockedSlot, intent: Intent) -> DayHold:
+    handoff = intent.handoff
+    return account.hold_day(DayHold(handoff.account_binding_sha256, handoff.slot_utc[:10], handoff.intent_id))
+
+
+def _active_hold(account: LockedSlot, ports: PublishingPorts, schedule: ScheduledSlot) -> DayHold | None:
+    for hold in account.day_holds():
+        if hold.account_binding_sha256 != schedule.account_binding_sha256:
+            raise ValueError("day hold account mismatch")
+        if ports.owner_cleared(hold) is not True:
+            return hold
+    return None
 
 
 def _withdrawal(slot: LockedSlot, intent: Intent, approval: ApprovalAuthority) -> bool:
@@ -258,11 +308,18 @@ def _write_custody(
     reconciliation: Reconciliation | None = None, hold_reason: str | None = None,
     *, read_only: bool = False,
 ) -> PublishResult:
+    update = LedgerUpdate(intent, terminal, reconciliation)
     try:
-        verified = sync_custody(slot, ports.writer, LedgerUpdate(intent, terminal, reconciliation), read_only=read_only)
+        if not read_only:
+            raw = history_receipt(update)
+            if ports.retain_execution_receipt(update, raw) != sha256(raw).hexdigest():
+                raise OSError("execution receipt readback mismatch")
+        status = sync_custody(slot, ports.writer, update, read_only=read_only)
     except Exception:
-        verified = False
-    return PublishResult(terminal, reconciliation, verified, hold_reason or (None if verified else "CUSTODY_UNCERTAIN"))
+        status = "UNKNOWN"
+    return PublishResult(
+        terminal, reconciliation, status, hold_reason or (None if status == "VERIFIED" else f"CUSTODY_{status}"),
+    )
 
 
 def _post_ack_hold(slot: LockedSlot, ports: PublishingPorts, intent: Intent) -> str | None:
@@ -279,42 +336,63 @@ def _post_ack_hold(slot: LockedSlot, ports: PublishingPorts, intent: Intent) -> 
 
 
 def _resume(
-    slot: LockedSlot, ports: PublishingPorts, intent: Intent, terminal: Terminal | None, *, read_only: bool,
+    slot: LockedSlot, account: LockedSlot, ports: PublishingPorts, intent: Intent, terminal: Terminal | None,
 ) -> PublishResult:
     now = _stamp(ports.clock)
+    late_reason = None
+    day_hold = None
+    try:
+        if any(receipt.state == "LATE_POSSIBLE" for receipt in ports.dispatch_evidence(intent.handoff.intent_id)):
+            late_reason = "LATE_POSSIBLE"
+            day_hold = _hold_late_day(account, intent)
+    except Exception:
+        reason = late_reason or "NATIVE_EVIDENCE_READBACK_UNCERTAIN"
+        terminal = terminal or record_outcome(slot, intent, None, now, force_unknown=reason)
+        return PublishResult(terminal, hold_reason=reason)
     if terminal is None:
-        terminal = record_outcome(slot, intent, None, now, force_unknown="INTERRUPTED_AFTER_INTENT")
+        terminal = record_outcome(slot, intent, None, now, force_unknown=late_reason or "INTERRUPTED_AFTER_INTENT")
     try:
         evidence = terminal.evidence
         withdrawal = (evidence is None or evidence.native_presses != 0) and _withdrawal(slot, intent, ports.approval)
         if terminal.status == "UNKNOWN":
             resolution = reconcile_unknown(slot, intent, ports.observe_read_only, lambda: _stamp(ports.clock))
             if resolution is None:
-                return PublishResult(terminal, hold_reason=terminal.reason)
+                return PublishResult(terminal, hold_reason=late_reason or terminal.reason, day_hold=day_hold)
             health_hold = _post_ack_hold(slot, ports, intent) if resolution.status == "CONFIRMED" else None
-            return _write_custody(
-                slot, ports, intent, terminal, resolution, "LATE_WITHDRAWAL" if withdrawal else health_hold,
-                read_only=read_only,
+            result = _write_custody(
+                slot, ports, intent, terminal, resolution, late_reason or ("LATE_WITHDRAWAL" if withdrawal else health_hold),
+                read_only=True,
             )
+            return replace(result, day_hold=day_hold)
         if withdrawal:
             # Retain the known terminal. The observation can only read the platform.
             ports.observe_read_only(intent, terminal)
-            return _write_custody(slot, ports, intent, terminal, hold_reason="LATE_WITHDRAWAL", read_only=True)
-        if terminal.status == "CONFIRMED":
-            return _write_custody(
-                slot, ports, intent, terminal, hold_reason=_post_ack_hold(slot, ports, intent), read_only=read_only,
+            result = _write_custody(
+                slot, ports, intent, terminal, hold_reason=late_reason or "LATE_WITHDRAWAL", read_only=True,
             )
+            return replace(result, day_hold=day_hold)
+        if terminal.status == "CONFIRMED":
+            result = _write_custody(
+                slot, ports, intent, terminal, hold_reason=late_reason or _post_ack_hold(slot, ports, intent),
+                read_only=True,
+            )
+            return replace(result, day_hold=day_hold)
     except Exception:
-        return PublishResult(terminal, hold_reason="RECONCILIATION_UNCERTAIN")
-    return _write_custody(slot, ports, intent, terminal, hold_reason=terminal.reason, read_only=read_only)
+        return PublishResult(terminal, hold_reason=late_reason or "RECONCILIATION_UNCERTAIN", day_hold=day_hold)
+    result = _write_custody(slot, ports, intent, terminal, hold_reason=late_reason or terminal.reason, read_only=True)
+    return replace(result, day_hold=day_hold)
 
 
-def _dispatch(slot: LockedSlot, ports: PublishingPorts, intent: Intent, target: object) -> PublishResult:
+def _dispatch(
+    slot: LockedSlot, account: LockedSlot, ports: PublishingPorts, intent: Intent, target: NativeTarget,
+) -> PublishResult:
     handoff = intent.handoff
     claimed = claim_failed = False
     events: list[Event] = []
+    late = False
+    day_hold: DayHold | None = None
 
-    def claim(candidate: SlotHandoff, candidate_target: object) -> bool:
+    def claim(candidate: SlotHandoff, candidate_target: NativeTarget) -> bool:
         nonlocal claimed, claim_failed
         if claimed or claim_failed or candidate != handoff or candidate_target != target:
             return False
@@ -351,13 +429,21 @@ def _dispatch(slot: LockedSlot, ports: PublishingPorts, intent: Intent, target: 
             handoff, grant_authority_sha256=handoff.approval_authority_sha256, clock=ports.clock, emit=emit_with_proof,
         ) is True
 
+    def mark_late() -> bool:
+        nonlocal late, day_hold
+        if not claimed:
+            return False
+        late = True
+        day_hold = _hold_late_day(account, intent)
+        return ports.notify_master(day_hold) is True
+
     native_failed = False
     try:
-        transport = ports.guarded_transport(intent, authorize)
+        transport = ports.guarded_transport(intent, authorize, mark_late)
         if transport is None:
             return _refusal(slot, ports, handoff, "MISSING_NATIVE_TRANSPORT")
         native_result = ports.dispatch_once(
-            handoff, target=target, clock=ports.clock, claim_intent=claim, transport=transport,
+            handoff, target=target, clock=ports.native_clock, claim_intent=claim, transport=transport,
         )
         proven_zero = type(native_result) is int and native_result == 0
         native_failed = not proven_zero and native_result != "UNKNOWN"
@@ -372,24 +458,34 @@ def _dispatch(slot: LockedSlot, ports: PublishingPorts, intent: Intent, target: 
     evidence = None
     forced = "NATIVE_RESULT_UNCERTAIN" if native_failed else None
     try:
-        evidence = ports.dispatch_evidence(intent)
+        receipts = ports.dispatch_evidence(handoff.intent_id)
+        if any(receipt.state == "LATE_POSSIBLE" for receipt in receipts):
+            late = True
+            day_hold = day_hold or _hold_late_day(account, intent)
+        evidence = ports.post_evidence(intent)
+        enqueued = tuple(receipt.event for receipt in receipts if receipt.state == "ENQUEUED")
+        if not receipts:
+            forced = "NATIVE_EVIDENCE_READBACK_UNCERTAIN"
         if evidence is not None and (
-            (evidence.native_presses == 0 and (events or not proven_zero))
-            or (evidence.native_press_pairs == 1 and (events != ["press", "release"] or proven_zero))
+            (evidence.native_presses == 0 and (enqueued or not proven_zero))
+            or (evidence.native_press_pairs == 1 and (enqueued != ("press", "release") or proven_zero))
         ):
             forced = "NATIVE_COUNTERS_UNCERTAIN"
         if not proven_zero and _withdrawal(slot, intent, ports.approval):
             forced = "LATE_WITHDRAWAL"
     except Exception:
         forced = "POST_DISPATCH_EVIDENCE_UNCERTAIN"
+    if late:
+        forced = "LATE_POSSIBLE"
     terminal = record_outcome(slot, intent, evidence, _stamp(ports.clock), force_unknown=forced)
     if terminal.status == "UNKNOWN":
         if terminal.evidence is not None and terminal.evidence.acknowledged is True:
             try:
                 _post_ack_hold(slot, ports, intent)
             except Exception:
-                return PublishResult(terminal, hold_reason="ACCOUNT_HEALTH_UNCERTAIN")
-        return PublishResult(terminal, hold_reason=terminal.reason)
+                reason = "LATE_POSSIBLE" if late else "ACCOUNT_HEALTH_UNCERTAIN"
+                return PublishResult(terminal, hold_reason=reason, day_hold=day_hold)
+        return PublishResult(terminal, hold_reason=terminal.reason, day_hold=day_hold)
     try:
         reason = _post_ack_hold(slot, ports, intent) if terminal.status == "CONFIRMED" else terminal.reason
     except Exception:
@@ -398,7 +494,8 @@ def _dispatch(slot: LockedSlot, ports: PublishingPorts, intent: Intent, target: 
 
 
 def _publish_locked(
-    slot: LockedSlot, ports: PublishingPorts, payload: bytes | str, decision: StandingDecision | None,
+    slot: LockedSlot, account: LockedSlot, ports: PublishingPorts, schedule: ScheduledSlot,
+    payload: bytes | str, decision: StandingDecision | None,
 ) -> PublishResult:
     raw = slot.read("intent")
     intent = None if raw is None else Intent.from_record(raw)
@@ -410,10 +507,15 @@ def _publish_locked(
             same_handoff = SlotHandoff.from_json(payload) == intent.handoff
         except ValueError:
             same_handoff = False
-        result = _resume(slot, ports, intent, terminal, read_only=not same_handoff)
+        result = _resume(slot, account, ports, intent, terminal)
         if not same_handoff:
-            return PublishResult(result.terminal, result.reconciliation, result.custody_verified, "HANDOFF_CHANGED")
+            if result.hold_reason == "LATE_POSSIBLE":
+                return result
+            return replace(result, hold_reason="HANDOFF_CHANGED")
         return result
+    active = _active_hold(account, ports, schedule)
+    if active is not None:
+        return PublishResult(terminal, hold_reason="DAY_HELD_LATE_POSSIBLE", day_hold=active)
     if terminal is not None:
         return PublishResult(terminal, hold_reason=terminal.reason)
     try:
@@ -427,7 +529,6 @@ def _publish_locked(
             slot, ports, handoff, handoff.gate_decision, uncertain=handoff.gate_decision == "AUDIT_STATE_UNCERTAIN",
         )
 
-    schedule = ScheduledSlot(handoff.account_binding_sha256, handoff.slot_utc)
     now = _stamp(ports.clock)
     try:
         sealed = ports.sealed_inputs(schedule)
@@ -457,7 +558,7 @@ def _publish_locked(
         ready = False
     if not ready:
         return _refusal(slot, ports, handoff, "DISPATCH_ADMISSION_HELD")
-    return _dispatch(slot, ports, intent, sealed.target)
+    return _dispatch(slot, account, ports, intent, sealed.target)
 
 
 def publish_slot(
@@ -468,8 +569,8 @@ def publish_slot(
     if not _has_capabilities(ports):
         return _hold(ports, schedule, PublishResult(None), "MISSING_RUNTIME_CAPABILITY")
     try:
-        with ports.state.lock(key) as slot:
-            result = _publish_locked(slot, ports, payload, decision)
+        with ports.state.lock(schedule.account_hold_key) as account, ports.state.lock(key) as slot:
+            result = _publish_locked(slot, account, ports, schedule, payload, decision)
     except SlotBusy:
         return PublishResult(None, hold_reason="SLOT_BUSY")
     except Exception:

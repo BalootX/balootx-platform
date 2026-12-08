@@ -3,7 +3,8 @@
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import date, datetime, timedelta
+from enum import Enum
 from hashlib import sha256
 import json
 import os
@@ -18,6 +19,7 @@ from .contracts import SlotHandoff, _SHA256, _unique_members, parse_utc
 
 
 Status = Literal["CONFIRMED", "NOT_POSTED", "UNKNOWN"]
+CustodyStatus = Literal["VERIFIED", "REFUSED", "UNKNOWN"]
 Record = Literal["intent", "terminal", "reconciliation", "withdrawal", "post-ack-health", "custody-attempt"]
 _POST_ID = re.compile(r"[0-9]{19}")
 _CONFIRMATION_WINDOW = timedelta(seconds=120)
@@ -53,6 +55,24 @@ class CommitReadback:
     value: dict
 
 
+@dataclass(frozen=True, slots=True)
+class DayHold:
+    account_binding_sha256: str
+    utc_day: str
+    intent_id: str
+
+    def __post_init__(self) -> None:
+        if (
+            date.fromisoformat(self.utc_day).isoformat() != self.utc_day
+            or not is_digest(self.account_binding_sha256) or not is_digest(self.intent_id)
+        ):
+            raise ValueError("invalid publication day hold")
+
+    @property
+    def sha256(self) -> str:
+        return _digest(asdict(self))
+
+
 class LockedSlot(Protocol):
     intent_id: str
 
@@ -61,6 +81,10 @@ class LockedSlot(Protocol):
     def commit_once(self, record: Record, value: dict) -> CommitReadback:
         """Durably commit the first value and return the independently read back winner."""
         ...
+
+    def day_holds(self) -> Iterator[DayHold]: ...
+
+    def hold_day(self, hold: DayHold) -> DayHold: ...
 
 
 class SlotState(Protocol):
@@ -96,10 +120,10 @@ class _FileSlot:
     directory: int
     intent_id: str
 
-    def _path(self, record: Record) -> Path:
+    def _path(self, record: str) -> Path:
         return self.root / f"{self.intent_id}.{record}.json"
 
-    def read(self, record: Record) -> dict | None:
+    def read(self, record: str) -> dict | None:
         # A previous writer may have lost its acknowledgement after linking the file.
         os.fsync(self.directory)
         try:
@@ -111,7 +135,7 @@ class _FileSlot:
             raise ValueError("invalid durable slot record")
         return value
 
-    def commit_once(self, record: Record, value: dict) -> CommitReadback:
+    def commit_once(self, record: str, value: dict) -> CommitReadback:
         destination = self._path(record)
         payload = _encode(value)
         with NamedTemporaryFile(dir=self.root) as staged:
@@ -129,6 +153,24 @@ class _FileSlot:
         if winner is None:
             raise OSError("slot record readback missing")
         return CommitReadback(created, winner)
+
+    def day_holds(self) -> Iterator[DayHold]:
+        os.fsync(self.directory)
+        for path in self.root.glob(f"{self.intent_id}.day-hold-*.json"):
+            record = path.stem.removeprefix(f"{self.intent_id}.")
+            value = self.read(record)
+            if value is None:
+                raise OSError("day hold readback missing")
+            hold = DayHold(**value)
+            if record != f"day-hold-{hold.utc_day}":
+                raise ValueError("day hold date mismatch")
+            yield hold
+
+    def hold_day(self, hold: DayHold) -> DayHold:
+        winner = DayHold(**self.commit_once(f"day-hold-{hold.utc_day}", asdict(hold)).value)
+        if (winner.account_binding_sha256, winner.utc_day) != (hold.account_binding_sha256, hold.utc_day):
+            raise ValueError("day hold binding mismatch")
+        return winner
 
 
 @dataclass(frozen=True, slots=True)
@@ -418,21 +460,119 @@ class LedgerReadback:
     committed_ledger_sha256: str
 
 
+class VerifiedAbsence(Enum):
+    ABSENT = "ABSENT"
+
+
+class CustodyRefused(Exception):
+    """The protected writer refused the command."""
+
+
+class CustodyUncertain(Exception):
+    """The protected writer could not verify the canonical result."""
+
+
 class CustodyWriter(Protocol):
     def check_ready(self, intent_id: str, expected_ledger_sha256: str) -> bool:
         """Check the independently configured custody role and current preimage."""
         ...
 
     def compare_and_append(self, update: LedgerUpdate) -> None:
-        """Authenticate the custody role and commit gate-owned history under the expected preimage."""
+        """Authenticate the writer and current grant under the mutation lock."""
         ...
 
-    def readback(self, update: LedgerUpdate) -> LedgerReadback | None:
+    def readback(self, update: LedgerUpdate) -> LedgerReadback | VerifiedAbsence:
         """Verify the exact canonical resolution by slot and confirmed post ID in private custody."""
         ...
 
 
-def sync_custody(slot: LockedSlot, writer: CustodyWriter, update: LedgerUpdate, *, read_only: bool = False) -> bool:
+@dataclass(frozen=True, slots=True)
+class CommandReply:
+    exit_status: int
+    stdout: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class CommandCustodyWriter:
+    """Map the protected custody command protocol at the runtime boundary."""
+
+    exchange: Callable[[bytes], CommandReply]
+
+    def _request(self, operation: str, **fields: object) -> CommandReply:
+        reply = self.exchange(_encode({"schema_version": 1, "operation": operation, **fields}))
+        if type(reply.exit_status) is not int:
+            raise CustodyUncertain("invalid custody exit status")
+        if reply.exit_status == 2:
+            raise CustodyRefused("custody command refused")
+        if reply.exit_status == 3:
+            raise CustodyUncertain("custody command uncertain")
+        return reply
+
+    def check_ready(self, intent_id: str, expected_ledger_sha256: str) -> bool:
+        try:
+            reply = self._request(
+                "check_ready", intent_id=intent_id, expected_ledger_sha256=expected_ledger_sha256,
+            )
+        except CustodyRefused:
+            return False
+        return reply.exit_status == 0 and reply.stdout == b'{"ready":true}\n'
+
+    def compare_and_append(self, update: LedgerUpdate) -> None:
+        reply = self._request(
+            "compare_and_append", day_grant_sha256=update.intent.grant_sha256, update=asdict(update),
+        )
+        if reply.exit_status not in (0, 10):
+            raise CustodyUncertain("unexpected custody append response")
+        self._proof(reply.stdout, update)
+
+    def readback(self, update: LedgerUpdate) -> LedgerReadback | VerifiedAbsence:
+        reply = self._request("readback", update=asdict(update))
+        if reply.exit_status == 4 and reply.stdout == b"":
+            return VerifiedAbsence.ABSENT
+        if reply.exit_status != 10:
+            raise CustodyUncertain("unexpected custody readback response")
+        return self._proof(reply.stdout, update)
+
+    @staticmethod
+    def _proof(raw: bytes, update: LedgerUpdate) -> LedgerReadback:
+        try:
+            value = json.loads(raw.decode("ascii"), object_pairs_hook=_unique_members)
+            proof = LedgerReadback(**value)
+            if (
+                raw == _encode(value) + b"\n" and proof.update_sha256 == update.sha256
+                and is_digest(proof.committed_ledger_sha256)
+            ):
+                return proof
+        except (TypeError, ValueError):
+            pass
+        raise CustodyUncertain("invalid custody proof")
+
+
+def history_receipt(update: LedgerUpdate) -> bytes:
+    """Encode outcome evidence for the gate's pinned packet evidence directory."""
+    handoff = update.intent.handoff
+    effective = update.reconciliation or update.terminal
+    proof = effective.observation if update.reconciliation is not None else effective.evidence
+    if proof is None or effective.status not in ("NOT_POSTED", "CONFIRMED"):
+        raise ValueError("history receipt requires a resolved terminal")
+    if proof.status(update.intent, reconciled=update.reconciliation is not None) != effective.status:
+        raise ValueError("history receipt proof mismatch")
+    posted = effective.status == "CONFIRMED"
+    receipt = {
+        "platform": "TikTok", "slotUtc": handoff.slot_utc, "packetId": handoff.packet_id,
+        "status": "POSTED_ACTUAL_CAPTION_CONFIRMED" if posted else "NOT_POSTED",
+        "utc": proof.observed_at_utc, "artifactSha256": handoff.clip_sha256,
+        "captionSha256": handoff.caption_sha256, "nativeSubmitPresses": proof.native_presses,
+        "nativeSubmitPressPairs": proof.native_press_pairs,
+    }
+    if posted:
+        receipt.update(id=proof.post.post_id, url=proof.post.url)
+    return _encode(receipt) + b"\n"
+
+
+def sync_custody(
+    slot: LockedSlot, writer: CustodyWriter, update: LedgerUpdate, *, read_only: bool = False,
+) -> CustodyStatus:
     """After an uncertain write, read by the same key without another append invocation."""
     _require_intent(slot, update.intent)
     if load_terminal(slot, update.intent) != update.terminal:
@@ -453,23 +593,30 @@ def sync_custody(slot: LockedSlot, writer: CustodyWriter, update: LedgerUpdate, 
     attempt = slot.read("custody-attempt")
     if attempt is not None and attempt != mark:
         raise ValueError("custody attempt binding mismatch")
-    proof = writer.readback(update)
-    if proof is None and attempt is None and not read_only:
+    try:
+        proof = writer.readback(update)
+    except (CustodyRefused, CustodyUncertain, OSError):
+        return "UNKNOWN"
+    status: CustodyStatus = "UNKNOWN"
+    if proof is VerifiedAbsence.ABSENT and attempt is None and not read_only:
         claim = slot.commit_once("custody-attempt", mark)
         if claim.value != mark:
             raise OSError("custody attempt readback mismatch")
         if not claim.created:
-            return False
+            return "UNKNOWN"
         try:
             writer.compare_and_append(update)
-        except Exception:
-            # The request may have reached custody. Its receipt decides whether it committed.
+        except CustodyRefused:
+            status = "REFUSED"
+        except (CustodyUncertain, OSError):
+            # The request may have reached custody. Its readback decides.
+            pass
+        try:
             proof = writer.readback(update)
-            if proof is None:
-                raise
-        else:
-            proof = writer.readback(update)
-    return (
-        proof is not None and proof.update_sha256 == update.sha256
-        and is_digest(proof.committed_ledger_sha256)
-    )
+        except (CustodyRefused, CustodyUncertain, OSError):
+            return "UNKNOWN"
+    if isinstance(proof, LedgerReadback) and proof.update_sha256 == update.sha256 and is_digest(
+        proof.committed_ledger_sha256
+    ):
+        return "VERIFIED"
+    return status if proof is VerifiedAbsence.ABSENT else "UNKNOWN"

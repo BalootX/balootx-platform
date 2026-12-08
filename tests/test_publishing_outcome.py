@@ -11,8 +11,9 @@ import pytest
 from baloot_platform.publishing import outcome
 from baloot_platform.publishing.contracts import SlotHandoff, derive_intent_id
 from baloot_platform.publishing.outcome import (
-    DispatchEvidence, FileSlotState, Intent, LedgerReadback, LedgerUpdate, PostProof, ResolutionEvidence,
-    load_terminal, reconcile_unknown, record_outcome, sync_custody,
+    CommandCustodyWriter, CommandReply, CustodyRefused, CustodyUncertain, DispatchEvidence, FileSlotState,
+    Intent, LedgerReadback, LedgerUpdate, PostProof, ResolutionEvidence, VerifiedAbsence,
+    history_receipt, load_terminal, reconcile_unknown, record_outcome, sync_custody,
 )
 
 
@@ -71,12 +72,12 @@ class FixtureLedger:
         key = intent.handoff.intent_id
         effective = update.reconciliation or update.terminal
         proof = effective.observation if update.reconciliation else effective.evidence
-        if self.readback(update) is not None:
+        if self.readback(update) is not VerifiedAbsence.ABSENT:
             return
         rows = json.loads(self.snapshot)["records"]
         post = proof.post
         if post is not None and any(row["id"] == post.post_id for row in rows):
-            raise ValueError("post identity conflict")
+            raise CustodyRefused("post identity conflict")
         if sha256(self.snapshot).hexdigest() != intent.ledger_preimage_sha256:
             raise ValueError("stale preimage")
         new_row = {
@@ -91,7 +92,7 @@ class FixtureLedger:
     def readback(self, update):
         stored = self.imported.get(update.intent.handoff.intent_id)
         if stored is None:
-            return None
+            return VerifiedAbsence.ABSENT
         digest, row = stored
         if digest != update.sha256 or json.loads(self.snapshot)["records"].count(row) != 1:
             raise ValueError("committed row differs")
@@ -151,7 +152,7 @@ def test_unknown_keeps_first_bytes_and_adds_attributed_read_only_receipt(tmp_pat
         assert resolution.observer_sha256 == "5" * 64
         assert reconcile_unknown(slot, intent, lambda *_: pytest.fail("repeated observation"), lambda: LATER) == resolution
         writer = FixtureLedger()
-        assert sync_custody(slot, writer, LedgerUpdate(intent, first, resolution))
+        assert sync_custody(slot, writer, LedgerUpdate(intent, first, resolution)) == "VERIFIED"
         assert len(json.loads(writer.snapshot)["records"]) == 1
     assert terminal_file.read_bytes() == first_bytes
 
@@ -179,8 +180,8 @@ def test_repeated_ledger_import_and_conflicting_post_id(tmp_path, intent):
         claim(slot, intent)
         first = record_outcome(slot, intent, evidence_for(intent), ACK)
         update = LedgerUpdate(intent, first, None)
-        assert sync_custody(slot, writer, update)
-        assert sync_custody(slot, writer, update)
+        assert sync_custody(slot, writer, update) == "VERIFIED"
+        assert sync_custody(slot, writer, update) == "VERIFIED"
     rows = json.loads(writer.snapshot)["records"]
     assert writer.calls == len(rows) == 1
     with state.lock(intent.handoff.intent_id) as slot:
@@ -198,9 +199,8 @@ def test_repeated_ledger_import_and_conflicting_post_id(tmp_path, intent):
         conflict = record_outcome(slot, conflicting_intent, evidence_for(conflicting_intent), ACK)
         assert conflict.status == "CONFIRMED"
         conflicting_update = LedgerUpdate(conflicting_intent, conflict, None)
-        with pytest.raises(ValueError, match="post identity conflict"):
-            sync_custody(slot, writer, conflicting_update)
-        assert sync_custody(slot, writer, conflicting_update) is False
+        assert sync_custody(slot, writer, conflicting_update) == "REFUSED"
+        assert sync_custody(slot, writer, conflicting_update) == "UNKNOWN"
     assert writer.calls == 2
     assert json.loads(writer.snapshot)["records"] == rows
 
@@ -225,7 +225,7 @@ def test_crash_after_custody_attempt_link_reopens_read_only(tmp_path, intent, mo
             with pytest.raises(OSError, match="injected interrupt"):
                 sync_custody(slot, writer, update)
     with state.lock(intent.handoff.intent_id) as slot:
-        assert sync_custody(slot, writer, update) is False
+        assert sync_custody(slot, writer, update) == "UNKNOWN"
         assert writer.calls == 0
 
 
@@ -277,3 +277,95 @@ def test_file_commit_refuses_partial_receipt_and_reopens_after_fault(tmp_path, i
         else:
             assert slot.read("intent") is None
             claim(slot, intent)
+
+
+def encode_reply(data):
+    return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+@pytest.mark.parametrize("grant_state", ["active", "missing", "different", "expired", "revoked"])
+def test_writer_command_enforces_independent_grant_at_append(tmp_path, intent, grant_state):
+    writer = FixtureLedger()
+    calls = []
+    grant = {
+        "active": (intent.grant_sha256, LATER, False), "missing": None,
+        "different": ("9" * 64, LATER, False), "expired": (intent.grant_sha256, ACK, False),
+        "revoked": (intent.grant_sha256, LATER, True),
+    }[grant_state]
+
+    def exchange(raw):
+        request = json.loads(raw)
+        assert raw == encode_reply(request)[:-1]
+        assert request["schema_version"] == 1
+        operation = request["operation"]
+        calls.append(operation)
+        if operation == "check_ready":
+            assert request["intent_id"] == intent.handoff.intent_id
+            return CommandReply(0, b'{"ready":true}\n')
+        request_update = request["update"]
+        assert request_update == asdict(update)
+        if operation == "compare_and_append":
+            if grant is None or (
+                grant[0] != request["day_grant_sha256"] or grant[1] <= ACK or grant[2]
+            ):
+                return CommandReply(2, b"")
+            writer.compare_and_append(update)
+            return CommandReply(0, encode_reply(asdict(writer.readback(update))))
+        proof = writer.readback(update)
+        return CommandReply(4, b"") if proof is VerifiedAbsence.ABSENT else CommandReply(10, encode_reply(asdict(proof)))
+
+    command = CommandCustodyWriter(exchange)
+    with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
+        claim(slot, intent)
+        terminal = record_outcome(slot, intent, evidence_for(intent), ACK)
+        update = LedgerUpdate(intent, terminal, None)
+        assert command.check_ready(intent.handoff.intent_id, intent.ledger_preimage_sha256)
+        assert sync_custody(slot, command, update) == ("VERIFIED" if grant_state == "active" else "REFUSED")
+        assert writer.calls == (1 if grant_state == "active" else 0)
+    assert calls == ["check_ready", "readback", "compare_and_append", "readback"]
+
+
+@pytest.mark.parametrize("bad_reply", [
+    CommandReply(2, b""), CommandReply(3, b""), CommandReply(4, b"unexpected"),
+    CommandReply(10, b""), CommandReply(255, b""),
+])
+def test_readback_refusal_or_uncertainty_cannot_authorize_an_append(tmp_path, intent, bad_reply):
+    def exchange(raw):
+        assert json.loads(raw)["operation"] == "readback"
+        return bad_reply
+
+    with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
+        claim(slot, intent)
+        terminal = record_outcome(slot, intent, evidence_for(intent), ACK)
+        assert sync_custody(slot, CommandCustodyWriter(exchange), LedgerUpdate(intent, terminal, None)) == "UNKNOWN"
+        assert slot.read("custody-attempt") is None
+
+
+def test_already_present_requires_exact_canonical_readback(tmp_path, intent):
+    with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
+        claim(slot, intent)
+        terminal = record_outcome(slot, intent, evidence_for(intent), ACK)
+        update = LedgerUpdate(intent, terminal, None)
+        proof = LedgerReadback(update.sha256, "8" * 64)
+        replies = iter((CommandReply(4, b""), CommandReply(10, encode_reply(asdict(proof))),
+                        CommandReply(10, encode_reply(asdict(proof)))))
+        assert sync_custody(slot, CommandCustodyWriter(lambda raw: next(replies)), update) == "VERIFIED"
+        corrupt = CommandCustodyWriter(lambda raw: CommandReply(10, encode_reply(
+            asdict(replace(proof, update_sha256="9" * 64))
+        )))
+        assert sync_custody(slot, corrupt, update) == "UNKNOWN"
+
+
+def test_gate_history_receipt_for_zero_has_pinned_slot_and_exact_counters(tmp_path, intent):
+    with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
+        claim(slot, intent)
+        proof = evidence_for(intent, presses=0, pairs=0, ack=False, with_post=False)
+        terminal = record_outcome(slot, intent, proof, ACK)
+        raw = history_receipt(LedgerUpdate(intent, terminal, None))
+        row = json.loads(raw)
+        assert raw == encode_reply(row)
+        assert row["packetId"] == intent.handoff.packet_id and row["slotUtc"] == intent.handoff.slot_utc
+        assert row["status"] == "NOT_POSTED" and row["utc"] == ACK
+        assert type(row["nativeSubmitPresses"]) is type(row["nativeSubmitPressPairs"]) is int
+        assert row["nativeSubmitPresses"] == row["nativeSubmitPressPairs"] == 0
+        assert set(row).isdisjoint({"id", "url", "postId"})
