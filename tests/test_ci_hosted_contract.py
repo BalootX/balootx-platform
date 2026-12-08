@@ -1,5 +1,6 @@
 """Hosted workflow policy and its fail-closed producer contract."""
 import ast
+from datetime import date, timedelta
 from hashlib import sha256
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
 from ipaddress import IPv4Address, IPv6Address
@@ -19,7 +20,7 @@ import yaml
 from jsonschema import Draft202012Validator, ValidationError
 
 from ci import commit_screen, critical_review, source_literals
-from ci import pr_hygiene, review_verdict_poster, tier3
+from ci import pr_hygiene, review_verdict_poster, test_budgets, tier3
 from scripts import ci_scope
 from scripts import run_required_pytest
 from scripts import verify_qa_journey
@@ -3341,7 +3342,7 @@ def test_remotion_image_parity_builds_and_checks_the_video_worker(root):
     assert "safe.directory" not in checkout_run
     dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
     assert re.fullmatch(r"FROM python:3\.13-slim@sha256:[0-9a-f]{64} AS python-base", dockerfile.splitlines()[0])
-    assert jobs["python-wheelhouse"]["strategy"]["matrix"]["python"] == jobs["python-fast-run"]["strategy"]["matrix"]["python"]
+    assert jobs["python-fast-run"]["strategy"]["matrix"]["python"] == ["3.13"]
     assert '"3.13"' in jobs["python-wheelhouse"]["strategy"]["matrix"]["python"]
     assert "sha256sum package-lock.json > .lock-sha256" in dockerfile
     assert "COPY --from=remotion-runtime /remotion/.lock-sha256 /opt/baloot-remotion/.lock-sha256" in dockerfile
@@ -4336,3 +4337,30 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
         assert "lane:dependencies" in update["labels"]
         group, = update["groups"].values()
         assert group == {"patterns": ["*"], "update-types": ["minor", "patch"]}
+
+
+def test_hosted_test_budgets_expire_and_can_only_shrink():
+    measured = date(2026, 1, 1)
+    expires = measured + timedelta(days=30)
+    record = {"layer": "integration", "p95_seconds": 100, "samples": 4, "run": 1, "artifact": 1}
+    base = {
+        **test_budgets.load(),
+        "measured_on": measured.isoformat(),
+        "expires_on": expires.isoformat(),
+        "python_files": {"tests/test_engine_interest_score.py": "unit"},
+        "slow_tests": {"tests/test_example.py::test_slow": record},
+    }
+    narrowed = {**base, "slow_tests": {}}
+    test_budgets.validate(narrowed, measured, base)
+    with pytest.raises(ValueError, match="expired"):
+        test_budgets.validate(base, expires)
+    with pytest.raises(ValueError, match="within 30 days"):
+        test_budgets.validate({**base, "expires_on": (measured + timedelta(days=31)).isoformat()}, measured)
+    with pytest.raises(ValueError, match="only shrink"):
+        test_budgets.validate({**base, "slow_tests": {**base["slow_tests"], "tests/test_new.py::test_case": record}},
+                              measured, base)
+    with pytest.raises(ValueError, match="slower layer"):
+        test_budgets.validate({**base, "python_files": {}}, measured, base)
+    assert test_budgets.python_timeout(base, "tests/test_engine_interest_score.py::test_example") == 10
+    assert test_budgets.python_timeout(base, "tests/test_unclassified.py::test_example") == 60
+    assert test_budgets.python_timeout(base, "tests/test_example.py::test_slow") == 125

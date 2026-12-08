@@ -3,6 +3,7 @@ const {resolve} = require('node:path');
 const {randomUUID} = require('node:crypto');
 
 const root = resolve(__dirname, '../../../../..');
+const {layers} = require(resolve(root, '.github/test-budgets.json'));
 const port = Number(process.env.BALOOT_OPERATOR_E2E_PORT || 8174);
 process.env.BALOOT_OPERATOR_E2E_API_KEY ??= randomUUID();
 
@@ -11,7 +12,7 @@ module.exports = defineConfig({
   fullyParallel: false,
   workers: process.env.CI ? 2 : 1,
   retries: 0,
-  timeout: 120_000,
+  timeout: layers.browser.timeout_seconds * 1000,
   expect: {timeout: 30_000},
   use: {
     actionTimeout: 30_000,

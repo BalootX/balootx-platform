@@ -8,6 +8,13 @@
       "validation": "ci/pr_hygiene.py",
       "criticalPaths": "ci/critical-paths.json"
     },
+    "hostedTestBudgets": {
+      "owner": ".github/test-budgets.json",
+      "schema": "ci/test-budgets.schema.json",
+      "validation": "ci/test_budgets.py",
+      "pythonRunner": "ci/pytest_budgets.py",
+      "criticalPaths": "ci/critical-paths.json"
+    },
     "runtimeConfiguration": {
       "owner": "baloot_platform.configuration.VersionedConfigurationService",
       "store": "baloot_platform.configuration.SQLiteConfigurationStore or PostgresConfigurationStore",

@@ -290,11 +290,10 @@ def test_full_workflow_requires_coverage_for_all_matrices(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     versions = """${{ fromJSON(github.event_name == 'pull_request' && '["3.13"]' || '["3.12","3.13"]') }}"""
     assert jobs["python-wheelhouse"]["strategy"]["matrix"] == {"python": versions}
-    assert jobs["python-backend-run"]["strategy"]["matrix"] == {"shard": [1, 2, 3, 4], "python": versions}
-    assert jobs["python-fast-run"]["strategy"]["matrix"] == {"python": versions, "shard": [1, 2, 3]}
-    assert jobs["python-heavy"]["strategy"]["matrix"] == {"python": versions, "shard": [1, 2]}
-    # Keep the hosted 20-job cap enforced by test_one_run_never_holds_more_than_twenty_hosted_jobs.
-    assert jobs["python-backend-run"]["strategy"]["max-parallel"] == 7
+    assert jobs["python-backend-run"]["strategy"]["matrix"] == {"shard": [1, 2, 3, 4], "python": ["3.13"]}
+    assert jobs["python-fast-run"]["strategy"]["matrix"] == {"python": ["3.13"], "shard": [1, 2, 3]}
+    assert jobs["python-heavy"]["strategy"]["matrix"] == {"python": ["3.13"], "shard": [1, 2]}
+    assert "max-parallel" not in jobs["python-backend-run"]["strategy"]
     assert jobs["python-heavy"]["strategy"]["max-parallel"] == 2
     assert "max-parallel" not in jobs["python-fast-run"]["strategy"]
     for name in ("python-backend-run", "python-fast-run", "python-heavy"):
@@ -307,7 +306,9 @@ def test_full_workflow_requires_coverage_for_all_matrices(root):
     assert 'git fetch --no-tags --depth=1 origin "$MERGE_GROUP_BASE"' in base_step["run"]
     assert all(jobs[name]["steps"][2] is base_step for name in ("python-backend-run", "python-heavy"))
     assert jobs["python-coverage"]["steps"][1] is base_step
-    assert jobs["python-coverage"]["steps"][-1]["run"].startswith("python -P scripts/ci_scope.py coverage ")
+    coverage, timing = jobs["python-coverage"]["steps"][-2:]
+    assert coverage["run"].startswith("python -P scripts/ci_scope.py coverage ")
+    assert timing["if"] == "github.event_name == 'push'"
 
 
 @pytest.mark.parametrize("event", ["push", "pull_request", "merge_group"])
