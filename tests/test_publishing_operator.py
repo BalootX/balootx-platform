@@ -787,12 +787,32 @@ def test_standing_gate_command_holds_and_readback_absence(tmp_path, exit_status,
     if exit_status == 4:
         assert invoke_slot_gate(gate_request_for(harness), gate=gate, ports=harness.ports()).status == "UNCERTAIN"
     else:
-        assert invoke_slot_gate(gate_request_for(harness), gate=gate, ports=harness.ports()).admission is None
+        invoked = invoke_slot_gate(gate_request_for(harness), gate=gate, ports=harness.ports())
+        assert invoked.status == expected and invoked.admission is None
+        if exit_status == 2:
+            assert (harness.schedule.intent_id, "GATE_REFUSED") in harness.alerts
+            assert (harness.schedule.intent_id, "GATE_REFUSED") in harness.revoked
+            assert harness.run().terminal.status == "NOT_POSTED"
+            assert harness.gate_calls == harness.native_calls == harness.writer.calls == 0
+
+
+def test_gate_refusal_blocks_later_slots_until_grant_revocation_is_verified(tmp_path):
+    harness = Harness(tmp_path)
+    gate = gate_client(lambda _: gate_reply(harness, "gate_invoke", 2))
+    result = invoke_slot_gate(
+        gate_request_for(harness), gate=gate, ports=harness.ports(revoke_grant=lambda *_: False),
+    )
+    assert result.status == "REFUSED" and result.admission is None
+    with harness.state.lock(harness.schedule.account_hold_key) as account:
+        assert account.pending_action().intent_id == harness.schedule.intent_id
+    later = Harness(tmp_path, "2030-01-01T13:00:00Z")
+    assert later.run().hold_reason == "PRIOR_OUTCOME_UNRESOLVED"
+    assert later.gate_calls == later.native_calls == later.writer.calls == 0
 
 
 @pytest.mark.parametrize("change", [
     "audit-digest", "audit-pending", "audit-filename", "audit-attempt-id", "wrong-slot", "readback-zero",
-    "wrong-invocation", "different-row", "boolean-confused-row", "empty-timing",
+    "wrong-invocation", "different-row", "boolean-confused-row", "empty-timing", "schema-version", "unknown-field",
 ])
 def test_standing_gate_refuses_substituted_or_unverified_admission(tmp_path, change):
     harness = Harness(tmp_path)
@@ -818,6 +838,10 @@ def test_standing_gate_refuses_substituted_or_unverified_admission(tmp_path, cha
             body["decision"]["auditRow"]["dryRun"] = 0
         if change == "empty-timing":
             body["timing"] = {}
+        if change == "schema-version":
+            body["schema_version"] = 2
+        if change == "unknown-field":
+            body["unexpected"] = None
         return CommandReply(0, gate_wire(body))
 
     gate = gate_client(exchange)
@@ -828,8 +852,12 @@ def test_standing_gate_refuses_substituted_or_unverified_admission(tmp_path, cha
         assert invoke_slot_gate(gate_request_for(harness), gate=gate, ports=harness.ports()).status == "UNCERTAIN"
 
 
-@pytest.mark.parametrize("failure", ["exit-three", "lost-response", "timeout", "zero-audit-rows", "two-audit-rows"])
-def test_uncertain_gate_release_holds_durably_and_retains_original_readback(tmp_path, failure):
+@pytest.mark.parametrize(("failure", "expected"), [
+    ("exit-three", "UNCERTAIN"), ("lost-response", "UNCERTAIN"), ("timeout", "UNCERTAIN"),
+    ("zero-audit-rows", "UNCERTAIN"), ("two-audit-rows", "UNCERTAIN"), ("blank-refusal", "UNCERTAIN"),
+    ("writer-duplicate", "EVIDENCE_ONLY"),
+])
+def test_uncertain_gate_release_holds_durably_and_retains_original_readback(tmp_path, failure, expected):
     harness = Harness(tmp_path)
     request = gate_request_for(harness)
     invocations = []
@@ -842,6 +870,10 @@ def test_uncertain_gate_release_holds_durably_and_retains_original_readback(tmp_
                 raise OSError("injected gate acknowledgement loss")
             if failure == "timeout":
                 raise TimeoutExpired("fixture-gate", 1)
+            if failure == "blank-refusal":
+                return CommandReply(2, b"")
+            if failure == "writer-duplicate":
+                return gate_reply(harness, "gate_invoke", 10)
             if failure in ("zero-audit-rows", "two-audit-rows"):
                 body = json.loads(gate_reply(harness, "gate_invoke", 0).stdout)
                 if failure == "zero-audit-rows":
@@ -854,7 +886,7 @@ def test_uncertain_gate_release_holds_durably_and_retains_original_readback(tmp_
 
     gate = gate_client(exchange)
     result = invoke_slot_gate(request, gate=gate, ports=harness.ports())
-    assert result.status == "UNCERTAIN" and result.admission is None
+    assert result.status == expected and result.admission is None
     publication = publish_slot(harness.schedule, harness.handoff.to_json(), result, ports=harness.ports())
     assert publication.terminal.status == "UNKNOWN" and publication.day_hold.reason == "GATE_UNCERTAIN"
     next_slot = Harness(tmp_path, "2030-01-01T13:00:00Z")

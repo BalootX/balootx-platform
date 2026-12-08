@@ -230,8 +230,6 @@ class CommandStandingGate:
             readback = operation == "gate_readback"
             if (status == "ADMITTED" and readback) or (status == "ABSENT" and not readback):
                 raise ValueError("gate command exit status mismatches operation")
-            if not reply.stdout and status in ("REFUSED", "UNCERTAIN"):
-                return GateCommandResult(status, invocation_sha256=expected_invocation)
             value = _decode_command_line(reply.stdout)
             self.schema.validate(operation, value)
             if type(value["schema_version"]) is not int:
@@ -613,7 +611,11 @@ def invoke_slot_gate(request: GateRequest, *, gate: CommandStandingGate, ports: 
             except (OSError, CustodyUncertain):
                 result = GateCommandResult("UNCERTAIN", pending.gate_invocation_sha256)
             if result.status == "REFUSED":
-                account.set_pending_action(pending, None)
+                outcome = _refusal(slot, ports, None, "GATE_REFUSED")
+                outcome = _hold(ports, schedule, outcome, "GATE_REFUSED")
+                if outcome.hold_notification_verified:
+                    account.set_pending_action(pending, None)
+                return result
             elif (admission := result.admission) is not None:
                 record = _gate_admission_record(admission)
                 committed = slot.commit_once("gate-admission", record)
