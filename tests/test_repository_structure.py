@@ -84,7 +84,12 @@ def test_agent_context_budget_matches_utf8_bytes(root):
 def test_pr_context_budget_uses_git_blobs_and_exact_label(before, after, labels, rejected):
     base, checkout, head = "a" * 40, "b" * 40, "c" * 40
     event = {
+        "number": 17,
         "base": {"sha": base}, "head": {"sha": head},
+        "labels": [{"name": "context-increase"}],
+    }
+    live = {
+        **event, "state": "open",
         "labels": [{"name": label} for label in labels],
     }
 
@@ -99,13 +104,17 @@ def test_pr_context_budget_uses_git_blobs_and_exact_label(before, after, labels,
 
     if rejected:
         with pytest.raises(ValueError, match="grew from 12 to 13 UTF-8 bytes"):
-            context_budget.check_pr_growth(event, read_git)
+            context_budget.check_pr_growth(event, live, read_git)
     else:
-        context_budget.check_pr_growth(event, read_git)
+        context_budget.check_pr_growth(event, live, read_git)
 
-    event["base"]["sha"] = "d" * 40
+    live["head"] = {"sha": "d" * 40}
+    with pytest.raises(ValueError, match="Live PR labels are unavailable or do not match"):
+        context_budget.check_pr_growth(event, live, read_git)
+
+    event["base"] = {"sha": "d" * 40}
     with pytest.raises(ValueError, match="does not match the PR event base"):
-        context_budget.check_pr_growth(event, read_git)
+        context_budget.check_pr_growth(event, live, read_git)
 
 
 def test_agent_context_budget_is_required_and_reruns_on_label_edits(root):
@@ -113,12 +122,110 @@ def test_agent_context_budget_is_required_and_reruns_on_label_edits(root):
     assert {"labeled", "unlabeled"} <= set(workflow[True]["pull_request"]["types"])
     jobs = workflow["jobs"]
     assert {"plan", "preflight"} <= set(jobs["ci-gate"]["needs"])
-    steps = jobs["plan"]["steps"]
+    steps = jobs["ci-gate"]["steps"]
     assert steps[0]["with"]["fetch-depth"] >= 2
-    assert any(step.get("if") == "github.event_name == 'pull_request'"
-               and step.get("run") == "python3 -P -m ci.context_budget" for step in steps)
+    assert steps[1]["name"] == "Check PR context budget and format from the verified base"
+    assert steps[1]["if"] == "github.event_name == 'pull_request'"
     assert any("tests/test_repository_structure.py" in step.get("run", "")
                for step in jobs["preflight"]["steps"])
+
+
+@pytest.mark.parametrize(("installed", "growth"), [(True, True), (False, True), (False, False)])
+def test_pr_gate_uses_base_code_and_live_metadata(root, tmp_path, installed, growth):
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
+    step = next(step for step in workflow["jobs"]["ci-gate"]["steps"]
+                if step.get("name") == "Check PR context budget and format from the verified base")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=checkout, text=True, timeout=10).strip()
+
+    git("init", "-q", "-b", "main", "--template=")
+    git("config", "user.name", "CI context fixture")
+    git("config", "user.email", "ci-fixture@users.noreply.github.com")
+    (checkout / "ci").mkdir()
+    base_files = ["critical_review.py"]
+    if installed:
+        base_files.extend(("context_budget.py", "agent-context-budget.json", "pr_format_check.py"))
+    for filename in base_files:
+        shutil.copyfile(root / "ci" / filename, checkout / "ci" / filename)
+    (checkout / "AGENTS.md").write_text("a", encoding="utf-8")
+    (checkout / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "Base context")
+    base = git("rev-parse", "HEAD")
+
+    git("switch", "-qc", "pr")
+    if growth:
+        (checkout / "AGENTS.md").write_text("é", encoding="utf-8")
+    for filename in ("context_budget.py", "critical_review.py", "pr_format_check.py"):
+        (checkout / "ci" / filename).write_text('raise SystemExit("Selected PR code")\n', encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "Proposed context")
+    head = git("rev-parse", "HEAD")
+    git("switch", "-q", "main")
+    git("merge", "-q", "--no-ff", "pr", "-m", "PR merge")
+
+    live = {
+        "number": 17, "state": "open", "base": {"sha": base}, "head": {"sha": head},
+        "labels": [{"name": "context-increase"}],
+        "title": "Update context guide", "user": {"login": "fixture"},
+        "body": "Closes #17\n\nWhat: Update the guide.\nWhy: Add context.\nTest: Preflight.\nChangelog: none",
+    }
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": live}), encoding="utf-8")
+    snapshot = tmp_path / "live.json"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(
+        '#!/bin/sh\n[ "$1" = api ] && [ "$2" = repos/example/project/pulls/17 ] || exit 2\n'
+        'cat "$TEST_LIVE_PR"\n',
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    env = {
+        **os.environ, "PATH": os.pathsep.join((str(bin_dir), str(Path(sys.executable).parent), os.environ["PATH"])),
+        "RUNNER_TEMP": str(tmp_path), "GITHUB_EVENT_PATH": str(event), "GITHUB_REPOSITORY": "example/project",
+        "GITHUB_SHA": git("rev-parse", "HEAD"), "PR_BASE": base, "PR_HEAD": head, "PR_NUMBER": "17",
+        "TEST_LIVE_PR": str(snapshot), "PYTHONPATH": str(checkout),
+    }
+
+    def run_step():
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
+            cwd=checkout, env=env, text=True, capture_output=True, timeout=15,
+        )
+        assert "Selected PR code" not in result.stdout + result.stderr
+        return result
+
+    snapshot.write_text(json.dumps(live), encoding="utf-8")
+    first = run_step()
+    if not installed and growth:
+        assert first.returncode == 1
+        assert "must be installed on the base before changing the measured files" in first.stdout
+        return
+    assert first.returncode == 0, first.stdout + first.stderr
+    if installed:
+        live["labels"] = []
+        snapshot.write_text(json.dumps(live), encoding="utf-8")
+        removed = run_step()
+        assert removed.returncode == 1
+        assert "Agent context grew from 12 to 13 UTF-8 bytes" in removed.stderr
+        live["labels"] = [{"name": "context-increase"}]
+        live["body"] = "The live body is missing the required fields."
+        snapshot.write_text(json.dumps(live), encoding="utf-8")
+        edited = run_step()
+        assert edited.returncode == 1
+        assert "Fill in What:" in edited.stderr
+        live["head"] = {"sha": "f" * 40}
+        snapshot.write_text(json.dumps(live), encoding="utf-8")
+        moved = run_step()
+        assert moved.returncode == 1
+        assert "Live PR labels are unavailable or do not match" in moved.stdout
+    snapshot.unlink()
+    assert run_step().returncode != 0
 
 
 def test_configuration_revision_tables_are_owned_by_the_store(root):

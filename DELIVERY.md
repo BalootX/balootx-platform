@@ -39,7 +39,9 @@ The [selector](scripts/ci_scope.py) uses the full profile for these PR inputs:
 - Workflows and shared CI files under `.github/` or `ci/`, including the selector and test runners under `scripts/`, plus `tests/conftest.py` and the CI contract tests.
 - Repository definition files `AGENTS.md`, `CLAUDE.md`, `DELIVERY.md` and `DESIGN.md`.
 - Shared build, dependency and toolchain inputs such as `pyproject.toml`, `requirements-docker.txt`, Dockerfiles, `native/CMakeLists.txt` and npm manifests and lockfiles. The selector lists the SDK build inputs eligible for scoped checks.
-- Removals, mode changes, unrecognized inputs, cross-referenced documentation or tests, tests outside the timed fast profile, and empty or unresolved diffs.
+- Removals, mode changes, unrecognized inputs, and empty or unresolved diffs.
+- Documentation basenames or test module names referenced by tracked files under `tests/`, `src/` or `configs/`. The search excludes the changed test files themselves.
+- Selected tests outside the timed fast profile, tests without duration data, or a combined estimate above 600 seconds in the [timing profile](.github/python-test-durations.json).
 
 Docker constraint resolution has its own input selection, described below.
 
@@ -136,7 +138,7 @@ The final audit handoff accepts the Windows archive launcher's CPU-ceiling diagn
 - Use free GitHub-hosted runners for public repository checks. Qualify private CI on GitHub-hosted runners. Hold private execution until the exact job and its storage have verified included allowance or documented zero-cost coverage.
 - If a check has no CI job, add one in the same PR.
 - Preflight compares the committed package resource mirrors with their source files before CI regenerates resources in the test shards.
-- Preflight verifies the definition files and the [recorded agent context sizes](ci/agent-context-budget.json). Update the recorded UTF-8 byte counts when editing the measured files. The PR plan compares their combined size against the verified main parent of the PR merge commit. Growth requires the `context-increase` label. Adding or removing a label reruns the check.
+- Preflight verifies the definition files and the [recorded agent context sizes](ci/agent-context-budget.json). Update the recorded UTF-8 byte counts when editing the measured files. The PR gate runs the evaluator from the verified base of the PR merge commit and compares the combined size with that base. The first installation requires unchanged measured files. Growth requires the live `context-increase` label for the checked PR head. Adding or removing a label reruns the check.
 
 ### Contributor commands
 
@@ -187,14 +189,24 @@ See [service logging](docs/DATA_RETENTION.md#service-logging) and [service crede
 
 ### Pull request format
 
-Use an imperative, specific title of at most 70 characters. Start the body with `Closes #n` when merging meets the issue's full Done-when, `Refs #n` for partial work, or `No issue: <public-safe reason>` for a small change without a public issue.
+Use an imperative, specific title on one line with at most 70 characters. Leave out dates in `YYYY-MM-DD` form and status tags such as `[WIP]` and `Draft:`. Start the body with `Closes #n` when merging meets the issue's full Done-when, `Refs #n` for partial work, or `No issue: <public-safe reason>` for a small change without a public issue.
 
-Then add `What:` for the change, `Why:` for the reason, `Test:` for the test or other verification, and `Changelog:` for one user-facing release note or `none`.
+Fill in `What:`, `Why:`, and `Test:` in the [PR template](.github/pull_request_template.md). Give `Changelog:` one user-facing release note or the value `none`. Once the checker is on the base branch, [the base-owned metadata check](ci/pr_format_check.py) in `ci-gate` reads the live PR, including on reruns and title or body edits. Put required values in the PR's prose so they are visible outside HTML comments and code examples. Dependabot and Renovate are exempt from the format check. The publishing App follows the same format as contributors.
 
 ## GitHub Releases
 
 - `public-switch-lock-tag` blocks creating, moving or deleting tags outside `v*`. `release-tags-create` lets only the project's App create `v*` tags. `release-tags-immutable` blocks everyone from moving or deleting them.
-- The App creates an annotated `vX.Y.Z` tag at the milestone's approved `main` commit, then publishes the GitHub Release on that tag with `gh release create --verify-tag`. Link the milestone in the release notes. Use the PR changelog lines and verify older entries against the landed changes. After cutting the release, limit its scope to safety, privacy or data-loss fixes. Create a release branch only for an urgent fix to an already released version and delete it after shipping the fix.
+- The App creates an annotated `vX.Y.Z` tag at the milestone's approved `main` commit. Generate and review the release notes from the installed project-delivery orchestration skill directory. Set `app_helper` to the installed App helper so the generator uses a read-only token scoped to this repo.
+
+  ```bash
+  python -I "$app_helper" --org BalootX --repo balootx-platform \
+    --permissions contents=read,issues=read,pull_requests=read \
+    python -I tools/release_notes.py --repo BalootX/balootx-platform \
+      --milestone "$version" --tag "$version" --prev-tag "$previous_tag" --output notes.md
+  ```
+
+  Set `version` to the milestone title and its protected tag. Set `previous_tag` to the preceding released tag. For the first release, omit `--prev-tag` and verify the closed milestone issues and linked merged PRs against the approved commit. The shared tool uses those issues, the milestone goal, the compare range when available, and PR changelog lines to render Highlights, Added, Fixed, Breaking & Upgrade Notes, Security, and Milestone & Full Diff. Empty optional sections are omitted. The [GitHub category configuration](.github/release.yml) supplies corresponding labels for GitHub's generated notes. For a read-only dry run, use `--input release.json --output notes.md` with an offline snapshot.
+- Verify older entries against the landed changes. Publish one GitHub Release per milestone through the App with `gh release create "$version" --verify-tag --notes-file notes.md`. After cutting the release, limit its scope to safety, privacy or data-loss fixes. Create a release branch only for an urgent fix to an already released version and delete it after shipping the fix.
 
 ## Development and staging
 
@@ -281,8 +293,8 @@ The hosted `remotion-image-parity` job exercises this preflight with the built i
 | One attested artifact across environments | No single attested artifact is promoted across environments. Clip releases use individually verified media artifacts. | 2026-12-22 |
 | Committed Python lockfile and locked CI installs | There is no Python lockfile. CI resolves dependencies from the ranges in [pyproject.toml](pyproject.toml) for installs and wheel builds. | 2026-12-22 |
 | Tracked pre-commit and pre-push hooks | Hosted preflight runs lint and focused tests. Contributors run the [privacy guard](AGENTS.md#privacy-and-public-pushes) as a separate pre-push command. | 2026-12-22 |
-| Private data and identifier screening in CI on branch pushes | The [push guard](AGENTS.md#privacy-and-public-pushes) screens the pushes it handles. Review hosted branch-push coverage in [#158](https://github.com/BalootX/balootx-platform/issues/158). | 2026-12-15 |
-| PR size targets | The [current generated-file markers](.gitattributes) cover one fixture and its package mirror. After verifying the broader markers in [#339](https://github.com/BalootX/balootx-platform/pull/339), Delivery measures changed-line p50 and p95 for the latest 100 merged PRs, excluding generated files, against the 200- and 1,000-line targets. [#252](https://github.com/BalootX/balootx-platform/issues/252) | 2026-12-10 |
-| Protection of network identifiers in source code | The push guard screens private values. The evaluator and contract tests landed in [#304](https://github.com/BalootX/balootx-platform/pull/304). Delivery still needs the trusted parser and marker prerequisite in [#339](https://github.com/BalootX/balootx-platform/pull/339) and a separately verified hosted check bound to the event and required by `ci-gate`. [#252](https://github.com/BalootX/balootx-platform/issues/252) | 2026-12-10 |
+| Private data and identifier screening in CI on branch pushes | The [hosted commit screen](.github/workflows/commit-screen.yml) verifies commit identities. Changed-content screening occurs on the [guarded push path](AGENTS.md#privacy-and-public-pushes). [#158](https://github.com/BalootX/balootx-platform/issues/158) tracks trusted hosted content screening. | 2026-12-15 |
+| PR size targets | [Generated-file markers on main](.gitattributes) cover one fixture and its package mirror. Broader coverage in [#339](https://github.com/BalootX/balootx-platform/pull/339) is needed before measuring changed-line p50 and p95 for the latest 100 merged PRs against the 200- and 1,000-line targets. [#252](https://github.com/BalootX/balootx-platform/issues/252) | 2026-12-10 |
+| Protection of network identifiers in source code | The push guard screens private values. The evaluator and contract tests landed in [#304](https://github.com/BalootX/balootx-platform/pull/304). [#339](https://github.com/BalootX/balootx-platform/pull/339) tracks the trusted parser and generated markers. [#252](https://github.com/BalootX/balootx-platform/issues/252) tracks binding the evaluator to the hosted event and requiring it in `ci-gate`. | 2026-12-10 |
 | No-reply-only commit identities, which protect against committing a human-reachable address | Dependabot adds a GitHub role mailbox in its `Signed-off-by` trailer. GitHub provides no option to remove it, and the sign-off appears on both the [branch commit](https://github.com/BalootX/balootx-platform/commit/e27cc970f3cb8553fe19184e72101e7cec38447b) and the [squash on main](https://github.com/BalootX/balootx-platform/commit/79e25fa4cfef3c4dc934c26435428538db02c18e). The exact pair is approved for `Signed-off-by` only. Decided by BalootX Master, 26 Nov, after one independent review. Review the [commit-screen workflow](.github/workflows/commit-screen.yml) results on merged heads. [#159](https://github.com/BalootX/balootx-platform/issues/159#issuecomment-7192485136) | 2026-12-31 |
-| PR feedback (`ci-gate`) p50 under 1 min and p95 at most 2 min | The [last measured baseline](https://github.com/BalootX/balootx-platform/issues/156#issuecomment-7433429508) predates the [Tier 1 selector](https://github.com/BalootX/balootx-platform/pull/335). Delivery measures the latest 150 first-attempt runs on the protected Tier 1 workflow, using at least 30 for an interim sample. Report scoped and full paths, runner pickup, setup and execution separately, and count cancelled, incomplete and missing gates separately. Review alongside the [CI timing samples](ci/TIMINGS.md) and the job-budget checkpoint. | 2026-12-11 |
+| PR feedback (`ci-gate`) p50 under 1 min and p95 at most 2 min | The [latest published sample](https://github.com/BalootX/balootx-platform/issues/156#issuecomment-7473087046) reports p50 91m 25s and p95 12h 24m 54s across 15 successful gates from 150 first attempts. [#156](https://github.com/BalootX/balootx-platform/issues/156) tracks the protected-squash timing cohort and measures runner pickup, setup and execution separately. | 2026-12-11 |

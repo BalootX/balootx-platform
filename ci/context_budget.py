@@ -3,6 +3,8 @@
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 
 from ci.critical_review import git, pull_request_merge
 
@@ -20,12 +22,32 @@ def utf8_sizes(read_file):
     return sizes
 
 
-def check_pr_growth(pull_request, read_git=git):
+def live_pr_labels(live, number, base, head):
+    if type(number) is not int or number < 1:
+        raise ValueError("The context budget requires a valid PR number.")
+    reason = "Live PR labels are unavailable or do not match the checked PR head and base."
+    try:
+        labels = live["labels"]
+        if (
+            live["number"] != number
+            or live["state"] != "open"
+            or live["base"]["sha"] != base
+            or live["head"]["sha"] != head
+            or not isinstance(labels, list)
+            or any(not isinstance(label["name"], str) or not label["name"] for label in labels)
+        ):
+            raise ValueError(reason)
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(reason) from error
+    return {label["name"] for label in labels}
+
+
+def check_pr_growth(pull_request, live, read_git=git):
     checkout, base = pull_request_merge(read_git, pull_request["head"]["sha"])
     if base != pull_request["base"]["sha"]:
         raise ValueError("Context budget checkout does not match the PR event base.")
 
-    labels = {entry["name"] for entry in pull_request["labels"]}
+    labels = live_pr_labels(live, pull_request["number"], base, pull_request["head"]["sha"])
     previous = utf8_sizes(lambda path: read_git("show", f"{base}:{path}"))
     proposed = utf8_sizes(lambda path: read_git("show", f"{checkout}:{path}"))
     before, after = sum(previous.values()), sum(proposed.values())
@@ -40,6 +62,7 @@ def check_pr_growth(pull_request, read_git=git):
 if __name__ == "__main__":
     try:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
-        check_pr_growth(event["pull_request"])
-    except ValueError as error:
+        live = json.loads(Path(sys.argv[1]).read_bytes())
+        check_pr_growth(event["pull_request"], live)
+    except (IndexError, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         raise SystemExit(str(error)) from error
