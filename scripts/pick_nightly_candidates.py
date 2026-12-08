@@ -46,6 +46,8 @@ INDEX = "candidate-index.json"
 PUBLIC_SOURCE = "public-source.json"
 PICKS = 2 * SLOT_COUNT
 MAXIMUM_POOL_AGE = timedelta(hours=36)
+# GitHub Compare returns at most this many changed files, even with pagination.
+COMPARE_FILE_LIMIT = 300
 
 
 def gh(*args, timeout=30):
@@ -108,7 +110,7 @@ def download_run_artifact(repo, output, run_id):
     )
 
 
-def require_approved_dispatch(run, *, run_id, actor_id, main):
+def require_approved_dispatch(run, *, run_id, actor_id):
     require(
         isinstance(run, dict) and type(run.get("id")) is int and run["id"] == run_id,
         "PUBLIC_POOL_DISPATCH_SOURCE_INVALID",
@@ -126,10 +128,10 @@ def require_approved_dispatch(run, *, run_id, actor_id, main):
     require(
         run.get("event") == "workflow_dispatch"
         and run.get("path") == f".github/workflows/{WORKFLOW}"
-        and run.get("head_branch") == "main",
+        and run.get("head_branch") == "main"
+        and valid_source_sha(run.get("head_sha")),
         "PUBLIC_POOL_DISPATCH_SOURCE_INVALID",
     )
-    require(run.get("head_sha") == main, "PUBLIC_POOL_NOT_CURRENT_MAIN")
     require(
         run.get("status") == "completed" and run.get("conclusion") == "success",
         "PUBLIC_POOL_DISPATCH_UNSUCCESSFUL",
@@ -139,10 +141,9 @@ def require_approved_dispatch(run, *, run_id, actor_id, main):
 def download_dispatch_pool(repo, output, run_id, policy, now):
     endpoint = f"repos/{PUBLIC_REPO}/actions/runs/{run_id}"
     run = json.loads(gh("api", "--hostname", PUBLIC_HOST, endpoint))
-    main = render_kickoff.public_main_head(policy)
     actor_id = policy.get("nightlyDispatchActorId")
     require(type(actor_id) is int and actor_id > 0, "PUBLIC_POOL_DISPATCH_ACTOR_UNCONFIGURED")
-    require_approved_dispatch(run, run_id=run_id, actor_id=actor_id, main=main)
+    require_approved_dispatch(run, run_id=run_id, actor_id=actor_id)
     created = run["created_at"]
     require(
         timedelta() <= now - datetime.fromisoformat(created) <= MAXIMUM_POOL_AGE,
@@ -150,12 +151,79 @@ def download_dispatch_pool(repo, output, run_id, policy, now):
     )
     download_run_artifact(repo, output, run_id)
     current = json.loads(gh("api", "--hostname", PUBLIC_HOST, endpoint))
-    require_approved_dispatch(current, run_id=run_id, actor_id=actor_id, main=main)
+    require_approved_dispatch(current, run_id=run_id, actor_id=actor_id)
     require(
-        (current["run_attempt"], current["created_at"]) == (run["run_attempt"], created),
+        (current["run_attempt"], current["created_at"], current["head_sha"])
+        == (run["run_attempt"], created, run["head_sha"]),
         "PUBLIC_POOL_DISPATCH_CHANGED",
     )
     return {"databaseId": run_id, "headSha": run["head_sha"], "createdAt": created}
+
+
+def valid_source_sha(value):
+    return isinstance(value, str) and render_kickoff.SOURCE_SHA.fullmatch(value) is not None
+
+
+def unchanged_pool_source_tree(source, main, producing_paths):
+    """Verify the complete GitHub comparison for two distinct commits."""
+    require(valid_source_sha(source) and valid_source_sha(main), "PUBLIC_POOL_COMPARE_UNAVAILABLE")
+    endpoint = f"repos/{PUBLIC_REPO}/compare/{source}...{main}"
+    try:
+        comparison = json.loads(gh("api", "--hostname", PUBLIC_HOST, endpoint))
+        status = comparison["status"]
+        behind = comparison["behind_by"]
+        ahead = comparison["ahead_by"]
+        total = comparison["total_commits"]
+        base = comparison["base_commit"]
+        base_sha = base["sha"]
+        base_tree = base["commit"]["tree"]["sha"]
+        merge_base = comparison["merge_base_commit"]["sha"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        raise PlanError("PUBLIC_POOL_COMPARE_UNAVAILABLE") from exc
+    require(
+        status in ("ahead", "identical", "behind", "diverged")
+        and all(type(count) is int and count >= 0 for count in (behind, ahead, total))
+        and base_sha == source
+        and valid_source_sha(base_tree)
+        and valid_source_sha(merge_base),
+        "PUBLIC_POOL_COMPARE_UNAVAILABLE",
+    )
+    require(
+        status in ("ahead", "identical") and behind == 0 and merge_base == source,
+        "PUBLIC_POOL_NOT_MAIN_ANCESTOR",
+    )
+
+    # The unpaginated response caps commits and returns only the bounded file list.
+    files = comparison.get("files")
+    commits = comparison.get("commits")
+    require(
+        isinstance(files, list) and len(files) < COMPARE_FILE_LIMIT
+        and isinstance(commits, list) and len(commits) == total,
+        "PUBLIC_POOL_COMPARE_TRUNCATED",
+    )
+    require(
+        status == "ahead" and ahead == total and commits
+        and isinstance(commits[-1], dict) and commits[-1].get("sha") == main,
+        "PUBLIC_POOL_COMPARE_UNAVAILABLE",
+    )
+    paths = set(producing_paths)
+    prefixes = tuple(f"{path}/" for path in paths)
+    for file in files:
+        require(
+            isinstance(file, dict)
+            and file.get("status") in ("added", "removed", "modified", "renamed", "copied", "changed", "unchanged"),
+            "PUBLIC_POOL_COMPARE_UNAVAILABLE",
+        )
+        names = [file.get("filename")]
+        if file.get("status") == "renamed" or "previous_filename" in file:
+            names.append(file.get("previous_filename"))
+        for name in names:
+            require(
+                isinstance(name, str) and all(part not in {"", ".", ".."} for part in name.split("/")),
+                "PUBLIC_POOL_COMPARE_UNAVAILABLE",
+            )
+            require(name not in paths and not name.startswith(prefixes), "PUBLIC_POOL_NOT_CURRENT_MAIN")
+    return base_tree
 
 
 def fetch_public_pool(output, *, dispatch_run_id=None):
@@ -181,7 +249,6 @@ def fetch_public_pool(output, *, dispatch_run_id=None):
             run = download_dispatch_pool(repo, pool, dispatch_run_id, policy, now)
         main = render_kickoff.public_main_head(policy)
         checked_at = datetime.now(UTC)
-        require(run["headSha"] == main, "PUBLIC_POOL_NOT_CURRENT_MAIN")
         timeout = policy["gitTimeoutSeconds"]["local"]
         try:
             tree = render_kickoff.git(checkout, "rev-parse", "--verify", f"{main}^{{tree}}", timeout=timeout)
@@ -191,31 +258,46 @@ def fetch_public_pool(output, *, dispatch_run_id=None):
             render_kickoff.verify_public_authority(checkout, main, Path(__file__).resolve(), timeout=timeout)
         except ValueError as exc:
             raise PlanError("PUBLIC_POOL_PICKUP_AUTHORITY_STALE") from exc
-        write_handoff(bundle / PUBLIC_SOURCE, {
+        source = run.get("headSha")
+        source_binding = {}
+        if source != main:
+            source_binding = {
+                "schemaVersion": 2,
+                "sourceCommit": source,
+                "sourceTree": unchanged_pool_source_tree(source, main, policy["nightlyPoolPaths"]),
+            }
+        record = {
             "runId": run["databaseId"],
             "runCreatedAt": run["createdAt"],
             "mainHead": main,
             "mainTree": tree,
             "checkedAt": checked_at.isoformat(timespec="seconds"),
             "poolSealSha256": sha256((pool / SEAL).read_bytes()).hexdigest(),
-        })
+            **source_binding,
+        }
+        write_handoff(bundle / PUBLIC_SOURCE, record)
         bundle.rename(output)
 
 
 def verify_public_source(path, index, seal, now):
     record = render_kickoff.read_object(path, "public pool source record")
+    legacy_keys = {"runId", "runCreatedAt", "mainHead", "mainTree", "checkedAt", "poolSealSha256"}
+    source_keys = ("mainHead", "mainTree")
+    if record.keys() != legacy_keys:
+        source_keys = ("sourceCommit", "sourceTree")
+        require(
+            record.keys() == legacy_keys.union(source_keys, {"schemaVersion"})
+            and type(record["schemaVersion"]) is int and record["schemaVersion"] == 2,
+            "PUBLIC_POOL_SOURCE_RECORD_INVALID",
+        )
     require(
-        record.keys() == {"runId", "runCreatedAt", "mainHead", "mainTree", "checkedAt", "poolSealSha256"}
-        and type(record["runId"]) is int
+        type(record["runId"]) is int
         and type(index["runId"]) is int
-        and all(
-            isinstance(record[key], str) and render_kickoff.SOURCE_SHA.fullmatch(record[key])
-            for key in ("mainHead", "mainTree")
-        ),
+        and all(valid_source_sha(record[key]) for key in {"mainHead", "mainTree", *source_keys}),
         "PUBLIC_POOL_SOURCE_RECORD_INVALID",
     )
     require(
-        (record["runId"], record["mainHead"], record["mainTree"], record["poolSealSha256"])
+        (record["runId"], record[source_keys[0]], record[source_keys[1]], record["poolSealSha256"])
         == (index["runId"], index["sourceCommit"], index["sourceTree"], seal),
         "PUBLIC_POOL_SOURCE_MISMATCH",
     )
