@@ -16,6 +16,7 @@ from scripts.run_isolated_pytest import fast_files, node_sharded_files, validate
 
 HISTORY = Path(".github/python-test-durations.json")
 VERSIONS = ("3.12", "3.13")
+MAX_MATRIX_JOBS = 256  # GitHub Actions limit per matrix.
 FULL = {
     "python-wheelhouse", "ffmpeg-packages", "native-build", "native-sanitizers", "python-fast-run",
     "python-backend-run", "python-heavy", "python-windows", "python-coverage", "media-inputs",
@@ -239,6 +240,21 @@ def validate_coverage(receipts: Path, head: str, history: dict, event: str) -> d
     return coverage
 
 
+def hosted_matrix_slots(pr_slot_count: int | None) -> dict[str, list[int]]:
+    """Assign each possible GitHub Actions matrix index to a hosted group."""
+    if pr_slot_count is None:
+        slots = [1, 2, 3, 4] * 2 + [4] * (MAX_MATRIX_JOBS - 8)
+        return {"producer": slots, "media": slots}
+    if pr_slot_count < 4:
+        raise ValueError("PR_HOSTED_SLOT_COUNT must cover the four static slots")
+
+    # Start producer matrices after the static jobs and media in the final four slots.
+    return {
+        family: [(start + index) % pr_slot_count + 1 for index in range(MAX_MATRIX_JOBS)]
+        for family, start in (("producer", 4), ("media", pr_slot_count - 4))
+    }
+
+
 def main() -> None:
     mode = sys.argv[1]
     if mode == "plan":
@@ -255,6 +271,8 @@ def main() -> None:
             if git("rev-parse", "HEAD").decode("ascii").strip() != os.environ["GITHUB_SHA"]:
                 raise ValueError("nightly checkout does not match the event head")
         outputs = current_plan(event, os.getenv("PR_BASE", ""), os.getenv("PR_HEAD", ""))
+        pr_slot_count = int(os.environ["PR_HOSTED_SLOT_COUNT"]) if event == "pull_request" else None
+        outputs["hosted-matrix-slots"] = hosted_matrix_slots(pr_slot_count)
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
             for key, value in outputs.items():
                 print(f"{key}={json.dumps(value, ensure_ascii=True, separators=(',', ':'))}", file=stream)

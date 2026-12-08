@@ -43,7 +43,7 @@ env:
   CMAKE_BUILD_PARALLEL_LEVEL: '4'
   PYTHONPATH: src
 
-# Give protected main and merge groups their own four slot positions.
+# Keep four slot positions for protected main and merge groups.
 jobs:
   plan:
     if: ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
@@ -60,6 +60,7 @@ jobs:
       video_worker: ${{ steps.plan.outputs.video_worker }}
       docker_constraints: ${{ steps.plan.outputs.docker_constraints }}
       tests: ${{ steps.plan.outputs.tests }}
+      hosted-matrix-slots: ${{ steps.plan.outputs.hosted-matrix-slots }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,6 +70,9 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          # Standing PR budget is 5. Restore it after 2h below 20 pending PR jobs or by 2026-12-11T10:00Z.
+          # Restore it immediately if the capacity owner reports that the borrowed slots are delaying a release cut.
+          PR_HOSTED_SLOT_COUNT: '10'
         run: python3 -P scripts/ci_scope.py plan
 
   preflight:
@@ -510,7 +514,9 @@ jobs:
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
     concurrency: &hosted-matrix
-      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}
+      group: >-
+        balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}${{
+          fromJSON(needs.plan.outputs.hosted-matrix-slots).producer[strategy.job-index] }}
       queue: max
     timeout-minutes: 10
     strategy:
@@ -1163,7 +1169,11 @@ jobs:
     needs: [plan, media-inputs, remotion-image-parity]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-matrix
+    concurrency:
+      group: >-
+        balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}${{
+          fromJSON(needs.plan.outputs.hosted-matrix-slots).media[strategy.job-index] }}
+      queue: max
     timeout-minutes: 25
     strategy:
       fail-fast: false
