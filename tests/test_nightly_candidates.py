@@ -1011,11 +1011,14 @@ def test_early_caption_selection_excludes_recent_unapproved_and_retired():
 
 
 def test_picker_applies_live_variety_before_filling_two_days():
+    stamp = datetime(2026, 1, 1, tzinfo=UTC)
     live_history = [{"mechanism": "lead", "scenarioFamily": "used-family"}]
+    live_chronology = [(stamp, stamp, live_history[0])]
 
     def check_history(known, captions, latest, forbidden, binding, chronology):
-        assert known is latest is chronology is live_history
-        assert captions == {"recent"} and forbidden == []
+        assert known[:1] == live_history
+        assert latest == [entry[2] for entry in chronology]
+        assert "recent" in captions and forbidden == []
         if binding["opener"]["family"] == latest[-1]["scenarioFamily"]:
             return ["CONSECUTIVE_FAMILY"], 0
         return (
@@ -1025,7 +1028,11 @@ def test_picker_applies_live_variety_before_filling_two_days():
         )
 
     gate = SimpleNamespace(
-        variety_windows=lambda chronology: (chronology, chronology),
+        CONFIRMED="CONFIRMED",
+        variety_windows=lambda chronology: (
+            [entry[2] for entry in chronology],
+            chronology,
+        ),
         check_history=check_history,
         check_score=lambda base, variety, *args: ["SCORE_BELOW_60"]
         if base + variety < 60
@@ -1039,6 +1046,10 @@ def test_picker_applies_live_variety_before_filling_two_days():
                 "mechanism": ("lead", "ruff", "discard")[i % 3],
                 "scenarioFamily": "used-family" if i == 1 else f"fresh-{i}",
                 "visibleOpenerSha256": str(i),
+                "dealHash": f"deal-{i}",
+                "exactStateId": str(i),
+                "contract": "sun",
+                "trickBand": "0-7",
             },
             "scorecard": {
                 "parts": {"D": 25, "S": 10, "R": 10, "C": 10, "V": 15},
@@ -1053,7 +1064,7 @@ def test_picker_applies_live_variety_before_filling_two_days():
         gate,
         rows,
         [str(i) for i in range(8)],
-        (live_history, {"recent"}, [], [], live_history, []),
+        (live_history, {"recent"}, [], [], live_chronology, []),
     )
     picks = days[0] + days[1]
     assert list(map(len, days)) == [4, 4]
@@ -1080,6 +1091,8 @@ def test_picker_hold_reports_only_aggregate_selection_counts(monkeypatch, capsys
             "scoreInputs": {
                 "mechanism": mechanism, "scenarioFamily": f"family-{i}",
                 "visibleOpenerSha256": f"opener-{i}",
+                "dealHash": f"deal-{i}", "exactStateId": str(i),
+                "contract": "sun", "trickBand": "0-7",
             },
             "scorecard": {
                 "parts": {"D": 25, "S": 20, "C": 10 if score_losses and i in (0, 1, 10) else 15},
@@ -1088,15 +1101,22 @@ def test_picker_hold_reports_only_aggregate_selection_counts(monkeypatch, capsys
         }
         for i, mechanism in enumerate(mechanisms)
     ]
-    live = (None, None, None, None, [{"mechanism": capture}], None)
+    stamp = datetime(2026, 1, 1, tzinfo=UTC)
+    past = {"mechanism": capture}
+    live = ([past], set(), [], [], [(stamp, stamp, past)], [])
 
-    def check_history(_known, _recent, _latest, _forbidden, binding, _chronology):
+    def check_history(_known, _recent, latest, _forbidden, binding, _chronology):
         if binding["mechanism"] == untrusted:
             return ["private-repeat-one", "private-repeat-two"], 0
-        return ["CONSECUTIVE_MECHANISM"] if binding["mechanism"] == capture else [], 0
+        return (
+            ["CONSECUTIVE_MECHANISM"]
+            if binding["mechanism"] == latest[-1]["mechanism"]
+            else []
+        ), 0
 
     gate = SimpleNamespace(
-        variety_windows=lambda chronology: (chronology, None),
+        CONFIRMED="CONFIRMED",
+        variety_windows=lambda chronology: ([entry[2] for entry in chronology], None),
         check_history=check_history,
         check_score=lambda base, *_: ["private-score-reason"] if base < 60 else [],
     )
@@ -1162,6 +1182,8 @@ def write_pool_shard(shard, indices, audio_finishing_receipt, *, source, tree, r
                 },
                 "scoreInputs": {
                     "mechanism": f"mechanism-{i % 3}",
+                    "contract": "sun",
+                    "trickBand": "0-7",
                     **{
                         field: str(i)
                         for field in (
@@ -1450,7 +1472,7 @@ def nightly_pick(tmp_path, monkeypatch, capsys, sealed_nightly_pool):
     def read_history(value, binding, at, inputs):
         assert at == now
         known = [row for row in value["records"] if row["status"] == "CONFIRMED"]
-        return known, set(), [], [], known, []
+        return known, set(), [], [], [(now, now, row) for row in known], []
 
     gate = SimpleNamespace(
         LEDGER=ledger,
@@ -1465,7 +1487,7 @@ def nightly_pick(tmp_path, monkeypatch, capsys, sealed_nightly_pool):
         check_caption=lambda *args: [],
         check_history=lambda *args: ([], 15),
         check_score=lambda *args: [],
-        variety_windows=lambda chronology: (chronology, []),
+        variety_windows=lambda chronology: ([entry[2] for entry in chronology], []),
     )
     for module in (picker, shadow):
         monkeypatch.setattr(module, "datetime", clock)
@@ -2122,7 +2144,9 @@ def run_scored_search(
         now = clock
         if cross_cutoff_after_read:
             cross_cutoff_after_read = False
-            advance(deadline - deadline / nightly.PROVISIONAL_FILL_BUDGET_DIVISOR - now)
+            advance(
+                deadline - deadline * nightly.PROVISIONAL_FILL_RESERVE_SHARE - now
+            )
         return now
 
     def prefixes(*_):
@@ -2131,6 +2155,8 @@ def run_scored_search(
         for play, (mechanism, base, *options) in enumerate(positions):
             name = f"{deal}.{play}"
             if name == cutoff_crossing_candidate:
+                # fill_order() reads prioritizing_score_supply() before iterating
+                # prefixes, so the next monotonic() call is the dispatch-site read.
                 cross_cutoff_after_read = True
             hints, seconds, refuses = options or ({mechanism}, 1, False)
             yield (
@@ -2358,7 +2384,13 @@ def test_dispatch_crossing_fill_cutoff_keeps_the_priority_cutoff(
     tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
 ):
     lead, capture = "LEAD", "FOLLOW_SUIT_CAPTURE"
-    deals = [[(lead, 59, {lead}, 19, False)], [(capture, 60)]] + [[]] * 3
+    # At deadline=30 and target=5, fill_start() is 30 * (1 - 0.72) = 8.4.
+    # Deal 0 finishes at t=7 (< 8.4), and Deal 1 scores in 0s so it can only
+    # defer if the dispatch-time crossing enforces priority_cutoff.
+    deals = [
+        [(lead, 59, {lead}, 7, False)],
+        [(capture, 60, {capture}, 0, False)],
+    ] + [[]] * 3
     index, events = run_scored_search(
         monkeypatch,
         tmp_path / "shard",
@@ -2373,6 +2405,7 @@ def test_dispatch_crossing_fill_cutoff_keeps_the_priority_cutoff(
     first, preferred = index["candidates"]
     assert index["qualified"] == [first["id"]]
     assert preferred["reasons"] == ["time_budget"]
+    assert events.index(("score", "1.0")) < events.index(("render", "0.0"))
     assert events.index(("render", "0.0")) < events.index(("bundle", "1.0"))
 
 
@@ -2380,7 +2413,11 @@ def test_backfill_reaching_target_skips_provisional_extra_clip(
     tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
 ):
     lead, capture = "LEAD", "FOLLOW_SUIT_CAPTURE"
-    deals = [[(lead, 59)]] * 4 + [[(capture, 59)], [(capture, 60)]]
+    deals = (
+        [[(lead, 59)]] * 3
+        + [[(lead, 59, {lead}, 34, False)]]
+        + [[(capture, 59)], [(capture, 60)]]
+    )
     index, events = run_scored_search(
         monkeypatch,
         tmp_path / "shard",
@@ -2388,8 +2425,7 @@ def test_backfill_reaching_target_skips_provisional_extra_clip(
         pool_binding,
         audio_finishing_receipt,
         target=4,
-        deadline=30,
-        render_seconds={"2.0": 16},
+        deadline=45,
     )
     expected = ["0.0", "1.0", "2.0", "3.0", "5.0"]
     assert [name for stage, name in events if stage == "render"] == expected
@@ -2653,11 +2689,21 @@ def test_score_priority_uses_only_the_remaining_round_time_and_video_budget(
     audio_finishing_receipt,
     mode,
 ):
-    lead, capture, discard = "LEAD", "FOLLOW_SUIT_CAPTURE", "VOID_OFF_SUIT_DISCARD"
-    target, deadline = 5, 33
-    deals = [[(lead, 60, {lead}, 20, False)]] + [[(lead, 60)]] * 4
+    lead, capture, discard, underplay = (
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "VOID_OFF_SUIT_DISCARD",
+        "FOLLOW_SUIT_UNDERPLAY",
+    )
+    target, deadline = 5, 50
+    deals = [[(lead, 60, {lead}, 36, False)]] + [[(lead, 60)]] * 4
     if mode == "enough":
-        deals[:3] = [[(lead, 60, {lead}, 19, False)], [(capture, 60)], [(discard, 60)]]
+        deals[:4] = [
+            [(lead, 60, {lead}, 10, False)],
+            [(capture, 60)],
+            [(discard, 60)],
+            [(underplay, 60)],
+        ]
     if mode == "one_round":
         target, deals = 1, [[(lead, 59)]]
     else:
@@ -2665,7 +2711,7 @@ def test_score_priority_uses_only_the_remaining_round_time_and_video_budget(
         # slot. Its score reaches the deadline in the deadline case.
         deals += [
             [(lead, 60)],
-            [(capture, 59, {capture}, 1 if mode != "deadline" else 4, False)],
+            [(capture, 59, {capture}, 1 if mode != "deadline" else 5, False)],
             [(capture, 60)],
             [(discard, 60)],
             [(capture, 60)],
@@ -2682,7 +2728,7 @@ def test_score_priority_uses_only_the_remaining_round_time_and_video_budget(
     )
     expected = [f"{i}.0" for i in range(target)] + (["7.0"] if mode == "extra" else [])
     if mode == "enough":
-        expected[:2] = reversed(expected[:2])
+        expected = ["1.0", "2.0", "3.0", "0.0", "4.0"]
     assert [name for stage, name in events if stage == "render"] == expected
     assert (
         len(index["qualified"])
@@ -2697,6 +2743,297 @@ def test_score_priority_uses_only_the_remaining_round_time_and_video_budget(
     }
     assert [name for stage, name in events if stage == "score"] == expected_scored[mode]
     assert index.get("stopReason") == ("time_budget" if mode == "deadline" else None)
+
+
+def test_search_holds_provisional_leads_so_late_score_qualified_nonlead_renders_in_budget(
+    tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
+):
+    lead, capture, discard, underplay = (
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "VOID_OFF_SUIT_DISCARD",
+        "FOLLOW_SUIT_UNDERPLAY",
+    )
+    deals = [
+        [(lead, 63.0)],
+        [(discard, 46.0)],
+        [(lead, 55.0)],
+        [(capture, 47.0)],
+        [(lead, 64.0)],
+        [(capture, 62.7)],
+        [(discard, 62.3)],
+        [(underplay, 61.5)],
+    ]
+    render_seconds = {f"{i}.0": 18 for i in range(len(deals))}
+    index, events = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard",
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=5,
+        deadline=100,
+        render_seconds=render_seconds,
+        alarm=True,
+    )
+    rows = {row["id"]: row for row in index["candidates"]}
+    admitted = [rows[key] for key in index["qualified"]]
+    assert index.get("stopReason") is None
+    assert len(admitted) == 5
+    # All three late score-qualified non-LEAD clips render before provisional fill.
+    rendered = [name for stage, name in events if stage == "render"]
+    assert rendered[:3] == ["5.0", "6.0", "7.0"]
+    assert rendered[3] == "4.0"
+    assert sum(
+        nightly.supplies_score_qualified_nonlead(
+            row["scoreInputs"]["mechanism"], row["scorecard"]
+        )
+        for row in admitted
+    ) == 3
+    assert {
+        row["scoreInputs"]["mechanism"]
+        for row in admitted
+        if row["scoreInputs"]["mechanism"] != lead
+    } == {capture, discard, underplay}
+    assert sum(row["scoreInputs"]["mechanism"] == lead for row in admitted) == 1
+
+
+def test_provisional_backfill_prefers_missing_nonlead_mechanisms_and_higher_base_over_fifo_leads(
+    tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
+):
+    lead, capture, discard, underplay, ruff = (
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "VOID_OFF_SUIT_DISCARD",
+        "FOLLOW_SUIT_UNDERPLAY",
+        "TRUMP_RUFF",
+    )
+    deals = [
+        [(lead, 48.0)],
+        [(capture, 50.2), (underplay, 54.6)],
+        [(lead, 64.0)],
+        [(ruff, 52.5)],
+        [(discard, 47.0)],
+    ]
+    index, events = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard",
+        deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=4,
+        deadline=60,
+    )
+    rendered = [name for stage, name in events if stage == "render"]
+    # Unseen non-LEAD mechanisms fill in descending base order, followed by the
+    # highest base-score LEAD anchor rather than the earlier FIFO LEAD or lower-base capture.
+    assert rendered == ["1.1", "3.0", "4.0", "2.0"]
+    assert len(index["qualified"]) == 4
+    for stage in ("round_proof", "viewer_proof", "replay", "score"):
+        assert events.count((stage, "1.1")) == 1
+        assert events.count((stage, "2.0")) == 1
+
+
+def test_shard_complementary_priorities_and_lead_skip_expand_nonlead_mechanism_spread(
+    tmp_path, monkeypatch, pool_binding, audio_finishing_receipt
+):
+    lead, capture, discard, underplay, ruff = (
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "VOID_OFF_SUIT_DISCARD",
+        "FOLLOW_SUIT_UNDERPLAY",
+        "TRUMP_RUFF",
+    )
+    assert nightly.COMPLEMENTARY_MECHANISMS == {
+        1: discard,
+        2: ruff,
+        3: underplay,
+    }
+    # Shard 2 prioritizes TRUMP_RUFF in its complementary window before falling back to LEAD.
+    ruff_deals = [
+        [(lead, 64.0), (ruff, 61.0)],
+        [(capture, 62.0)],
+        [(discard, 61.0)],
+        [(underplay, 60.5)],
+    ]
+    shard2, events2 = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard-2",
+        ruff_deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=3,
+        shard=2,
+        deadline=60,
+    )
+    assert [name for stage, name in events2 if stage == "render"][0] == "0.1"
+    assert ("round_proof", "0.0") not in events2
+    assert shard2["mechanismCounts"]["qualifiedWithoutVariety"][ruff] == 1
+
+    # Once a shard has buffered target provisional deals including a V=0-capable LEAD anchor,
+    # subsequent LEAD-only deals are skipped during non-LEAD score discovery.
+    skip_deals = [
+        [(lead, 64.0)],
+        [(lead, 55.0)],
+        [(lead, 54.0)],
+        [(lead, 53.0)],
+        [(lead, 52.0)],
+        [(lead, 65.0)],
+        [(capture, 62.0)],
+        [(discard, 61.5)],
+        [(underplay, 60.5)],
+    ]
+    shard0, events0 = run_scored_search(
+        monkeypatch,
+        tmp_path / "shard-0",
+        skip_deals,
+        pool_binding,
+        audio_finishing_receipt,
+        target=5,
+        shard=0,
+        deadline=100,
+    )
+    assert ("round_proof", "5.0") not in events0
+    assert ("score", "5.0") not in events0
+    assert [name for stage, name in events0 if stage == "render"][:3] == [
+        "6.0",
+        "7.0",
+        "8.0",
+    ]
+    assert shard0["mechanismCounts"]["qualifiedWithoutVariety"] == {
+        capture: 1,
+        discard: 1,
+        underplay: 1,
+        lead: 1,
+    }
+
+
+def test_four_shard_pool_yields_score_qualified_nonlead_spread_and_preserves_seal_gates(
+    tmp_path,
+    monkeypatch,
+    pool_binding,
+    audio_finishing_receipt,
+    first_audio_probe_standin,
+    capsys,
+):
+    lead, capture, discard, underplay, ruff = (
+        "LEAD",
+        "FOLLOW_SUIT_CAPTURE",
+        "VOID_OFF_SUIT_DISCARD",
+        "FOLLOW_SUIT_UNDERPLAY",
+        "TRUMP_RUFF",
+    )
+    shards = tmp_path / "shards"
+    shard_deals = {
+        0: [
+            [(lead, 64.0)],
+            [(discard, 46.0)],
+            [(lead, 56.0)],
+            [(capture, 47.0)],
+            [(lead, 63.0)],
+            # Gate-failing non-LEAD must stay rejected fail-closed.
+            [(capture, 66.0, {capture}, 1, True)],
+            [(capture, 62.7)],
+            [(discard, 61.5)],
+        ],
+        1: [
+            [(lead, 63.5)],
+            [(capture, 50.2), (underplay, 54.6)],
+            [(lead, 58.0)],
+            [(discard, 62.7)],
+            [(lead, 57.0)],
+            [(discard, 62.3)],
+        ],
+        2: [
+            [(lead, 63.8)],
+            [(lead, 48.3)],
+            [(discard, 48.0)],
+            [(lead, 62.0), (ruff, 61.2)],
+            [(capture, 66.0)],
+            [(ruff, 52.3)],
+        ],
+        3: [
+            [(lead, 64.7)],
+            [(lead, 55.7)],
+            [(lead, 54.0)],
+            [(underplay, 61.8)],
+            [(capture, 60.3)],
+            [(discard, 62.3)],
+        ],
+    }
+    for shard, deals in shard_deals.items():
+        render_seconds = {
+            f"{deal}.{play}": 14
+            for deal, positions in enumerate(deals)
+            for play in range(len(positions))
+        }
+        index, _ = run_scored_search(
+            monkeypatch,
+            shards / f"shard-{shard}",
+            deals,
+            pool_binding,
+            audio_finishing_receipt,
+            target=5,
+            shard=shard,
+            deadline=100,
+            render_seconds=render_seconds,
+            alarm=True,
+        )
+        assert index["status"] == "passed"
+    pool = tmp_path / "pool"
+    nightly.seal_pool(shards, pool, **pool_binding)
+    log = capsys.readouterr().out
+    sealed, _ = picker.verified_pool(pool)
+    assert sealed["status"] == "NEVER_POST" and sealed["postingAuthorized"] is False
+    assert len(sealed["qualified"]) >= nightly.MINIMUM_POOL_SIZE
+    score_qualified_nonlead = [
+        row
+        for row in sealed["candidates"]
+        if nightly.supplies_score_qualified_nonlead(
+            row["scoreInputs"]["mechanism"], row["scorecard"]
+        )
+    ]
+    nonlead_mechanisms = {
+        row["scoreInputs"]["mechanism"]
+        for row in sealed["candidates"]
+        if row["scoreInputs"]["mechanism"] != lead
+    }
+    assert len(score_qualified_nonlead) >= 6
+    assert len(nonlead_mechanisms) >= 3
+    assert sum(row["scoreInputs"]["mechanism"] == lead for row in sealed["candidates"]) <= 6
+    assert f"score_qualified_nonlead={len(score_qualified_nonlead)}" in log
+    assert f"nonlead_mechanisms={len(nonlead_mechanisms)}" in log
+
+    # Verify the sealed pool clears Policy C for 2 days + 2 distinct reserves even at V=0.
+    captions = [f"synthetic-caption-{i}" for i in range(picker.PICKS)]
+    gate = SimpleNamespace(
+        CONFIRMED="CONFIRMED",
+        variety_windows=lambda chronology: ([entry[2] for entry in chronology], ()),
+        check_history=lambda _known, _captions, latest, _forbidden, binding, _chronology: (
+            ["CONSECUTIVE_MECHANISM"]
+            if binding["opener"]["mechanism"] == latest[-1]["mechanism"]
+            else [],
+            0,
+        ),
+        check_score=lambda base, *_: ["SCORE_BELOW_60"] if base < 60 else [],
+    )
+    picker_rows = [
+        {
+            **row,
+            "scoreInputs": {
+                **row["scoreInputs"],
+                "contract": row.get("contract", "sun"),
+                "trickBand": "16-23",
+            },
+        }
+        for row in sealed["candidates"]
+    ]
+    stamp = datetime(2026, 1, 1, tzinfo=UTC)
+    for previous in nightly.PublicPlayMechanism:
+        live = ([], set(), [], [], [(stamp, stamp, {"mechanism": previous.value})], [])
+        days, reserves = picker.select(gate, picker_rows, captions, live)
+        assert [len(day) for day in days] == [4, 4]
+        assert len(reserves) >= 2 and len({row["mechanism"] for row in reserves}) >= 2
 
 
 @pytest.mark.parametrize(
@@ -2724,7 +3061,8 @@ def test_greedy_picker_replays_score_scarcity_across_tie_orders(extra):
     score_refused = {lead: 3, capture: 1, underplay: 3, discard: 1}
     captions = [f"synthetic-caption-{i}" for i in range(8)]
     gate = SimpleNamespace(
-        variety_windows=lambda chronology: (chronology, ()),
+        CONFIRMED="CONFIRMED",
+        variety_windows=lambda chronology: ([entry[2] for entry in chronology], ()),
         check_history=lambda _known, _captions, latest, _forbidden, binding, _chronology: (
             ["CONSECUTIVE_MECHANISM"]
             if binding["opener"]["mechanism"] == latest[-1]["mechanism"]
@@ -2733,6 +3071,7 @@ def test_greedy_picker_replays_score_scarcity_across_tie_orders(extra):
         ),
         check_score=lambda base, *_: ["SCORE_BELOW_60"] if base < 60 else [],
     )
+    stamp = datetime(2026, 1, 1, tzinfo=UTC)
     for tie_order in permutations(eligible):
         rows = []
         for mechanism in tie_order:
@@ -2746,6 +3085,10 @@ def test_greedy_picker_replays_score_scarcity_across_tie_orders(extra):
                             "mechanism": mechanism,
                             "scenarioFamily": key,
                             "visibleOpenerSha256": key,
+                            "dealHash": f"deal-{key}",
+                            "exactStateId": key,
+                            "contract": "sun",
+                            "trickBand": "0-7",
                         },
                         "scorecard": {
                             "parts": {
@@ -2762,7 +3105,8 @@ def test_greedy_picker_replays_score_scarcity_across_tie_orders(extra):
                     }
                 )
         for previous in nightly.PublicPlayMechanism:
-            live = ([], set(), [], [], [{"mechanism": previous.value}], [])
+            past = {"mechanism": previous.value}
+            live = ([], set(), [], [], [(stamp, stamp, past)], [])
             if extra in (None, lead):
                 with pytest.raises(
                     picker.PlanError, match="^INSUFFICIENT_DISTINCT_FALLBACKS$"
@@ -2783,3 +3127,362 @@ def test_greedy_picker_replays_score_scarcity_across_tie_orders(extra):
                     left != right
                     for left, right in zip([previous.value] + picks, picks)
                 )
+
+
+def _policy_c_shadow_gate():
+    def check_history(known, used, latest, _forbidden, binding, _chronology):
+        reasons = []
+        if binding["captionSha256"] in used:
+            reasons.append("RECENT_CAPTION_REPEAT")
+        for row in known:
+            if (
+                row.get("deal") == binding["deal"]
+                or row.get("exactStateId") == binding["exactStateId"]
+                or row.get("dealHash") == binding["dealHash"]
+                or row.get("artifactSha256") == binding["mediaSha256"]
+                or row.get("visibleOpenerSha256") == binding["visibleOpenerSha256"]
+            ):
+                reasons.append("LIFETIME_REPEAT")
+                break
+        mech = binding["opener"]["mechanism"]
+        fam = binding["opener"]["family"]
+        if latest and latest[-1].get("scenarioFamily") == fam:
+            reasons.append("CONSECUTIVE_FAMILY")
+        if latest and latest[-1]["mechanism"] == mech:
+            reasons.append("CONSECUTIVE_MECHANISM")
+            return reasons, 0.0
+        if any(row.get("scenarioFamily") == fam for row in latest[-14:]):
+            return reasons, 0.0
+        cell = (binding["contract"], binding["trickBand"])
+        if len(latest) >= 3 and all(
+            (row.get("contract"), row.get("trickBand")) == cell for row in latest[-3:]
+        ):
+            return reasons, 0.0
+        if len(latest) >= 2 and latest[-2]["mechanism"] == mech:
+            return reasons, 7.5
+        return reasons, 15.0
+
+    return SimpleNamespace(
+        CONFIRMED="CONFIRMED",
+        variety_windows=lambda chronology: ([entry[2] for entry in chronology], ()),
+        check_history=check_history,
+        check_score=lambda base, variety, d, s: (
+            ["SLOT_SCORE_BELOW_60"] if base + variety < 60 else []
+        ),
+    )
+
+
+def _policy_c_candidate(
+    index,
+    mechanism,
+    base,
+    *,
+    surprise=15.0,
+    contract=None,
+    trick_band=None,
+):
+    cid = f"cand-{index:02d}"
+    return {
+        "id": cid,
+        "video": {"sha256": f"media-{index:02d}"},
+        "scoreInputs": {
+            "mechanism": mechanism,
+            "scenarioFamily": f"fam-{index:02d}",
+            "visibleOpenerSha256": f"open-{index:02d}",
+            "dealHash": f"deal-{index:02d}",
+            "exactStateId": f"state-{index:02d}",
+            "contract": contract or ("sun" if index % 2 == 0 else "hokum"),
+            "trickBand": trick_band or ("0-7" if index % 2 == 0 else "8-15"),
+        },
+        "scorecard": {
+            "parts": {
+                "D": 25.0,
+                "S": surprise,
+                "R": base - 25.0 - surprise,
+                "V": 15.0,
+            },
+            "difficultyPrior": 50,
+            "mechanismFrequency": 0,
+            "exactStateId": f"state-{index:02d}",
+        },
+    }
+
+
+def _advance_shadow_live(gate, live, candidates, day_picks, day_slots):
+    known, used, _, forbidden, chronology, unresolved = live
+    simulated = []
+    extra_chronology = []
+    for offset, (pick, slot) in enumerate(zip(day_picks, day_slots, strict=True)):
+        binding = {
+            **picker.candidate_binding(candidates[pick["id"]], pick["captionSha256"]),
+            "account": "shadow",
+            "slotUtc": slot,
+        }
+        route = SimpleNamespace(binding=binding, mechanism=pick["mechanism"])
+        post = shadow.simulated_post(gate, route, str(8 * 10**18 + offset))
+        stamp = datetime.fromisoformat(slot)
+        simulated.append(post)
+        extra_chronology.append((stamp, stamp, post))
+    next_known = [*known, *simulated]
+    next_used = set(used) | {post["captionSha256"] for post in simulated}
+    next_chronology = [*chronology, *extra_chronology]
+    next_latest, _ = gate.variety_windows(next_chronology)
+    return next_known, next_used, next_latest, forbidden, next_chronology, unresolved
+
+
+def test_picker_projected_policy_c_avoids_same_day_variety_decay_and_passes_shadow_day():
+    gate = _policy_c_shadow_gate()
+    t0 = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    t1 = datetime(2026, 12, 6, 15, 0, tzinfo=UTC)
+    past = [
+        {
+            "id": "p0",
+            "deal": "past-0",
+            "exactStateId": "ps0",
+            "dealHash": "pd0",
+            "artifactSha256": "pm0",
+            "visibleOpenerSha256": "po0",
+            "mechanism": "FOLLOW_SUIT_CAPTURE",
+            "scenarioFamily": "pf0",
+            "contract": "sun",
+            "trickBand": "0-7",
+        },
+        {
+            "id": "p1",
+            "deal": "past-1",
+            "exactStateId": "ps1",
+            "dealHash": "pd1",
+            "artifactSha256": "pm1",
+            "visibleOpenerSha256": "po1",
+            "mechanism": "LEAD",
+            "scenarioFamily": "pf1",
+            "contract": "hokum",
+            "trickBand": "8-15",
+        },
+    ]
+    live = (past, set(), past, [], [(t0, t0, past[0]), (t1, t1, past[1])], [])
+    # Mirror the 18-candidate distribution where static greedy selection
+    # repeats VOID_OFF_SUIT_DISCARD (base 47.67) in Day-1 Slots 1 and 3.
+    specs = (
+        [("LEAD", 62.0, 15.0)] * 8
+        + [("FOLLOW_SUIT_CAPTURE", 48.0, 15.0)] * 3
+        + [("FOLLOW_SUIT_CAPTURE", 53.0, 15.0)] * 2
+        + [("VOID_OFF_SUIT_DISCARD", 47.67, 20.0)] * 3
+        + [("TRUMP_RUFF", 50.0, 15.0)]
+        + [("FOLLOW_SUIT_UNDERPLAY", 50.0, 15.0)]
+    )
+    rows = [
+        _policy_c_candidate(i, mech, base, surprise=surprise)
+        for i, (mech, base, surprise) in enumerate(specs)
+    ]
+    captions = [f"{i:064x}" for i in range(picker.PICKS)]
+
+    days, fallbacks = picker.select(gate, rows, captions, live)
+    assert [len(day) for day in days] == [4, 4]
+    assert len(fallbacks) >= 2 and len({row["mechanism"] for row in fallbacks}) >= 2
+
+    candidates = {row["id"]: row for row in rows}
+    day1_slots = [f"2026-12-07T{hour:02d}:00:00Z" for hour in (9, 12, 15, 18)]
+    combo1, policy1 = shadow.combination_checks(
+        gate, live, [], candidates, set(captions), day1_slots, days[0], fallbacks
+    )
+    assert shadow.day_qa_blockers(combo1, policy1) == []
+
+    day2_live = _advance_shadow_live(gate, live, candidates, days[0], day1_slots)
+    day2_slots = [f"2026-12-08T{hour:02d}:00:00Z" for hour in (9, 12, 15, 18)]
+    combo2, policy2 = shadow.combination_checks(
+        gate, day2_live, [], candidates, set(captions), day2_slots, days[1], fallbacks
+    )
+    assert shadow.day_qa_blockers(combo2, policy2) == []
+
+
+@pytest.mark.parametrize(
+    ("counts", "expected_reason", "expected_stop_slot"),
+    [
+        # All clips need V=15 (base 48), so no mechanism can repeat within 2 slots:
+        # max valid length is 3 LEAD + 2 CAPTURE + 2 DISCARD = 7 (stops at slot 8).
+        (
+            [("LEAD", 10), ("FOLLOW_SUIT_CAPTURE", 2), ("VOID_OFF_SUIT_DISCARD", 2)],
+            "INSUFFICIENT_DIVERSE_CANDIDATES",
+            8,
+        ),
+        # 8 slots can be filled (3 LEAD, 3 CAPTURE, 2 DISCARD), leaving only LEAD reserves.
+        (
+            [("LEAD", 6), ("FOLLOW_SUIT_CAPTURE", 3), ("VOID_OFF_SUIT_DISCARD", 2)],
+            "INSUFFICIENT_DISTINCT_FALLBACKS",
+            None,
+        ),
+    ],
+)
+def test_picker_holds_closed_when_projected_policy_c_leaves_no_valid_schedule(
+    tmp_path, monkeypatch, capsys, counts, expected_reason, expected_stop_slot
+):
+    gate = _policy_c_shadow_gate()
+    stamp = datetime(2026, 12, 6, 15, 0, tzinfo=UTC)
+    past = [
+        {
+            "id": "p0",
+            "deal": "past-0",
+            "exactStateId": "ps0",
+            "dealHash": "pd0",
+            "artifactSha256": "pm0",
+            "visibleOpenerSha256": "po0",
+            "mechanism": "TRUMP_RUFF",
+            "scenarioFamily": "pf0",
+            "contract": "sun",
+            "trickBand": "0-7",
+        }
+    ]
+    live = (past, set(), past, [], [(stamp, stamp, past[0])], [])
+    rows = []
+    for mech, count in counts:
+        for _ in range(count):
+            rows.append(_policy_c_candidate(len(rows), mech, 48.0))
+    captions = [f"{i:064x}" for i in range(picker.PICKS)]
+
+    output = tmp_path / "picks"
+    output.mkdir()
+    monkeypatch.setattr(picker, "load_nightly_gate", lambda _args: (gate, None))
+    monkeypatch.setattr(
+        picker,
+        "prepare",
+        lambda *_args, **_kwargs: picker.select(gate, rows, captions, live),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "picker",
+            "--ledger",
+            "a",
+            "--caption-pool",
+            "b",
+            "--gate",
+            "c",
+            "--policy",
+            "d",
+            "--output",
+            str(output),
+        ],
+    )
+    assert picker.main() == 1
+    receipt, status = capsys.readouterr().out.splitlines()
+    assert status == f"NIGHTLY_PICK_HELD {expected_reason}"
+    assert json.loads(receipt.split(" ", 1)[1])["stopSlotIndex"] == expected_stop_slot
+    assert list(output.iterdir()) == []
+
+
+def test_picker_backtracks_score_tiers_and_avoids_stale_cells_and_unviable_reserves():
+    gate = _policy_c_shadow_gate()
+    t0 = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    t1 = datetime(2026, 12, 6, 15, 0, tzinfo=UTC)
+    past = [
+        {
+            "id": "p0",
+            "deal": "past-0",
+            "exactStateId": "ps0",
+            "dealHash": "pd0",
+            "artifactSha256": "pm0",
+            "visibleOpenerSha256": "po0",
+            "mechanism": "TRUMP_RUFF",
+            "scenarioFamily": "pf0",
+            "contract": "sun",
+            "trickBand": "0-7",
+        },
+        {
+            "id": "p1",
+            "deal": "past-1",
+            "exactStateId": "ps1",
+            "dealHash": "pd1",
+            "artifactSha256": "pm1",
+            "visibleOpenerSha256": "po1",
+            "mechanism": "FOLLOW_SUIT_UNDERPLAY",
+            "scenarioFamily": "pf1",
+            "contract": "sun",
+            "trickBand": "0-7",
+        },
+    ]
+    live = (past, set(), past, [], [(t0, t0, past[0]), (t1, t1, past[1])], [])
+    # One low-base LEAD (needs V=15) and three higher-base LEADs (survive V=7.5),
+    # plus mixed cells so staleCellLookback=3 would drop V to 0 if 3 sun/0-7 posts run consecutively.
+    rows = [
+        _policy_c_candidate(0, "LEAD", 58.0, contract="sun", trick_band="0-7"),
+        _policy_c_candidate(1, "LEAD", 58.0, contract="hokum", trick_band="8-15"),
+        _policy_c_candidate(2, "LEAD", 58.0, contract="sun", trick_band="0-7"),
+        _policy_c_candidate(3, "LEAD", 48.0, contract="hokum", trick_band="8-15"),
+        _policy_c_candidate(4, "LEAD", 58.0, contract="hokum", trick_band="8-15"),
+        _policy_c_candidate(5, "FOLLOW_SUIT_CAPTURE", 58.0, contract="sun", trick_band="0-7"),
+        _policy_c_candidate(6, "FOLLOW_SUIT_CAPTURE", 58.0, contract="hokum", trick_band="8-15"),
+        _policy_c_candidate(7, "FOLLOW_SUIT_CAPTURE", 48.0, contract="sun", trick_band="0-7"),
+        _policy_c_candidate(8, "FOLLOW_SUIT_CAPTURE", 58.0, contract="hokum", trick_band="8-15"),
+        _policy_c_candidate(9, "VOID_OFF_SUIT_DISCARD", 48.0, contract="sun", trick_band="0-7"),
+        _policy_c_candidate(10, "TRUMP_RUFF", 48.0, contract="hokum", trick_band="8-15"),
+    ]
+    captions = [f"{i:064x}" for i in range(picker.PICKS)]
+
+    days, fallbacks = picker.select(gate, rows, captions, live)
+    assert [len(day) for day in days] == [4, 4]
+    assert len(fallbacks) >= 2 and len({row["mechanism"] for row in fallbacks}) >= 2
+
+    candidates = {row["id"]: row for row in rows}
+    day1_slots = [f"2026-12-07T{hour:02d}:00:00Z" for hour in (9, 12, 15, 18)]
+    combo1, policy1 = shadow.combination_checks(
+        gate, live, [], candidates, set(captions), day1_slots, days[0], fallbacks
+    )
+    assert shadow.day_qa_blockers(combo1, policy1) == []
+
+    day2_live = _advance_shadow_live(gate, live, candidates, days[0], day1_slots)
+    day2_slots = [f"2026-12-08T{hour:02d}:00:00Z" for hour in (9, 12, 15, 18)]
+    combo2, policy2 = shadow.combination_checks(
+        gate, day2_live, [], candidates, set(captions), day2_slots, days[1], fallbacks
+    )
+    assert shadow.day_qa_blockers(combo2, policy2) == []
+
+
+def test_picker_excludes_day2_unviable_reserve_and_preserves_two_viable_mechanisms():
+    gate = _policy_c_shadow_gate()
+    t0 = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+    past = [
+        {
+            "id": "p0",
+            "deal": "past-0",
+            "exactStateId": "ps0",
+            "dealHash": "pd0",
+            "artifactSha256": "pm0",
+            "visibleOpenerSha256": "po0",
+            "mechanism": "TRUMP_RUFF",
+            "scenarioFamily": "pf0",
+            "contract": "sun",
+            "trickBand": "0-7",
+        }
+    ]
+    live = (past, set(), past, [], [(t0, t0, past[0])], [])
+    # 5 LEAD (base 58), 5 CAPTURE (4 at base 58, 1 at base 48), and 1 DISCARD (base 58).
+    # In [LEAD, CAPTURE, LEAD, CAPTURE] x2, the base-48 CAPTURE reserve fails every
+    # reachable Day-2 slot combination; the picker must either schedule it into a V=15
+    # primary slot or omit it from fallbacks so shadow day 2 has zero QA blockers.
+    rows = [
+        *(_policy_c_candidate(i, "LEAD", 58.0) for i in range(5)),
+        *(_policy_c_candidate(5 + i, "FOLLOW_SUIT_CAPTURE", 58.0) for i in range(4)),
+        _policy_c_candidate(9, "FOLLOW_SUIT_CAPTURE", 48.0),
+        _policy_c_candidate(10, "VOID_OFF_SUIT_DISCARD", 58.0),
+    ]
+    captions = [f"{i:064x}" for i in range(picker.PICKS)]
+
+    days, fallbacks = picker.select(gate, rows, captions, live)
+    assert [len(day) for day in days] == [4, 4]
+    assert len(fallbacks) >= 2 and len({row["mechanism"] for row in fallbacks}) >= 2
+
+    candidates = {row["id"]: row for row in rows}
+    day1_slots = [f"2026-12-07T{hour:02d}:00:00Z" for hour in (9, 12, 15, 18)]
+    combo1, policy1 = shadow.combination_checks(
+        gate, live, [], candidates, set(captions), day1_slots, days[0], fallbacks
+    )
+    assert shadow.day_qa_blockers(combo1, policy1) == []
+
+    day2_live = _advance_shadow_live(gate, live, candidates, days[0], day1_slots)
+    day2_slots = [f"2026-12-08T{hour:02d}:00:00Z" for hour in (9, 12, 15, 18)]
+    combo2, policy2 = shadow.combination_checks(
+        gate, day2_live, [], candidates, set(captions), day2_slots, days[1], fallbacks
+    )
+    assert shadow.day_qa_blockers(combo2, policy2) == []

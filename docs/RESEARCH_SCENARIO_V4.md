@@ -49,26 +49,36 @@ one-decimal score is for display.
 
 ### Nightly synthetic pool
 
-After a shard qualifies its first clip, it tries positions that could add a
-less supplied mechanism first within each new deal. Among mechanisms with
-equal supply, it favors those with fewer qualified clips whose base score can
-pass at zero variety. Legal moves guide the search order. Only the proved move
-of a fully qualified clip counts toward supply. Each deal contributes at most
-one clip.
+Shards 1, 2 and 3 begin with a bounded complementary pass over the first quarter
+of their round and time budgets for `VOID_OFF_SUIT_DISCARD`, `TRUMP_RUFF` and
+`FOLLOW_SUIT_UNDERPLAY`, respectively, caching any mismatched or provisional
+candidates for fill. Once a shard has qualified or buffered a candidate, it
+orders positions within each new deal to try non-LEAD plays first while
+score-qualified non-LEAD supply is short, then less supplied mechanisms, then
+mechanisms with fewer qualified clips whose base score can pass at zero variety.
+Legal moves guide the search order. Only the proved move of a fully qualified
+clip counts toward supply. Each deal contributes at most one clip.
 
-While fewer than half the shard target, rounded down, are qualified non-LEAD
-clips that meet the base score floor, the producer prefers those clips before
-building a bundle or rendering. It checks the exact proof and ordinary score
-gates first. Provisional clips remain eligible for fill. The producer reuses
-their fixture, proof, replay result and scorecard when it resumes them. The
-fill queue is bounded by that supply goal in deals, and the final third of
-the remaining search window is set aside for normal fill below the raw target.
+While fewer than half the shard target, rounded up for targets of three or more
+(three clips at the hosted target of five), are qualified non-LEAD clips that
+meet the base score floor, the producer prefers those clips before building a
+bundle or rendering. It checks the exact proof and ordinary score gates first.
+Provisional clips remain buffered rather than rendering early, and once a shard
+has buffered enough deals to meet its raw target including a base-score-passing
+LEAD anchor, it skips LEAD-only positions while non-LEAD score supply is short.
+The producer reuses buffered fixtures, proofs, replay results and scorecards
+when it resumes them. Seventy-two percent of the shard search budget is reserved
+proportionally across the remaining slots below the raw target for normal fill.
+When backfill runs, it ranks buffered candidates dynamically by tier: score-qualified
+non-LEAD first, unseen non-LEAD mechanisms next, a single base-score-passing LEAD
+anchor if LEAD has not yet qualified, remaining non-LEAD plays by scarcity, and
+remaining LEAD plays last, breaking ties by higher full-precision base score.
 At the cutoff, a priority candidate yields before starting bundle building,
-the hook check, or the full render. Backfill reuses any completed bundle and
-validated hook evidence. A stage already running can finish under its normal
-limits, and a completed render goes through the usual media checks. The fill
-window is best effort because an active stage can use part of it. The original
-shard deadline still applies to all work.
+the hook check, or the full render so buffered backfill runs first. Backfill
+reuses any completed bundle and validated hook evidence. A stage already running
+can finish under its normal limits, and a completed render goes through the
+usual media checks. The fill window is best effort because an active stage can
+use part of it. The original shard deadline still applies to all work.
 After reaching the raw target, a shard that is still short can use the
 remaining round and time budgets to retain up to one additional qualifying
 non-LEAD clip that meets the base floor. The hosted target of five therefore
