@@ -35,3 +35,35 @@ must remain outside that view. Rendering and publishing apply their own frozen
 truth and compatibility policies. Synthetic unit fixtures test these contracts
 without establishing external certification, retained historical qualification,
 or deployment authorization.
+
+## Retired research diagnostics
+
+The **profile yield benchmark** compared natural simulation and OR-Tools-guided
+deal construction on matched seeds. It measured screening yield per CPU hour
+using engine-realized outcomes and bounded late-game checks against the actual
+deal. Evidence from this benchmark was limited to screening. Promotion required
+a separate observer-safe audit.
+
+```sh
+git show 4536821a3b64e4a4e9207bc9115f4d26a4bcb0d0:scripts/benchmark_research_profile_yield.py
+```
+
+The **retained lineup resimulation pilot** replayed the same constructed
+deals with different agent lineups and compared action drift, qualification,
+and runtime. Its findings were limited to the selected retained cases. The
+source pin recovers the code. The retained database and content-addressed
+trace store stay in their existing custody.
+
+```sh
+git show 4536821a3b64e4a4e9207bc9115f4d26a4bcb0d0:scripts/run_retained_lineup_resimulation_pilot.py
+```
+
+The **Native V3 candidate screen** used structural witnesses to find candidates
+and independently reverified exact bid-root evidence for its screening
+survivors. The screen left earlier bids in constructed lines unassessed and
+reported zero qualified rounds. Full qualification required Native V3
+all-decision admission and the video interestingness check.
+
+```sh
+git show 4536821a3b64e4a4e9207bc9115f4d26a4bcb0d0:scripts/screen_targeted_research_candidates.py
+```
