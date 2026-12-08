@@ -89,8 +89,15 @@
       "scripts/render-kickoff.schema.json",
       "src/baloot_platform/challenge/publication_service.py",
       "src/baloot_platform/research/slot_sequencer.py",
-      "src/baloot_platform/video/captions.py",
-      "src/baloot_platform/video/render_projection.py"
+      "src/baloot_platform/video/batch_service.py",
+      "src/baloot_platform/video/perspective_adapter.py",
+      "src/baloot_platform/video/remotion/src/playback-state.ts",
+      "src/baloot_platform/video/remotion/src/professional-prototype.tsx",
+      "src/baloot_platform/video/render_bundle.py",
+      "src/baloot_platform/video/render_projection.py",
+      "src/baloot_platform/video/scenario_adapter.py",
+      "src/baloot_platform/video/scene.py",
+      "src/baloot_platform/video/scene_adapter.py"
     ],
     "repo-settings-branch-protection-and-release-gates": [
       ".github/**",
@@ -107,7 +114,18 @@
       "scripts/check_release_readiness.py",
       "scripts/verify_release.py",
       "src/baloot_platform/release_scope.py",
-      "src/baloot_platform/video/**"
+      "src/baloot_platform/video/audio_postprocess.py",
+      "src/baloot_platform/video/media_probe.py",
+      "src/baloot_platform/video/media_validation.py",
+      "src/baloot_platform/video/remotion/scripts/approved-layout-adjacencies.json",
+      "src/baloot_platform/video/remotion/scripts/approved-layout-pin.json",
+      "src/baloot_platform/video/remotion/scripts/layout-gate.mjs",
+      "src/baloot_platform/video/remotion/scripts/render-decision-clip.mjs",
+      "src/baloot_platform/video/remotion/scripts/render-options.mjs",
+      "src/baloot_platform/video/remotion/scripts/verify-qr.mjs",
+      "src/baloot_platform/video/remotion/src/layout-geometry.tsx",
+      "src/baloot_platform/video/remotion/src/professional-decision-clip.tsx",
+      "src/baloot_platform/video/remotion_renderer.py"
     ]
   }
 }

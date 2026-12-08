@@ -4179,3 +4179,55 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
         assert update["schedule"]["interval"] == "weekly"
         group, = update["groups"].values()
         assert group == {"patterns": ["*"], "update-types": ["minor", "patch"]}
+
+
+def test_video_critical_review_covers_gate_and_publication_contracts(root):
+    video = "src/baloot_platform/video"
+    config = json.loads((root / critical_review.POLICY_PATH).read_bytes())
+    critical = [
+        pattern
+        for name, paths in config["classes"].items()
+        for pattern in critical_review.path_patterns(paths, name, "working tree")
+    ]
+    files = subprocess.check_output(
+        ["git", "ls-files", "-z", "--", video], cwd=root, timeout=10,
+    ).split(b"\0")
+    # Catch new users of the gate and publication contracts without flagging
+    # unrelated render code or matching type declarations of eligibility.
+    boundary = re.compile(
+        rb"\b(?:NEVER_POST|postingAuthorized|checkLayoutGeometry|LayoutGeometryArtifact|"
+        rb"validate_audio_finishing|validate_render_voice|reduce_scene_document|"
+        rb"build_observer_safe_render_episode|observer_safe_episode_payload)\b"
+        rb"|(?:[\x22']publicationEligible[\x22']|\.publicationEligible\b)"
+    )
+    boundary_paths = {
+        path for path in files
+        if path.endswith((b".py", b".mjs", b".ts", b".tsx"))
+        and b"/tests/" not in path
+        and not path.endswith(b".test.mjs")
+        and boundary.search((root / path.decode()).read_bytes())
+    }
+    boundary_paths.update(
+        f"{video}/{relative}".encode()
+        for relative in (
+            "remotion/scripts/approved-layout-adjacencies.json",
+            "remotion/scripts/approved-layout-pin.json",
+            "remotion/scripts/verify-qr.mjs",
+            "remotion/src/playback-state.ts",
+        )
+    )
+    assert boundary_paths <= set(files)
+    assert boundary_paths == critical_review.matching_paths(boundary_paths, critical)
+
+    ordinary_paths = {
+        f"{video}/{relative}".encode()
+        for relative in (
+            "batch_executor.py",
+            "captions.py",
+            "card_assets.py",
+            "remotion/scripts/render-multi-angle.mjs",
+            "remotion/src/style.css",
+        )
+    }
+    assert ordinary_paths <= set(files)
+    assert not critical_review.matching_paths(ordinary_paths, critical)
