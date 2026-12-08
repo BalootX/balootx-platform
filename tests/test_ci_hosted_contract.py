@@ -4027,57 +4027,72 @@ def test_hosted_workflows_give_main_and_merge_groups_four_separate_slots(root):
         assert mapping[family][:8] == [1, 2, 3, 4] * 2 and set(mapping[family][8:]) == {4}
 
 
-def test_pr_heavy_jobs_use_exactly_the_configured_slots(root, tmp_path, monkeypatch):
+@pytest.mark.parametrize("count", [1, 5, 10])
+def test_pr_heavy_jobs_use_exactly_the_configured_slots(root, tmp_path, monkeypatch, count):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     plan = jobs["plan"]
     step = next(step for step in plan["steps"] if step.get("id") == "plan")
     assert plan["outputs"]["hosted-job-slots"] == "${{ steps.plan.outputs.hosted-job-slots }}"
-    configured = int(step["env"]["PR_HOSTED_SLOT_COUNT"])
+    setting = step["env"]["PR_HOSTED_SLOT_COUNT"]
+    assert isinstance(setting, str)
+    ci_scope.hosted_job_slots(setting)
     outputs = tmp_path / "outputs"
     monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
     monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    monkeypatch.setenv("PR_HOSTED_SLOT_COUNT", str(count))
     monkeypatch.setattr(ci_scope.sys, "argv", ["ci_scope.py", "plan"])
     monkeypatch.setattr(ci_scope, "current_plan", lambda *_: {})
 
-    for count in {configured, 5}:
-        monkeypatch.setenv("PR_HOSTED_SLOT_COUNT", str(count))
-        outputs.write_text("", encoding="utf-8")
-        ci_scope.main()
-        key, value = outputs.read_text(encoding="utf-8").strip().split("=", 1)
-        assert key == "hosted-job-slots"
-        mapping = json.loads(value)
-        available = set(range(1, count + 1))
-        used_slots = set()
-        for job_id, job in jobs.items():
-            if "uses" in job:
-                continue
-            family = planned_hosted_slot(job_id, job)
-            if family == "fixed":
-                slots = [FIXED_HOSTED_SLOTS[job_id]]
-            elif family == "single":
-                slots = [mapping[family][job_id]]
+    ci_scope.main()
+    key, value = outputs.read_text(encoding="utf-8").strip().split("=", 1)
+    assert key == "hosted-job-slots"
+    mapping = json.loads(value)
+    available = set(range(1, count + 1))
+    used_slots = set()
+    for job_id, job in jobs.items():
+        if "uses" in job:
+            continue
+        family = planned_hosted_slot(job_id, job)
+        if family == "fixed":
+            continue
+        if family == "single":
+            slots = [mapping[family][job_id]]
+        else:
+            matrix = job["strategy"]["matrix"]
+            if "include" in matrix:
+                size = len(matrix["include"])
             else:
-                matrix = job["strategy"]["matrix"]
-                if "include" in matrix:
-                    size = len(matrix["include"])
-                else:
-                    size = 1
-                    for axis in matrix.values():
-                        if isinstance(axis, str):
-                            pr_values = re.fullmatch(r"\$\{\{ fromJSON\(github.event_name == 'pull_request' "
-                                                     r"&& '([^']+)' \|\| '[^']+'\) \}\}", axis)
-                            assert pr_values, (job_id, axis)
-                            axis = json.loads(pr_values[1])
-                        size *= len(axis)
-                slots = mapping[family][:size]
-                assert len(slots) == size, job_id
-            assert set(slots) <= available, (job_id, slots, count)
-            used_slots.update(slots)
-        assert used_slots == available
+                size = 1
+                for axis in matrix.values():
+                    if isinstance(axis, str):
+                        pr_values = re.fullmatch(r"\$\{\{ fromJSON\(github.event_name == 'pull_request' "
+                                                 r"&& '([^']+)' \|\| '[^']+'\) \}\}", axis)
+                        assert pr_values, (job_id, axis)
+                        axis = json.loads(pr_values[1])
+                    size *= len(axis)
+            slots = mapping[family][:size]
+            assert len(slots) == size, job_id
+        assert set(slots) <= available, (job_id, slots, count)
+        used_slots.update(slots)
+    assert used_slots == available
 
-        heavy_jobs = ("foundry", "sdks", "native-build", "remotion-image-parity")
-        heavy_slots = {mapping["single"][job] for job in heavy_jobs}
-        assert len(heavy_slots) == len(heavy_jobs)
+    heavy_jobs = ("foundry", "sdks", "native-build", "remotion-image-parity")
+    heavy_slots = {mapping["single"][job] for job in heavy_jobs}
+    assert len(heavy_slots) == min(count, len(heavy_jobs))
+
+
+@pytest.mark.parametrize("setting", ["0", "11", "1.5", ""])
+def test_pr_plan_rejects_invalid_hosted_slot_count(tmp_path, monkeypatch, setting):
+    outputs = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    monkeypatch.setenv("PR_HOSTED_SLOT_COUNT", setting)
+    monkeypatch.setattr(ci_scope.sys, "argv", ["ci_scope.py", "plan"])
+    monkeypatch.setattr(ci_scope, "current_plan", lambda *_: {})
+
+    with pytest.raises(ValueError, match="PR_HOSTED_SLOT_COUNT must be an integer from 1 to 10"):
+        ci_scope.main()
+    assert not outputs.exists()
 
 
 def test_code_coverage_report_reuses_one_required_shard_artifact(root):

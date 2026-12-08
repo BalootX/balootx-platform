@@ -17,6 +17,8 @@ from scripts.run_isolated_pytest import fast_files, node_sharded_files, validate
 HISTORY = Path(".github/python-test-durations.json")
 VERSIONS = ("3.12", "3.13")
 MAX_MATRIX_JOBS = 256  # GitHub Actions limit per matrix.
+# BalootX PR CI row in TEMPORARY-BUDGETS.md. The workflow setting controls rollback to the standing budget.
+MAX_PR_HOSTED_SLOTS = 10
 # Preserve the previous assignments outside PRs. Order the heaviest independent PR jobs first.
 HOSTED_SINGLE_JOB_SLOTS = {
     "foundry": 3,
@@ -257,13 +259,18 @@ def validate_coverage(receipts: Path, head: str, history: dict, event: str) -> d
     return coverage
 
 
-def hosted_job_slots(pr_slot_count: int | None) -> dict[str, list[int] | dict[str, int]]:
+def hosted_job_slots(pr_slot_setting: str | None) -> dict[str, list[int] | dict[str, int]]:
     """Assign heavy jobs and matrix legs to the event's hosted groups."""
-    if pr_slot_count is None:
+    if pr_slot_setting is None:
         slots = [1, 2, 3, 4] * 2 + [4] * (MAX_MATRIX_JOBS - 8)
         return {"single": HOSTED_SINGLE_JOB_SLOTS.copy(), "producer": slots, "media": slots}
-    if pr_slot_count < 4:
-        raise ValueError("PR_HOSTED_SLOT_COUNT must cover the four static slots")
+    budget_error = f"PR_HOSTED_SLOT_COUNT must be an integer from 1 to {MAX_PR_HOSTED_SLOTS}"
+    try:
+        pr_slot_count = int(pr_slot_setting)
+    except ValueError:
+        raise ValueError(budget_error) from None
+    if not 1 <= pr_slot_count <= MAX_PR_HOSTED_SLOTS:
+        raise ValueError(budget_error)
 
     # Start heavy jobs after the four existing keys and media in the final four slots.
     matrix_slots = {
@@ -291,9 +298,10 @@ def main() -> None:
                 raise ValueError("nightly CI requires protected main")
             if git("rev-parse", "HEAD").decode("ascii").strip() != os.environ["GITHUB_SHA"]:
                 raise ValueError("nightly checkout does not match the event head")
+        pr_slot_setting = os.getenv("PR_HOSTED_SLOT_COUNT", "") if event == "pull_request" else None
+        slots = hosted_job_slots(pr_slot_setting)
         outputs = current_plan(event, os.getenv("PR_BASE", ""), os.getenv("PR_HEAD", ""))
-        pr_slot_count = int(os.environ["PR_HOSTED_SLOT_COUNT"]) if event == "pull_request" else None
-        outputs["hosted-job-slots"] = hosted_job_slots(pr_slot_count)
+        outputs["hosted-job-slots"] = slots
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
             for key, value in outputs.items():
                 print(f"{key}={json.dumps(value, ensure_ascii=True, separators=(',', ':'))}", file=stream)
