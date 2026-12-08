@@ -443,7 +443,7 @@ caniuse-lite | 1.0.30001806 | CC-BY-4.0 | src/baloot_platform/video/remotion/pac
 chrome-trace-event | 1.0.4 | MIT | src/baloot_platform/video/remotion/package-lock.json
 client-zip | 2.5.1 | MIT | src/baloot_platform/video/remotion/package-lock.json
 commander | 2.20.3 | MIT | src/baloot_platform/video/remotion/package-lock.json
-cross-spawn | 7.0.6 | MIT | src/baloot_platform/video/remotion/package-lock.json
+cross-spawn | 7.1.2 | MIT | src/baloot_platform/video/remotion/package-lock.json
 css-loader | 7.1.4 | MIT | src/baloot_platform/video/remotion/package-lock.json
 csstype | 3.2.3 | MIT | src/baloot_platform/video/remotion/package-lock.json
 define-lazy-prop | 2.0.0 | MIT | src/baloot_platform/video/remotion/package-lock.json
