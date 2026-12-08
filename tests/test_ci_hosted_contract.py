@@ -6,6 +6,7 @@ from ipaddress import IPv4Address, IPv6Address
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
 import subprocess
@@ -4202,8 +4203,10 @@ def _unreviewed_video_boundaries(root, files, critical):
     boundary = re.compile(
         rb"""
         \b(?:stable_mp4|encoded_audio_snapshot|validate_audio_finishing|validate_encoded_loudness
+            |retain_meter_refusal|record_encoded_audio_rejection|encodedAudioRejection
             |verify_snapshot_loudness|verify_snapshot_audio_stream|validate_renderer_identity
             |validate_media_probe|validate_render_voice|BALOOTX_QR_POLICY|NEVER_POST|postingAuthorized
+            |createRenderOutput|writeRenderEvidence
             |FONT_BODY_BOLD|assert_text_supported|checkLayoutGeometry|LayoutGeometryArtifact
             |tableSha256|intersection_width_height_in_composition_pixels
             |playbackEvidence|playbackCheckpoints|checkpointPhase|trickCollectionSampleFrameRange|derivePlaybackState
@@ -4218,12 +4221,52 @@ def _unreviewed_video_boundaries(root, files, critical):
         """,
         re.VERBOSE,
     )
-    boundaries = {
-        path for path in files
-        if path.endswith((b".py", b".mjs", b".ts", b".tsx", b".css", b".json"))
-        and b"/tests/" not in path
-        and boundary.search((root / path.decode("utf-8")).read_bytes())
-    }
+    # A colon can introduce a TypeScript field type or a binding alias.
+    # Require an assignment or arrow parameter after an aliased binding.
+    js_disclosure = re.compile(
+        rb"""
+        \bpublicationEligible\s*(?=[,}=]|as\b)
+        |\bpublicationEligible\s*:\s*[\w$]+\b[^{}]*\}(?:[^{};=]*\})*
+            \s*(?:(?::[^{};=\n]+)?=|\)\s*=>)
+        """,
+        re.VERBOSE,
+    )
+    js_module_link = re.compile(
+        rb"""
+        (?:\bexport\s+(?:\*(?:\s+as\s+[\w$]+)?|\{[^{}]*\})
+        |\bimport\s+(?:\*\s+as\s+[\w$]+|\{[^{}]*\bas\b[^{}]*\}))
+        \s+from\s*["'](\.[^"']+)["']
+        """,
+        re.VERBOSE,
+    )
+    js_extensions = (b".js", b".mjs", b".ts", b".tsx")
+    boundaries = set()
+    linked_modules = {}
+    for path in files:
+        if b"/tests/" in path or not path.endswith(js_extensions + (b".py", b".css", b".json")):
+            continue
+        name = path.decode("utf-8")
+        source = (root / name).read_bytes()
+        if path.endswith(js_extensions):
+            source = source_literals.without_comments(name, source.decode("utf-8")).encode("utf-8")
+        if boundary.search(source):
+            boundaries.add(path)
+        if not path.endswith(js_extensions):
+            continue
+        if js_disclosure.search(source):
+            boundaries.add(path)
+        for target in js_module_link.findall(source):
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+            stem, extension = posixpath.splitext(target)
+            linked_modules.setdefault(path, set()).add(stem if extension in js_extensions else target)
+
+    # Follow relative module links when a boundary name is renamed or omitted.
+    while linked_modules:
+        modules = {posixpath.splitext(path)[0] for path in boundaries if path.endswith(js_extensions)}
+        discovered = {path for path, targets in linked_modules.items() if targets & modules} - boundaries
+        if not discovered:
+            break
+        boundaries.update(discovered)
     return boundaries - critical_review.matching_paths(boundaries, critical)
 
 
@@ -4259,21 +4302,59 @@ def test_video_critical_review_covers_gate_and_publication_contracts(root, video
     assert not critical_review.matching_paths(ordinary_paths, critical)
 
 
-def test_video_critical_review_detects_new_boundary_users(tmp_path, video_review_patterns):
+def test_public_media_artifact_producers_require_critical_review(root, video_review_patterns):
+    critical, _ = video_review_patterns
+    producers = {
+        b"scripts/generate_professional_video_prototypes.py",
+        b"scripts/nightly_candidates.py",
+        b"scripts/render_release.py",
+        b"scripts/viewer_seat_proof.py",
+    }
+    assert all((root / path.decode("utf-8")).is_file() for path in producers)
+    assert not producers - critical_review.matching_paths(producers, critical)
+
+
+@pytest.mark.parametrize(("name", "source", "boundary"), [
+    ("admission.py", "from .media_validation import stable_mp4 as snapshot\n", True),
+    ("receipt.py", "from .encoded_audio_diagnostics import retain_meter_refusal as retain\n", True),
+    ("sidecar.mjs", "export { writeRenderEvidence as save } from './render-output.mjs';\n", True),
+    ("disclosure.js", "export const eligible = source => source.publicationEligible === true;\n", True),
+    ("destructure.mjs", "({ publicationEligible } = source);\n", True),
+    ("destructure.ts", "const { publicationEligible: eligible } = source;\n", True),
+    ("commented.js", "const { publicationEligible /* gate */ } = source;\n", True),
+    ("nested.ts", "const { source: { publicationEligible: canPublish } }: Input = bundle;\n", True),
+    ("admission.js", "const { stable_mp4: snapshot } = validation;\n", True),
+    ("import.tsx", "import { publicationEligible as eligible } from './policy';\n", True),
+    ("reexport.mjs", "export { publicationEligible as eligible } from './policy.mjs';\n", True),
+    ("reexport.js", "export { stable_mp4 as snapshot } from './admission.mjs';\n", True),
+    ("renderer.py", "from .media_validation import run_media_command\n", False),
+    ("types.ts", "export type Source = {publicationEligible: boolean};\n", False),
+])
+def test_video_critical_review_detects_new_boundary_users(tmp_path, video_review_patterns, name, source, boundary):
+    critical, _ = video_review_patterns
+    relative = VIDEO_REVIEW_DIRECTORY + name
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True)
+    path.write_text(source, encoding="utf-8")
+    files = {relative.encode()}
+
+    assert _unreviewed_video_boundaries(tmp_path, files, critical) == (files if boundary else set())
+    if boundary:
+        protected = critical_review.path_patterns([relative], "fixture", "working tree")
+        assert not _unreviewed_video_boundaries(tmp_path, files, critical + protected)
+
+
+def test_video_critical_review_follows_aliased_imports_and_reexports(tmp_path, video_review_patterns):
     critical, _ = video_review_patterns
     sources = {
-        b"new_admission.py": "from .media_validation import stable_mp4 as snapshot\n",
-        b"new_disclosure.ts": "export const eligible = (source) => source.publicationEligible === true;\n",
-        b"new_renderer.py": "from .media_validation import run_media_command\n",
-        b"new_types.ts": "export type Source = {publicationEligible: boolean};\n",
+        "policy.ts": "export const eligible = source => source.publicationEligible === true;\n",
+        "renamed.js": "export { eligible as mayPublish } from './policy';\n",
+        "public.mjs": "export * as policy from './renamed.js';\n",
+        "consumer.tsx": "import { policy as releasePolicy } from './public.mjs';\n",
     }
     (tmp_path / VIDEO_REVIEW_DIRECTORY).mkdir(parents=True)
-    prefix = VIDEO_REVIEW_DIRECTORY.encode()
+    files = {(VIDEO_REVIEW_DIRECTORY + name).encode() for name in sources}
     for name, source in sources.items():
-        path = tmp_path / (prefix + name).decode("utf-8")
-        path.write_text(source, encoding="utf-8")
+        (tmp_path / VIDEO_REVIEW_DIRECTORY / name).write_text(source, encoding="utf-8")
 
-    assert _unreviewed_video_boundaries(tmp_path, {prefix + name for name in sources}, critical) == {
-        prefix + b"new_admission.py",
-        prefix + b"new_disclosure.ts",
-    }
+    assert _unreviewed_video_boundaries(tmp_path, files, critical) == files
