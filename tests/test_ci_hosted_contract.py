@@ -4131,10 +4131,13 @@ def test_python_job_deadline_and_ortools_wheelhouse_follow_the_matrix(root, monk
         assert isolated.job_seconds_remaining(900) == remaining
     wheelhouse, heavy = jobs["python-wheelhouse"], jobs["python-heavy"]
     assert "python-wheelhouse" in heavy["needs"]
-    assert heavy["strategy"]["matrix"]["python"] == wheelhouse["strategy"]["matrix"]["python"]
+    primary, = heavy["strategy"]["matrix"]["python"]
+    wheelhouse_axes = re.findall(r"\[[^]]+\]", wheelhouse["strategy"]["matrix"]["python"])
+    assert len(wheelhouse_axes) == 2
+    assert all(primary in json.loads(axis) for axis in wheelhouse_axes)
     install, verify = [next(step for step in wheelhouse["steps"] if step.get("name") == name)
                        for name in ("Build wheels and install the run-local Python runtime",
-                                    "Verify OR-Tools in the installed runtime")]
+                                    "Verify packaged configuration and OR-Tools in the installed runtime")]
     assert "if" not in install and "if" not in verify
     assert wheelhouse["steps"].index(verify) == wheelhouse["steps"].index(install) + 1
     assert '"$RUNNER_TEMP/ci-venv/bin/python" -I -c' in verify["run"]
