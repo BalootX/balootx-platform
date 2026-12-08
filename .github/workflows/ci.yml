@@ -123,6 +123,10 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+      - name: Check rendered publication guard JavaScript syntax
+        shell: bash
+        run: |
+          PYTHONPATH=src python -B -c 'import sys; from baloot_platform.publishing.cutoff_guard import render_cutoff_init_script; sys.stdout.write(render_cutoff_init_script("2040-01-01T00:00:10Z", uncertainty_ms=25, authorization_token="f" * 64))' | node --check
       - run: python -m pip install 'pytest>=8.3' 'PyYAML>=6.0' 'ruff>=0.11' 'jsonschema>=4.23'
       - run: |
           ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py

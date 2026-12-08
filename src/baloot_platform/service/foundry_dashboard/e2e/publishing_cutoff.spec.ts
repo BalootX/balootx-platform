@@ -1,9 +1,10 @@
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {readFileSync} from 'node:fs';
+import {readFileSync, readdirSync} from 'node:fs';
 import {mkdir, writeFile} from 'node:fs/promises';
 import {dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {MessageChannel} from 'node:worker_threads';
 import {expect, test, type Frame, type Locator, type Page} from '@playwright/test';
 
 const deadlineUtc = '2040-01-01T00:00:10Z';
@@ -81,18 +82,40 @@ async function recordHandshakeFixture(filename: string, emitted: Record<string, 
   await writeFile(output, bytes);
 }
 
+function fixtureWire(snapshot: Snapshot, filename: string): Snapshot {
+  const valid = JSON.parse(readFileSync(new URL('valid.json', sharedFixtures), 'utf8'));
+  const invalid = JSON.parse(readFileSync(new URL(filename, sharedFixtures), 'utf8'));
+  const dirty: Record<string, unknown> = {...snapshot};
+  for (const key of Object.keys(valid)) {
+    if (!Object.hasOwn(invalid, key)) delete dirty[key];
+  }
+  for (const [key, value] of Object.entries(invalid)) {
+    if (JSON.stringify(value) === JSON.stringify(valid[key])) continue;
+    if (key === 'target') {
+      dirty.target = {...snapshot.target, target_id: invalid.target.target_id};
+    } else if (key === 'armed_frames' || key === 'armed_targets') {
+      dirty[key] = snapshot[key].slice(0, invalid[key].length);
+    } else {
+      dirty[key] = value;
+    }
+  }
+  return dirty as Snapshot;
+}
+
 function expectSharedHandshake(current: Snapshot, filename: string) {
   return recordHandshakeFixture(filename, normalizeHandshake(current));
 }
+type DispatchReceipt = {acknowledged: boolean; completion_utc_ms?: number | null; network_submit_utc_ms?: number; observed_utc_ms: number};
+type CutoffOutcome = {state: string; reason: string; replay: boolean; hold_day: boolean; notify_master: boolean; events: GuardEvent[] | null};
 type CutoffHost = {
   readCutoffHandshake(page: Page, options: {
     target: Target; postControl: Locator; version: number; deadline_sha256: string;
     admit_margin_ms: number; touch_emulation: boolean;
   }): Promise<Snapshot | null>;
   authorizeCutoffTarget(control: Locator, snapshot: Snapshot | null, token: string): Promise<boolean>;
-  readCutoffOutcome(control: Locator, snapshot: Snapshot, receipt: {
-    acknowledged: boolean; completion_utc_ms: number | null; network_submit_utc_ms?: number; observed_utc_ms: number;
-  }): Promise<{state: string; reason: string; replay: boolean; hold_day: boolean; notify_master: boolean; events: GuardEvent[] | null}>;
+  readCutoffOutcome(control: Locator, snapshot: Snapshot, receipt: DispatchReceipt): Promise<CutoffOutcome>;
+  observeCutoffDispatch(control: Locator, snapshot: Snapshot, enqueueOnce: () => Promise<boolean>,
+    readOnlyReceipt: () => Promise<Omit<DispatchReceipt, 'acknowledged'>>): Promise<CutoffOutcome>;
 };
 
 declare global {
@@ -101,6 +124,7 @@ declare global {
       read(): {version: number; deadline_sha256: string; armed: boolean; document_id: string};
       identify(control: Element): {document_id: string; control_id: string} | null;
       observations(): GuardEvent[];
+      completion(): {document_id: string; pending: number; events: GuardEvent[]};
     };
     setCutoffTestClock(wall: number, elapsed: number): void;
     startCutoffTestClock(wall: number): number;
@@ -109,6 +133,7 @@ declare global {
     lastCutoffClockSample(): number | null;
     announceCutoffTransportReady(deadline: number): Promise<void>;
     cutoffTestEvents: string[];
+    cutoffTestSendForm: boolean;
     cutoffTestDispatchSamples: number[];
     cutoffTestSlowListener: boolean;
     cutoffTestHandlerTime: number | null;
@@ -122,6 +147,7 @@ const fixture = `<!doctype html>
   </form>
   <script>
     window.cutoffTestEvents = [];
+    window.cutoffTestSendForm = false;
     window.cutoffTestDispatchSamples = [];
     window.cutoffTestSlowListener = false;
     window.cutoffTestHandlerTime = null;
@@ -138,7 +164,7 @@ const fixture = `<!doctype html>
                         'click', 'auxclick', 'keydown', 'keyup', 'submit', 'invalid']) {
       window.addEventListener(type, event => {
         cutoffTestEvents.push('window:' + type);
-        if (type === 'submit') event.preventDefault();
+        if (type === 'submit' && !cutoffTestSendForm) event.preventDefault();
       }, {capture: true});
     }
     document.querySelector('button').onclick = () => {
@@ -177,7 +203,7 @@ print(json.dumps([
   margin = admitMargin;
 });
 
-async function openFixture(page: Page, missingGuard = false, injectedScript = initScript) {
+async function openFixture(page: Page, missingGuard = false, injectedScript = initScript, deferCompletion = false) {
   await page.route('**/cutoff-fixture/**', async route => {
     const path = new URL(route.request().url()).pathname;
     const body = path.endsWith('/top')
@@ -186,6 +212,9 @@ async function openFixture(page: Page, missingGuard = false, injectedScript = in
     await route.fulfill({contentType: 'text/html', body});
   });
   await page.addInitScript({content: `
+    (() => {
+    const originalTimeout = window.setTimeout;
+    if (${deferCompletion}) window.setTimeout = () => 0;
     (() => {
       const realNow = performance.now.bind(performance);
       const realWall = Date.now.bind(Date);
@@ -220,6 +249,8 @@ async function openFixture(page: Page, missingGuard = false, injectedScript = in
     if (!(${missingGuard} && location.pathname.endsWith('/leaf') && !location.search)) {
       ${injectedScript}
     }
+    window.setTimeout = originalTimeout;
+    })();
   `});
   await page.goto(topUrl);
   expect(page.frames()).toHaveLength(3);
@@ -277,6 +308,24 @@ function events(frame: Frame) {
 
 function observations(frame: Frame) {
   return frame.evaluate(() => window.__balootCutoffGuard!.observations());
+}
+
+const sinkUrl = new URL('/cutoff-fixture/posted', leafUrl).href;
+
+async function openSubmissionSink(page: Page, frame: Frame) {
+  const submissions: string[] = [];
+  await page.route(sinkUrl, async route => {
+    const request = route.request();
+    submissions.push(request.method());
+    // An actual browser request with an empty response keeps the approved document in place.
+    await route.fulfill({status: 204});
+  });
+  await frame.evaluate(() => { window.cutoffTestSendForm = true; });
+  return submissions;
+}
+
+function waitForSubmission(page: Page) {
+  return page.waitForResponse(response => response.url() === sinkUrl && response.request().method() === 'POST');
 }
 
 test('arms the checked-in guard bytes before the first input', async ({page}) => {
@@ -349,24 +398,31 @@ test('reconciles a queued press whose delivery crosses expiry and whose acknowle
     window.stallCutoffTestUntil(deadline + 25);
   }, {deadline, margin});
   const realDeadline = await rendererReady;
-  const enqueued = Date.now();
-  let wire!: Promise<unknown>;
-  async function sendAndLoseAck() {
-    wire = cdp.send('Input.dispatchMouseEvent', {
+  let enqueued = 0;
+  const outcome = await host.observeCutoffDispatch(postButton(frame), current, () => {
+    const {port1: senderReceipt, port2: browserReceipt} = new MessageChannel();
+    const acknowledgement = new Promise<boolean>((resolve, reject) => {
+      senderReceipt.once('message', resolve);
+      senderReceipt.once('close', () => reject(new Error('Acknowledgement channel closed')));
+    });
+    enqueued = Date.now();
+    void cdp.send('Input.dispatchMouseEvent', {
       type: 'mousePressed', button: 'left', clickCount: 1, buttons: 1,
       x: rect!.x + rect!.width / 2, y: rect!.y + rect!.height / 2, timestamp: enqueued / 1000,
-    });
-    throw new Error('synthetic acknowledgement lost at enqueue');
-  }
-  await expect(sendAndLoseAck()).rejects.toThrow('synthetic acknowledgement lost at enqueue');
-  await Promise.all([wire, busyRenderer]);
+    }).then(() => browserReceipt.postMessage(true)).catch(() => browserReceipt.close());
+    senderReceipt.close();
+    browserReceipt.close();
+    return acknowledgement;
+  }, async () => {
+    await busyRenderer;
+    await frame.waitForFunction(() => window.__balootCutoffGuard?.observations().some(event => event.type === 'pointerdown'));
+    return {observed_utc_ms: deadline - 1};
+  });
   await cdp.detach();
   expect(enqueued).toBeLessThan(realDeadline - margin);
   expect(await events(frame)).toEqual([]);
-  expect(await host.readCutoffOutcome(postButton(frame), current, {
-    acknowledged: false, completion_utc_ms: null, observed_utc_ms: deadline + 25,
-  })).toMatchObject({
-    state: 'UNKNOWN', replay: false, reason: 'LATE_POSSIBLE', hold_day: true, notify_master: true,
+  expect(outcome).toMatchObject({
+    state: 'UNKNOWN', replay: false, reason: 'NEAR_CUTOFF', hold_day: false, notify_master: false,
     events: expect.arrayContaining([expect.objectContaining({type: 'pointerdown', reason: 'EXPIRED'})]),
   });
   expect((await observations(frame)).filter(event => event.type === 'pointerdown')).toHaveLength(1);
@@ -458,6 +514,7 @@ test('collects the topology-change refusal during live Post identity readback', 
   });
   expect(current).toMatchObject({status: 'HOLD', reason: 'FRAME_TOPOLOGY_CHANGED'});
   await expectSharedHandshake(current!, 'invalid/frame-topology-changed.json');
+  expect(await host.authorizeCutoffTarget(postButton(frame), current, token)).toBe(false);
 });
 
 test('holds with zero host presses for an unarmed OOPIF or mismatched handshake', async ({page}) => {
@@ -523,6 +580,26 @@ test('holds with zero host presses for an unarmed OOPIF or mismatched handshake'
   expect(await events(frame)).toEqual([]);
 });
 
+test('checks all shared invalid wire fixtures at authorization', async ({page}) => {
+  const frame = await openFixture(page);
+  const current = await snapshot(page, frame);
+  expect(current?.status).toBe('READY');
+  const invalidDirectory = new URL('invalid/', sharedFixtures);
+  const cases = readdirSync(invalidDirectory).filter(name => name.endsWith('.json')).sort();
+  expect(cases).toContain('missing-field.json');
+  expect(cases).toContain('unknown-field.json');
+  for (const name of cases) {
+    const wire = fixtureWire(current!, `invalid/${name}`);
+    expect(await host.authorizeCutoffTarget(postButton(frame), wire, token), name).toBe(false);
+    if (name.includes('unarmed') || name.startsWith('margin-')) {
+      expect(await host.authorizeCutoffTarget(postButton(frame), {...wire, status: 'READY', reason: null}, token), name)
+        .toBe(false);
+    }
+  }
+  expect(await host.authorizeCutoffTarget(postButton(frame), {...current!, admit_margin_ms: margin + 1}, token)).toBe(false);
+  expect(await host.authorizeCutoffTarget(postButton(frame), current, token)).toBe(true);
+});
+
 test('allows desktop only and holds independently for capability or configured emulation', async ({page, browser}) => {
   const frame = await openFixture(page);
   expect(await snapshot(page, frame)).toMatchObject({status: 'READY', max_touch_points: 0, touch_emulation: false});
@@ -547,6 +624,41 @@ test('allows desktop only and holds independently for capability or configured e
   }
 });
 
+test('rechecks Chromium touch emulation when input reaches an armed document', async ({page}) => {
+  const frame = await openFixture(page);
+  await arm(page, frame);
+  const cdp = await page.context().newCDPSession(frame);
+  try {
+    await cdp.send('Emulation.setTouchEmulationEnabled', {enabled: true, maxTouchPoints: 2});
+    expect(await frame.evaluate(() => navigator.maxTouchPoints)).toBe(2);
+    await click(frame);
+    expect(await events(frame)).toEqual([]);
+    expect(await observations(frame)).toContainEqual(expect.objectContaining({
+      type: 'click', blocked: true, reason: 'TOUCH_SESSION',
+    }));
+  } finally {
+    await cdp.detach();
+  }
+});
+
+test('rejects trusted touch delivery to an armed desktop Post control', async ({page}) => {
+  const frame = await openFixture(page);
+  await arm(page, frame);
+  const box = await postButton(frame).boundingBox();
+  expect(box).not.toBeNull();
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart', touchPoints: [{x: box!.x + box!.width / 2, y: box!.y + box!.height / 2}],
+    });
+    await cdp.send('Input.dispatchTouchEvent', {type: 'touchEnd', touchPoints: []});
+    expect(await events(frame)).toEqual([]);
+    expect((await observations(frame)).some(event => event.reason === 'TOUCH_SESSION' && event.blocked)).toBe(true);
+  } finally {
+    await cdp.detach();
+  }
+});
+
 for (const invalid of [0, 30_001]) {
   test(`holds when the host and renderer both claim an invalid ${invalid} ms margin`, async ({page}) => {
     const script = initScript.replace(/"admit_margin_ms": \d+/, `"admit_margin_ms": ${invalid}`);
@@ -565,7 +677,11 @@ test('rejects another Post control in the same document', async ({page}) => {
   expect(current?.status).toBe('READY');
   const other = frame.getByRole('button', {name: 'Other'});
   expect(await host.authorizeCutoffTarget(other, current, token)).toBe(false);
-  await postButton(frame).evaluate(node => node.replaceWith(node.cloneNode(true)));
+  await postButton(frame).evaluate((node: HTMLButtonElement) => {
+    const replacement = node.cloneNode(true) as HTMLButtonElement;
+    replacement.onclick = node.onclick;
+    node.replaceWith(replacement);
+  });
   expect(await host.authorizeCutoffTarget(postButton(frame), current, token)).toBe(false);
   const stale = await snapshot(page, frame, {target_id: current!.target.target_id});
   await expectSharedHandshake(stale!, 'invalid/stale-control.json');
@@ -575,16 +691,47 @@ test('rejects another Post control in the same document', async ({page}) => {
   await other.evaluate((node: HTMLButtonElement) => node.click());
   expect(await events(frame)).toEqual([]);
   await click(frame);
-  expect(await events(frame)).toEqual(['window:click', 'window:submit']);
+  expect(await events(frame)).toEqual(['window:click', 'post', 'window:submit']);
 });
+
+for (const method of ['requestSubmit', 'submit'] as const) {
+  test(`requires Post activation for form.${method}()`, async ({page}) => {
+    const frame = await openFixture(page);
+    await arm(page, frame);
+    const submissions = await openSubmissionSink(page, frame);
+    await frame.locator('form').evaluate((form: HTMLFormElement, method) => form[method](), method);
+    expect(await observations(frame)).toContainEqual(expect.objectContaining({
+      type: `form.${method}`, blocked: true, reason: 'NOT_AUTHORIZED',
+    }));
+    expect(submissions).toEqual([]);
+
+    const button = postButton(frame);
+    await button.evaluate((button: HTMLButtonElement, method) => {
+      button.addEventListener('click', event => {
+        event.preventDefault();
+        button.form![method]();
+      }, {once: true});
+    }, method);
+    const sent = waitForSubmission(page);
+    await button.click();
+    expect((await sent).status()).toBe(204);
+    expect(submissions).toEqual(['POST']);
+  });
+}
 
 test('measures synchronous dispatch in the two-origin Post fixture', async ({page}, testInfo) => {
   const frame = await openFixture(page);
   await arm(page, frame);
+  const submissions = await openSubmissionSink(page, frame);
   const sampleCount = 64;
   const headroomMs = 25;
   const button = postButton(frame);
-  for (let index = 0; index < sampleCount; index++) await button.click();
+  for (let index = 0; index < sampleCount; index++) {
+    const sent = waitForSubmission(page);
+    await button.click();
+    expect((await sent).status()).toBe(204);
+  }
+  expect(submissions).toHaveLength(sampleCount);
   const samples = await frame.evaluate(() => window.cutoffTestDispatchSamples);
   expect(samples).toHaveLength(sampleCount);
   expect(samples.every(sample => Number.isFinite(sample) && sample >= 0)).toBe(true);
@@ -612,6 +759,13 @@ test('measures synchronous dispatch in the two-origin Post fixture', async ({pag
 test('refuses at the margin and holds the day for a real synchronous listener overrun', async ({page}, testInfo) => {
   const frame = await openFixture(page);
   const current = await arm(page, frame);
+  const submissions = await openSubmissionSink(page, frame);
+  const onTime = waitForSubmission(page);
+  await postButton(frame).click();
+  expect((await onTime).status()).toBe(204);
+  expect(submissions).toEqual(['POST']);
+  await frame.waitForFunction(() => window.__balootCutoffGuard?.completion().pending === 0);
+  await frame.evaluate(() => { window.cutoffTestEvents.length = 0; });
   const overrun = await postButton(frame).evaluate((button: HTMLButtonElement, start) => {
     window.cutoffTestSlowListener = true;
     window.startCutoffTestClock(start);
@@ -627,6 +781,7 @@ test('refuses at the margin and holds the day for a real synchronous listener ov
   console.log(`Publishing cutoff overrun ${receipt}`);
   // The guard re-checks at submit, even though the earlier click already passed its listener.
   expect(await events(frame)).toEqual(['window:click', 'post']);
+  expect(submissions).toEqual(['POST']);
   expect(await host.readCutoffOutcome(postButton(frame), current, {
     acknowledged: true, completion_utc_ms: null, observed_utc_ms: deadline - margin - 100,
   })).toMatchObject({
@@ -638,6 +793,7 @@ test('refuses at the margin and holds the day for a real synchronous listener ov
 
   await frame.goto(`${leafUrl}?fresh-margin`);
   await arm(page, frame);
+  await frame.evaluate(() => { window.cutoffTestSendForm = true; });
   await postButton(frame).evaluate((button: HTMLButtonElement, start) => {
     window.cutoffTestSlowListener = true;
     window.startCutoffTestClock(start);
@@ -645,6 +801,7 @@ test('refuses at the margin and holds the day for a real synchronous listener ov
   }, deadline - margin);
   expect(await events(frame)).toEqual([]);
   expect(await frame.evaluate(() => window.cutoffTestHandlerTime)).toBeNull();
+  expect(submissions).toEqual(['POST']);
   expect(await observations(frame)).toContainEqual(expect.objectContaining({
     type: 'click', reason: 'ADMISSION_MARGIN', state: 'NEAR_CUTOFF', blocked: true,
   }));
@@ -654,6 +811,7 @@ test('each late receipt holds independently of an earlier successful observation
   const frame = await openFixture(page);
   const current = await arm(page, frame);
   await click(frame);
+  await frame.waitForFunction(() => window.__balootCutoffGuard?.completion().pending === 0);
   const early = {acknowledged: true, completion_utc_ms: deadline - 1, network_submit_utc_ms: deadline - 1,
     observed_utc_ms: deadline - 1};
   expect(await host.readCutoffOutcome(postButton(frame), current, early)).toMatchObject({hold_day: false});
@@ -662,6 +820,38 @@ test('each late receipt holds independently of an earlier successful observation
       state: 'UNKNOWN', reason: 'LATE_POSSIBLE', replay: false, hold_day: true, notify_master: true,
     });
   }
+});
+
+for (const unavailable of ['navigation', 'removed control', 'pending renderer timer'] as const) {
+  test(`holds the day when completion is unavailable after ${unavailable}`, async ({page}) => {
+    const frame = await openFixture(page, false, initScript, unavailable === 'pending renderer timer');
+    const current = await arm(page, frame);
+    await click(frame);
+    expect(await events(frame)).toContain('post');
+    if (unavailable === 'navigation') await frame.goto(`${leafUrl}?new-document`);
+    if (unavailable === 'removed control') await postButton(frame).evaluate(node => node.remove());
+    if (unavailable === 'pending renderer timer') {
+      expect(await frame.evaluate(() => window.__balootCutoffGuard!.completion().pending)).toBeGreaterThan(0);
+    }
+    const outcome = await host.readCutoffOutcome(postButton(frame), current, {
+      acknowledged: true, completion_utc_ms: deadline - 1, observed_utc_ms: deadline - 1,
+    });
+    expect(outcome).toMatchObject({state: 'UNKNOWN', reason: 'LATE_POSSIBLE', replay: false, hold_day: true, notify_master: true});
+    if (unavailable !== 'pending renderer timer') expect(outcome.events).toBeNull();
+  });
+}
+
+test('latches a sparse rollback across fractional monotonic samples', async ({page}) => {
+  const frame = await openFixture(page);
+  await arm(page, frame);
+  await setClock(frame, anchor, 0.10);
+  expect(await frame.evaluate(() => window.__balootCutoffGuard!.read().armed)).toBe(true);
+  await setClock(frame, anchor + 1999, 2000);
+  await click(frame);
+  expect(await events(frame)).toEqual([]);
+  expect(await observations(frame)).toContainEqual(expect.objectContaining({
+    type: 'click', blocked: true, reason: 'CLOCK_DISCONTINUITY',
+  }));
 });
 
 for (const [reason, wall, elapsed] of [

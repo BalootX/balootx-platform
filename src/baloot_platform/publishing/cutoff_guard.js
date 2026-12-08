@@ -11,7 +11,8 @@ function installCutoffGuard(config) {
   const monotonicAnchor = monotonicNow();
   const wallAnchor = wallNow();
   // The renderer's epoch estimate also travels across documents in the browsing context.
-  const rendererAnchor = performance.timeOrigin + monotonicAnchor;
+  const rendererOrigin = performance.timeOrigin;
+  const rendererAnchor = rendererOrigin + monotonicAnchor;
   const epochAnchor = Math.max(wallAnchor, rendererAnchor);
   const random = crypto.getRandomValues.bind(crypto);
   function identity() {
@@ -30,6 +31,7 @@ function installCutoffGuard(config) {
   let previousMonotonic = monotonicNow();
   let clockFault = null;
   let authorizedControl = null;
+  let touchDetected = false;
 
   function observeClock() {
     const before = monotonicNow();
@@ -37,9 +39,10 @@ function installCutoffGuard(config) {
     const monotonic_ms = monotonicNow();
     const elapsed = monotonic_ms - monotonicAnchor;
     const remaining_ms = deadline_ms - Math.max(wall_ms, epochAnchor + elapsed);
-    // Wall samples are integer milliseconds. Bracket each to detect an offset step between sparse reads.
+    // Quantize the two projected instants, preserving the phase of each wall-clock tick.
+    const elapsedWallTicks = Math.floor(rendererOrigin + before) - Math.floor(rendererOrigin + previousMonotonic);
     if (!Number.isFinite(remaining_ms) || wall_ms < previousWall || before < previousMonotonic
-        || wall_ms - previousWall < Math.floor(before - previousMonotonic)) {
+        || wall_ms - previousWall < elapsedWallTicks) {
       clockFault ??= "CLOCK_DISCONTINUITY";
     } else if (Math.abs(wall_ms - wallAnchor - elapsed) > drift_limit_ms
         || Math.abs(wall_ms - rendererAnchor - elapsed) > drift_limit_ms) {
@@ -69,10 +72,25 @@ function installCutoffGuard(config) {
     "click", "auxclick", "dblclick", "contextmenu", "keydown", "keyup", "keypress", "submit",
   ]);
   const admitted = new WeakMap();
+  const controlActivations = new Set();
+  let pending = 0;
 
-  function activationClock(bound) {
+  function touchSession(event) {
+    if (navigator.maxTouchPoints !== 0 || (event?.isTrusted
+        && (event.pointerType === "touch" || event.type.startsWith("touch")))) {
+      touchDetected = true;
+    }
+    return touchDetected;
+  }
+
+  function controlIsActivating() {
+    return [...controlActivations].some(event => event.eventPhase !== Event.NONE);
+  }
+
+  function activationClock(bound, event) {
     const clock = observeClock();
-    clock.reason ??= bound ? null : "NOT_AUTHORIZED";
+    const touch = touchSession(event);
+    clock.reason ??= touch ? "TOUCH_SESSION" : bound ? null : "NOT_AUTHORIZED";
     return clock;
   }
 
@@ -90,6 +108,7 @@ function installCutoffGuard(config) {
   function trackCompletion(event, eventTarget) {
     const progress = {late: false};
     admitted.set(event, progress);
+    pending++;
     function atTarget(current) {
       if (current !== event) return;
       eventTarget.removeEventListener(event.type, atTarget);
@@ -100,7 +119,12 @@ function installCutoffGuard(config) {
     schedule(() => {
       eventTarget.removeEventListener(event.type, atTarget);
       admitted.delete(event);
-      if (!progress.late) observeLate(event, "after_dispatch");
+      controlActivations.delete(event);
+      try {
+        if (!progress.late) observeLate(event, "after_dispatch");
+      } finally {
+        pending--;
+      }
     }, 0);
   }
 
@@ -112,14 +136,20 @@ function installCutoffGuard(config) {
   function checkEvent(event) {
     if (event.type.startsWith("key") && !["Enter", " ", "Spacebar"].includes(event.key)) return;
     const path = event.composedPath();
-    const bound = authorizedControl?.isConnected && (path.includes(authorizedControl)
-      || (event.type === "submit" && event.target === authorizedControl.form
-          && (event.submitter == null || event.submitter === authorizedControl)));
-    const clock = activationClock(bound);
+    const postControlEvent = authorizedControl?.isConnected && path.includes(authorizedControl);
+    // The trusted default submit can follow propagation of the approved click.
+    const submitFromControl = event.type === "submit" && authorizedControl?.isConnected && event.target === authorizedControl.form
+      && (event.submitter == null || event.submitter === authorizedControl)
+      && (controlIsActivating() || (event.isTrusted && event.submitter === authorizedControl
+          && [...controlActivations].some(activation => activation.type === "click")));
+    const clock = activationClock(event.type === "submit" ? submitFromControl : postControlEvent, event);
     if (clock.reason) {
       stop(event);
       prevent(event);
     } else if (activation.has(event.type)) {
+      if (postControlEvent && (event.type === "click" || event.type === "keydown" || event.type === "keyup")) {
+        controlActivations.add(event);
+      }
       trackCompletion(event, path[0]);
     }
     record(event.type, event.timeStamp, clock);
@@ -145,7 +175,7 @@ function installCutoffGuard(config) {
     const invoke = Function.call.bind(form[type]);
     Object.defineProperty(form, type, {
       value: function (...args) {
-        const bound = authorizedControl?.isConnected && this === authorizedControl.form
+        const bound = controlIsActivating() && authorizedControl?.isConnected && this === authorizedControl.form
           && (args[0] == null || args[0] === authorizedControl);
         const clock = activationClock(bound);
         const name = `form.${type}`;
@@ -170,12 +200,13 @@ function installCutoffGuard(config) {
       authorize: (token, expectedDocument, expectedControl, control) => {
         const current = identify(control);
         if (token !== authorization_token || document_id !== expectedDocument || authorizedControl !== null
-            || !current || current.control_id !== expectedControl || navigator.maxTouchPoints !== 0
+            || !current || current.control_id !== expectedControl || touchSession()
             || observeClock().reason) return false;
         authorizedControl = control;
         return true;
       },
       observations: () => clone(observations),
+      completion: () => ({document_id, pending, events: clone(observations)}),
     }),
   });
 }
