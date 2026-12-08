@@ -2,10 +2,12 @@ from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
+from functools import lru_cache
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from subprocess import TimeoutExpired
 from threading import Event
 from types import SimpleNamespace
 
@@ -13,12 +15,12 @@ import pytest
 
 from baloot_platform.publishing.contracts import SlotHandoff, derive_intent_id
 from baloot_platform.publishing.operator import (
-    CommandStandingGate, GateRequest, LiveSlot, PublishingPorts, ScheduledSlot, SealedSlot, StandingDecision,
+    CommandStandingGate, GateReplySchema, GateRequest, LiveSlot, PublishingPorts, ScheduledSlot, SealedSlot, StandingDecision,
     invoke_slot_gate, publish_slot, readback_slot_gate,
 )
 from baloot_platform.publishing.outcome import (
-    CommandReply, CustodyUncertain, DispatchEvidence, FileSlotState, Intent, LedgerReadback, LedgerUpdate, PostProof,
-    ResolutionEvidence, _FileSlot,
+    CommandReply, CustodyUncertain, DayGrantIssue, DayGrantRevocation, DispatchEvidence, FileSlotState,
+    LedgerReadback, LedgerUpdate, PostProof, ResolutionEvidence, VerifiedDayGrant, _FileSlot,
 )
 
 
@@ -94,6 +96,8 @@ class Harness:
             self.sealed.gate_invocation_sha256, 0,
             json.dumps({"decision": "RELEASED", "reasons": [], "auditRow": row}).encode(), audit,
         )
+        self.original_decision = self.decision
+        self.gate_result = None
         self.handoff = SlotHandoff(
             schema_version=1, slot_utc=self.schedule.slot_utc,
             deadline_utc=(start + timedelta(minutes=2)).isoformat().replace("+00:00", "Z"),
@@ -105,6 +109,8 @@ class Harness:
         )
         self.writer = FixtureCustody()
         self.execution_receipts = []
+        self.staged_updates = {}
+        self.gate_calls = 0
         self.mode = "success"
         self.native_calls = 0
         self.events = []
@@ -117,6 +123,7 @@ class Harness:
         self.approved = True
         self.edge_approved = True
         self.withdrawn = False
+        self.revoke_after_press = False
         self.revoked = []
         self.alerts = []
         self.master_alerts = set()
@@ -243,11 +250,24 @@ class Harness:
         receipt.write_bytes(raw)
         committed = receipt.read_bytes()
         self.execution_receipts.append(json.loads(committed))
+        self.staged_updates[update.sha256] = update
         return sha256(committed).hexdigest()
 
     def notify_master(self, hold):
         self.master_alerts.add(hold.sha256)
         return True
+
+    def grant_head(self):
+        return "8" * 64 if self.revoke_after_press and "press" in self.events else "7" * 64
+
+    def read_grant(self, grant_sha256, *, head_sha256):
+        assert (grant_sha256, head_sha256) == (self.sealed.grant_sha256, self.grant_head())
+        issue = DayGrantIssue(
+            "7" * 64, "3" * 64, self.sealed.grant_sha256, self.schedule.account_binding_sha256,
+            self.sealed.day_pack_sha256, (self.schedule.slot_utc,), self.sealed.grant_expires_utc,
+        )
+        revoked = DayGrantRevocation(head_sha256, issue.entry_sha256) if head_sha256 != issue.entry_sha256 else None
+        return VerifiedDayGrant(head_sha256, issue, revoked)
 
     def ports(self, **changes):
         ports = PublishingPorts(
@@ -258,6 +278,9 @@ class Harness:
             dispatch_once=self.dispatch, guarded_transport=lambda intent, *hooks: hooks,
             dispatch_evidence=self.read_evidence, post_evidence=self.dispatch_proof,
             observe_read_only=self.observe, writer=self.writer,
+            grants=SimpleNamespace(
+                master_issuer_sha256="3" * 64, current_head_sha256=self.grant_head, read_verified=self.read_grant,
+            ),
             retain_execution_receipt=self.retain_execution_receipt,
             owner_cleared=lambda hold: hold.sha256 in self.owner_clearances, notify_master=self.notify_master,
             revoke_grant=self.revoke, alert=self.alert,
@@ -265,8 +288,28 @@ class Harness:
         return replace(ports, **changes)
 
     def run(self, handoff=None, *, wire=None, **port_changes):
+        ports = self.ports(**port_changes)
+        decision = self.decision
+        if (
+            wire is None and self.decision == self.original_decision
+            and (handoff is None or handoff.gate_decision == "RELEASED")
+        ):
+            if self.gate_result is None:
+                gate = gate_client(self._gate_exchange)
+                self.gate_result = invoke_slot_gate(gate_request_for(self), gate=gate, ports=ports)
+                if (admission := self.gate_result.admission) is not None:
+                    audit_digest = sha256(admission.committed_audit).hexdigest()
+                    self.sealed = replace(
+                        self.sealed, committed_audit_sha256=audit_digest, gate_invocation_sha256=admission.invocation_sha256,
+                    )
+                    self.handoff = replace(self.handoff, gate_audit_sha256=audit_digest)
+            decision = self.gate_result
         payload = (handoff or self.handoff).to_json() if wire is None else wire
-        return publish_slot(self.schedule, payload, self.decision, ports=self.ports(**port_changes))
+        return publish_slot(self.schedule, payload, decision, ports=ports)
+
+    def _gate_exchange(self, raw):
+        self.gate_calls += 1
+        return gate_reply(self, json.loads(raw)["operation"], 0)
 
 
 def test_known_success_and_repeated_receipt_use_one_pair_and_ledger_mutation(tmp_path):
@@ -279,6 +322,17 @@ def test_known_success_and_repeated_receipt_use_one_pair_and_ledger_mutation(tmp
     assert not harness.revoked
     assert harness.run() == result
     assert harness.native_calls == harness.writer.calls == 1
+
+
+def test_appended_revocation_stops_native_release_after_verified_press(tmp_path):
+    harness = Harness(tmp_path)
+    harness.revoke_after_press = True
+    result = harness.run()
+    assert harness.events == ["press"]
+    assert result.terminal.status == "UNKNOWN"
+    assert harness.writer.calls == 0
+    assert harness.run().terminal == result.terminal
+    assert harness.native_calls == 1
 
 
 @pytest.mark.parametrize(("decision", "status"), [
@@ -518,6 +572,59 @@ def test_later_slot_holds_when_unknown_notification_is_interrupted(tmp_path):
     assert following.native_calls == 0 and following.writer.calls == 0
 
 
+def test_known_admission_denial_settles_gate_reservation(tmp_path):
+    harness = Harness(tmp_path)
+    harness.denied_checkpoints.add("admission")
+    first = harness.run()
+    assert first.terminal.status == "NOT_POSTED" and harness.native_calls == 0
+    assert not list(tmp_path.glob("*.day-hold-*.json"))
+    following = Harness(tmp_path, "2030-01-01T13:00:00Z")
+    assert following.run().terminal.status == "CONFIRMED"
+
+
+def test_gate_readback_after_interrupted_denial_keeps_the_known_terminal(tmp_path, monkeypatch):
+    harness = Harness(tmp_path)
+    harness.denied_checkpoints.add("admission")
+    original = _FileSlot.set_pending_action
+
+    def stop_before_settlement(account, expected, action):
+        if expected is not None and expected.stage == "GATE" and action is None:
+            raise SimulatedCrash()
+        return original(account, expected, action)
+
+    with monkeypatch.context() as faults:
+        faults.setattr(_FileSlot, "set_pending_action", stop_before_settlement)
+        with pytest.raises(SimulatedCrash):
+            harness.run()
+    gate = gate_client(lambda raw: gate_reply(harness, "gate_readback", 10))
+    assert readback_slot_gate(harness.schedule, gate=gate, ports=harness.ports()).settled_readback
+    assert harness.run().terminal.status == "NOT_POSTED"
+    assert not list(tmp_path.glob("*.day-hold-*.json"))
+    assert Harness(tmp_path, "2030-01-01T13:00:00Z").run().terminal.status == "CONFIRMED"
+
+
+def test_verified_absent_intent_settles_interrupted_native_reservation(tmp_path, monkeypatch):
+    harness = Harness(tmp_path)
+    original = _FileSlot.commit_once
+
+    def stop_before_intent(slot, record, value):
+        if record == "intent":
+            raise SimulatedCrash()
+        return original(slot, record, value)
+
+    with monkeypatch.context() as faults:
+        faults.setattr(_FileSlot, "commit_once", stop_before_intent)
+        with pytest.raises(SimulatedCrash):
+            harness.run()
+    slot_utc = "2030-01-01T13:00:00Z"
+    held = Harness(tmp_path, slot_utc)
+    assert held.run().hold_reason == "PRIOR_OUTCOME_UNRESOLVED"
+    result = harness.run()
+    assert result.hold_reason == "INTENT_VERIFIED_ABSENT" and result.terminal.status == "NOT_POSTED"
+    assert harness.events == [] and harness.writer.calls == 0
+    assert Harness(tmp_path, slot_utc).run().terminal.status == "CONFIRMED"
+
+
 @pytest.mark.parametrize(("packet_id", "reason"), [
     ("1200-000000001-01", "NEVER_POST"),
     ("1200-00000000１-01", "INVALID_HANDOFF"),
@@ -589,11 +696,20 @@ def test_native_late_receipt_holds_rest_of_day_and_never_replays(tmp_path, mode)
     assert all(held.day_hold == result.day_hold for held in results)
     assert all(result.day_hold.sha256 in slot.master_alerts for slot in later)
     assert harness.native_calls == 1 and harness.writer.calls == 0
+    assert result.custody_status == "UNKNOWN"
+    harness.alerts.clear()
 
-    intent_path = tmp_path / f"{harness.schedule.intent_id}.intent.json"
-    intent = Intent.from_record(json.loads(intent_path.read_bytes()))
-    update = LedgerUpdate(intent, result.terminal, result.reconciliation)
-    harness.writer.committed = LedgerReadback(update.sha256, "7" * 64)
+    def unavailable(*args):
+        raise OSError("injected unavailable native evidence after reconciliation")
+
+    reopened = harness.run(dispatch_evidence=unavailable)
+    assert reopened.terminal == result.terminal and reopened.custody_status == "UNKNOWN"
+    assert (harness.schedule.intent_id, "CUSTODY_UNKNOWN") in harness.alerts
+
+    update, = harness.staged_updates.values()
+    assert update.terminal == result.terminal and update.reconciliation == result.reconciliation
+    # The separately authorized synthetic custody receiver imports the staged reconciliation.
+    harness.writer.compare_and_append(update)
     assert harness.run().custody_verified
 
     tomorrow = Harness(tmp_path, "2030-01-02T12:00:00Z")
@@ -621,7 +737,7 @@ def test_standing_gate_command_only_original_verified_invoke_can_admit(tmp_path)
         operation = value["operation"]
         return gate_reply(harness, operation, 0 if len(calls) == 1 else 10)
 
-    gate = CommandStandingGate(exchange)
+    gate = gate_client(exchange)
     result = invoke_slot_gate(request, gate=gate, ports=harness.ports())
     assert result.status == "ADMITTED"
     assert result.invocation_sha256 == sha256(request.encode()).hexdigest()
@@ -631,33 +747,49 @@ def test_standing_gate_command_only_original_verified_invoke_can_admit(tmp_path)
     harness.sealed = replace(harness.sealed, committed_audit_sha256=audit_digest, gate_invocation_sha256=result.invocation_sha256)
     publication = publish_slot(harness.schedule, harness.handoff.to_json(), result, ports=harness.ports())
     assert publication.terminal.status == "CONFIRMED"
-    duplicate = gate.gate_invoke(request)
-    assert duplicate.status == "EVIDENCE_ONLY" and duplicate.admission is None
+    duplicate = invoke_slot_gate(request, gate=gate, ports=harness.ports())
+    assert duplicate.status == "REFUSED" and duplicate.admission is None
     replay = gate.gate_readback(request.intent_id, result.invocation_sha256)
     assert replay.status == "EVIDENCE_ONLY" and replay.admission is None and replay.audit_bytes == result.audit_bytes
     assert calls == [
-        {"schema_version": 1, "operation": "gate_invoke", **asdict(request)},
         {"schema_version": 1, "operation": "gate_invoke", **asdict(request)},
         {"schema_version": 1, "operation": "gate_readback", "intent_id": request.intent_id,
          "invocation_sha256": result.invocation_sha256},
     ]
 
 
+def test_gate_readback_cannot_be_rewrapped_into_a_fresh_standing_decision(tmp_path):
+    harness = Harness(tmp_path)
+    key = harness.schedule.intent_id
+    request = gate_request_for(harness)
+    gate = gate_client(lambda raw: gate_reply(harness, "gate_readback", 10))
+    proof = gate.gate_readback(key, request.invocation_sha256)
+    assert proof.status == "EVIDENCE_ONLY" and proof.admission is None
+    legacy = StandingDecision(proof.invocation_sha256, proof.gate_exit_status, gate_wire(proof.decision), proof.audit_bytes)
+    digest = sha256(proof.audit_bytes).hexdigest()
+    harness.sealed = replace(
+        harness.sealed, gate_invocation_sha256=proof.invocation_sha256, committed_audit_sha256=digest,
+    )
+    wire = replace(harness.handoff, gate_audit_sha256=digest).to_json()
+    result = publish_slot(harness.schedule, wire, legacy, ports=harness.ports())
+    assert result.hold_reason == "RELEASE_EVIDENCE_UNVERIFIED" and harness.native_calls == 0
+
+
 @pytest.mark.parametrize(("exit_status", "expected"), [(2, "REFUSED"), (3, "UNCERTAIN"), (4, "ABSENT")])
 def test_standing_gate_command_holds_and_readback_absence(tmp_path, exit_status, expected):
     harness = Harness(tmp_path)
-    gate = CommandStandingGate(lambda raw: gate_reply(harness, json.loads(raw)["operation"], exit_status))
+    gate = gate_client(lambda raw: gate_reply(harness, json.loads(raw)["operation"], exit_status))
     result = gate.gate_readback(harness.schedule.intent_id, gate_request_for(harness).invocation_sha256)
     assert result.status == expected and result.admission is None and result.audit_bytes is None
     if exit_status == 4:
-        with pytest.raises(CustodyUncertain):
-            gate.gate_invoke(gate_request_for(harness))
+        assert invoke_slot_gate(gate_request_for(harness), gate=gate, ports=harness.ports()).status == "UNCERTAIN"
     else:
-        assert gate.gate_invoke(gate_request_for(harness)).admission is None
+        assert invoke_slot_gate(gate_request_for(harness), gate=gate, ports=harness.ports()).admission is None
 
 
 @pytest.mark.parametrize("change", [
     "audit-digest", "audit-pending", "audit-count", "wrong-slot", "readback-zero", "wrong-invocation", "different-row",
+    "boolean-confused-row", "empty-timing",
 ])
 def test_standing_gate_refuses_substituted_or_unverified_admission(tmp_path, change):
     harness = Harness(tmp_path)
@@ -678,17 +810,21 @@ def test_standing_gate_refuses_substituted_or_unverified_admission(tmp_path, cha
             body["invocation_sha256"] = "9" * 64
         if change == "different-row":
             body["decision"]["auditRow"]["studioPostId"] = "9" * 19
+        if change == "boolean-confused-row":
+            body["decision"]["auditRow"]["dryRun"] = 0
+        if change == "empty-timing":
+            body["timing"] = {}
         return CommandReply(0, gate_wire(body))
 
-    gate = CommandStandingGate(exchange)
-    with pytest.raises(CustodyUncertain):
-        if change == "readback-zero":
+    gate = gate_client(exchange)
+    if change == "readback-zero":
+        with pytest.raises(CustodyUncertain):
             gate.gate_readback(harness.schedule.intent_id, gate_request_for(harness).invocation_sha256)
-        else:
-            gate.gate_invoke(gate_request_for(harness))
+    else:
+        assert invoke_slot_gate(gate_request_for(harness), gate=gate, ports=harness.ports()).status == "UNCERTAIN"
 
 
-@pytest.mark.parametrize("failure", ["exit-three", "lost-response"])
+@pytest.mark.parametrize("failure", ["exit-three", "lost-response", "timeout"])
 def test_uncertain_gate_release_holds_durably_and_retains_original_readback(tmp_path, failure):
     harness = Harness(tmp_path)
     request = gate_request_for(harness)
@@ -700,11 +836,13 @@ def test_uncertain_gate_release_holds_durably_and_retains_original_readback(tmp_
         if wire["operation"] == "gate_invoke":
             if failure == "lost-response":
                 raise OSError("injected gate acknowledgement loss")
+            if failure == "timeout":
+                raise TimeoutExpired("fixture-gate", 1)
             return gate_reply(harness, "gate_invoke", 3)
         return gate_reply(harness, "gate_readback", 10)
 
-    gate = CommandStandingGate(exchange)
-    result = gate.gate_invoke(request)
+    gate = gate_client(exchange)
+    result = invoke_slot_gate(request, gate=gate, ports=harness.ports())
     assert result.status == "UNCERTAIN"
     publication = publish_slot(harness.schedule, harness.handoff.to_json(), result, ports=harness.ports())
     assert publication.terminal.status == "UNKNOWN" and publication.day_hold.reason == "GATE_UNCERTAIN"
@@ -729,20 +867,107 @@ def test_gate_crash_blocks_next_slot_before_an_old_intent_is_reopened(tmp_path):
         raise SimulatedCrash()
 
     with pytest.raises(SimulatedCrash):
-        invoke_slot_gate(gate_request_for(harness), gate=CommandStandingGate(interrupted), ports=harness.ports())
+        invoke_slot_gate(gate_request_for(harness), gate=gate_client(interrupted), ports=harness.ports())
     next_slot = Harness(tmp_path, "2030-01-01T13:00:00Z")
+    denied = gate_client(lambda _: pytest.fail("later gate reached the transport"))
+    assert invoke_slot_gate(gate_request_for(next_slot), gate=denied, ports=next_slot.ports()).status == "REFUSED"
     assert next_slot.run().hold_reason == "PRIOR_OUTCOME_UNRESOLVED"
     assert next_slot.native_calls == 0 and next_slot.writer.calls == 0
 
 
-def test_legacy_exit_three_retains_gate_invocation_in_the_account_hold(tmp_path):
+@pytest.mark.parametrize("mode", ["bare-absence", "pending-audit", "missing-decision", "known-nonrelease"])
+def test_gate_pending_clears_only_on_verified_terminal_readback(tmp_path, mode):
+    harness = Harness(tmp_path)
+
+    def exchange(raw):
+        op = json.loads(raw)["operation"]
+        if op == "gate_invoke":
+            return gate_reply(harness, op, 3)
+        if mode == "bare-absence":
+            return CommandReply(4, b"")
+        code = 4 if mode == "pending-audit" else 10
+        response = json.loads(gate_reply(harness, op, code).stdout)
+        if mode == "pending-audit":
+            response["audit"] = {
+                "attempt_id": None, "record_name": None, "sha256": None, "bytes_b64": None,
+                "record_count": 0, "pending_count": 1,
+            }
+        elif mode == "missing-decision":
+            del response["decision"]["reasons"]
+        else:
+            response["decision"] = {
+                "decision": "NEVER_POST", "reasons": [{"code": "FIXTURE_DENIED"}],
+                "auditRow": {"decision": "NEVER_POST"},
+            }
+            response["gate_exit_status"] = 1
+            response["audit"] = {
+                "attempt_id": None, "record_name": None, "sha256": None, "bytes_b64": None,
+                "record_count": 0, "pending_count": 0,
+            }
+        return CommandReply(code, gate_wire(response))
+
+    gate = gate_client(exchange)
+    assert invoke_slot_gate(gate_request_for(harness), gate=gate, ports=harness.ports()).status == "UNCERTAIN"
+    result = readback_slot_gate(harness.schedule, gate=gate, ports=harness.ports())
+    with harness.state.lock(harness.schedule.account_hold_key) as account:
+        assert (account.pending_action() is None) == (mode == "known-nonrelease")
+    assert result.settled_readback == (mode == "known-nonrelease")
+    assert harness.native_calls == 0
+
+
+def test_legacy_exit_three_cannot_supply_a_standing_gate_response(tmp_path):
     harness = Harness(tmp_path)
     harness.decision = replace(harness.decision, exit_status=3)
     result = harness.run()
-    assert result.terminal.status == "UNKNOWN" and result.day_hold.reason == "GATE_UNCERTAIN"
-    with harness.state.lock(harness.schedule.account_hold_key) as account:
-        assert account.pending_action().gate_invocation_sha256 == harness.decision.invocation_sha256
+    assert result.hold_reason == "RELEASE_EVIDENCE_UNVERIFIED"
     assert harness.native_calls == 0 and harness.writer.calls == 0
+
+
+@lru_cache(maxsize=1)
+def fixture_gate_schema():
+    schema_path = os.environ.get("BALOOT_TEST_CUSTODY_WIRE_SCHEMA")
+    if schema_path is not None:
+        return GateReplySchema(Path(schema_path).read_bytes(), os.environ["BALOOT_TEST_CUSTODY_WIRE_SCHEMA_SHA256"])
+
+    def object_schema(properties):
+        return {
+            "type": "object", "properties": properties, "required": list(properties), "additionalProperties": False,
+        }
+
+    def nullable(schema):
+        return {"anyOf": [{"type": "null"}, schema]}
+
+    string = {"type": "string"}
+    integer = {"type": "integer", "minimum": 0}
+    decision = object_schema({"decision": {"enum": ["RELEASED", "NEVER_POST", "AUDIT_STATE_UNCERTAIN"]},
+                              "reasons": {"type": "array"}, "auditRow": {"type": "object"}})
+    audit = object_schema({
+        "attempt_id": nullable(string), "record_name": nullable(string), "sha256": nullable(string),
+        "record_count": integer, "pending_count": integer, "bytes_b64": nullable(string),
+    })
+    timing = object_schema({
+        "studio_observed_at_utc": string, "tower_arrived_utc": string, "tower_response_utc": nullable(string),
+    })
+    def reply(operation):
+        return object_schema({
+            "schema_version": {"const": 1}, "operation": {"const": operation},
+            "invocation_sha256": nullable(string), "gate_exit_status": nullable(integer),
+            "decision": nullable(decision), "audit": nullable(audit),
+            "hold_reason": nullable(string), "timing": nullable(timing),
+        })
+    payload = gate_wire({"$defs": {
+        "gate_invoke_reply": reply("gate_invoke"), "gate_readback_reply": reply("gate_readback"),
+    }})
+    return GateReplySchema(payload, sha256(payload).hexdigest())
+
+
+def gate_client(exchange):
+    return CommandStandingGate(exchange, fixture_gate_schema())
+
+
+def test_gate_reply_schema_refuses_wrong_seal():
+    with pytest.raises(ValueError, match="schema pin"):
+        GateReplySchema(fixture_gate_schema().payload, "0" * 64)
 
 
 def gate_wire(value):
@@ -776,5 +1001,10 @@ def gate_reply(harness, operation, exit_status, *, audit_changes=None):
     return CommandReply(exit_status, gate_wire({
         "schema_version": 1, "operation": operation, "invocation_sha256": gate_request_for(harness).invocation_sha256,
         "gate_exit_status": 0 if audited else None, "decision": decision,
-        "audit": record, "hold_reason": None, "timing": {},
+        "audit": record, "hold_reason": "GATE_VERIFIED_ABSENT" if exit_status == 4 else None,
+        "timing": None if exit_status == 4 else {
+            "studio_observed_at_utc": harness.sealed.studio_observed_at_utc,
+            "tower_arrived_utc": harness.now.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+            "tower_response_utc": harness.now.isoformat(timespec="microseconds").replace("+00:00", "Z"),
+        },
     }))

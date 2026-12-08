@@ -19,7 +19,10 @@ from .contracts import SlotHandoff, _SHA256, _unique_members, derive_intent_id, 
 
 Status = Literal["CONFIRMED", "NOT_POSTED", "UNKNOWN"]
 CustodyStatus = Literal["VERIFIED", "REFUSED", "UNKNOWN"]
-Record = Literal["intent", "terminal", "reconciliation", "withdrawal", "post-ack-health", "custody-attempt"]
+Record = Literal[
+    "gate-admission", "intent", "terminal", "reconciliation", "withdrawal", "post-ack-health",
+    "custody-attempt", "custody-check", "custody-staged", "custody-refusal",
+]
 _POST_ID = re.compile(r"[0-9]{19}")
 _CONFIRMATION_WINDOW = timedelta(seconds=120)
 
@@ -555,10 +558,78 @@ def _decode_command_line(raw: bytes) -> dict:
 
 
 @dataclass(frozen=True, slots=True)
-class CurrentDayGrant:
-    sha256: str
+class DayGrantIssue:
+    entry_sha256: str
+    issuer_sha256: str
+    grant_sha256: str
+    account_binding_sha256: str
+    day_pack_sha256: str
+    slots_utc: tuple[str, ...]
     expires_at_utc: str
-    revoked: bool
+
+
+@dataclass(frozen=True, slots=True)
+class DayGrantRevocation:
+    entry_sha256: str
+    issue_entry_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedDayGrant:
+    """Projection of a verified grant at one sealed, append-only journal head."""
+
+    head_sha256: str
+    issue: DayGrantIssue
+    revocation: DayGrantRevocation | None
+
+
+class ProtectedGrantAuthority(Protocol):
+    @property
+    def master_issuer_sha256(self) -> str:
+        """The Master identity pinned independently of the grant journal."""
+        ...
+
+    def current_head_sha256(self) -> str:
+        """Read the authenticated, current sealed head of the grant journal."""
+        ...
+
+    def read_verified(self, grant_sha256: str, *, head_sha256: str) -> VerifiedDayGrant | None:
+        """Verify the chain through the requested head and resolve its issue and later revocation."""
+        ...
+
+
+def require_current_day_grant(
+    authority: ProtectedGrantAuthority, intent: Intent, clock: Callable[[], datetime],
+) -> None:
+    """Bind the exact publication intent to the protected current grant authority."""
+    master = authority.master_issuer_sha256
+    head = authority.current_head_sha256()
+    if not is_digest(master) or not is_digest(head):
+        raise CustodyRefused("sealed grant authority unavailable")
+    grant = authority.read_verified(intent.grant_sha256, head_sha256=head)
+    if grant is None or grant.head_sha256 != head or not is_digest(grant.issue.entry_sha256):
+        raise CustodyRefused("current day grant proof unavailable")
+    issue = grant.issue
+    handoff = intent.handoff
+    if (
+        issue.issuer_sha256 != master or issue.grant_sha256 != intent.grant_sha256
+        or issue.account_binding_sha256 != handoff.account_binding_sha256
+        or issue.day_pack_sha256 != handoff.day_pack_sha256
+        or type(issue.slots_utc) is not tuple or handoff.slot_utc not in issue.slots_utc
+    ):
+        raise CustodyRefused("current day grant scope refused")
+    revocation = grant.revocation
+    if revocation is not None:
+        if (
+            not is_digest(revocation.entry_sha256) or revocation.entry_sha256 == issue.entry_sha256
+            or revocation.issue_entry_sha256 != issue.entry_sha256
+        ):
+            raise CustodyRefused("day grant revocation proof mismatch")
+        raise CustodyRefused("current day grant revoked")
+    expires = parse_utc(issue.expires_at_utc)
+    now = clock()
+    if now.utcoffset() != timedelta(0) or now >= expires or parse_utc(handoff.deadline_utc) > expires:
+        raise CustodyRefused("current day grant expired")
 
 
 @dataclass(frozen=True, slots=True)
@@ -566,7 +637,7 @@ class CommandCustodyWriter:
     """Map the protected custody command protocol at the runtime boundary."""
 
     exchange: Callable[[bytes], CommandReply]
-    read_current_grant: Callable[[Intent], CurrentDayGrant | None]
+    grants: ProtectedGrantAuthority
     clock: Callable[[], datetime]
 
     def _request(self, operation: str, **fields: object) -> CommandReply:
@@ -589,14 +660,8 @@ class CommandCustodyWriter:
         return reply.exit_status == 0 and reply.stdout == b'{"ready":true}\n'
 
     def compare_and_append(self, update: LedgerUpdate) -> None:
-        current = self.read_current_grant(update.intent)
-        now = self.clock()
-        if (
-            current is None or current.sha256 != update.intent.grant_sha256 or current.revoked is not False
-            or now.utcoffset() != timedelta(0) or now >= observed_time(current.expires_at_utc)
-        ):
-            raise CustodyRefused("current custody day grant refused")
-        # The protected receiver repeats grant verification inside the mutation lock.
+        require_current_day_grant(self.grants, update.intent, self.clock)
+        # The protected receiver repeats this check with the current journal head under the mutation lock.
         reply = self._request(
             "compare_and_append", day_grant_sha256=update.intent.grant_sha256, update=asdict(update),
         )
@@ -666,13 +731,14 @@ def sync_custody(
         raise ValueError("unexpected custody reconciliation")
     mark = {"update_sha256": update.sha256}
     attempt = slot.read("custody-attempt")
-    if attempt is not None and attempt != mark:
+    refused = slot.read("custody-refusal")
+    if (attempt is not None and attempt != mark) or (refused is not None and refused != mark):
         raise ValueError("custody attempt binding mismatch")
     try:
         proof = writer.readback(update)
     except (CustodyRefused, CustodyUncertain, OSError):
         return "UNKNOWN"
-    status: CustodyStatus = "UNKNOWN"
+    status: CustodyStatus = "REFUSED" if refused is not None else "UNKNOWN"
     if proof is None and attempt is None and not read_only:
         claim = slot.commit_once("custody-attempt", mark)
         if claim.value != mark:
@@ -694,4 +760,8 @@ def sync_custody(
         proof.committed_ledger_sha256
     ):
         return "VERIFIED"
-    return status if proof is None else "UNKNOWN"
+    if proof is None and status == "REFUSED":
+        if slot.commit_once("custody-refusal", mark).value != mark:
+            raise OSError("custody refusal readback mismatch")
+        return "REFUSED"
+    return "UNKNOWN"

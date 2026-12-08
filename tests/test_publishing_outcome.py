@@ -1,20 +1,21 @@
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 from stat import S_ISDIR
+from threading import Lock
 
 import pytest
 
 from baloot_platform.publishing import outcome
 from baloot_platform.publishing.contracts import SlotHandoff, derive_intent_id
 from baloot_platform.publishing.outcome import (
-    CommandCustodyWriter, CommandReply, CurrentDayGrant, CustodyRefused, DayHold, DispatchEvidence, FileSlotState,
-    Intent, LedgerReadback, LedgerUpdate, PostProof, ResolutionEvidence,
-    history_receipt, load_terminal, reconcile_unknown, record_outcome, sync_custody,
+    CommandCustodyWriter, CommandReply, CustodyRefused, DayGrantIssue, DayGrantRevocation, DayHold, DispatchEvidence,
+    FileSlotState, Intent, LedgerReadback, LedgerUpdate, PostProof, ResolutionEvidence, VerifiedDayGrant,
+    history_receipt, load_terminal, reconcile_unknown, record_outcome, require_current_day_grant, sync_custody,
 )
 
 
@@ -201,7 +202,7 @@ def test_repeated_ledger_import_and_conflicting_post_id(tmp_path, intent):
         assert conflict.status == "CONFIRMED"
         conflicting_update = LedgerUpdate(conflicting_intent, conflict, None)
         assert sync_custody(slot, writer, conflicting_update) == "REFUSED"
-        assert sync_custody(slot, writer, conflicting_update) == "UNKNOWN"
+        assert sync_custody(slot, writer, conflicting_update, read_only=True) == "REFUSED"
     assert writer.calls == 2
     assert json.loads(writer.snapshot)["records"] == rows
 
@@ -284,22 +285,77 @@ def encode_reply(data):
     return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
 
 
-def command_writer(exchange, intent):
-    return CommandCustodyWriter(
-        exchange, lambda _: CurrentDayGrant(intent.grant_sha256, LATER, False), lambda: datetime.fromisoformat(ACK),
+@dataclass
+class GrantJournalFixture:
+    head: str
+    snapshot: VerifiedDayGrant | None
+    grant_sha256: str
+    master_issuer_sha256: str = "a" * 64
+
+    def current_head_sha256(self):
+        return self.head
+
+    def read_verified(self, grant_sha256, *, head_sha256):
+        assert (grant_sha256, head_sha256) == (self.grant_sha256, self.head)
+        return self.snapshot
+
+    def append_revocation(self):
+        revoked_head = "f" * 64
+        issue = self.snapshot.issue
+        self.snapshot = VerifiedDayGrant(revoked_head, issue, DayGrantRevocation(revoked_head, issue.entry_sha256))
+        self.head = revoked_head
+
+
+def grant_journal(intent):
+    head, master = "6" * 64, "a" * 64
+    handoff = intent.handoff
+    issue = DayGrantIssue(
+        head, master, intent.grant_sha256, handoff.account_binding_sha256, handoff.day_pack_sha256,
+        (handoff.slot_utc,), LATER,
     )
+    return GrantJournalFixture(head, VerifiedDayGrant(head, issue, None), intent.grant_sha256, master)
 
 
-@pytest.mark.parametrize("grant_state", ["active", "missing", "different", "expired", "revoked", "receiver-revoked"])
+def command_writer(exchange, intent):
+    return CommandCustodyWriter(exchange, grant_journal(intent), lambda: datetime.fromisoformat(ACK))
+
+
+@pytest.mark.parametrize("grant_state", [
+    "active", "missing", "different", "expired", "short-window", "revoked", "receiver-revoked", "stale-head",
+    "invalid-head", "other-issuer", "wrong-account", "wrong-pack", "unapproved-slot",
+])
 def test_writer_command_enforces_independent_grant_at_append(tmp_path, intent, grant_state):
     writer = FixtureLedger()
+    receiver_lock = Lock()
+    receiver_journal = grant_journal(intent)
     calls = []
-    active = CurrentDayGrant(intent.grant_sha256, LATER, False)
-    grant = {
-        "active": active, "missing": None,
-        "different": replace(active, sha256="9" * 64), "expired": replace(active, expires_at_utc=ACK),
-        "revoked": replace(active, revoked=True), "receiver-revoked": active,
-    }[grant_state]
+    journal = grant_journal(intent)
+    issue_override = {
+        "different": ("grant_sha256", "9" * 64),
+        "expired": ("expires_at_utc", ACK),
+        "short-window": ("expires_at_utc", "2030-01-01T12:01:00Z"),
+        "other-issuer": ("issuer_sha256", "9" * 64),
+        "wrong-account": ("account_binding_sha256", "9" * 64),
+        "wrong-pack": ("day_pack_sha256", "9" * 64),
+        "unapproved-slot": ("slots_utc", ("2030-01-01T15:00:00Z",)),
+    }.get(grant_state)
+    if issue_override is not None:
+        field, value = issue_override
+        journal.snapshot = replace(journal.snapshot, issue=replace(journal.snapshot.issue, **{field: value}))
+    elif grant_state == "missing":
+        journal.snapshot = None
+    elif grant_state == "revoked":
+        journal.append_revocation()
+    elif grant_state == "stale-head":
+        # A replayed snapshot omits the revocation now present at the current sealed head.
+        old_snapshot = journal.snapshot
+        journal.append_revocation()
+        journal.snapshot = old_snapshot
+    elif grant_state == "invalid-head":
+        journal.head = "unavailable"
+
+    def clock():
+        return datetime.fromisoformat(ACK)
 
     def exchange(raw):
         request = json.loads(raw)
@@ -313,16 +369,20 @@ def test_writer_command_enforces_independent_grant_at_append(tmp_path, intent, g
         request_update = request["update"]
         assert request_update == asdict(update)
         if operation == "compare_and_append":
-            if grant_state == "receiver-revoked" or grant is None or (
-                grant.sha256 != request["day_grant_sha256"] or grant.expires_at_utc <= ACK or grant.revoked
-            ):
-                return CommandReply(2, b"")
-            writer.compare_and_append(update)
-            return CommandReply(0, encode_reply(asdict(writer.readback(update))))
+            assert request["day_grant_sha256"] == intent.grant_sha256
+            with receiver_lock:
+                if grant_state == "receiver-revoked":
+                    receiver_journal.append_revocation()
+                try:
+                    require_current_day_grant(receiver_journal, update.intent, clock)
+                except CustodyRefused:
+                    return CommandReply(2, b"")
+                writer.compare_and_append(update)
+                return CommandReply(0, encode_reply(asdict(writer.readback(update))))
         proof = writer.readback(update)
         return CommandReply(4, b"") if proof is None else CommandReply(10, encode_reply(asdict(proof)))
 
-    command = CommandCustodyWriter(exchange, lambda _: grant, lambda: datetime.fromisoformat(ACK))
+    command = CommandCustodyWriter(exchange, journal, clock)
     with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
         claim(slot, intent)
         terminal = record_outcome(slot, intent, evidence_for(intent), ACK)
