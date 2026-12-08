@@ -3658,6 +3658,76 @@ def test_nightly_candidates_serializes_runs_and_retains_failure_evidence(root):
     assert upload["with"]["if-no-files-found"] == "error"
 
 
+def test_renderer_rehearsal_attests_before_rendering_and_retains_separate_artifacts(root):
+    workflow = yaml.safe_load((root / ".github/workflows/renderer-rehearsal.yml").read_bytes())
+    assert set(workflow[True]) == {"workflow_dispatch"}
+    assert workflow["permissions"] == {"contents": "read"}
+    job, = workflow["jobs"].values()
+    assert job["runs-on"] == "ubuntu-24.04"
+    assert job["permissions"] == {"contents": "read", "id-token": "write", "attestations": "write"}
+    assert int(job["env"]["RETENTION_DAYS"]) >= 30
+    steps = job["steps"]
+    build = next(step for step in steps if step.get("id") == "image")
+    attest = next(step for step in steps if step.get("id") == "provenance")
+    render = next(step for step in steps if "docker run" in step.get("run", ""))
+    uploads = [step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@")]
+    assert steps.index(build) < steps.index(attest) < steps.index(uploads[0]) < steps.index(render)
+    assert steps.index(render) < steps.index(uploads[1])
+    assert attest["with"]["subject-checksums"] == "${{ runner.temp }}/renderer-image/subjects.sha256"
+    assert "sha256sum renderer.oci.tar renderer-manifest.json renderer-source.json" in build["run"]
+    assert render["env"]["IMAGE_ID"] == "${{ steps.image.outputs.id }}"
+    assert all(flag in render["run"] for flag in ("--pull=never", "--network none", "--read-only"))
+    assert [step["with"]["name"] for step in uploads] == [
+        "renderer-image-${{ github.run_attempt }}",
+        "renderer-rehearsal-NEVER_POST-${{ github.run_attempt }}",
+    ]
+    assert all(step["with"]["retention-days"] == "${{ env.RETENTION_DAYS }}" for step in uploads)
+
+
+@pytest.mark.parametrize("fault", [None, "wrong_renderer", "posting_allowed", "symlink"])
+def test_renderer_rehearsal_seal_binds_all_members(root, tmp_path, fault):
+    workflow = yaml.safe_load((root / ".github/workflows/renderer-rehearsal.yml").read_bytes())
+    job = workflow["jobs"]["rehearsal"]
+    seal = next(step["run"] for step in job["steps"] if step.get("name") == "Seal and verify the cohort")
+    renderer = {"sourceCommit": "a" * 40, "imageDigest": "sha256:" + "b" * 64}
+    image = tmp_path / "renderer-image"
+    image.mkdir()
+    (image / "renderer-source.json").write_text(json.dumps(renderer), encoding="utf-8")
+    cohort = tmp_path / "cohort"
+    cohort.mkdir()
+    index = cohort / "rehearsal-index.json"
+    index.write_text(json.dumps({
+        "status": "NEVER_POST",
+        "synthetic": True,
+        "postingAuthorized": fault == "posting_allowed",
+        "renderer": {} if fault == "wrong_renderer" else renderer,
+        "runId": 123,
+        "runAttempt": 2,
+    }), encoding="utf-8")
+    clip = cohort / "case" / "candidate.mp4"
+    clip.parent.mkdir()
+    if fault == "symlink":
+        clip.symlink_to(image / "renderer-source.json")
+    else:
+        clip.write_bytes(b"synthetic media placeholder")
+
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", seal], cwd=cohort,
+        env={**os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"},
+        capture_output=True, text=True, timeout=10,
+    )
+    sums = cohort / "SHA256SUMS.txt"
+    if fault:
+        assert result.returncode != 0
+        assert not sums.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert sums.read_text(encoding="ascii").splitlines() == [
+            f"{sha256(path.read_bytes()).hexdigest()}  {path.relative_to(cohort).as_posix()}"
+            for path in (clip, index)
+        ]
+
+
 def test_full_ci_installs_pinned_ffmpeg_once_per_consumer(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     consumers = {
