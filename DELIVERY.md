@@ -1,4 +1,4 @@
-Follows engineering standard r51.
+Follows engineering standard r53.
 
 # BalootX delivery
 
@@ -235,6 +235,25 @@ The [viewer-seat workflow](.github/workflows/viewer-seat-proof.yml) can run the 
 - Qualify the route with one scheduled or approved manual server run that exits zero and reports `qaStatus: PASS` in `shadow-day.json`. Record its exit status, both `NEVER_POST` outputs and the verified `SHA256SUMS.txt`. Exact media QA and the approved clip release gate still control publication.
 - The clip gate keeps its audit rows in a private evidence store. Each row records the gate and ledger hashes.
 - Require independent media QA, [engine-interest and viewer-seat proof](docs/RESEARCH_SCENARIO_V4.md#engine-interest-v1), the [approved clip presentation](DESIGN.md#rendered-clips), caption policy and a current per-platform publication history. Hold a failing or unverified clip and record the reason.
+
+### Scheduled shadow slot preparation
+
+Run the [shadow builder's slot command](scripts/build_nightly_shadow_day.py) in the offline receiving environment at each of the four times in the approved reference manifest. The schedule time zone is `UTC`. Stage the dated nightly pick, its pool and the matching `PASS` shadow day before the first slot. Supply the shadow `SHA256SUMS.txt` digest from the trusted receiving handoff. Keep those inputs read-only, with stable paths, for the day. Use the same pinned gate, policy, caption and location inputs as the shadow builder and mount the current canonical ledger read-only.
+
+```sh
+python -B -m scripts.build_nightly_shadow_day \
+  --prepare-slot "$SLOT_UTC" --deadline-utc "$DEADLINE_UTC" \
+  --day-index "$DAY_INDEX" --pick "$PICK" \
+  --shadow-day "$SHADOW_DAY" --shadow-seal-sha "$SHADOW_SEAL_SHA" \
+  --reference "$REFERENCE" --reference-sha "$REFERENCE_SHA" \
+  --ledger "$LEDGER" --caption-pool "$CAPTION_POOL" \
+  --gate "$GATE" --policy "$POLICY" --locations "$LOCATIONS" \
+  --locations-sha "$LOCATIONS_SHA" --output "$SLOT_RECORDS"
+```
+
+Use the same pre-created private `SLOT_RECORDS` directory across runs. The command verifies the pick against the shadow day's ledger digest, then screens the slot's primary and reserves against current canonical history and checks that history again before writing. `PREPARED` binds the exact clip digest, slot, branch and evidence. `SKIP` records the no-post reason. `UNKNOWN` covers unverified inputs or history and an exceeded deadline. A repeated invocation reads the existing record for that UTC slot, including an `UNKNOWN`. JSON logs identify the run and slot. `PREPARED` and `SKIP` exit zero. `UNKNOWN` and failures to write a record exit nonzero.
+
+Every record carries `NEVER_POST`, `submissionAttempts: 0` and `gateStatus: STANDING_ADMISSION_AT_HANDOFF`. The operator handoff runs standing admission with the slot-bound release packet, independent media QA approval and fresh Studio predecessor evidence.
 
 ### Manual render kickoff
 

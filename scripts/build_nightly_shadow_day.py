@@ -4,16 +4,20 @@ import argparse
 from datetime import UTC, datetime
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from uuid import uuid4
 
 from baloot_platform.research.slot_sequencer import (
     PlanError,
     SLOT_COUNT,
+    pinned_bytes,
     require,
     simulated_post,
+    write_handoff,
 )
 from baloot_platform.video.render_bundle import (
     APPROVED_V4_NOTICE_SENTENCE_SHA256,
@@ -35,7 +39,16 @@ from scripts.pick_nightly_candidates import (
     load_nightly_gate,
     nightly_gate_inputs,
     verify_handoff,
+    verified_seal,
 )
+
+
+COMBINATIONS = "SLOT-COMBINATION-CHECKS.json"
+SHADOW_DAY = "shadow-day.json"
+
+
+def utc_text(stamp):
+    return stamp.isoformat().replace("+00:00", "Z")
 
 
 def checked_slots(reference):
@@ -47,7 +60,12 @@ def checked_slots(reference):
         and len({t.date() for t in times}) == 1,
         "INVALID_REFERENCE_SLOTS",
     )
-    return [value.isoformat().replace("+00:00", "Z") for value in times]
+    return [utc_text(value) for value in times]
+
+
+def read_slots(reference, digest):
+    raw = pinned_bytes(reference, digest, "REFERENCE_SLOT_DIGEST_MISMATCH")
+    return checked_slots(json.loads(raw))
 
 
 def check_presentation(bundle):
@@ -152,12 +170,7 @@ def verify_clip(directory, candidate, source):
     }
 
 
-def combination_checks(
-    gate, live, records, candidates, captions, slots, primaries, reserves
-):
-    known, last_eight, _, forbidden, chronology, unresolved = live
-    checks = []
-    complete_paths = 0
+def candidates_in_ledger(records, candidates, choices):
     history_keys = {
         "exactStateId": "exactStateId",
         "dealHash": "dealHash",
@@ -165,19 +178,76 @@ def combination_checks(
         "artifactSha256": "mediaSha256",
         "visibleOpenerSha256": "visibleOpenerSha256",
     }
-    clip_expected = {}
-    for choice in primaries + reserves:
+    found = set()
+    for choice in choices:
         clip_id = choice["id"]
         binding = candidate_binding(candidates[clip_id], "")
-        evidence = [
-            row
+        if any(
+            row.get(key) == binding[value]
             for row in records
-            if any(
-                row.get(key) == binding[value] for key, value in history_keys.items()
-            )
+            for key, value in history_keys.items()
+        ):
+            found.add(clip_id)
+    return found
+
+
+def screen_slot(gate, live, candidates, captions, primary, reserves, prior=()):
+    known, last_eight, _, forbidden, chronology, _ = live
+    simulated = [post for _, post in prior]
+    actual = [*known, *simulated]
+    projected = [*chronology, *((time, time, post) for time, post in prior)]
+    latest, _ = gate.variety_windows(projected)
+    used = last_eight | {post["captionSha256"] for post in simulated}
+    caption = primary["captionSha256"]
+    outcomes = {}
+    for choice in (primary, *reserves):
+        key = choice["id"]
+        binding = candidate_binding(candidates[key], caption)
+        reasons, variety = gate.check_history(
+            actual, used, latest, forbidden, binding, projected
+        )
+        parts = candidates[key]["scorecard"]["parts"]
+        reasons += gate.check_score(
+            sum(value for tag, value in parts.items() if tag != "V"),
+            variety,
+            parts["D"],
+            parts["S"],
+        )
+        if key != primary["id"] and choice["mechanism"] == primary["mechanism"]:
+            reasons.append("FALLBACK_MATCHES_PRIMARY_MECHANISM")
+        caption_reasons = [
+            reason for reason in reasons if reason == "RECENT_CAPTION_REPEAT"
         ]
-        require(not evidence, "SHADOW_CLIP_IN_CANONICAL_LEDGER")
-        clip_expected[clip_id] = {"canonicalLedgerNeverPosted": "PASS"}
+        if caption not in captions:
+            caption_reasons.append("CAPTION_POOL_OR_RETIRED_PHRASE")
+        policy_reasons = [
+            reason for reason in reasons if reason != "RECENT_CAPTION_REPEAT"
+        ]
+        outcomes[key] = {
+            "status": "HOLD" if policy_reasons or caption_reasons else "PASS",
+            "reasons": policy_reasons + caption_reasons,
+            "captionSha256": caption,
+            "captionCheck": "HOLD" if caption_reasons else "PASS",
+            "policyCCheck": "HOLD" if policy_reasons else "PASS",
+            "policyCVariety": float(variety),
+        }
+    return outcomes
+
+
+def combination_checks(
+    gate, live, records, candidates, captions, slots, primaries, reserves
+):
+    known, _, _, _, _, unresolved = live
+    checks = []
+    complete_paths = 0
+    choices = primaries + reserves
+    require(
+        not candidates_in_ledger(records, candidates, choices),
+        "SHADOW_CLIP_IN_CANONICAL_LEDGER",
+    )
+    clip_expected = {
+        choice["id"]: {"canonicalLedgerNeverPosted": "PASS"} for choice in choices
+    }
 
     def scenarios(index, prior):
         nonlocal complete_paths
@@ -188,46 +258,12 @@ def combination_checks(
         primary = primaries[index]
         stamp = datetime.fromisoformat(slot)
         simulated = [post for _, post in prior]
-        actual = [*known, *simulated]
-        projected = [*chronology, *((time, time, post) for time, post in prior)]
-        latest, _ = gate.variety_windows(projected)
-        used = last_eight | {post["captionSha256"] for post in simulated}
-        outcomes = {}
+        outcomes = screen_slot(gate, live, candidates, captions, primary, reserves, prior)
         eligible = []
-        caption = primary["captionSha256"]
         for choice in (primary, *reserves):
             key = choice["id"]
-            binding = candidate_binding(candidates[key], caption)
-            reasons, variety = gate.check_history(
-                actual, used, latest, forbidden, binding, projected
-            )
-            parts = candidates[key]["scorecard"]["parts"]
-            reasons += gate.check_score(
-                sum(value for tag, value in parts.items() if tag != "V"),
-                variety,
-                parts["D"],
-                parts["S"],
-            )
-            if key != primary["id"] and choice["mechanism"] == primary["mechanism"]:
-                reasons.append("FALLBACK_MATCHES_PRIMARY_MECHANISM")
-            caption_reasons = [
-                reason for reason in reasons if reason == "RECENT_CAPTION_REPEAT"
-            ]
-            if caption not in captions:
-                caption_reasons.append("CAPTION_POOL_OR_RETIRED_PHRASE")
-            policy_reasons = [
-                reason for reason in reasons if reason != "RECENT_CAPTION_REPEAT"
-            ]
-            reasons = policy_reasons + caption_reasons
-            outcomes[key] = {
-                "status": "HOLD" if reasons else "PASS",
-                "reasons": reasons,
-                "captionSha256": caption,
-                "captionCheck": "HOLD" if caption_reasons else "PASS",
-                "policyCCheck": "HOLD" if policy_reasons else "PASS",
-                "policyCVariety": float(variety),
-            }
-            if not reasons:
+            if outcomes[key]["status"] == "PASS":
+                binding = candidate_binding(candidates[key], primary["captionSha256"])
                 b = {**binding, "account": "shadow", "slotUtc": slot}
                 route = SimpleNamespace(binding=b, mechanism=choice["mechanism"])
                 eligible.append(simulated_post(gate, route, str(9 * 10**18 + index)))
@@ -291,6 +327,204 @@ def day_qa_blockers(combinations, policy):
     return reasons
 
 
+def verified_shadow(directory, seal_sha):
+    seal = pinned_bytes(directory / SEAL, seal_sha, "SHADOW_SEAL_DIGEST_MISMATCH")
+    paths = verified_seal(directory, seal)
+    day = json.loads(
+        pinned_bytes(directory / SHADOW_DAY, paths[SHADOW_DAY], "SHADOW_DAY_CHANGED")
+    )
+    checks = json.loads(
+        pinned_bytes(directory / COMBINATIONS, paths[COMBINATIONS], "SHADOW_COMBINATIONS_CHANGED")
+    )
+    require(
+        day["schemaVersion"] == 1
+        and day["status"] == checks["status"] == "NEVER_POST"
+        and day["postingAuthorized"] is checks["postingAuthorized"] is False
+        and day["qaStatus"] == "PASS"
+        and day["qaBlockingReasons"] == []
+        and day["slotCombinationChecks"] == {"file": COMBINATIONS, "sha256": paths[COMBINATIONS]}
+        and not day_qa_blockers(checks, day["qa"]),
+        "SHADOW_QA_UNVERIFIED",
+    )
+    return day, checks, paths
+
+
+def slot_decision(args, slot, deadline):
+    slots = read_slots(args.reference, args.reference_sha)
+    require(slot in slots, "SLOT_NOT_IN_REFERENCE")
+    day, checks, paths = verified_shadow(args.shadow_day, args.shadow_seal_sha)
+    pick = json.loads(
+        pinned_bytes(args.pick, day["pickSha256"], "SHADOW_PICK_DIGEST_MISMATCH")
+    )
+    gate, bound_inputs = load_nightly_gate(args)
+    inputs, private_path, gate_binding = nightly_gate_inputs(gate, args.ledger, bound_inputs)
+    _, index, candidates = verify_handoff(
+        args.pick, pick, day["ledgerSha256"], gate.CAPTION_POOL_SHA,
+        day_indices=(args.day_index,), gate_binding=gate_binding,
+    )
+    primaries, reserves = pick["days"][args.day_index], pick["fallbacks"]
+    require(
+        day["slots"] == planned_slots(slots, primaries)
+        and day["reserves"] == reserves
+        and day["referenceSlotManifestSha256"] == args.reference_sha
+        and (day["runId"], day["sourceCommit"]) == (index["runId"], index["sourceCommit"])
+        and checks["primaryPlan"] == [choice["id"] for choice in primaries]
+        and all(day[key] == checks[key] == pick[key] for key in (
+            "poolSealSha256", "ledgerSha256", "captionPoolSha256",
+        ))
+        and all(
+            day["qa"][key]["videoSha256"] == candidates[key]["video"]["sha256"] == paths[f"{key}.mp4"]
+            for key in (choice["id"] for choice in primaries + reserves)
+        ),
+        "SHADOW_SLOT_BINDING_MISMATCH",
+    )
+
+    observed = datetime.now(UTC)
+    require(observed < deadline, "SLOT_PREPARATION_DEADLINE_EXCEEDED")
+    ledger_bytes = args.ledger.read_bytes()
+    ledger_sha = sha256(ledger_bytes).hexdigest()
+    ledger = gate.parse(ledger_bytes)
+    live = history(gate, ledger, observed, inputs)
+    require(not live[-1], "LEDGER_HISTORY_UNRESOLVED")
+    evidence = {
+        "pickSha256": day["pickSha256"],
+        "poolSealSha256": pick["poolSealSha256"],
+        "referenceSha256": args.reference_sha,
+        "shadowSealSha256": args.shadow_seal_sha,
+        "shadowDaySha256": paths[SHADOW_DAY],
+        "slotCombinationChecksSha256": paths[COMBINATIONS],
+        "ledgerSha256": ledger_sha,
+        "captionPoolSha256": gate.CAPTION_POOL_SHA,
+        **gate_binding,
+    }
+    captions = approved_captions(gate, inputs, args.caption_pool, private_path)
+    clip = select_live_clip(
+        gate, live, ledger["records"], candidates, captions, slot,
+        primaries[slots.index(slot)], reserves,
+    )
+    pinned_bytes(args.ledger, ledger_sha, "LEDGER_CHANGED_DURING_PREPARATION")
+    return {**clip, "evidence": evidence, "historyObservedAtUtc": utc_text(observed)}
+
+
+def select_live_clip(gate, live, records, candidates, captions, slot, primary, reserves):
+    if any(
+        row["platform"] == "TikTok" and row.get("slotUtc")
+        and utc_text(datetime.fromisoformat(row["slotUtc"])) == slot
+        for row in live[0]
+    ):
+        return {"outcome": "SKIP", "branch": "NO_POST", "reason": "SLOT_ALREADY_POSTED"}
+    seen = candidates_in_ledger(records, candidates, (primary, *reserves))
+    outcomes = screen_slot(gate, live, candidates, captions, primary, reserves)
+    for choice in (primary, *reserves):
+        key = choice["id"]
+        if key not in seen and outcomes[key]["status"] == "PASS":
+            return {
+                "outcome": "PREPARED",
+                "branch": "PRIMARY" if choice is primary else "RESERVE",
+                "clipId": key,
+                "clipSha256": candidates[key]["video"]["sha256"],
+                "captionSha256": primary["captionSha256"],
+            }
+    return {"outcome": "SKIP", "branch": "NO_POST", "reason": "NO_POLICY_C_ELIGIBLE_CLIP"}
+
+
+def write_slot_record(args, destination, slot, deadline, run_id):
+    record = {
+        "schemaVersion": 1,
+        "status": "NEVER_POST",
+        "postingAuthorized": False,
+        "submissionAttempts": 0,
+        "gateStatus": "STANDING_ADMISSION_AT_HANDOFF",
+        "scheduleTimeZone": "UTC",
+        "deduplicationKey": slot,
+        "slotUtc": slot,
+    }
+    if destination.exists():
+        prior = json.loads(destination.read_bytes())
+        require(
+            isinstance(prior, dict)
+            and all(prior.get(key) == value for key, value in record.items())
+            and prior.get("outcome") in {"PREPARED", "SKIP", "UNKNOWN"},
+            "INVALID_EXISTING_SLOT_RECORD",
+        )
+        return prior, True
+    require(datetime.now(UTC) >= datetime.fromisoformat(slot), "SLOT_NOT_DUE")
+    try:
+        require(datetime.now(UTC) < deadline, "SLOT_PREPARATION_DEADLINE_EXCEEDED")
+        decision = slot_decision(args, slot, deadline)
+        require(datetime.now(UTC) < deadline, "SLOT_PREPARATION_DEADLINE_EXCEEDED")
+    except PlanError as error:
+        decision = {"outcome": "UNKNOWN", "reason": error.reason.split()[0]}
+    except (Rejected, ValueError, OSError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):
+        decision = {"outcome": "UNKNOWN", "reason": "INPUT_OR_HISTORY_UNVERIFIED"}
+    record.update(
+        decision,
+        runId=run_id,
+        deadlineUtc=utc_text(deadline),
+        recordedAtUtc=utc_text(datetime.now(UTC)),
+    )
+    write_handoff(destination, record)
+    return record, False
+
+
+def run_slot(args):
+    import fcntl
+
+    run_id = uuid4().hex
+    event = {
+        "event": "nightly_slot_preparation",
+        "runId": run_id,
+        "status": "NEVER_POST",
+        "submissionAttempts": 0,
+    }
+    try:
+        stamp = datetime.fromisoformat(args.prepare_slot)
+        deadline = datetime.fromisoformat(args.deadline_utc)
+        require(
+            stamp.tzinfo == deadline.tzinfo == UTC and stamp < deadline,
+            "INVALID_UTC_SLOT_DEADLINE",
+        )
+        slot = event["slotUtc"] = utc_text(stamp)
+        output = args.output.resolve(strict=True)
+        require(
+            output.is_dir() and not any((parent / ".git").exists() for parent in (output, *output.parents)),
+            "PRIVATE_SLOT_RECORD_DIRECTORY_REQUIRED",
+        )
+        destination = output / f"{slot.replace(':', '')}.json"
+        directory = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            record, reused = write_slot_record(args, destination, slot, deadline, run_id)
+        finally:
+            os.close(directory)
+        event.update(outcome=record["outcome"], reason=record.get("reason"), reused=reused)
+    except PlanError as error:
+        event.update(outcome="UNKNOWN", reason=error.reason)
+    except BlockingIOError:
+        event.update(outcome="UNKNOWN", reason="SLOT_PREPARATION_IN_PROGRESS")
+    except (ValueError, OSError):
+        event.update(outcome="UNKNOWN", reason="SLOT_RECORD_UNAVAILABLE")
+    print(json.dumps(event, sort_keys=True))
+    return int(event["outcome"] == "UNKNOWN")
+
+
+def approved_captions(gate, inputs, caption_pool, private_path):
+    captions = gate.parse(inputs.read(caption_pool, gate.CAPTION_POOL_SHA))
+    private = gate.parse(inputs.read(private_path, gate.PRIVATE_SHA))
+    return {
+        row["sha256"]
+        for row in captions["captions"]
+        if not gate.check_caption(row["text"], private, captions)
+    }
+
+
+def planned_slots(slots, primaries):
+    return [
+        {"slotUtc": slot, **{key: row[key] for key in ("id", "mechanism", "captionSha256")}}
+        for slot, row in zip(slots, primaries, strict=True)
+    ]
+
+
 def build_day(
     pick_path,
     ledger,
@@ -308,26 +542,13 @@ def build_day(
         and not any((parent / ".git").exists() for parent in (output, *output.parents)),
         "FRESH_PRIVATE_SHADOW_DIRECTORY_REQUIRED",
     )
-    reference_raw = reference.read_bytes()
-    require(
-        sha256(reference_raw).hexdigest() == reference_sha,
-        "REFERENCE_SLOT_DIGEST_MISMATCH",
-    )
-    reference_plan = json.loads(reference_raw)
-    slots = checked_slots(reference_plan)
+    slots = read_slots(reference, reference_sha)
     inputs, private_path, gate_binding = nightly_gate_inputs(gate, ledger, bound_inputs)
     ledger_raw = ledger.read_bytes()
     ledger_digest = sha256(ledger_raw).hexdigest()
     ledger_value = gate.parse(ledger_raw)
     live = history(gate, ledger_value, datetime.now(UTC), inputs)
-    captions_raw = inputs.read(caption_pool, gate.CAPTION_POOL_SHA)
-    captions = gate.parse(captions_raw)
-    private = gate.parse(inputs.read(private_path, gate.PRIVATE_SHA))
-    approved = {
-        row["sha256"]
-        for row in captions["captions"]
-        if not gate.check_caption(row["text"], private, captions)
-    }
+    approved = approved_captions(gate, inputs, caption_pool, private_path)
     pick_raw = pick_path.read_bytes()
     pick = json.loads(pick_raw)
     pool, index, candidates = verify_handoff(
@@ -382,10 +603,10 @@ def build_day(
             "SHADOW_INPUT_CHANGED",
         )
         combinations_receipt = write_json(
-            day / "SLOT-COMBINATION-CHECKS.json", combinations
+            day / COMBINATIONS, combinations
         )
         write_json(
-            day / "shadow-day.json",
+            day / SHADOW_DAY,
             {
                 "schemaVersion": 1,
                 "status": "NEVER_POST",
@@ -402,15 +623,7 @@ def build_day(
                 "qaBlockingReasons": blockers,
                 "pickSha256": sha256(pick_raw).hexdigest(),
                 "referenceSlotManifestSha256": reference_sha,
-                "slots": [
-                    {
-                        "slotUtc": slot,
-                        "id": row["id"],
-                        "mechanism": row["mechanism"],
-                        "captionSha256": row["captionSha256"],
-                    }
-                    for slot, row in zip(slots, primaries, strict=True)
-                ],
+                "slots": planned_slots(slots, primaries),
                 "reserves": [
                     {"id": row["id"], "mechanism": row["mechanism"]} for row in reserves
                 ],
@@ -445,9 +658,21 @@ def main():
     parser.add_argument("--locations", type=Path)
     parser.add_argument("--locations-sha")
     parser.add_argument("--day-index", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--prepare-slot", metavar="SLOT_UTC")
+    parser.add_argument("--deadline-utc")
+    parser.add_argument("--shadow-day", type=Path)
+    parser.add_argument("--shadow-seal-sha")
     args = parser.parse_args()
     if (args.locations is None) != (args.locations_sha is None):
         parser.error("--locations and --locations-sha must be used together")
+    slot_args = (args.prepare_slot, args.deadline_utc, args.shadow_day, args.shadow_seal_sha)
+    if any(value is not None for value in slot_args):
+        if not all(slot_args) or args.locations is None:
+            parser.error(
+                "slot preparation requires --prepare-slot, --deadline-utc, --shadow-day, "
+                "--shadow-seal-sha and the offline gate locations"
+            )
+        return run_slot(args)
     try:
         gate, bound_inputs = load_nightly_gate(args)
         blockers = build_day(
