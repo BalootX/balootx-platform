@@ -1,4 +1,4 @@
-Follows engineering standard r51.
+Follows engineering standard r53.
 
 # BalootX delivery
 
@@ -237,6 +237,14 @@ The [viewer-seat workflow](.github/workflows/viewer-seat-proof.yml) can run the 
 - The clip gate keeps its audit rows in a private evidence store. Each row records the gate and ledger hashes.
 - Require independent media QA, [engine-interest and viewer-seat proof](docs/RESEARCH_SCENARIO_V4.md#engine-interest-v1), the [approved clip presentation](DESIGN.md#rendered-clips), caption policy and a current per-platform publication history. Hold a failing or unverified clip and record the reason.
 - The [account-health guard](src/baloot_platform/publishing/account_health.py) reads all required sources at admission and after acknowledgement. Before submit it requires a fresh admission and verifies the current committed upload document. Its runtime needs qualified read-only observations, independent state custody, signature verification and a verified alert receipt route. Witness each checkpoint before reading. A ready pre-submit checkpoint stays open until its verified acknowledgement. Recover unfinished work to a hold before a fresh admission and retry pending alerts from the last witnessed state. A post-acknowledgement hold blocks future slots while preserving the confirmed outcome.
+
+### Browser publication cutoff
+
+Render the [cutoff init script](src/baloot_platform/publishing/cutoff_guard.py) from the verified handoff's `deadline_utc` and the configured uncertainty margin in milliseconds. Register it with `page.addInitScript` on the owned page before navigating, ahead of page event handlers. Use a fresh page for a different deadline. The script re-runs in each new document, including child frames.
+
+Run the [handshake collector](src/baloot_platform/publishing/cutoff_handshake.js) in the Playwright host with the live target, expected guard version and SHA-256 of the canonical ASCII deadline. It enumerates frames independently and reads each document's identity and guard state. Hold if the read times out, the handshake is missing, or the nonempty expected and armed frame sets differ. Read it again at the host authorization boundary for each press and release.
+
+Read `window.__balootCutoffGuard.observations()` from the same documents after dispatch. `NEAR_CUTOFF` or lost observations after a possible press mean `UNKNOWN` and read-only reconciliation. Chrome can still receive a native event. The guard checks its arrival at the page and stops expired activation before subsequent page handlers. The [hosted synthetic browser spec](src/baloot_platform/service/foundry_dashboard/e2e/publishing_cutoff.spec.ts) exercises this boundary.
 
 ### Manual render kickoff
 
