@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,38 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 FILE_SAFETY_SECONDS = 840.0
 FAST_SHARDS = 3
+LANE_MARKERS = {
+    "posix": {"requires_windows", "requires_capped_windows", "requires_private_inputs"},
+    "nt": {"requires_posix", "requires_capped_windows", "requires_private_inputs"},
+}
+
+
+def reject_failure_lists(root: Path) -> None:
+    for path in sorted((root / "ci").rglob("*")):
+        if (path.is_file() and path.suffix in {".json", ".toml", ".txt", ".yaml", ".yml"}
+                and re.search(r"skip|xfail|(?:known|expected)[_-]fail|quarantine", path.stem, re.I)
+                and path.relative_to(root).as_posix() != "ci/flaky-quarantine.json"):
+            raise ValueError(f"CI has only one failure list: remove {path.relative_to(root)}")
+
+
+def lane_deselections(root: Path, file: str, system: str) -> set[str]:
+    """Read platform and input prerequisites from the test declarations."""
+    markers = {f"pytest.mark.{name}" for name in LANE_MARKERS[system]}
+
+    def in_scope(statements, prefix):
+        for statement in statements:
+            if isinstance(statement, ast.ClassDef):
+                yield from in_scope(statement.body, f"{prefix}{statement.name}::")
+            elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                ast.unparse(decorator) in markers for decorator in statement.decorator_list
+            ):
+                yield prefix + statement.name
+
+    return set(in_scope(ast.parse((root / file).read_bytes(), filename=file).body, file + "::"))
+
+
+def planned_deselections(nodes, selectors: set[str]) -> set[str]:
+    return {node for node in nodes if node.split("[", 1)[0] in selectors or node in selectors}
 
 
 def node_sharded_files(history: dict) -> set[str]:
@@ -98,12 +132,11 @@ def quarantine_nodes() -> set[str]:
     return set(flaky_quarantine.load())
 
 
-def validate_execution(execution: dict, expected_skips: dict | None = None, *, expected_deselections=(),
+def validate_execution(execution: dict, *, expected_deselections=(),
                        required_nodes=(), allow_quarantine: bool = False) -> dict:
     if (execution["exitstatus"] != 0 or execution["collectionIssues"]
             or sorted(execution["deselected"]) != sorted(expected_deselections)):
         raise ValueError("pytest failed, unexpectedly deselected tests, or skipped/failed collection")
-    expected_skips = expected_skips or {}
     nodes, reports = execution["collected"], execution["reports"]
     if not nodes or len(nodes) != len(set(nodes)) or set(nodes) != set(reports):
         raise ValueError("no tests executed or collected tests have no execution receipt")
@@ -113,40 +146,18 @@ def validate_execution(execution: dict, expected_skips: dict | None = None, *, e
     for node, phases in reports.items():
         if not phases:
             raise ValueError(f"incomplete test phases: {node}")
-        expected = ["setup", "teardown"] if phases[0]["outcome"] != "passed" else ["setup", "call", "teardown"]
-        if [event["phase"] for event in phases] != expected:
-            raise ValueError(f"incomplete or failed test phases: {node}")
         for event in phases:
             phase, outcome = event["phase"], event["outcome"]
             if event.get("xfail"):
                 raise ValueError(f"unexpected pytest xfail/xpass in {phase}: {node}")
             if outcome == "skipped":
-                if (node in required_nodes or phase not in {"setup", "call"}
-                        or expected_skips.get(node) != (phase, event.get("skipReason"))):
-                    raise ValueError(f"unexpected pytest skip in {phase}: {node}: {event.get('skipReason')}")
+                raise ValueError(f"unexpected pytest skip in {phase}: {node}: {event.get('skipReason')}")
             elif outcome != "passed" and not (allow_quarantine and quarantined_call(node, event)):
                 raise ValueError(f"incomplete or failed test phases: {node}")
+        if [event["phase"] for event in phases] != ["setup", "call", "teardown"]:
+            raise ValueError(f"incomplete or failed test phases: {node}")
     calls = sum(event["phase"] == "call" for phases in reports.values() for event in phases)
-    all_skipped = all(any(event["outcome"] == "skipped" for event in phases) for phases in reports.values())
-    if not calls and not all_skipped:
-        raise ValueError("no test call executed and tests were not all skipped")
-    return {"callCount": calls, "allSkipped": all_skipped}
-
-
-def expected_skip_phases(available: set[str], *, policy: Path | None = None) -> dict[str, tuple[str, str]]:
-    allowed = {}
-    policy = policy if policy is not None else ROOT / "ci/expected-pytest-skips.txt"
-    for line in policy.read_text(encoding="utf-8").splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        entry, separator, reason = line.partition(" # ")
-        phase, _, node = entry.partition(" ")
-        path, marker, test = node.partition("::")
-        if (not separator or not reason.strip() or path not in available or not marker or not test
-                or phase not in {"setup", "call"} or node in allowed):
-            raise ValueError("expected skips require unique repository test nodes, a phase, and a reason")
-        allowed[node] = phase, reason.strip()
-    return allowed
+    return {"callCount": calls}
 
 
 def schedule(files: list[str], history: dict) -> list[tuple[str, bool]]:
@@ -223,7 +234,6 @@ def run(
     if len(serial) != len(set(serial)) or not set(serial) <= available:
         raise ValueError("serial files must be unique repository test files")
     serial = set(serial)
-    allowed = expected_skip_phases(available)
     required_nodes = quarantine_nodes()
     allow_quarantine = os.environ.get("BALOOT_CI_FLAKY_QUARANTINE") == "1"
     planned = schedule(files, history)
@@ -264,7 +274,7 @@ def run(
         log = output / (Path(path).stem + ".log")
         execution = output / (Path(path).stem + ".execution.json")
         clear_outputs(execution, execution.with_suffix(".jsonl"), log)
-        evidence = {"callCount": 0, "allSkipped": False}
+        evidence = {"callCount": 0}
         error = None
         with tempfile.TemporaryDirectory(prefix="baloot-ci-", dir=os.environ.get("RUNNER_TEMP")) as runtime:
             env = isolated_environment(runtime)
@@ -274,6 +284,7 @@ def run(
                 env["COVERAGE_FILE"] = str(coverage_files[path])
                 python_args[:0] = ["-m", "coverage", "run", "--branch", "--source=src/baloot_platform"]
             env["BALOOT_PYTEST_FILE_BUDGET"] = "1" if work_file_budget(path, file_timeout, history) else "0"
+            selectors = lane_deselections(ROOT, path, os.name)
             with log.open("w", encoding="utf-8") as capture:
                 try:
                     if not file_timeout:
@@ -282,7 +293,8 @@ def run(
                         ["timeout", "--signal=TERM", "--kill-after=10s", str(file_timeout),
                          sys.executable, *python_args, "-q", "--override-ini=addopts=",
                          f"--override-ini=cache_dir={runtime}/pytest-cache", "--basetemp", f"{runtime}/tmp",
-                         "-p", "scripts.run_heavy_pytest", path],
+                         "-p", "scripts.run_heavy_pytest", path,
+                         *(f"--deselect={node}" for node in sorted(selectors))],
                         cwd=ROOT, env=env, stdout=capture, stderr=subprocess.STDOUT, check=False,
                         start_new_session=True,
                     )
@@ -290,11 +302,10 @@ def run(
                     if code in (0, 1):
                         try:
                             required = {node for node in required_nodes if node.split("::", 1)[0] == path}
-                            evidence = validate_execution(json.loads(execution.read_text(encoding="utf-8")),
-                                                          allowed, required_nodes=required,
-                                                          allow_quarantine=allow_quarantine)
-                            if evidence["callCount"] == 0:
-                                raise ValueError("zero call phases: no tests executed in file")
+                            receipt = json.loads(execution.read_text(encoding="utf-8"))
+                            expected = planned_deselections(receipt["collected"] + receipt["deselected"], selectors)
+                            evidence = validate_execution(receipt, expected_deselections=expected,
+                                                          required_nodes=required, allow_quarantine=allow_quarantine)
                         except (OSError, ValueError, KeyError, TypeError) as exc:
                             code, error = 1, f"invalid execution receipt: {exc}"
                             capture.write("\n" + error + "\n")
@@ -316,8 +327,6 @@ def run(
             receipt.write(json.dumps(result) + "\n")
         status = "PASS" if result["returncode"] == 0 else "FAIL"
         print(f"{status} {result['file']} ({result['seconds']}s, exit {result['returncode']})", flush=True)
-        if result["allSkipped"]:
-            print(f"ALL SKIPPED {result['file']}", flush=True)
         if status == "FAIL":
             print(f"::error file={result['file']}::exit {result['returncode']}; timeout={result['timedOut']}", flush=True)
             with (output / (Path(result["file"]).stem + ".log")).open("rb") as capture:
@@ -337,7 +346,6 @@ def run(
     failed = sum(row["returncode"] != 0 for row in results)
     resources["afterTests"] = resource_snapshot()
     (output / "resources.json").write_text(json.dumps(resources, indent=2) + "\n", encoding="utf-8")
-    print("All-skipped files: " + ", ".join(row["file"] for row in results if row["allSkipped"]), flush=True)
     print(f"{failed} of {len(results)} Python test files had unexpected failures", flush=True)
     if report_code_coverage and failed == 0:
         fragments = [str(path) for path in coverage_files.values() if path.is_file()]

@@ -74,18 +74,19 @@ def test_workspace_environment_override_is_used(tmp_path: Path) -> None:
     assert resolved.is_dir()
 
 
-def test_workspace_rejects_file_and_symlink(tmp_path: Path) -> None:
+def test_workspace_rejects_file(tmp_path: Path) -> None:
     verifier = _load_verifier()
     regular_file = tmp_path / "not-a-directory"
     regular_file.write_text("x", encoding="utf-8")
     with pytest.raises(verifier.ArchiveVerificationError):
         verifier.resolve_workspace_parent(str(regular_file), {})
 
+
+@pytest.mark.requires_posix
+def test_workspace_rejects_symlink(tmp_path: Path) -> None:
+    verifier = _load_verifier()
     link = tmp_path / "workspace-link"
-    try:
-        link.symlink_to(tmp_path, target_is_directory=True)
-    except OSError:
-        pytest.skip("directory symlinks are unavailable for this test user")
+    link.symlink_to(tmp_path, target_is_directory=True)
     with pytest.raises(verifier.ArchiveVerificationError):
         verifier.resolve_workspace_parent(str(link), {})
 

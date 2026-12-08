@@ -51,7 +51,7 @@ def _fixture(
         f"{path}::test_source_only" for path in verify_archive.SOURCE_ONLY_FILES
     })
     test_paths = [root / path for path in sorted(verify_archive.SOURCE_ONLY_FILES | {
-        test_file, verify_archive.PYTEST_CONFIG, "ci/expected-pytest-skips.txt",
+        test_file, verify_archive.PYTEST_CONFIG,
     })]
     for path in test_paths:
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -10,8 +10,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from ci.critical_review import pull_request_merge
 from ci import flaky_quarantine
+from ci.critical_review import POLICY_PATH, path_patterns, pull_request_merge
 from scripts.run_heavy_pytest import HEAVY_SHARDS, validate_union
 from scripts.run_isolated_pytest import fast_files, node_sharded_files, validate_shards
 
@@ -65,14 +65,10 @@ SDK_TESTS = {
     "tests/test_v20_protocol_ui_performance.py",
 }
 SDK_BUILD_INPUTS = {"sdk/go/go.mod", "sdk/go/go.sum", "sdk/typescript/tsconfig.json"}
-CI_TESTS = {
-    "tests/test_heavy_pytest.py", "tests/test_isolated_pytest.py",
-    "tests/test_repository_structure.py", "tests/test_media_render_artifact.py",
-    "tests/test_remotion_image_parity.py",
-    "tests/test_combined_finalist_policy_pilot.py", "tests/test_local_cpu_launcher.py",
-    "tests/test_v18_hitl_governance.py", "tests/test_v20_asan_verifier_portability.py", "tests/test_verifier_preflight.py",
-    "tests/test_v8_identity_sakka.py",
-}
+CI_CLASS = "repo-settings-branch-protection-and-release-gates"
+CI_TEST_PATHS = path_patterns(
+    json.loads((ROOT / POLICY_PATH).read_bytes())["classes"][CI_CLASS], CI_CLASS, POLICY_PATH,
+)
 
 
 def git(*args: str) -> bytes:
@@ -135,7 +131,7 @@ def scoped_plan(paths: set[str]) -> dict | None:
             sdk = True
             tests.update(SDK_TESTS)
         elif (re.fullmatch(r"tests/test_[a-zA-Z0-9_]+\.py", path)
-              and path not in CI_TESTS and not path.startswith("tests/test_ci_")):
+              and not any(pattern.fullmatch(path) for pattern in CI_TEST_PATHS)):
             changed_tests.add(path)
         else:
             return None

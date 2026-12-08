@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 from types import TracebackType
 
+from ci.critical_review import POLICY_PATH as CRITICAL_PATHS, PYTEST_MODULE, path_patterns
+
 ROOT = Path(__file__).resolve().parents[1]
 POLICY = "ci/flaky-quarantine.json"
 ENABLED = "BALOOT_CI_FLAKY_QUARANTINE"
@@ -33,10 +35,6 @@ _PROTECTED_NAME = re.compile(
     r"access|roles?|commit_screen|release_readiness|release_completeness)(?:$|[^a-z0-9])",
     re.IGNORECASE,
 )
-_CI_TEST = re.compile(
-    r"tests/test_(?:ci_\w+|repository_structure|media_render_artifact|heavy_pytest|isolated_pytest|local_cpu_launcher)\.py"
-)
-_SERVICE_BOUNDARIES = {"tests/test_mcp_builtin.py", "tests/test_v8_api_sakka.py"}
 _SUITE_FIELDS = {"body", "orelse", "finalbody", "handlers", "cases"}
 
 
@@ -63,9 +61,18 @@ def _enforcement_tests(root: Path) -> set[str]:
     return set(re.findall(r"\]\((tests/[^)]+\.py)(?:#[^)]+)?\)", table))
 
 
-def _runner_exclusions(root: Path) -> set[str]:
-    policy = (root / "ci/expected-pytest-skips.txt").read_text(encoding="utf-8")
-    return set(re.findall(r"^(?:setup|call) (.+?) # ", policy, re.MULTILINE))
+def protected_paths(root: Path, *, checkout: Path | None = None) -> set[str]:
+    checkout = root if checkout is None else checkout
+    config = json.loads((root / CRITICAL_PATHS).read_bytes())
+    critical = [
+        pattern for name, globs in config["classes"].items()
+        for pattern in path_patterns(globs, name, CRITICAL_PATHS)
+    ]
+    inventory = (file.relative_to(checkout).as_posix() for file in (checkout / "tests").glob("test_*.py"))
+    paths = {path for path in inventory if any(pattern.fullmatch(path) for pattern in critical)}
+    for workflow in (root / ".github/workflows").glob("*.y*ml"):
+        paths.update(match.decode("ascii") for match in PYTEST_MODULE.findall(workflow.read_bytes()))
+    return paths | _enforcement_tests(root)
 
 
 def _valid_reason(reason: dict) -> bool:
@@ -103,8 +110,7 @@ def load(root: Path = ROOT, *, checkout: Path | None = None, today: date | None 
         rows = document["tests"]
         if not isinstance(rows, list) or len(rows) > MAX_TESTS:
             raise ValueError(f"tests must be an array of at most {MAX_TESTS} entries")
-        protected = _enforcement_tests(root) | _SERVICE_BOUNDARIES if rows else set()
-        excluded = _runner_exclusions(root) if rows else set()
+        protected = protected_paths(root, checkout=checkout) if rows else set()
     except (OSError, ValueError) as exc:
         raise ValueError(f"{POLICY}: {exc}") from exc
 
@@ -117,8 +123,7 @@ def load(root: Path = ROOT, *, checkout: Path | None = None, today: date | None 
             match = _TEST_NODE.fullmatch(node) if isinstance(node, str) else None
             if not match or not (checkout / match["path"]).is_file() or node in entries:
                 raise ValueError("expected a unique, exact repository pytest node ID")
-            if (node in excluded or match["path"] in protected or _CI_TEST.fullmatch(match["path"])
-                    or _PROTECTED_NAME.search(node.split("[", 1)[0])):
+            if match["path"] in protected or _PROTECTED_NAME.search(node.split("[", 1)[0]):
                 raise ValueError(f"protected test: {node}")
             if not isinstance(row["bug"], str) or not ISSUE.fullmatch(row["bug"]):
                 raise ValueError("bug must link to a GitHub Bug issue")
@@ -173,9 +178,13 @@ def _site_path(scope, site):
         parent, field, siblings = parents[site]
         shape = _site_shape(site)
         equivalent = [node for node in siblings if type(node) is type(site) and _site_shape(node) == shape]
-        # The named edge identifies the branch. Counting matching siblings also
-        # invalidates old signatures if an ambiguous, identical sibling is removed.
-        path.append((field, shape, equivalent.index(site), len(equivalent)))
+        # Ordinals identify repeated sites only while their surrounding suite is
+        # unchanged. AST dumps include branch contents but omit source locations.
+        context = (
+            [ast.dump(node) if isinstance(node, ast.AST) else node for node in siblings]
+            if len(equivalent) > 1 else []
+        )
+        path.append((field, shape, equivalent.index(site), context))
         site = parent
     return path
 

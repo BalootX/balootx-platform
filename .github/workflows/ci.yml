@@ -116,6 +116,8 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m pip install 'pytest>=8.3' 'PyYAML>=6.0' 'ruff>=0.11' 'jsonschema>=4.23'
+      - name: Enforce a single CI failure list
+        run: python -c 'from scripts.run_isolated_pytest import ROOT, reject_failure_lists; reject_failure_lists(ROOT)'
       - run: |
           ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py ci/flaky_quarantine.py ci/flaky_quarantine_evidence.py ci/pytest_quarantine.py
           python -m compileall -q src scripts sdk/python
@@ -1608,7 +1610,7 @@ jobs:
           fi
           [[ "$POLICY_BASE" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
           trusted=$(mktemp -d "$RUNNER_TEMP/quarantine.XXXXXX")
-          mkdir "$trusted/ci"
+          mkdir -p "$trusted/ci" "$trusted/.github/workflows"
           git cat-file blob "$GITHUB_SHA:ci/flaky-quarantine.json" > "$trusted/ci/flaky-quarantine.json"
           checker=ci/flaky_quarantine_evidence.py
           base_checker=$(git ls-tree --name-only "$POLICY_BASE" -- "$checker")
@@ -1616,9 +1618,14 @@ jobs:
             # Bootstrap requires an empty list until the checker lands on main.
             printf '{\n  "schemaVersion": 1,\n  "tests": []\n}\n' | cmp - "$trusted/ci/flaky-quarantine.json"
           else
-            for file in "$checker" ci/flaky_quarantine.py AGENTS.md ci/expected-pytest-skips.txt; do
+            for file in "$checker" ci/flaky_quarantine.py ci/critical_review.py ci/critical-paths.json AGENTS.md; do
               git cat-file blob "$POLICY_BASE:$file" > "$trusted/$file"
             done
+            git ls-tree -r --name-only "$POLICY_BASE" -- .github/workflows |
+              while IFS= read -r file; do
+                [[ "$file" == .github/workflows/*.yml || "$file" == .github/workflows/*.yaml ]] || continue
+                git cat-file blob "$POLICY_BASE:$file" > "$trusted/$file"
+              done
             git cat-file blob "$POLICY_BASE:ci/flaky-quarantine.json" > "$trusted/base-policy.json"
             python3 -I -S -B "$trusted/$checker" "$GITHUB_WORKSPACE" "$trusted/base-policy.json"
           fi

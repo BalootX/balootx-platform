@@ -54,7 +54,7 @@ def _require_execution(archive: bytes, name: str, node: str, outcome: str, signa
             raise ValueError("failed pytest call does not match reason.signature")
 
 
-def verify(entries: dict, repo: str) -> None:
+def verify(entries: dict, repo: str, *, admitted_at: datetime) -> None:
     for node, row in entries.items():
         try:
             for outcome in ("passed", "failed"):
@@ -77,9 +77,8 @@ def verify(entries: dict, repo: str) -> None:
                         or not 0 < size <= _MAX_RECEIPT_BYTES):
                     raise ValueError(f"artifact {artifact_id} is unavailable or does not belong to run {run_id}")
                 artifact_expiry = datetime.fromisoformat(artifact["expires_at"])
-                expiry = datetime.fromisoformat(row["expires"]).replace(tzinfo=UTC)
-                if artifact_expiry.tzinfo is None or artifact_expiry < expiry:
-                    raise ValueError(f"artifact {artifact_id} expires before the quarantine ends")
+                if artifact_expiry.tzinfo is None or artifact_expiry <= admitted_at:
+                    raise ValueError(f"artifact {artifact_id} was unavailable at admission")
                 data = api(f"{path}/zip", binary=True)
                 if len(data) != size or artifact["digest"] != "sha256:" + sha256(data).hexdigest():
                     raise ValueError(f"artifact {artifact_id} has the wrong size or digest")
@@ -96,7 +95,8 @@ def expiry_summary(entries: dict, today: date) -> str:
 
 
 def main(checkout: Path, base_policy: Path) -> None:
-    today = datetime.now(UTC).date()
+    now = datetime.now(UTC)
+    today = now.date()
     entries = flaky_quarantine.load(checkout=checkout, today=today)
     if expiry := expiry_summary(entries, today):
         print(expiry, end="")
@@ -108,7 +108,7 @@ def main(checkout: Path, base_policy: Path) -> None:
     if admissions:
         if not os.environ.get("GH_TOKEN"):
             raise ValueError("the CI read-only GitHub token is unavailable")
-        verify(admissions, os.environ["GITHUB_REPOSITORY"])
+        verify(admissions, os.environ["GITHUB_REPOSITORY"], admitted_at=now)
 
 
 if __name__ == "__main__":

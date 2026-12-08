@@ -684,27 +684,24 @@ def test_archive_verifier_rebuilds_and_requires_native_backend(root: Path):
 
 
 @pytest.mark.parametrize(
-    ("skip_reason", "status"),
-    [(None, "passed"), ("declared compatibility", "passed"), ("unexpected skip", "failed")],
+    ("marker", "status"),
+    [("", "passed"), ("@pytest.mark.requires_private_inputs\n", "passed"),
+     ("@pytest.mark.skip(reason='unexpected skip')\n", "failed")],
 )
 def test_archive_file_requires_fresh_expected_node_phases(
-    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_reason: str | None, status: str,
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker: str, status: str,
 ) -> None:
     clean_root = tmp_path / "extracted"
     (clean_root / "tests").mkdir(parents=True)
     (clean_root / "scripts").mkdir()
-    (clean_root / "ci").mkdir()
     for name in ("run_archive_pytest_file", "run_heavy_pytest", "run_isolated_pytest"):
         relative = f"scripts/{name}.py"
         shutil.copyfile(root / relative, clean_root / relative)
-    (clean_root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+    (clean_root / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\nmarkers = ["requires_private_inputs"]\n', encoding="utf-8",
+    )
     relative = "tests/test_repository_structure.py"
     node = f"{relative}::test_other"
-    (clean_root / "ci/expected-pytest-skips.txt").write_text(
-        f"setup {node} # declared compatibility\n", encoding="utf-8",
-    )
-    (clean_root / "ci/expected-archive-windows-pytest-skips.txt").write_text("", encoding="utf-8")
-    marker = f"@pytest.mark.skip(reason={skip_reason!r})\n" if skip_reason else ""
     (clean_root / relative).write_text(
         "import pytest\n"
         "def test_pass(): pass\n"
@@ -723,7 +720,10 @@ def test_archive_file_requires_fresh_expected_node_phases(
     assert check["status"] == status
     result, = check["results"]
     assert result["returnCode"] == 0
-    assert sorted(result["execution"]["deselected"]) == sorted(verify_archive.SOURCE_ONLY_NODES)
+    expected_deselected = verify_archive.SOURCE_ONLY_NODES | (
+        {node} if marker == "@pytest.mark.requires_private_inputs\n" else set()
+    )
+    assert set(result["execution"]["deselected"]) == expected_deselected
     if status == "passed":
         verify_archive.validate_archive_python_check(check, plan, binding, clean_root, str(clean_root))
     else:
@@ -731,7 +731,7 @@ def test_archive_file_requires_fresh_expected_node_phases(
 
 
 def test_archive_file_cannot_pass_without_a_new_execution_receipt(tmp_path, monkeypatch):
-    monkeypatch.setattr(verify_archive, "_archive_skip_phases", lambda *_args: {})
+    monkeypatch.setattr(verify_archive, "lane_deselections", lambda *_args: set())
     monkeypatch.setattr(verify_archive, "_run_complete", lambda *_args, **_kwargs: {
         "status": "passed", "returnCode": 0,
     })

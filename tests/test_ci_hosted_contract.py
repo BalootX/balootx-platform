@@ -1,10 +1,11 @@
 """Hosted workflow policy and its fail-closed producer contract."""
 import ast
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from hashlib import sha256
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
 from io import BytesIO
 from ipaddress import IPv4Address, IPv6Address
+from itertools import permutations
 import json
 import os
 from pathlib import Path
@@ -56,8 +57,12 @@ def quarantine_config(root, tmp_path):
     (tmp_path / "AGENTS.md").write_bytes((root / "AGENTS.md").read_bytes())
     policy = tmp_path / flaky_quarantine.POLICY
     policy.parent.mkdir()
-    skips = Path("ci/expected-pytest-skips.txt")
-    (tmp_path / skips).write_bytes((root / skips).read_bytes())
+    critical_paths = Path(critical_review.POLICY_PATH)
+    (tmp_path / critical_paths).write_bytes((root / critical_paths).read_bytes())
+    workflows = tmp_path / ".github/workflows"
+    workflows.mkdir(parents=True)
+    for workflow in (root / ".github/workflows").glob("*.y*ml"):
+        (workflows / workflow.name).write_bytes(workflow.read_bytes())
     (tmp_path / "tests").mkdir()
     (tmp_path / "pytest.ini").write_text("[pytest]\nmarkers = quarantine_protected\n", encoding="utf-8")
 
@@ -129,6 +134,7 @@ def test_flaky_quarantine_refuses_protected_names_and_project_enforcement(tmp_pa
     "tests/test_research_runtime_proposal_queue.py::test_parallel_queue_preserves_serial_data_hashes_and_closes_at_limit",
     "tests/test_research_ortools_nonplay_observation.py::test_project_disclosure_is_governed_and_path_dependent",
     "tests/test_observer_information_projection.py::test_runtime_rank_policy_is_optional_and_events_are_redacted",
+    "tests/test_scene_timeline.py::test_scene_rejects_hidden_or_future_information",
 ])
 def test_existing_protected_contracts_are_ineligible(root, tmp_path, quarantine_config, node):
     path, name = node.split("::")
@@ -138,14 +144,37 @@ def test_existing_protected_contracts_are_ineligible(root, tmp_path, quarantine_
         flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
 
 
-def capture_signature(root, source, **globals_):
+def test_all_critical_and_fixed_workflow_test_nodes_are_protected(root, tmp_path, quarantine_config):
+    protected = flaky_quarantine.protected_paths(root)
+    assert {
+        "tests/test_observer_information_projection.py", "tests/test_research_v4_observer_safety.py",
+        "tests/test_scene_timeline.py", "tests/test_local_cpu_launcher.py", "tests/test_package_resources.py",
+    } <= protected
+
+    def test_nodes(path, body):
+        for item in body:
+            if isinstance(item, ast.ClassDef) and item.name.startswith("Test"):
+                yield from test_nodes(f"{path}::{item.name}", item.body)
+            elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_"):
+                yield f"{path}::{item.name}"
+
+    for path in sorted(protected):
+        source = root / path
+        if source.is_file():
+            for node in test_nodes(path, ast.parse(source.read_bytes()).body):
+                quarantine_config([quarantine_row(node)])
+                with pytest.raises(ValueError, match="protected test"):
+                    flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
+
+
+def capture_signature(root, source, *, node=FLAKY_NODE, **globals_):
     path = root / "tests/test_example.py"
     path.write_text(source, encoding="utf-8")
     exec(compile(source, str(path), "exec"), globals_)
     with pytest.raises((AssertionError, ValueError)) as failure:
-        globals_["test_example"]()
+        globals_[node.split("::")[-1]]()
     error = failure.value
-    signature = flaky_quarantine.failure_signature(error, FLAKY_NODE, error.__traceback__, root)
+    signature = flaky_quarantine.failure_signature(error, node, error.__traceback__, root)
     assert signature is not None
     return signature
 
@@ -166,6 +195,7 @@ def capture_signature(root, source, **globals_):
     (14, "usage_failure", 4, None, None),
     (15, "fail", 1, "failed", "call failed"),
     (14, "protected", 4, None, None),
+    (14, "observer_protected", 4, None, None),
     (14, "missing", 4, None, None),
     (15, "deselected", 4, None, None),
     (14, "invalid", 4, None, None),
@@ -173,7 +203,10 @@ def capture_signature(root, source, **globals_):
 def test_flaky_quarantine_pytest_execution(
     root, tmp_path, quarantine_config, monkeypatch, day, mode, exit_code, outcome, summary_status,
 ):
-    row = quarantine_row()
+    node = ("tests/test_scene_timeline.py::test_scene_rejects_hidden_or_future_information"
+            if mode == "observer_protected" else FLAKY_NODE)
+    test_file, test_name = node.split("::")
+    row = quarantine_row(node)
     if mode == "invalid":
         row.pop("bug")
     (tmp_path / "conftest.py").write_text(
@@ -202,7 +235,7 @@ def test_flaky_quarantine_pytest_execution(
         source += "raise RuntimeError('collection failure')\n"
     if mode == "protected":
         source += "@pytest.mark.quarantine_protected\n"
-    name = "test_other" if mode == "missing" else "test_example"
+    name = "test_other" if mode == "missing" else test_name
     source += f"def {name}():\n    with Path('calls').open('a') as calls:\n        calls.write('call\\n')\n"
     if mode == "call_skip":
         source += "    pytest.skip('call skip')\n"
@@ -215,7 +248,7 @@ def test_flaky_quarantine_pytest_execution(
     if mode in {"ordinary_failure", "deselected"}:
         source += "def test_other():\n    assert False, 'ordinary test failure'\n"
     quarantine_config([row])
-    (tmp_path / "tests/test_example.py").write_text(source, encoding="utf-8")
+    (tmp_path / test_file).write_text(source, encoding="utf-8")
     summary = tmp_path / "summary.md"
     receipt = tmp_path / "execution.json"
     env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")}
@@ -223,14 +256,15 @@ def test_flaky_quarantine_pytest_execution(
                BALOOT_CI_NODE_RECEIPT=str(receipt), **{flaky_quarantine.ENABLED: "1"})
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-qx", "-p", "ci.pytest_quarantine",
-         "-p", "scripts.run_heavy_pytest", "tests/test_example.py",
+         "-p", "scripts.run_heavy_pytest", test_file,
          *(["--quarantine-nonexistent"] if mode == "usage_failure" else []),
          *(["-k", "test_other"] if mode == "deselected" else [])],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15,
     )
     assert result.returncode == exit_code, result.stdout + result.stderr
     if summary_status is None:
-        error = {"protected": "names a protected test", "missing": "were not collected",
+        error = {"protected": "names a protected test", "observer_protected": f"protected test: {node}",
+                 "missing": "were not collected",
                  "invalid": "entry 1", "deselected": "were deselected", "collection_failure": "collection failure",
                  "usage_failure": "unrecognized arguments: --quarantine-nonexistent"}
         assert error[mode] in result.stdout + result.stderr
@@ -293,7 +327,7 @@ def test_quarantine_expiry_is_reported_without_any_collection(tmp_path, quaranti
     )
 
 
-def test_required_quarantine_receipts_reject_missing_calls_and_expected_skips():
+def test_required_quarantine_receipts_reject_missing_calls_and_skips():
     other = "tests/test_example.py::test_other"
     passing = [{"phase": phase, "outcome": "passed", "xfail": False} for phase in ("setup", "call", "teardown")]
     receipt = {"exitstatus": 0, "collectionIssues": [], "deselected": [],
@@ -306,10 +340,8 @@ def test_required_quarantine_receipts_reject_missing_calls_and_expected_skips():
     receipt["reports"][FLAKY_NODE] = [
         {"phase": "setup", "outcome": "skipped", "xfail": False, "skipReason": "expected elsewhere"}, passing[2],
     ]
-    skips = {FLAKY_NODE: ("setup", "expected elsewhere")}
-    assert run_isolated_pytest.validate_execution(receipt, skips)["callCount"] == 1
     with pytest.raises(ValueError, match="unexpected pytest skip"):
-        run_isolated_pytest.validate_execution(receipt, skips, required_nodes=[FLAKY_NODE])
+        run_isolated_pytest.validate_execution(receipt, required_nodes=[FLAKY_NODE])
 
 
 def test_archive_release_verification_refuses_even_a_matching_quarantined_call(monkeypatch):
@@ -323,7 +355,7 @@ def test_archive_release_verification_refuses_even_a_matching_quarantined_call(m
     monkeypatch.setattr(run_isolated_pytest, "quarantined_call", lambda node, event: node == FLAKY_NODE and event == call)
     assert run_isolated_pytest.validate_execution(execution, allow_quarantine=True)["callCount"] == 1
     with pytest.raises(ValueError, match="failed test phases"):
-        verify_archive._validate_archive_file({"returnCode": 0, "execution": execution}, [FLAKY_NODE], {})
+        verify_archive._validate_archive_file({"returnCode": 0, "execution": execution}, [FLAKY_NODE], set())
     with pytest.raises(ValueError, match="failed test phases"):
         run_isolated_pytest.validate_execution(execution)
 
@@ -345,9 +377,14 @@ def test_quarantine_is_enabled_only_in_workflow_steps_that_schedule_listed_tests
 
 @pytest.mark.parametrize("fault", [
     None, "wrong_repo", "missing_run", "wrong_run", "unrelated_artifact", "wrong_node", "skipped_call", "bad_digest",
-    "two_passes", "wrong_signature", "absent_signature", "xfail", "short_retention",
+    "two_passes", "wrong_signature", "absent_signature", "xfail",
+    "retention_one_second_inside", "retention_at_cutoff", "retention_one_second_past",
 ])
 def test_flaky_run_links_require_exact_node_execution(monkeypatch, fault):
+    admitted_at = datetime(2026, 12, 14, 12, tzinfo=UTC)
+    seconds_left = {
+        "retention_one_second_inside": 1, "retention_at_cutoff": 0, "retention_one_second_past": -1,
+    }.get(fault, 86400)
     row = quarantine_row()
     reason = row["reason"]
     prefix = f"repos/{QUARANTINE_REPO}"
@@ -378,7 +415,7 @@ def test_flaky_run_links_require_exact_node_execution(monkeypatch, fault):
         path = f"{prefix}/actions/artifacts/{artifact_id}"
         responses[path] = {
             "id": artifact_id, "name": "python-fast-run-3.13-1", "expired": False, "size_in_bytes": len(raw),
-            "expires_at": "2026-12-14T23:59:59Z" if fault == "short_retention" else "2026-12-15T00:00:00Z",
+            "expires_at": (admitted_at + timedelta(seconds=seconds_left)).isoformat().replace("+00:00", "Z"),
             "digest": "sha256:" + ("0" * 64 if fault == "bad_digest" else sha256(raw).hexdigest()),
             "workflow_run": {"id": 9 if fault == "unrelated_artifact" else run_id},
         }
@@ -392,12 +429,12 @@ def test_flaky_run_links_require_exact_node_execution(monkeypatch, fault):
         return response
 
     monkeypatch.setattr(flaky_quarantine_evidence, "api", fake_api)
-    if fault:
-        message = "expires before the quarantine ends" if fault == "short_retention" else re.escape(FLAKY_NODE)
+    if fault and fault != "retention_one_second_inside":
+        message = "unavailable at admission" if seconds_left <= 0 else re.escape(FLAKY_NODE)
         with pytest.raises(ValueError, match=message):
-            flaky_quarantine_evidence.verify({FLAKY_NODE: row}, QUARANTINE_REPO)
+            flaky_quarantine_evidence.verify({FLAKY_NODE: row}, QUARANTINE_REPO, admitted_at=admitted_at)
     else:
-        flaky_quarantine_evidence.verify({FLAKY_NODE: row}, QUARANTINE_REPO)
+        flaky_quarantine_evidence.verify({FLAKY_NODE: row}, QUARANTINE_REPO, admitted_at=admitted_at)
 
 
 @pytest.mark.parametrize("changed", [False, True])
@@ -421,7 +458,11 @@ def test_receipt_expiry_does_not_gate_unchanged_or_expired_rows(tmp_path, monkey
     load = flaky_quarantine.load
     monkeypatch.setattr(flaky_quarantine, "load", lambda **kwargs: load(tmp_path, **kwargs))
     monkeypatch.setattr(flaky_quarantine_evidence, "datetime", FixedClock)
-    monkeypatch.setattr(flaky_quarantine_evidence, "verify", lambda entries, repo: verified.extend(entries))
+    def verify(entries, repo, *, admitted_at):
+        assert admitted_at == FixedClock.now(UTC)
+        verified.extend(entries)
+
+    monkeypatch.setattr(flaky_quarantine_evidence, "verify", verify)
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     monkeypatch.setenv("GITHUB_REPOSITORY", QUARANTINE_REPO)
     monkeypatch.delenv("GH_TOKEN", raising=False)
@@ -478,10 +519,36 @@ def test_flaky_signature_distinguishes_inline_calls_to_the_same_helper(tmp_path)
     assert not flaky_quarantine.covers_signature({"active": True, "reason": {"signature": left}}, right)
 
 
+def test_flaky_signature_cannot_transfer_when_equal_condition_branches_are_reordered(tmp_path):
+    (tmp_path / "tests").mkdir()
+
+    def signature(order, failing_backend, node=FLAKY_NODE):
+        source = (
+            "def verify(backend):\n"
+            "    if backend == failing_backend:\n"
+            "        raise ValueError('same failure')\n\n"
+            f"def {node.split('::')[-1]}():\n"
+        )
+        for backend in order:
+            source += f"    if enabled:\n        backend = {backend!r}\n        verify(backend)\n"
+        return capture_signature(tmp_path, source, node=node, enabled=True, failing_backend=failing_backend)
+
+    original = signature("abc", "a")
+    row = {"active": True, "reason": {"signature": original}}
+    for order in permutations("abc"):
+        for backend in "abc":
+            if backend != "a":
+                assert not flaky_quarantine.covers_signature(row, signature(order, backend))
+        other = signature(order, "a", "tests/test_example.py::test_other")
+        assert other["nodeid"] != original["nodeid"]
+        assert not flaky_quarantine.covers_signature(row, other)
+
+
 @pytest.mark.parametrize(("base_checker", "fault", "diagnostic"), [
     (True, None, None), (False, None, None), (False, "oversized", None),
     (True, "oversized", "at most 10"), (True, "etag", "protected test"),
-    (True, "enforcement", "protected test"), (True, "expiry", "14 days"), (True, "schema", "schemaVersion"),
+    (True, "enforcement", "protected test"), (True, "observer", "protected test"),
+    (True, "expiry", "14 days"), (True, "schema", "schemaVersion"),
 ])
 def test_quarantine_run_check_uses_protected_git_bytes(root, tmp_path, base_checker, fault, diagnostic):
     ci = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
@@ -500,10 +567,11 @@ def test_quarantine_run_check_uses_protected_git_bytes(root, tmp_path, base_chec
     policy = workspace / flaky_quarantine.POLICY
     policy.parent.mkdir()
     policy.write_text('{\n  "schemaVersion": 1,\n  "tests": []\n}\n', encoding="utf-8")
-    helpers = ("ci/flaky_quarantine_evidence.py", "ci/flaky_quarantine.py")
-    authority = ("AGENTS.md", "ci/expected-pytest-skips.txt")
+    helpers = ("ci/flaky_quarantine_evidence.py", "ci/flaky_quarantine.py", "ci/critical_review.py")
+    authority = ("AGENTS.md", critical_review.POLICY_PATH, ".github/workflows/ci.yml")
     if base_checker:
         for path in helpers + authority:
+            (workspace / path).parent.mkdir(parents=True, exist_ok=True)
             (workspace / path).write_bytes((root / path).read_bytes())
     git("add", ".")
     git("commit", "-qm", "protected main")
@@ -511,10 +579,12 @@ def test_quarantine_run_check_uses_protected_git_bytes(root, tmp_path, base_chec
     for path in helpers:
         (workspace / path).write_text("raise SystemExit('candidate checker ran')\n", encoding="utf-8")
     for path in authority:
+        (workspace / path).parent.mkdir(parents=True, exist_ok=True)
         (workspace / path).write_text("candidate data\n", encoding="utf-8")
     nodes = {
         "etag": "tests/test_configuration_draft_governance.py::test_sqlite_draft_patch_uses_etag_and_keeps_published_immutable",
         "enforcement": "tests/test_package_resources.py::test_example",
+        "observer": "tests/test_scene_timeline.py::test_scene_rejects_hidden_or_future_information",
     }
     if fault:
         node = nodes.get(fault, FLAKY_NODE)
@@ -1693,7 +1763,7 @@ def review_history(tmp_path, monkeypatch, root):
     ("scripts/render-kickoff.schema.json", None, False, (), False, "needs a VERDICT"),
     ("ci/critical-paths.json", None, False, (), False, "needs a VERDICT"),
     ("ci/critical_review.py", None, False, (), False, "needs a VERDICT"),
-    ("ci/expected-pytest-skips.txt", None, False, (), False, "needs a VERDICT"),
+    ("ci/flaky-quarantine.json", None, False, (), False, "needs a VERDICT"),
     ("ci/flaky-quarantine.json", "README.md", False, ("VERDICT: GO {reviewed}",), False, "naming the current head"),
     ("ci/flaky-quarantine.json", "README.md", False, ("VERDICT: GO {head}",), False, None),
     ("README.md", None, False, (), False, None),
@@ -3486,6 +3556,7 @@ def test_tier3_api_failure_never_yields_evidence(monkeypatch, failure):
     os.name == "nt", reason="hosted producer uses Linux Bash and Docker"
 )
 @pytest.mark.parametrize("final_state", ["running healthy", "exited starting"])
+@pytest.mark.requires_posix
 def test_dev_runtime_waits_for_startup_before_using_the_published_port(
     root, tmp_path, final_state
 ):
@@ -3959,8 +4030,7 @@ def test_address_sanitizer_requires_both_verifier_nodes_against_its_build(root):
         "test_bounded_sanitizer_runner_caps_repeated_output",
         "test_preflight_lane_timeout_is_bounded_and_configurable",
     }
-    skips = (root / "ci/expected-pytest-skips.txt").read_text(encoding="utf-8")
-    assert all(node not in ordinary_nodes and node not in skips for node in nodes)
+    assert all(node not in ordinary_nodes for node in nodes)
 
 
 def test_configured_asan_build_rejects_missing_artifacts(tmp_path, monkeypatch):
@@ -3992,12 +4062,7 @@ def test_windows_job_requires_all_platform_nodes_and_the_capped_launcher(root, m
     assert len(nodes) == len(set(nodes)) == 12
     assert nodes[-1] == "tests/test_local_cpu_launcher.py::test_current_capped_process_has_verified_inherited_limits"
     paths = {node.split("::")[0] for node in nodes}
-    platform_tests = {
-        f"{path}::{test.name}"
-        for path in paths for test in ast.parse((root / path).read_bytes()).body
-        if isinstance(test, ast.FunctionDef)
-        and any(ast.unparse(mark).startswith("pytest.mark.skipif(os.name != 'nt',") for mark in test.decorator_list)
-    }
+    platform_tests = set().union(*(run_isolated_pytest.lane_deselections(root, path, "posix") for path in paths))
     assert {node.split("[")[0] for node in nodes} == platform_tests
     for path in paths:
         monkeypatch.setattr(ci_scope, "changed_paths", lambda *_, path=path: {path})
@@ -4455,23 +4520,35 @@ def test_file_receipts_reject_unexpected_skip_xfail_and_xpass(phase):
                "reports": {node: events}}
     event.update(outcome="skipped", skipReason="unexpected dependency failure")
     with pytest.raises(ValueError, match=f"unexpected pytest skip in {phase}"):
-        isolated.validate_execution(receipt, {node: (phase, "requires Windows")})
-    allowed = {node: (phase, event["skipReason"])}
-    if phase == "teardown":
-        with pytest.raises(ValueError, match="unexpected pytest skip in teardown"):
-            isolated.validate_execution(receipt, allowed)
-    else:
-        isolated.validate_execution(receipt, allowed)
+        isolated.validate_execution(receipt)
     event["xfail"] = True
     for outcome in ("skipped", "passed"):
         event["outcome"] = outcome
         if phase == "setup" and outcome == "passed":
             events.insert(1, {"phase": "call", "outcome": "passed", "xfail": False})
         with pytest.raises(ValueError, match="unexpected pytest xfail/xpass"):
-            isolated.validate_execution(receipt, allowed)
+            isolated.validate_execution(receipt)
     receipt["collectionIssues"] = [{"nodeid": "tests/test_sample.py", "outcome": "skipped"}]
     with pytest.raises(ValueError, match="skipped/failed collection"):
-        isolated.validate_execution(receipt, allowed)
+        isolated.validate_execution(receipt)
+
+
+@pytest.mark.parametrize("stray", ["expected-pytest-skips.txt", "expected-archive-windows-pytest-skips.txt",
+                                  "known-failures.json", "other-quarantine.yaml"])
+def test_preflight_refuses_an_additional_ci_failure_list(root, tmp_path, stray):
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
+    step = next(item for item in workflow["jobs"]["preflight"]["steps"]
+                if item.get("name") == "Enforce a single CI failure list")
+    assert step["run"] == (
+        "python -c 'from scripts.run_isolated_pytest import ROOT, reject_failure_lists; reject_failure_lists(ROOT)'"
+    )
+    policy = tmp_path / flaky_quarantine.POLICY
+    policy.parent.mkdir()
+    policy.write_text('{"schemaVersion":1,"tests":[]}', encoding="utf-8")
+    run_isolated_pytest.reject_failure_lists(tmp_path)
+    (policy.parent / stray).touch()
+    with pytest.raises(ValueError, match="CI has only one failure list"):
+        run_isolated_pytest.reject_failure_lists(tmp_path)
 
 
 PROTECTED_HOSTED_PREFIX = (
