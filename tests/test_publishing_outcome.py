@@ -11,7 +11,7 @@ import pytest
 from baloot_platform.publishing import outcome
 from baloot_platform.publishing.contracts import SlotHandoff, derive_intent_id
 from baloot_platform.publishing.outcome import (
-    CommandCustodyWriter, CommandReply, CustodyRefused, CustodyUncertain, DispatchEvidence, FileSlotState,
+    CommandCustodyWriter, CommandReply, CustodyRefused, DayHold, DispatchEvidence, FileSlotState,
     Intent, LedgerReadback, LedgerUpdate, PostProof, ResolutionEvidence, VerifiedAbsence,
     history_receipt, load_terminal, reconcile_unknown, record_outcome, sync_custody,
 )
@@ -369,3 +369,17 @@ def test_gate_history_receipt_for_zero_has_pinned_slot_and_exact_counters(tmp_pa
         assert type(row["nativeSubmitPresses"]) is type(row["nativeSubmitPressPairs"]) is int
         assert row["nativeSubmitPresses"] == row["nativeSubmitPressPairs"] == 0
         assert set(row).isdisjoint({"id", "url", "postId"})
+
+
+def test_cleared_day_receipt_can_be_replaced_only_by_a_later_hold(tmp_path):
+    binding = "a" * 64
+    later_slot = "2030-01-01T18:00:00Z"
+    first = DayHold(binding, OPEN, derive_intent_id(binding, OPEN))
+    later = DayHold(binding, later_slot, derive_intent_id(binding, later_slot))
+    with FileSlotState(tmp_path).lock("f" * 64) as account:
+        assert account.hold_day(first) == first
+        assert account.hold_day(later) == first
+        assert account.hold_day(later, cleared=first) == later
+        with pytest.raises(ValueError, match="clearance binding"):
+            account.hold_day(first, cleared=later)
+        assert list(account.day_holds()) == [later]

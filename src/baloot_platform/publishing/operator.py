@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -128,7 +128,10 @@ class PublishingPorts:
     check_account_health: Callable[[SlotHandoff, Checkpoint], bool]
     approval: ApprovalAuthority
     dispatch_once: DispatchOnce
-    guarded_transport: Callable[[Intent, AuthorizeEvent, Callable[[], bool]], NativeTransport]
+    guarded_transport: Callable[
+        [Intent, AuthorizeEvent, Callable[[date], bool], Callable[[date, str, NativeEventEvidence], None]],
+        NativeTransport,
+    ]
     # Reopen the transport's durable records directly, keyed by its intent ID.
     dispatch_evidence: Callable[[str], Sequence[NativeEventEvidence]]
     post_evidence: Callable[[Intent], DispatchEvidence | None]
@@ -275,9 +278,14 @@ def _refusal(
     )
 
 
-def _hold_late_day(account: LockedSlot, intent: Intent) -> DayHold:
+def _hold_late_day(account: LockedSlot, ports: PublishingPorts, intent: Intent) -> DayHold:
     handoff = intent.handoff
-    return account.hold_day(DayHold(handoff.account_binding_sha256, handoff.slot_utc[:10], handoff.intent_id))
+    hold = DayHold(handoff.account_binding_sha256, handoff.slot_utc, handoff.intent_id)
+    cleared = next((
+        old for old in account.day_holds()
+        if old.utc_day == hold.utc_day and old.slot_utc < hold.slot_utc and ports.owner_cleared(old) is True
+    ), None)
+    return account.hold_day(hold, cleared=cleared)
 
 
 def _active_hold(account: LockedSlot, ports: PublishingPorts, schedule: ScheduledSlot) -> DayHold | None:
@@ -342,9 +350,12 @@ def _resume(
     late_reason = None
     day_hold = None
     try:
+        day_hold = next((hold for hold in account.day_holds() if hold.intent_id == slot.intent_id), None)
+        if day_hold is not None:
+            late_reason = "LATE_POSSIBLE"
         if any(receipt.state == "LATE_POSSIBLE" for receipt in ports.dispatch_evidence(intent.handoff.intent_id)):
             late_reason = "LATE_POSSIBLE"
-            day_hold = _hold_late_day(account, intent)
+            day_hold = day_hold or _hold_late_day(account, ports, intent)
     except Exception:
         reason = late_reason or "NATIVE_EVIDENCE_READBACK_UNCERTAIN"
         terminal = terminal or record_outcome(slot, intent, None, now, force_unknown=reason)
@@ -384,7 +395,8 @@ def _resume(
 
 
 def _dispatch(
-    slot: LockedSlot, account: LockedSlot, ports: PublishingPorts, intent: Intent, target: NativeTarget,
+    slot: LockedSlot, account: LockedSlot, ports: PublishingPorts, schedule: ScheduledSlot, intent: Intent,
+    target: NativeTarget,
 ) -> PublishResult:
     handoff = intent.handoff
     claimed = claim_failed = False
@@ -429,17 +441,24 @@ def _dispatch(
             handoff, grant_authority_sha256=handoff.approval_authority_sha256, clock=ports.clock, emit=emit_with_proof,
         ) is True
 
-    def mark_late() -> bool:
+    def day_is_open(utc_day: date) -> bool:
+        return utc_day == parse_utc(schedule.slot_utc).date() and _active_hold(account, ports, schedule) is None
+
+    def mark_late(utc_day: date, key: str, receipt: NativeEventEvidence) -> None:
         nonlocal late, day_hold
-        if not claimed:
-            return False
+        if (
+            not claimed or key != slot.intent_id or utc_day != parse_utc(schedule.slot_utc).date()
+            or receipt.state != "LATE_POSSIBLE"
+        ):
+            raise ValueError("native hold receipt binding mismatch")
         late = True
-        day_hold = _hold_late_day(account, intent)
-        return ports.notify_master(day_hold) is True
+        day_hold = _hold_late_day(account, ports, intent)
+        if ports.notify_master(day_hold) is not True:
+            raise OSError("Master notification readback missing")
 
     native_failed = False
     try:
-        transport = ports.guarded_transport(intent, authorize, mark_late)
+        transport = ports.guarded_transport(intent, authorize, day_is_open, mark_late)
         if transport is None:
             return _refusal(slot, ports, handoff, "MISSING_NATIVE_TRANSPORT")
         native_result = ports.dispatch_once(
@@ -461,7 +480,7 @@ def _dispatch(
         receipts = ports.dispatch_evidence(handoff.intent_id)
         if any(receipt.state == "LATE_POSSIBLE" for receipt in receipts):
             late = True
-            day_hold = day_hold or _hold_late_day(account, intent)
+            day_hold = day_hold or _hold_late_day(account, ports, intent)
         evidence = ports.post_evidence(intent)
         enqueued = tuple(receipt.event for receipt in receipts if receipt.state == "ENQUEUED")
         if not receipts:
@@ -558,7 +577,7 @@ def _publish_locked(
         ready = False
     if not ready:
         return _refusal(slot, ports, handoff, "DISPATCH_ADMISSION_HELD")
-    return _dispatch(slot, account, ports, intent, sealed.target)
+    return _dispatch(slot, account, ports, schedule, intent, sealed.target)
 
 
 def publish_slot(

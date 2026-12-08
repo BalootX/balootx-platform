@@ -141,12 +141,14 @@ class Harness:
 
     def dispatch(self, handoff, *, target, claim_intent, clock, transport):
         self.native_calls += 1
-        authorize, hold_day = transport
+        authorize, day_is_open, hold_day = transport
+        day = datetime.fromisoformat(handoff.slot_utc).date()
         if self.mode == "crash_before_intent":
             raise SimulatedCrash()
         if not claim_intent(handoff, target):
             return "UNKNOWN"
         assert clock().utc == self.now
+        assert day_is_open(day)
         self.record_evidence(handoff.intent_id, None, "CLOCK_VERIFIED")
         assert not claim_intent(handoff, target)
         assert any(self.state.root.glob("*.intent.json"))
@@ -166,10 +168,10 @@ class Harness:
             return "UNKNOWN"
         self.record_evidence(handoff.intent_id, "release", "ENQUEUED")
         if self.mode in {"late", "late_crash"}:
-            self.record_evidence(handoff.intent_id, "release", "LATE_POSSIBLE")
+            receipt = self.record_evidence(handoff.intent_id, "release", "LATE_POSSIBLE")
             if self.mode == "late_crash":
                 raise SimulatedCrash()
-            assert hold_day()
+            hold_day(day, handoff.intent_id, receipt)
         if self.mode == "crash_after_dispatch":
             raise SimulatedCrash()
         return "UNKNOWN"
@@ -178,6 +180,7 @@ class Harness:
         receipt = SimpleNamespace(event=event, state=state, utc=self.now, monotonic=timedelta(0),
                                   frame_id="fixture-frame", guard_log_ref="fixture-guard-log")
         self.native_receipts.setdefault(key, []).append(receipt)
+        return receipt
 
     def emit(self, event, digest):
         assert digest == self.handoff.approval_authority_sha256
@@ -234,7 +237,7 @@ class Harness:
                 utc=self.now, monotonic=timedelta(0), continuity_id="fixture-clock",
             ), state=self.state, sealed_inputs=lambda schedule: self.sealed,
             verify_live=lambda intent: self.live, check_account_health=self.health, approval=self,
-            dispatch_once=self.dispatch, guarded_transport=lambda intent, authorize, hold: (authorize, hold),
+            dispatch_once=self.dispatch, guarded_transport=lambda intent, *hooks: hooks,
             dispatch_evidence=lambda key: self.native_receipts.get(key, ()), post_evidence=self.dispatch_proof,
             observe_read_only=self.observe, writer=self.writer,
             retain_execution_receipt=self.retain_execution_receipt,

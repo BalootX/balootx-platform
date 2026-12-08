@@ -3,7 +3,7 @@
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from enum import Enum
 from hashlib import sha256
 import json
@@ -15,7 +15,7 @@ from typing import Literal, Protocol
 
 from baloot_platform.filesystem import acquire_file_lock
 
-from .contracts import SlotHandoff, _SHA256, _unique_members, parse_utc
+from .contracts import SlotHandoff, _SHA256, _unique_members, derive_intent_id, parse_utc
 
 
 Status = Literal["CONFIRMED", "NOT_POSTED", "UNKNOWN"]
@@ -58,15 +58,16 @@ class CommitReadback:
 @dataclass(frozen=True, slots=True)
 class DayHold:
     account_binding_sha256: str
-    utc_day: str
+    slot_utc: str
     intent_id: str
 
     def __post_init__(self) -> None:
-        if (
-            date.fromisoformat(self.utc_day).isoformat() != self.utc_day
-            or not is_digest(self.account_binding_sha256) or not is_digest(self.intent_id)
-        ):
+        if self.intent_id != derive_intent_id(self.account_binding_sha256, self.slot_utc):
             raise ValueError("invalid publication day hold")
+
+    @property
+    def utc_day(self) -> str:
+        return self.slot_utc[:10]
 
     @property
     def sha256(self) -> str:
@@ -84,7 +85,7 @@ class LockedSlot(Protocol):
 
     def day_holds(self) -> Iterator[DayHold]: ...
 
-    def hold_day(self, hold: DayHold) -> DayHold: ...
+    def hold_day(self, hold: DayHold, *, cleared: DayHold | None = None) -> DayHold: ...
 
 
 class SlotState(Protocol):
@@ -136,19 +137,29 @@ class _FileSlot:
         return value
 
     def commit_once(self, record: str, value: dict) -> CommitReadback:
+        return self._commit(record, value, replace_existing=False)
+
+    def _commit(self, record: str, value: dict, *, replace_existing: bool) -> CommitReadback:
         destination = self._path(record)
         payload = _encode(value)
-        with NamedTemporaryFile(dir=self.root) as staged:
-            if staged.write(payload) != len(payload):
-                raise OSError("short slot record write")
-            staged.flush()
-            os.fsync(staged.fileno())
+        with NamedTemporaryFile(dir=self.root, delete=False) as staged:
             try:
-                os.link(staged.name, destination)
-            except FileExistsError:
-                created = False
-            else:
-                created = True
+                if staged.write(payload) != len(payload):
+                    raise OSError("short slot record write")
+                staged.flush()
+                os.fsync(staged.fileno())
+                if replace_existing:
+                    os.replace(staged.name, destination)
+                    created = True
+                else:
+                    try:
+                        os.link(staged.name, destination)
+                    except FileExistsError:
+                        created = False
+                    else:
+                        created = True
+            finally:
+                Path(staged.name).unlink(missing_ok=True)
         winner = self.read(record)
         if winner is None:
             raise OSError("slot record readback missing")
@@ -166,8 +177,18 @@ class _FileSlot:
                 raise ValueError("day hold date mismatch")
             yield hold
 
-    def hold_day(self, hold: DayHold) -> DayHold:
-        winner = DayHold(**self.commit_once(f"day-hold-{hold.utc_day}", asdict(hold)).value)
+    def hold_day(self, hold: DayHold, *, cleared: DayHold | None = None) -> DayHold:
+        record = f"day-hold-{hold.utc_day}"
+        if cleared is None:
+            committed = self.commit_once(record, asdict(hold))
+        else:
+            if (
+                cleared.account_binding_sha256 != hold.account_binding_sha256 or cleared.utc_day != hold.utc_day
+                or cleared.slot_utc >= hold.slot_utc or self.read(record) != asdict(cleared)
+            ):
+                raise ValueError("day hold clearance binding mismatch")
+            committed = self._commit(record, asdict(hold), replace_existing=True)
+        winner = DayHold(**committed.value)
         if (winner.account_binding_sha256, winner.utc_day) != (hold.account_binding_sha256, hold.utc_day):
             raise ValueError("day hold binding mismatch")
         return winner
