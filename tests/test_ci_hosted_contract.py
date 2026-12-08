@@ -2608,7 +2608,7 @@ def test_tier3_inventory_expands_matrix_legs_and_transitive_prerequisites(
 ):
     assert tier3_inventory["python-backend-run"] == [
         f"python-backend-run ({version}, {shard})"
-        for version in ("3.12", "3.13")
+        for version in ("3.13",)
         for shard in range(1, 5)
     ]
     assert tier3_inventory["native-sanitizers"] == [
@@ -2695,7 +2695,7 @@ def test_tier3_requires_provider_jobs_and_foundry_from_current_attempt(
         "workflow_run": {"id": 123, "head_branch": "main", "head_sha": source["head"]},
     }
     artifacts = [artifact]
-    leg = "python-backend-run (3.12, 4)"
+    leg = "python-backend-run (3.13, 4)"
     if defect == "current-attempt-changed":
         run["run_attempt"] = 3
     if defect == "carried-matrix-leg":
@@ -3096,25 +3096,23 @@ def test_workflow_only_cancels_superseded_runs_of_the_same_pr(root):
     }
 
 
-def test_main_fast_guard_runs_every_push_without_blocking_pr_slots(root):
-    workflow = yaml.load((root / ".github/workflows/main-fast.yml").read_bytes(), Loader=yaml.BaseLoader)
-    assert workflow["on"] == {"push": {"branches": ["main"]}}
-    assert workflow["concurrency"] == {
-        "group": "main-fast-guard",
-        "cancel-in-progress": "true",
-    }
-    assert workflow["permissions"] == {"contents": "read"}
+def test_main_runs_one_suite_with_packaged_runtime_and_foundry_checks(root):
+    assert not (root / ".github/workflows/main-fast.yml").exists()
+    workflow = yaml.load((root / ".github/workflows/ci.yml").read_bytes(), Loader=yaml.BaseLoader)
+    assert workflow["on"]["push"] == {"branches": ["main"]}
     jobs = workflow["jobs"]
-    assert set(jobs) == {"main-python-integration", "main-foundry-build"}
-    for job in jobs.values():
-        assert not {"concurrency", "if", "needs", "continue-on-error"} & job.keys()
-        assert all("if" not in step and "continue-on-error" not in step for step in job["steps"])
+    for name in ("python-fast-run", "python-affected", "python-backend-run", "python-heavy"):
+        assert jobs[name]["strategy"]["matrix"]["python"] == ["3.13"]
+        assert name in jobs["ci-gate"]["needs"]
+    assert '["3.12","3.13"]' in jobs["python-wheelhouse"]["strategy"]["matrix"]["python"]
     smoke = next(
-        step["run"] for step in jobs["main-python-integration"]["steps"]
-        if step.get("name") == "Check packaged API and run fast integration"
+        step["run"] for step in jobs["python-wheelhouse"]["steps"]
+        if step.get("name") == "Verify packaged configuration and OR-Tools in the installed runtime"
     )
-    assert "python -I -c" in smoke and "require_verified_configuration()" in smoke
-    assert "python -m scripts.run_required_pytest" in smoke
+    assert '"$RUNNER_TEMP/ci-venv/bin/python" -I -c' in smoke
+    assert "require_verified_configuration()" in smoke
+    assert "foundry" in jobs["ci-gate"]["needs"]
+    assert any(step.get("id") == "foundry-build" for step in jobs["foundry"]["steps"])
 
 
 def test_foundry_requires_checkout_and_installed_bundle_parity_before_browser_tests(root):
@@ -3916,7 +3914,7 @@ def test_plan_runs_selected_tests_on_all_python_versions(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     affected = jobs["python-affected"]
     strategy = affected.get("strategy", {})
-    assert strategy.get("matrix", {}).get("python") == list(ci_scope.VERSIONS)
+    assert strategy.get("matrix", {}).get("python") == [ci_scope.VERSIONS[-1]]
     assert strategy["fail-fast"] is False
     assert affected["if"] == "needs.plan.outputs.tests != '[]'"
     assert affected["steps"][2]["with"]["python-version"] == "${{ matrix.python }}"

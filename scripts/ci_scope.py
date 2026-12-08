@@ -230,10 +230,10 @@ def validate_nightly_results(results: dict) -> None:
 
 
 def validate_coverage(receipts: Path, head: str, history: dict, event: str) -> dict:
-    """Verify every shard for the event's Python versions."""
+    """Verify the full test inventory on the primary interpreter."""
     files = fast_files(history)
     coverage = {}
-    versions = ("3.13",) if event == "pull_request" else VERSIONS
+    versions = (VERSIONS[-1],)
     for pattern, filename in (("python-fast-run", "python-fast-status.json"), ("python-backend-run", "receipt.json"),
                               ("python-heavy", "receipt.json")):
         prefix = f"{pattern}-"

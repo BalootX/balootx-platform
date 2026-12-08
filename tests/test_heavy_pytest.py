@@ -330,7 +330,7 @@ def test_coverage_rejects_stale_version_missing_and_duplicate_receipts(tmp_path,
         target.write_text(json.dumps(value))
         return target
 
-    versions = ("3.13",) if event == "pull_request" else ci_scope.VERSIONS
+    versions = (ci_scope.VERSIONS[-1],)
     for version in versions:
         for index, group in enumerate(isolated.split_files(files, history), 1):
             write(f"python-fast-run-{version}-{index}", "python-fast-status.json",
@@ -353,14 +353,11 @@ def test_coverage_rejects_stale_version_missing_and_duplicate_receipts(tmp_path,
         **{f"backend-{version}": 15 for version in versions},
         **{f"heavy-{version}": 12 for version in versions},
     }
-    if event == "pull_request":
-        with pytest.raises(ValueError):
-            ci_scope.validate_coverage(tmp_path, head_sha, history, "push")
-        for name, filename in (("python-fast-run-3.12-1", "python-fast-status.json"), ("python-heavy-3.12-1", "receipt.json")):
-            stray = write(name, filename, {})
-            with pytest.raises(ValueError, match="unexpected Python version"):
-                ci_scope.validate_coverage(tmp_path, head_sha, history, event)
-            stray.unlink()
+    for name, filename in (("python-fast-run-3.12-1", "python-fast-status.json"), ("python-heavy-3.12-1", "receipt.json")):
+        stray = write(name, filename, {})
+        with pytest.raises(ValueError, match="unexpected Python version"):
+            ci_scope.validate_coverage(tmp_path, head_sha, history, event)
+        stray.unlink()
     for name, filename, changes in (
         (f"python-fast-run-{versions[0]}-1", "python-fast-status.json",
          {"head": "stale", "python": "3.11", "shard": 2, "files": [], "result": "cancelled"}),
