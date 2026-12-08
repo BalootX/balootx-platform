@@ -9,7 +9,7 @@ import {parseValidatedRenderBundle} from "../scripts/render-options.mjs";
 import {createRenderOutput, writeRenderEvidence} from "../scripts/render-output.mjs";
 import {playbackMotionTiming} from "../src/playback-timing.mjs";
 
-const [inputPath, output, noticeFitPath] = process.argv.slice(2);
+const [inputPath, output, noticeFitPath, r8Path] = process.argv.slice(2);
 const repository = fileURLToPath(new URL("../../../../../", import.meta.url));
 const bytes = await readFile(inputPath);
 const bundleData = parseValidatedRenderBundle(bytes);
@@ -150,6 +150,44 @@ function assertCardFlight({bounds, trickState}, {cardId, seat, progress}) {
   return {seat, progress, margins, minimum};
 }
 
+// Match the clearance between the answer badge and the name pills.
+const minimumSeatClearancePx = 12;
+
+function assertSeatClearance({bounds, trickState, seatElements, sideNameLines}, checkpoint) {
+  const {roundSample} = checkpoint;
+  if (roundSample) {
+    const {trick, cardIds, nameLines, motion, westSiri} = roundSample;
+    assert.equal(trickState.completedPlayCount, trick * 4, `trick ${trick} has all four plays`);
+    assert.deepEqual(trickState.cardIds, cardIds, `trick ${trick} measures the recorded cards`);
+    assert.equal(bounds.played.length, cardIds.length, `trick ${trick} has four visible cards`);
+    assert.deepEqual(sideNameLines, [nameLines, nameLines], "both side names use the intended number of lines");
+    const {playProgress, collectionProgress} = trickState;
+    if (motion === "collection") assert.ok(collectionProgress > 0 && collectionProgress < 1);
+    else {
+      assert.equal(collectionProgress, 0, `trick ${trick} is measured before collection`);
+      if (motion === "entry") assert.ok(playProgress > 0 && playProgress < 1);
+      else assert.equal(playProgress, 1, `trick ${trick} is settled`);
+    }
+    if (westSiri) {
+      const west = seatElements.filter(({seat}) => seat === "west");
+      assert.equal(west.filter(({role}) => role === "projectTray").length, 1, "west's Siri tray is visible");
+      assert.equal(west.filter(({role}) => role === "projectLabel").length, 1, "west's Siri label is visible");
+      assert.equal(west.filter(({role}) => role === "roleBadge").length, 0, "west has neither role badge");
+      assert.equal(trickState.cardCodes.at(-1), "D9", "west's recorded card is on the table");
+    }
+  }
+  if (!bounds.played.length) return;
+  assert.ok(seatElements.some(({role}) => role === "namePill"), "visible seat elements are measured");
+  const pairs = bounds.played.flatMap((card, index) => seatElements.map(element => ({
+    card: trickState.cardCodes[index], role: element.role, seat: element.seat, classes: element.classes,
+    gapPx: gap(card, element),
+  })));
+  const closest = pairs.reduce((first, second) => first.gapPx <= second.gapPx ? first : second);
+  assert.ok(closest.gapPx >= minimumSeatClearancePx,
+    `seat elements clear every played card by ${minimumSeatClearancePx} px: ${JSON.stringify(closest)}`);
+  return closest;
+}
+
 async function measure(name, frames, {motionFrame, fixture = bundleData, fixtureBytes = bytes} = {}) {
   const {width, height} = fixture.render;
   const layoutBinding = {
@@ -196,6 +234,7 @@ async function measure(name, frames, {motionFrame, fixture = bundleData, fixture
           const {played, reveal} = row.safeAreaGeometry.bounds;
           if (reveal.length && played.length) row.minimumPanelToPlayedGapPx = Math.min(...played.map(card => gap(reveal[0], card)));
           if (checkpoint.flight) row.cardFlightClearancePx = assertCardFlight(row.safeAreaGeometry, checkpoint.flight);
+          row.closestSeatToPlayed = assertSeatClearance(row.safeAreaGeometry, checkpoint);
         }
         row.validation = {...row.validation, status: "passed"};
       } catch (error) {
@@ -260,6 +299,58 @@ function alignFlagshipFlightFrames(fixture) {
   question.durationTime.numerator = question.durationFrames;
   const {timelineSha256: _, ...timeline} = fixture.timeline;
   fixture.timeline.timelineSha256 = sha256(JSON.stringify(canonical(timeline)));
+}
+
+function roundSeatCheckpoints(fixture, nameLines, {r8 = false, collection = false} = {}) {
+  const {replay, replayCount} = flightReplay(fixture);
+  const continuation = fixture.timeline.segments.find(({stage}) => stage === "continuation");
+  const {completedTricks, pauseBeforePlayIndex} = layer(fixture, "continuation", "public-lifecycle");
+  const plays = playsFrom(fixture);
+  assert.equal(replayCount, pauseBeforePlayIndex, "these full-round fixtures have no separate context playback");
+  assert.equal(completedTricks.length, 8, "the fixture contains a complete round");
+  assert.equal(plays.length, completedTricks.length * 4);
+  const collectionWinners = new Set();
+  return completedTricks.flatMap(({plays: trickPlays, winner}, index) => {
+    const trick = index + 1;
+    const lastIndex = trick * 4 - 1;
+    const beforePause = lastIndex < replayCount;
+    const segment = beforePause ? replay : continuation;
+    const interval = segment.durationFrames / (beforePause ? replayCount : plays.length - replayCount);
+    const start = segment.startFrame + (beforePause ? lastIndex : lastIndex - replayCount) * interval;
+    const {flightFrames, collectionStart, collectionFrames} = playbackMotionTiming(interval, fixture.presentation.motion);
+    const cardIds = trickPlays.map(({card}) => String(card.id));
+    assert.equal(cardIds.length, 4);
+    const westSiri = r8 && trick === 2;
+    const frame = Math.ceil(start + flightFrames);
+    assert.ok(frame <= start + collectionStart, `trick ${trick} has a settled frame before collection`);
+    const sample = (motion, frame) => ({phase: segment.stage, frame, samples: [`trick-${trick}-${motion}`],
+      buyerVisible: true, roundSample: {trick, cardIds, nameLines, motion, westSiri}});
+    const frames = [sample("settled", frame)];
+    if (westSiri) frames.push(sample("entry", Math.floor(start + flightFrames / 2)));
+    if (collection && !collectionWinners.has(winner)) {
+      collectionWinners.add(winner);
+      frames.push(sample("collection", Math.floor(start + collectionStart + collectionFrames / 2)));
+    }
+    return frames;
+  });
+}
+
+async function measureRoundSeatClearance(name, template, {r8 = false} = {}) {
+  for (const [nameLines, playerName] of [[1, "A"], [2, "Example Player"]]) {
+    const {bundleSha256: _, ...fixture} = structuredClone(template);
+    fixture.identity.players = Object.fromEntries(seatRing.map(seat => [seat, playerName]));
+    const serialized = JSON.stringify({...fixture, bundleSha256: sha256(JSON.stringify(canonical(fixture)))});
+    const label = `${name}-${nameLines}-line`;
+    await writeRenderEvidence(path.join(output, `${label}-bundle.json`), serialized);
+    const rows = await measure(label, roundSeatCheckpoints(fixture, nameLines, {r8, collection: nameLines === 1}), {
+      fixture: parseValidatedRenderBundle(Buffer.from(serialized)), fixtureBytes: serialized,
+    });
+    assert.deepEqual(rows.filter(({validation}) => validation.status !== "passed")
+      .map(({frame, validation}) => ({frame, validation})), [], `see ${label}-layout-evidence.json`);
+    const closest = rows.map(({frame, closestSeatToPlayed}) => ({frame, ...closestSeatToPlayed}))
+      .reduce((first, second) => first.gapPx <= second.gapPx ? first : second);
+    console.log(`${label} minimum seat-to-card clearance: ${JSON.stringify(closest)}`);
+  }
 }
 
 function decisionSetupCheckpoints(fixture) {
@@ -355,7 +446,14 @@ try {
   for (const [preset, fixture] of [["decision-clip", bundleData], ["hooked-flagship", flagship]]) {
     await measureFourthToPlay(`${preset}-short-name`, fixture, false);
     await measureFourthToPlay(`${preset}-long-name`, fixture, true);
+    await measureRoundSeatClearance(`${preset}-round`, fixture);
   }
+  const r8 = parseValidatedRenderBundle(await readFile(r8Path));
+  const r8Lifecycle = layer(r8, "context", "public-lifecycle");
+  assert.deepEqual([r8.observerSeat, r8Lifecycle.buyer, r8Lifecycle.dealer], ["south", "north", "north"]);
+  assert.ok(r8Lifecycle.projects.some(({owner, kind, cards, revealed}) =>
+    owner === "west" && kind === "siri" && cards.length === 3 && revealed), "fixture includes west's revealed Siri");
+  await measureRoundSeatClearance("r8-siri-round", r8, {r8: true});
 } finally {
   await browser.close({silent: true});
 }

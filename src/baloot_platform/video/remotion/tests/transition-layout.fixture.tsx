@@ -55,6 +55,29 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
         cards: measure("img.card"),
         callouts: measure(".call, .ptray-label, .project-badge", true),
       };
+      const seatElementSelectors = {
+        namePill: selectors.namePills,
+        back: ".seat-dock .back",
+        roleBadge: ".tag",
+        callBubble: ".call",
+        projectTray: ".ptray",
+        projectLabel: ".ptray-label",
+        projectBadge: ".project-badge",
+      };
+      const seatElements = Object.entries(seatElementSelectors).flatMap(([role, selector]) => {
+        const elements = Array.from(root.querySelectorAll(selector));
+        return measure(selector, true).map((box, index) => {
+          const element = elements[index];
+          const side = element.closest(".row-west, .row-east");
+          const seat = side ? (side.classList.contains("row-west") ? "west" : "east") : null;
+          return {...box, role, seat, classes: element.getAttribute("class")};
+        }).filter(({visible}) => visible);
+      });
+      const sideNameLines = Array.from(root.querySelectorAll(".row-west .name, .row-east .name"), name => {
+        const range = document.createRange();
+        range.selectNodeContents(name);
+        return new Set(Array.from(range.getClientRects(), rect => rect.top)).size;
+      });
       const table = root.querySelector(".play-table");
       const trick = table?.querySelector<HTMLElement>(".trick-zone");
       if (!table || !trick) throw new Error("synthetic clip table or trick zone is missing");
@@ -63,6 +86,8 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
         playProgress: Number(trick.dataset.playProgress),
         collectionProgress: Number(trick.dataset.collectionProgress),
         cardIds: Array.from(trick.querySelectorAll<HTMLElement>(".played.card"), card => card.dataset.cardId),
+        cardCodes: Array.from(trick.querySelectorAll<HTMLElement>(".played.card"), card => card.dataset.cardCode),
+        completedPlayCount: Number(trick.dataset.completedPlayCount),
       };
       const notice = root.querySelector<HTMLElement>(".rhead.research-notice");
       const icon = notice?.querySelector(".rhead-icon");
@@ -79,7 +104,7 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
         fontPx: parseFloat(textStyle.fontSize),
         whiteSpace: textStyle.whiteSpace,
       }));
-      setSafeAreaGeometry(JSON.stringify({bounds, essential, trickState}));
+      setSafeAreaGeometry(JSON.stringify({bounds, essential, trickState, seatElements, sideNameLines}));
     };
     void capture().catch(cancelRender);
   }, [frame, width, height]);
