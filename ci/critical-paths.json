@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "reviewerAccountIds": [357558349],
+  "exactHeadPaths": ["ci/flaky-quarantine.json"],
   "testCoveragePaths": [
     "tests/**",
     "native/tests/**",

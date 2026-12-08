@@ -38,14 +38,14 @@ QUARANTINE_REPO = "BalootX/balootx-platform"
 def quarantine_row(node=FLAKY_NODE):
     repo = f"https://github.com/{QUARANTINE_REPO}"
     return {
-        "nodeid": node, "added": "2026-12-01", "expires": "2026-12-15", "bug": f"{repo}/issues/1", "bugTriage": 6,
+        "nodeid": node, "added": "2026-12-01", "expires": "2026-12-15", "bug": f"{repo}/issues/1",
         "reason": {
-            "kind": "sameCommit", "summary": "Observed both outcomes", "commit": "a" * 40,
+            "summary": "Observed both outcomes",
             "passedRun": f"{repo}/actions/runs/2", "failedRun": f"{repo}/actions/runs/3",
             "passedArtifact": 4, "failedArtifact": 5,
             "signature": {
-                "exception": "builtins.AssertionError", "messageSha256": sha256(b"observed test failure").hexdigest(),
-                "location": {"nodeid": node, "file": node.split("::")[0], "function": "test_example", "line": 1},
+                "nodeid": node, "exception": "builtins.AssertionError",
+                "messageSha256": sha256(b"observed test failure").hexdigest(), "frames": [node],
             },
         },
     }
@@ -72,7 +72,6 @@ def quarantine_config(root, tmp_path):
 
 @pytest.mark.parametrize(("change", "error"), [
     ({"bug": None}, "Bug issue"),
-    ({"bugTriage": None}, "publishing App comment ID"),
     ({"bug": "https://github.com/example/project/pull/1"}, "Bug issue"),
     ({"reason": "No run evidence"}, "run links"),
     ({"added": "20261201"}, "UTC date"),
@@ -120,6 +119,9 @@ def test_flaky_quarantine_refuses_protected_names_and_project_enforcement(tmp_pa
     "tests/test_mcp_builtin.py::test_mcp_tool_failures_keep_safe_refusals_and_task_errors",
     "tests/test_configuration_postgres_migration_v25.py::test_v25_preserves_published_predecessor_migration_bytes",
     "tests/test_combined_finalist_policy_pilot.py::test_atomic_checkpoint_retries_while_a_real_reader_denies_delete",
+    "tests/test_job_leases.py::test_reclaimed_job_rejects_stale_worker_events",
+    "tests/test_v20_state_of_art_closure.py::test_v20_live_store_rejects_stale_writes_and_preserves_events",
+    "tests/test_configuration_draft_governance.py::test_postgres_draft_patch_uses_same_optimistic_contract",
     "tests/test_observer_information_projection.py::test_runtime_rank_policy_is_optional_and_events_are_redacted",
 ])
 def test_existing_protected_contracts_are_ineligible(root, tmp_path, quarantine_config, node):
@@ -130,30 +132,6 @@ def test_existing_protected_contracts_are_ineligible(root, tmp_path, quarantine_
         flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
 
 
-def test_concurrency_test_inventory_is_ineligible(root, tmp_path, quarantine_config, monkeypatch):
-    by_file = {
-        file.name: flaky_quarantine.concurrency_tests(file) for file in sorted((root / "tests").glob("test_*.py"))
-    }
-    assert "test_reclaimed_job_rejects_stale_worker_events" in by_file["test_job_leases.py"]
-    assert "test_atomic_checkpoint_retries_while_a_real_reader_denies_delete" in by_file["test_combined_finalist_policy_pilot.py"]
-    synthetic = tmp_path / "tests/test_new.py"
-    synthetic.write_text("def test_ordinary_name(store):\n    assert store.lease_owner is None\n", encoding="utf-8")
-    by_file[synthetic.name] = flaky_quarantine.concurrency_tests(synthetic)
-    assert by_file[synthetic.name] == {"test_ordinary_name"}
-    monkeypatch.setattr(flaky_quarantine, "concurrency_tests", lambda path: by_file[path.name])
-    inventory = [f"tests/{path}::{test}" for path, tests in by_file.items() for test in sorted(tests)]
-    eligible = []
-    for node in inventory:
-        quarantine_config([quarantine_row(node)])
-        try:
-            flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
-        except ValueError as exc:
-            assert "protected" in str(exc), node
-        else:
-            eligible.append(node)
-    assert eligible == []
-
-
 @pytest.mark.parametrize(("day", "mode", "exit_code", "outcome", "summary_status"), [
     (14, "fail", 0, "quarantined", "call failed (non-blocking)"),
     (14, "pass", 0, "passed", "call passed"),
@@ -161,7 +139,7 @@ def test_concurrency_test_inventory_is_ineligible(root, tmp_path, quarantine_con
     (14, "teardown_failure", 1, "quarantined", "teardown failed"),
     (14, "different_message", 1, "failed", "call failed"),
     (14, "different_type", 1, "failed", "call failed"),
-    (14, "different_site", 1, "failed", "call failed"),
+    (14, "shared_helper", 1, "failed", "call failed"),
     (14, "empty_message", 1, "failed", "call failed"),
     (14, "call_skip", 1, "skipped", "call skipped"),
     (14, "setup_skip", 1, None, "setup skipped"),
@@ -187,6 +165,11 @@ def test_flaky_quarantine_pytest_execution(
         encoding="utf-8",
     )
     source = "from pathlib import Path\nimport pytest\n"
+    if mode == "shared_helper":
+        source += ("def shared():\n    raise AssertionError('observed test failure')\n"
+                   "def original_route():\n    shared()\n"
+                   "def different_route():\n    shared()\n")
+        row["reason"]["signature"]["frames"] += ["tests/test_example.py::original_route", "tests/test_example.py::shared"]
     if mode == "teardown_failure":
         source += "@pytest.fixture(autouse=True)\ndef cleanup():\n    yield\n    assert False, 'cleanup failure'\n"
     if mode in {"setup_skip", "setup_failure"}:
@@ -200,11 +183,11 @@ def test_flaky_quarantine_pytest_execution(
     source += f"def {name}():\n    with Path('calls').open('a') as calls:\n        calls.write('call\\n')\n"
     if mode == "call_skip":
         source += "    pytest.skip('call skip')\n"
+    elif mode == "shared_helper":
+        source += "    different_route()\n"
     elif mode != "pass":
         exception = "ValueError" if mode == "different_type" else "AssertionError"
         message = {"different_message": "unrelated test failure", "empty_message": ""}.get(mode, "observed test failure")
-        source += f"    if {mode == 'different_site'}:\n        raise AssertionError('observed test failure')\n"
-        row["reason"]["signature"]["location"]["line"] = source.count("\n") + 1
         source += f"    raise {exception}({message!r})\n"
     if mode in {"ordinary_failure", "deselected"}:
         source += "def test_other():\n    assert False, 'ordinary test failure'\n"
@@ -243,11 +226,11 @@ def test_flaky_quarantine_pytest_execution(
         assert "expired" in summary.read_text(encoding="utf-8")
     if outcome == "quarantined":
         assert "QUARANTINED FAILURE" in result.stdout and "observed test failure" in call["longrepr"]
-    if mode == "different_site":
+    if mode == "shared_helper":
         signature = row["reason"]["signature"]
-        assert call["failureSignature"]["messageSha256"] == signature["messageSha256"]
-        assert call["failureSignature"]["exception"] == signature["exception"]
-        assert call["failureSignature"]["location"]["line"] != signature["location"]["line"]
+        observed = call["failureSignature"]
+        assert observed["messageSha256"] == signature["messageSha256"] and observed["exception"] == signature["exception"]
+        assert observed["frames"] == [FLAKY_NODE, "tests/test_example.py::different_route", signature["frames"][-1]]
     if mode == "ordinary_failure":
         assert "ordinary test failure" in result.stdout
     if mode == "teardown_failure":
@@ -277,9 +260,9 @@ def test_quarantine_expiry_is_reported_without_any_collection(tmp_path, quaranti
     quarantine_config([quarantine_row()])
     active = flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
     expired = flaky_quarantine.load(tmp_path, today=date(2026, 12, 15))
-    assert flaky_quarantine_evidence.expiry_summary(active) == ""
+    assert flaky_quarantine_evidence.expiry_summary(active, QUARANTINE_DAY) == ""
     assert f"**expired** on 2026-12-15 UTC. Failures block for <code>{FLAKY_NODE}</code>" in (
-        flaky_quarantine_evidence.expiry_summary(expired)
+        flaky_quarantine_evidence.expiry_summary(expired, date(2026, 12, 15))
     )
 
 
@@ -330,108 +313,44 @@ def test_quarantine_is_enabled_only_in_workflow_steps_that_schedule_listed_tests
         step.get("env", {}).get("BALOOT_CI_VERIFY_QUARANTINE") == "1" for step in job.get("steps", [])
     )]
     assert verifier == ["python-coverage"]
-    assert ci["jobs"]["preflight"]["permissions"] == {"contents": "read", "actions": "read", "issues": "read"}
+    assert "permissions" not in ci["jobs"]["preflight"]
 
 
-@pytest.mark.parametrize(("kind", "fault"), [
-    *( ("sameCommit", fault) for fault in (None, "wrong_repo", "missing_issue", "wrong_issue_type",
-       "wrong_commit", "wrong_run", "same_outcome", "missing_node", "bad_digest", "unrelated_signature",
-       "wrong_version", "incomplete_receipt", "missing_artifact", "wrong_triage_author", "wrong_triage_date",
-       "wrong_triage_issue", "missing_triage", "altered_triage") ),
-    ("prRepeat", None), ("prRepeat", "wrong_merge"), ("prRepeat", "wrong_tree"),
-    ("prRepeat", "wrong_pr"), ("prIndependent", None), ("prIndependent", "wrong_workflow"),
-    ("prIndependent", "no_dispatch"),
+@pytest.mark.parametrize("fault", [
+    None, "wrong_repo", "missing_run", "wrong_run", "unrelated_artifact", "wrong_node", "skipped_call", "bad_digest",
 ])
-def test_flaky_evidence_verifies_github_issue_run_and_exact_node(monkeypatch, kind, fault):
+def test_flaky_run_links_require_exact_node_execution(monkeypatch, fault):
     row = quarantine_row()
     reason = row["reason"]
-    reason["kind"] = kind
     prefix = f"repos/{QUARANTINE_REPO}"
-    issue = {"number": 1, "labels": [{"name": "bug"}]}
-    triage = {"id": 6, "html_url": f"{row['bug']}#issuecomment-6",
-              "user": {"id": 357558349, "type": "Bot", "login": "tree-publisher[bot]"},
-              "performed_via_github_app": {"slug": "tree-publisher"},
-              "body": flaky_quarantine_evidence._triage_text(1),
-              "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z"}
-    responses = {f"{prefix}/issues/1": issue, f"{prefix}/issues/comments/6": triage}
-    for run_id, outcome in ((2, "passed"), (3, "failed")):
-        artifact_id = reason[outcome + "Artifact"]
-        commit = reason["commit"]
-        run = {"id": run_id, "run_attempt": 1, "head_branch": "main", "event": "push",
-               "head_repository": {"full_name": QUARANTINE_REPO}, "head_sha": commit,
-               "path": ".github/workflows/ci.yml", "status": "completed",
-               "conclusion": "success" if outcome == "passed" else "failure", "repository": {"id": 123}}
-        tested = commit
-        if kind != "sameCommit":
-            base = "b" * 40
-            tested = str(run_id) * 40
-            tree = ("a" if fault == "wrong_tree" and outcome == "passed" else "c") * 40
-            parents = [{"sha": base}, {"sha": commit}]
-            if fault == "wrong_merge" and outcome == "passed":
-                parents.reverse()
-            responses[f"{prefix}/commits/{tested}"] = {"sha": tested, "commit": {"tree": {"sha": tree}}, "parents": parents}
-            if kind == "prRepeat" or outcome == "failed":
-                run["event"] = "pull_request"
-                run["pull_requests"] = [{"number": 17 if fault == "wrong_pr" and outcome == "passed" else 18,
-                                         "head": {"sha": commit}, "base": {"sha": base, "ref": "main", "repo": {"id": 123}}}]
-            else:
-                run["event"] = "push" if fault == "no_dispatch" else "workflow_dispatch"
-                run["head_sha"] = tested
-                responses[f"{prefix}/contents/.github/workflows/ci.yml?ref={base}"] = {"sha": "e" * 40}
-                responses[f"{prefix}/contents/.github/workflows/ci.yml?ref={tested}"] = {
-                    "sha": ("f" if fault == "wrong_workflow" else "e") * 40,
-                }
-        phases = [{"phase": phase, "outcome": "passed", "xfail": False} for phase in ("setup", "call", "teardown")]
-        phases[1]["outcome"] = outcome
-        if outcome == "failed":
-            phases[1]["failureSignature"] = dict(reason["signature"])
-            if fault == "same_outcome":
-                phases[1]["outcome"] = "passed"
-            if fault == "unrelated_signature":
-                phases[1]["failureSignature"]["messageSha256"] = "0" * 64
-            if fault == "incomplete_receipt":
-                phases.pop()
-        python = "3.13.4" if outcome == "failed" and fault == "wrong_version" else "3.13.3"
-        receipt = {"exitstatus": int(outcome == "failed"), "collected": [FLAKY_NODE],
-                   "deselected": [], "collectionIssues": [], "reports": {FLAKY_NODE: phases},
-                   "provider": {"head": tested, "runId": str(run_id), "runAttempt": "1",
-                                "job": "python-fast-run", "python": python}}
-        if fault == "missing_node":
-            receipt["reports"].clear()
+    responses = {}
+    if fault == "wrong_repo":
+        reason["passedRun"] = "https://github.com/example/project/actions/runs/2"
+    for run_id, label in ((2, "passed"), (3, "failed")):
+        run_path = f"{prefix}/actions/runs/{run_id}"
+        responses[run_path] = {
+            "id": run_id, "repository": {"full_name": QUARANTINE_REPO},
+            "path": ".github/workflows/ci.yml", "status": "completed",
+        }
+        if fault == "missing_run":
+            responses.pop(run_path)
+        if fault == "wrong_run" and label == "failed":
+            responses[run_path]["id"] = 9
+        node = "tests/test_example.py::test_other" if fault == "wrong_node" else FLAKY_NODE
+        # Both calls can report a pass here. The independent reviewer assesses whether the pair proves a flake.
+        call = {"phase": "call", "outcome": "skipped" if fault == "skipped_call" else "passed"}
         stream = BytesIO()
         with ZipFile(stream, "w") as archive:
-            archive.writestr("test_example.execution.json", json.dumps(receipt))
-        zip_bytes = stream.getvalue()
+            archive.writestr("test_example.execution.json", json.dumps({"collected": [node], "reports": {node: [call]}}))
+        raw = stream.getvalue()
+        artifact_id = reason[label + "Artifact"]
         path = f"{prefix}/actions/artifacts/{artifact_id}"
-        responses[f"{prefix}/actions/runs/{run_id}"] = run
-        responses[path] = {"id": artifact_id, "expired": False, "name": "python-fast-run-3.13-1",
-                           "size_in_bytes": len(zip_bytes), "digest": "sha256:" + sha256(zip_bytes).hexdigest(),
-                           "workflow_run": {"id": run_id, "head_sha": run["head_sha"]}}
-        responses[f"{path}/zip"] = zip_bytes
-    if fault == "wrong_repo":
-        row["bug"] = "https://github.com/example/project/issues/1"
-    elif fault == "missing_issue":
-        responses.pop(f"{prefix}/issues/1")
-    elif fault == "wrong_issue_type":
-        issue["pull_request"] = {}
-    elif fault == "wrong_commit":
-        responses[f"{prefix}/actions/runs/3"]["head_sha"] = "b" * 40
-    elif fault == "wrong_run":
-        responses[f"{prefix}/actions/artifacts/5"]["workflow_run"]["id"] = 2
-    elif fault == "bad_digest":
-        responses[f"{prefix}/actions/artifacts/5"]["digest"] = "sha256:" + "0" * 64
-    elif fault == "missing_artifact":
-        responses.pop(f"{prefix}/actions/artifacts/5")
-    elif fault == "wrong_triage_author":
-        triage["user"]["id"] = 49699333
-    elif fault == "wrong_triage_date":
-        triage.update(created_at="2026-11-30T00:00:00Z", updated_at="2026-11-30T00:00:00Z")
-    elif fault == "wrong_triage_issue":
-        triage["html_url"] = f"https://github.com/{QUARANTINE_REPO}/issues/7#issuecomment-6"
-    elif fault == "altered_triage":
-        triage["updated_at"] = "2026-12-01T01:00:00Z"
-    elif fault == "missing_triage":
-        responses.pop(f"{prefix}/issues/comments/6")
+        responses[path] = {
+            "id": artifact_id, "name": "python-fast-run-3.13-1", "expired": False, "size_in_bytes": len(raw),
+            "digest": "sha256:" + ("0" * 64 if fault == "bad_digest" else sha256(raw).hexdigest()),
+            "workflow_run": {"id": 9 if fault == "unrelated_artifact" else run_id},
+        }
+        responses[f"{path}/zip"] = raw
 
     def fake_api(path, *, binary=False):
         if path not in responses:
@@ -448,27 +367,63 @@ def test_flaky_evidence_verifies_github_issue_run_and_exact_node(monkeypatch, ki
         flaky_quarantine_evidence.verify({FLAKY_NODE: row}, QUARANTINE_REPO)
 
 
-@pytest.mark.parametrize(("field", "value"), [(None, None), ("kind", {"name": "Task"}),
-                                              ("priority", {"name": "Normal"}), ("owner", None), ("due", None)])
-def test_triage_attestation_reads_authoritative_board_fields(root, monkeypatch, field, value):
-    item = {"project": {"number": 1, "owner": {"login": "BalootX"}}, "kind": {"name": "Bug"},
-            "priority": {"name": "High"}, "owner": {"text": "synthetic-owner"}, "due": {"date": "2026-12-14"}}
-    if field:
-        item[field] = value
+def test_flaky_signature_survives_unrelated_line_insertion(tmp_path):
+    path = tmp_path / "tests/test_example.py"
+    path.parent.mkdir()
+    source = "def test_example():\n    helper()\n\ndef helper():\n    raise ValueError('message  with spacing')\n"
 
-    def fake_api(path, *, fields):
-        assert path == "graphql" and "issue=1" in fields
-        items = {"nodes": [item], "pageInfo": {"hasNextPage": False}}
-        return {"data": {"repository": {"issue": {"projectItems": items}}}}
+    def signature(text):
+        path.write_text(text, encoding="utf-8")
+        namespace = {}
+        exec(compile(text, str(path), "exec"), namespace)
+        with pytest.raises(ValueError) as failure:
+            namespace["test_example"]()
+        error = failure.value
+        return flaky_quarantine.failure_signature(error, FLAKY_NODE, error.__traceback__, tmp_path)
 
-    monkeypatch.setattr(flaky_quarantine_evidence, "api", fake_api)
-    if field:
-        with pytest.raises(ValueError, match="High Bug with Owner and Due"):
-            flaky_quarantine_evidence.board_attestation(QUARANTINE_REPO, 1, root)
-    else:
-        assert flaky_quarantine_evidence.board_attestation(QUARANTINE_REPO, 1, root) == (
-            "Flaky quarantine triage v1: issue #1 is a High Bug with Owner and Due set."
-        )
+    assert signature(source) == signature("\n# Unrelated line above the test\n" + source.replace("  with", " with")) == {
+        "nodeid": FLAKY_NODE, "exception": "builtins.ValueError", "messageSha256": sha256(b"message with spacing").hexdigest(),
+        "frames": [FLAKY_NODE, "tests/test_example.py::helper"],
+    }
+
+
+@pytest.mark.parametrize(("base_checker", "entries", "expected"), [(True, [], 0), (False, [], 0), (False, [{}], 1)])
+def test_quarantine_run_check_uses_protected_git_bytes(root, tmp_path, base_checker, entries, expected):
+    ci = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
+    step = next(step for step in ci["jobs"]["ci-gate"]["steps"]
+                if step.get("name") == "Verify quarantine run links with protected policy")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+
+    def git(*arguments):
+        return subprocess.check_output(
+            ["git", "-C", str(workspace), "-c", "user.name=CI Contract",
+             "-c", "user.email=ci@example.invalid", *arguments], text=True, timeout=10,
+        ).strip()
+
+    git("init", "-q", "--initial-branch=main")
+    checker = workspace / "ci/flaky_quarantine_evidence.py"
+    checker.parent.mkdir()
+    policy = checker.with_name("flaky-quarantine.json")
+    policy.write_text('{\n  "schemaVersion": 1,\n  "tests": []\n}\n', encoding="utf-8")
+    if base_checker:
+        checker.write_text("print('protected checker ran')\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "protected main")
+    base = git("rev-parse", "HEAD")
+    checker.write_text("raise SystemExit('candidate checker ran')\n", encoding="utf-8")
+    if entries:
+        policy.write_text(json.dumps({"schemaVersion": 1, "tests": entries}), encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "candidate")
+    env = dict(os.environ, RUNNER_TEMP=str(tmp_path), POLICY_BASE=base, GITHUB_SHA=git("rev-parse", "HEAD"))
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", step["run"]], cwd=workspace, env=env,
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == expected, result.stdout + result.stderr
+    assert "candidate checker ran" not in result.stdout + result.stderr
+    assert ("protected checker ran" in result.stdout) == base_checker
 
 
 NO_QA_JOURNEY = "(!inputs.qa-journey || inputs.qa-journey == 'none')"
@@ -1435,7 +1390,7 @@ def test_hosted_ci_contract(root):
         "ci-gate", "viewer-seat-proof", "qa-journey", "dev-runtime",
     }
     assert jobs["ci-gate"]["if"] == "${{ always() && !inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}"
-    assert jobs["ci-gate"]["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert jobs["ci-gate"]["permissions"] == {"contents": "read", "pull-requests": "read", "actions": "read"}
     review_step = next(step for step in jobs["ci-gate"]["steps"] if "GH_TOKEN" in step.get("env", {}))
     assert review_step["if"] == (
         "github.event_name == 'pull_request' || github.event_name == 'merge_group'"
@@ -1552,6 +1507,7 @@ def review_history(tmp_path, monkeypatch, root):
         file.write_text(content, encoding="utf-8")
     for name in REVIEW_REQUIRED_CI_SCRIPTS:
         (tmp_path / name).write_text("EXPECTED_COUNT = 2\n", encoding="utf-8")
+    (tmp_path / flaky_quarantine.POLICY).write_text('{"schemaVersion":1,"tests":[]}\n', encoding="utf-8")
     git("add", ".")
     git("commit", "-qm", "base")
     base = git("rev-parse", "HEAD").decode().strip()
@@ -1619,6 +1575,8 @@ def review_history(tmp_path, monkeypatch, root):
     ("ci/critical-paths.json", None, False, (), False, "needs a VERDICT"),
     ("ci/critical_review.py", None, False, (), False, "needs a VERDICT"),
     ("ci/expected-pytest-skips.txt", None, False, (), False, "needs a VERDICT"),
+    ("ci/flaky-quarantine.json", "README.md", False, ("VERDICT: GO {reviewed}",), False, "naming the current head"),
+    ("ci/flaky-quarantine.json", "README.md", False, ("VERDICT: GO {head}",), False, None),
     ("README.md", None, False, (), False, None),
 ])
 def test_critical_review_on_pull_request(review_history, monkeypatch, path, followup, remove, records, other_verdict, error):

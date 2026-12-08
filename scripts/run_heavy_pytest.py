@@ -59,12 +59,6 @@ def pytest_sessionfinish(session):
     target = os.environ.get("BALOOT_CI_NODE_RECEIPT")
     if target:
         receipt = {**_nodes, "exitstatus": int(session.exitstatus)}
-        if os.environ.get("BALOOT_CI_FLAKY_QUARANTINE") == "1":
-            receipt["provider"] = {
-                "head": os.getenv("GITHUB_SHA"), "job": os.getenv("GITHUB_JOB"),
-                "runId": os.getenv("GITHUB_RUN_ID"), "runAttempt": os.getenv("GITHUB_RUN_ATTEMPT"),
-                "python": platform.python_version(),
-            }
         Path(target).write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 

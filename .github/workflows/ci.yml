@@ -78,10 +78,6 @@ jobs:
       group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}2
       queue: max
     timeout-minutes: 8
-    permissions:
-      contents: read
-      actions: read
-      issues: read
     outputs:
       tier3-jobs: ${{ steps.tier3-inventory.outputs.jobs }}
     steps:
@@ -120,11 +116,6 @@ jobs:
           python -m compileall -q src scripts sdk/python
           python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py \
             tests/test_package_resources.py::test_generated_package_resources_match_authoritative_files
-      - name: Verify flaky quarantine evidence
-        if: '!cancelled()'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python -m ci.flaky_quarantine_evidence
       - name: Resolve scheduled provider job names
         id: tier3-inventory
         if: github.event_name == 'schedule'
@@ -1543,6 +1534,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1566,6 +1558,32 @@ jobs:
           test "$base_files" = $'ci/critical-paths.json\nci/critical_review.py'
           git show "$REVIEW_BASE:ci/critical_review.py" > "$RUNNER_TEMP/critical-review.py"
           python3 -I "$RUNNER_TEMP/critical-review.py"
+      - name: Verify quarantine run links with protected policy
+        if: '!cancelled()'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POLICY_BASE: ${{ github.event.pull_request.base.ref == 'main' && github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          if [[ -z "$POLICY_BASE" ]]; then
+            if [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true ]]; then
+              POLICY_BASE="$GITHUB_SHA"
+            else
+              git fetch --no-tags --depth=1 origin refs/heads/main
+              POLICY_BASE=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+            fi
+          fi
+          [[ "$POLICY_BASE" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git cat-file blob "$GITHUB_SHA:ci/flaky-quarantine.json" > "$RUNNER_TEMP/quarantine.json"
+          checker=ci/flaky_quarantine_evidence.py
+          base_checker=$(git ls-tree --name-only "$POLICY_BASE" -- "$checker")
+          if [[ -z "$base_checker" ]]; then
+            # Bootstrap requires an empty list until the checker lands on main.
+            printf '{\n  "schemaVersion": 1,\n  "tests": []\n}\n' | cmp - "$RUNNER_TEMP/quarantine.json"
+          else
+            git cat-file blob "$POLICY_BASE:$checker" > "$RUNNER_TEMP/quarantine-evidence.py"
+            python3 -I -B "$RUNNER_TEMP/quarantine-evidence.py" "$RUNNER_TEMP/quarantine.json"
+          fi
       - id: validate-results
         env:
           CI_RESULTS: ${{ toJSON(needs) }}
