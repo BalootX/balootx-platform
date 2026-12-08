@@ -39,6 +39,54 @@ async function routeDraftChallengeProfile(page: Page, revision: string) {
   await page.route(`**/api/v1/configuration-registry/profiles/${revision}`, (route) => route.fulfill({json: fixture}));
 }
 
+test('switching Settings families during the initial revision read opens the selected draft @mobile', async ({page}) => {
+  const challengeId = 'CPR-MOBILE-SETTINGS-SWITCH';
+  const challengeDetail = `**/api/v1/configuration-registry/profiles/${challengeId}`;
+  const revisionDetail = /\/api\/v1\/configuration-registry\/profiles\/[^/?]+$/;
+  const releaseRules = Promise.withResolvers<void>();
+  const releaseChallenge = Promise.withResolvers<void>();
+  await page.route(revisionDetail, async route => {
+    await releaseRules.promise;
+    await route.continue();
+  });
+  await routeDraftChallengeProfile(page, challengeId);
+  await page.route(challengeDetail, async route => {
+    await releaseChallenge.promise;
+    await route.fallback();
+  });
+
+  try {
+    const initialRequest = page.waitForRequest(revisionDetail);
+    await page.goto('/foundry?section=settings');
+    const rules = await initialRequest;
+    const picker = page.getByRole('combobox', {name: 'اختر قسم الإعدادات', exact: true});
+    await expect(picker).toBeVisible();
+    await expect(picker).toHaveValue('rules');
+    const nextRequest = page.waitForRequest(challengeDetail);
+    await picker.selectOption('challenge');
+    await nextRequest;
+
+    const editor = page.locator('.config-editor');
+    const oldResponse = page.waitForResponse(response => response.request() === rules);
+    releaseRules.resolve();
+    const rulesResponse = await oldResponse;
+    expect((await rulesResponse.json()).family).toBe('rules');
+    await expect(editor).toHaveAttribute('aria-busy', 'true');
+    await expect(editor.locator('.raw-json-fallback')).toHaveCount(0);
+
+    releaseChallenge.resolve();
+    await expect(page.getByRole('combobox', {name: 'نسخة الملف', exact: true})).toHaveValue(challengeId);
+    const raw = editor.locator('.raw-json-fallback');
+    await raw.locator('summary').tap();
+    const json = raw.getByRole('textbox');
+    await expect(json).toBeEditable();
+    expect(JSON.parse(await json.inputValue())).toEqual({scenarioResearchV4: {qualityExecution: {maximumWallSeconds: 600}}});
+  } finally {
+    releaseRules.resolve();
+    releaseChallenge.resolve();
+  }
+});
+
 test('optional proof group can be enabled, configured and removed visually without profile writes', async ({page}) => {
   await routeDraftChallengeProfile(page, 'CPR-VISUAL-OPTIONAL-PROOF');
   const writes: string[] = [];

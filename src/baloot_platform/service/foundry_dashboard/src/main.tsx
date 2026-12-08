@@ -2589,7 +2589,7 @@ function ArchivedLaffaDetails({item,renders,busy,onPrepare}:{item:ArchivedLaffa;
 function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawer, setMessage}: {runtimeProfile:FoundryProfile|null; openHelp:string|null; setOpenHelp:(value:string|null)=>void; setDrawer:(value:DrawerState)=>void; setMessage:(value:SetStateAction<string>)=>void}) {
   const [registryState, setRegistryState] = useState<SettingsReadState>('loading');
   const [schemaState, setSchemaState] = useState<SettingsReadState>('loading');
-  const [revisionRead, setRevisionRead] = useState<{state: SettingsReadState; item?: ConfigProfile}>({state: 'loading'});
+  const [revisionRead, setRevisionRead] = useState<{state: SettingsReadState; item: ConfigProfile} | null>(null);
   const [schemaAttempt, setSchemaAttempt] = useState(0);
   const [retrying, setRetrying] = useState(false);
   const registryReady = registryState === 'ready';
@@ -2606,7 +2606,11 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   const [previewBundle, setPreviewBundle] = useState<ConfigBundle | null>(null);
   const [previewBaseRevision, setPreviewBaseRevision] = useState('');
   const [family, setFamily] = useState('rules');
-  const [selected, setSelected] = useState<ConfigProfile | null>(null);
+  // An effect from the previous render can start after the family picker changes.
+  const familyIntent = useRef(family);
+  const [loadedProfile, setLoadedProfile] = useState<ConfigProfile | null>(null);
+  const selected = loadedProfile?.family === family ? loadedProfile : null;
+  const familyRevisionRead = revisionRead?.item.family === family ? revisionRead : null;
   const [draft, setDraft] = useState<JsonObject | null>(null);
   // A mutation's follow-up read keeps the intent that started the mutation.
   const profileIntent = useRef(0);
@@ -2663,11 +2667,12 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
     return () => request.abort();
   }, [load, registryState]);
   useEffect(() => {
-    if (!registryReady) return;
+    if (!registryReady || family !== familyIntent.current) return;
     const request = new AbortController();
+    const isCurrent = () => !request.signal.aborted && family === familyIntent.current;
     void api<JsonSchema>(`/api/v2/configuration/profile-schemas/${encodeURIComponent(family)}`, {signal: request.signal})
       .then((schema) => {
-        if (request.signal.aborted) return;
+        if (!isCurrent()) return;
         if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
           setSchemaState('failed');
           return;
@@ -2675,7 +2680,7 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
         setProfileSchema(schema);
         setSchemaState('ready');
       }, (error: unknown) => {
-        if (!request.signal.aborted) setSchemaState(settingsReadFailure(error));
+        if (isCurrent()) setSchemaState(settingsReadFailure(error));
       });
     return () => request.abort();
   }, [family, registryReady, schemaAttempt]);
@@ -2684,16 +2689,18 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   useEffect(() => () => { ++profileIntent.current; }, []);
   const selectFamily = (nextFamily: string) => {
     if (nextFamily === family && !selected) return;
+    familyIntent.current = nextFamily;
     ++profileIntent.current;
     if (nextFamily !== family) {
       setProfileSchema(null);
       setSchemaState('loading');
     }
-    setRevisionRead({state: 'loading'});
-    setFamily(nextFamily); setSelected(null); setDraft(null);
+    setRevisionRead(null);
+    setFamily(nextFamily); setLoadedProfile(null); setDraft(null);
   };
   const applyProfile = useCallback((full: ConfigProfile, nextDraft: JsonObject) => {
-    setSelected(full); setDraft(nextDraft); setProfileValidation(null); setProfileCompilation(null); setProfileCompilationError(''); setPreviewBundle(null);
+    if (full.family !== familyIntent.current) return;
+    setLoadedProfile(full); setDraft(nextDraft); setProfileValidation(null); setProfileCompilation(null); setProfileCompilationError(''); setPreviewBundle(null);
     setSchedule(blankProfileSchedule); setScheduleError(null);
   }, []);
   const openProfile = useCallback((item: ConfigProfile, intent?: number) => openConfigurationRevision(
@@ -2704,6 +2711,7 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
     intent,
   ), [applyProfile, setMessage]);
   const readRevision = useCallback(async (item: ConfigProfile) => {
+    if (item.family !== familyIntent.current) return;
     const intent = ++profileIntent.current;
     setRevisionRead({state: 'loading', item});
     try {
@@ -2721,10 +2729,10 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
     }
   }, [applyProfile]);
   useEffect(() => {
-    if (registryReady && latest && !selected && !revisionRead.item) void readRevision(latest);
-  }, [registryReady, latest, selected, revisionRead.item, readRevision]);
+    if (registryReady && latest && !selected && !familyRevisionRead) void readRevision(latest);
+  }, [registryReady, latest, selected, familyRevisionRead, readRevision]);
 
-  const revisionState = latest ? revisionRead.state : 'failed';
+  const revisionState = latest ? familyRevisionRead?.state ?? 'loading' : 'failed';
   const currentReads = registryReady ? [schemaState, revisionState] : [registryState];
   const editorState = currentReads.includes('forbidden') ? 'forbidden'
     : currentReads.includes('loading') ? 'loading'
@@ -2753,7 +2761,7 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
       setSchemaState('loading');
       setSchemaAttempt(attempt => attempt + 1);
     }
-    if (revisionRead.state === 'failed' && revisionRead.item) void readRevision(revisionRead.item);
+    if (familyRevisionRead?.state === 'failed') void readRevision(familyRevisionRead.item);
   };
   const siblingRevisions = useMemo(() => profiles.filter((item) => selected && item.family === selected.family && item.profileId === selected.profileId && item.revisionId !== selected.revisionId).sort((a,b) => b.sequence - a.sequence), [profiles, selected]);
   const visibleSiblingRevisions = showAllRevisions ? siblingRevisions : siblingRevisions.slice(0, 12);
@@ -3015,7 +3023,7 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
         <div className="config-header"><div><span className="eyebrow">{familyMeta[family]?.label || t("settings.m_f224d86b5a90")}</span><h2>{editorReady ? (t("settings.m_e2b40627f00d") + selectedFamilyLabel + "") : editorUnavailable ? t("settings.profile_load_editor_unavailable") : t("settings.m_8acf4eccc2e7")}</h2><p>{familyMeta[family]?.description}</p></div>{editorReady && selected && <div className="config-status"><span className={`status ${selected.status}`}>{statusLabel[selected.status] || selected.status}</span><small>{t("settings.m_f14158b9c061")}{selected.version}</small></div>}</div>
         <FieldLabel label={t("settings.m_654f70bad2c9")} help={t("settings.m_16f5c65b587c")} example={t("settings.m_8e3e081eae03")} id="admin-key" openHelp={openHelp} setOpenHelp={setOpenHelp}><input type="password" disabled={!editorReady} value={adminKey} onChange={(event)=>setAdminKey(event.target.value)} placeholder={t("settings.m_b6dabbc23e59")} autoComplete="off" /></FieldLabel>
         {selected && <div className="config-governance">
-          <label className="revision-picker"><span>{t("settings.rules_revision_picker")}</span><select value={revisionRead.state === 'ready' ? selected.revisionId : revisionRead.item?.revisionId ?? selected.revisionId} onChange={(event)=>{const item=profiles.find((profile)=>profile.revisionId===event.target.value);if(item) void readRevision(item);}}>{profiles.filter((item)=>item.family===family&&item.profileId===selected.profileId).sort((left,right)=>right.sequence-left.sequence).map((item)=><option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {statusLabel[item.status]||item.status}</option>)}</select></label>
+          <label className="revision-picker"><span>{t("settings.rules_revision_picker")}</span><select value={familyRevisionRead && familyRevisionRead.state !== 'ready' ? familyRevisionRead.item.revisionId : selected.revisionId} onChange={(event)=>{const item=profiles.find((profile)=>profile.revisionId===event.target.value);if(item) void readRevision(item);}}>{profiles.filter((item)=>item.family===family&&item.profileId===selected.profileId).sort((left,right)=>right.sequence-left.sequence).map((item)=><option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {statusLabel[item.status]||item.status}</option>)}</select></label>
           {editorReady && <>
           <div className="config-compare"><label><span>{t("settings.m_6dd224c3be6a")}</span><select value={compareRevision} onChange={(event)=>setCompareRevision(event.target.value)}><option value="">{t("settings.m_b8dbfafadb8e")}</option>{visibleSiblingRevisions.map((item) => <option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {date.format(new Date(item.updatedAt))} · {statusLabel[item.status] || item.status}</option>)}</select></label><button className="quiet" disabled={!compareRevision} onClick={compareProfile}>{t("settings.m_f40dce86288e")}</button>{siblingRevisions.length > 12 && <button className="quiet" type="button" onClick={() => setShowAllRevisions((current) => !current)}>{showAllRevisions ? t("workflow.revision_history_recent") : t("workflow.revision_history_all")}</button>}</div>
           {selected.localSchedule && <dl className="profile-schedule-fields profile-schedule-saved" aria-label={t("settings.profile_schedule_saved")}>
