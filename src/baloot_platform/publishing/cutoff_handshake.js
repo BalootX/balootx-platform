@@ -1,4 +1,4 @@
-(() => {
+(expectedMargin => {
   async function ownedTargets(browser, root) {
     const {targetInfos} = await browser.send("Target.getTargets", {
       filter: [{type: "page"}, {type: "iframe"}, {exclude: true}],
@@ -103,11 +103,10 @@
         }
         if (armed) armed_targets.push(id);
       }
-      const boundDocument = await postControl.evaluate(node => {
-        if (!node.isConnected) return null;
-        return node.ownerDocument.defaultView?.__balootCutoffGuard?.read().document_id ?? null;
-      });
-      const postFrames = [...frames].filter(([, state]) => boundDocument && state.guard?.document_id === boundDocument);
+      const control = await postControl.evaluate(node =>
+        node.ownerDocument.defaultView?.__balootCutoffGuard?.identify(node) ?? null,
+      );
+      const postFrames = [...frames].filter(([, state]) => control && state.guard?.document_id === control.document_id);
       const post_frame_id = postFrames.length === 1 ? postFrames[0][0] : null;
       const max_touch_points = Math.max(...[...frames.values()].map(state =>
         Number.isSafeInteger(state.touch) && state.touch >= 0 ? state.touch : Infinity,
@@ -121,10 +120,11 @@
       const complete = frames.size > 0 && allFrameIds.size === frames.size && frames.size === playbackFrames.length
         && expected_frames.length === armed_frames.length && frameTargets.size === expected_targets.length
         && expected_targets.every(id => armed_targets.includes(id));
-      const bound = target?.tab_id === root.targetId && target?.document_id === boundDocument
-        && typeof target?.target_id === "string" && target.target_id.trim().length > 0 && post_frame_id !== null;
+      const bound = control !== null && target?.tab_id === root.targetId && target?.document_id === control.document_id
+        && target.target_id === control.control_id && post_frame_id !== null;
       const desktop = touch_emulation === false && max_touch_points === 0;
       const reason = !stable ? "FRAME_TOPOLOGY_CHANGED"
+        : admit_margin_ms !== expectedMargin ? "ADMISSION_POLICY_MISMATCH"
         : !complete ? "INCOMPLETE_GUARD"
         : !bound ? "POST_DOCUMENT_MISMATCH"
         : !desktop ? "TOUCH_SESSION" : null;
@@ -133,6 +133,7 @@
         expected_frames, armed_frames,
         expected_targets, armed_targets: armed_targets.sort(), max_touch_points, touch_emulation,
         post_frame_id, post_target_id: frames.get(post_frame_id)?.target_id ?? null,
+        post_control_id: control?.control_id ?? null,
         deadline_ms: frames.get(post_frame_id)?.guard?.deadline_ms ?? null,
       };
     } catch {
@@ -148,14 +149,18 @@
     if (snapshot?.status !== "READY") return false;
     try {
       return await postControl.evaluate((node, args) =>
-        node.ownerDocument.defaultView?.__balootCutoffGuard?.authorize(args.token, args.document_id, node) === true,
-      {token, document_id: snapshot.target.document_id});
+        node.ownerDocument.defaultView?.__balootCutoffGuard?.authorize(
+          args.token, args.document_id, args.control_id, node,
+        ) === true,
+      {token, document_id: snapshot.target.document_id, control_id: snapshot.post_control_id});
     } catch {
       return false;
     }
   }
 
-  async function readCutoffOutcome(postControl, snapshot, {acknowledged, completion_utc_ms, observed_utc_ms}) {
+  async function readCutoffOutcome(postControl, snapshot, {
+    acknowledged, completion_utc_ms, network_submit_utc_ms, observed_utc_ms,
+  }) {
     let events = null;
     try {
       events = await postControl.evaluate((node, documentId) => {
@@ -165,8 +170,10 @@
     } catch {
       // A possible press stays UNKNOWN when its document or receipt cannot be read.
     }
-    const time = Number.isFinite(completion_utc_ms) ? completion_utc_ms : observed_utc_ms;
-    const late = !Number.isFinite(snapshot?.deadline_ms) || !Number.isFinite(time) || time >= snapshot.deadline_ms;
+    const timestamps = [completion_utc_ms, network_submit_utc_ms, observed_utc_ms].filter(Number.isFinite);
+    const late = !Number.isFinite(snapshot?.deadline_ms) || timestamps.length === 0
+      || timestamps.some(time => time >= snapshot.deadline_ms)
+      || (events?.some(event => event.state === "LATE_POSSIBLE") ?? false);
     const near = events?.some(event => event.state === "NEAR_CUTOFF") ?? false;
     return {
       state: "UNKNOWN", replay: false, hold_day: late, notify_master: late, events,
@@ -175,4 +182,4 @@
   }
 
   return Object.freeze({readCutoffHandshake, authorizeCutoffTarget, readCutoffOutcome});
-})()
+})
