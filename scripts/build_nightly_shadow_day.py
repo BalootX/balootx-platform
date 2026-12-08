@@ -12,11 +12,9 @@ from types import SimpleNamespace
 from baloot_platform.research.slot_sequencer import (
     PlanError,
     SLOT_COUNT,
-    load_gate,
     require,
     simulated_post,
 )
-from baloot_platform.video.media_validation import validate_loudness
 from baloot_platform.video.render_bundle import (
     APPROVED_V4_NOTICE_SENTENCE_SHA256,
     RenderBundleV1,
@@ -27,12 +25,15 @@ from scripts.nightly_candidates import (
     check_names,
     file_receipt,
     notice,
+    verified_candidate_media,
     write_json,
 )
 from scripts.pick_nightly_candidates import (
     SEAL,
     candidate_binding,
     history,
+    load_nightly_gate,
+    nightly_gate_inputs,
     verify_handoff,
 )
 
@@ -71,15 +72,6 @@ def check_presentation(bundle):
     require(RenderBundleV1(bundle).verify(), "INVALID_SHADOW_BUNDLE")
 
 
-def check_audio(media):
-    audio = media["mediaProbe"]["audio"]
-    require(
-        media["fullDecode"] == "passed" and audio["channels"] > 0,
-        "SHADOW_AUDIO_MISSING",
-    )
-    validate_loudness(media["loudness"])
-
-
 def check_viewer(proof, *, fixture_sha, source, rules_sha):
     require(
         proof["status"] == "exact_complete"
@@ -94,18 +86,14 @@ def check_viewer(proof, *, fixture_sha, source, rules_sha):
 
 def verify_clip(directory, candidate, source):
     video = directory / "candidate.mp4"
-    require(candidate["video"] == file_receipt(video), "SHADOW_VIDEO_HASH_MISMATCH")
     bundle_path = directory / "bundle.json"
-    media_path = directory / "media.json"
     require(
-        candidate["bundle"] == file_receipt(bundle_path)
-        and candidate["mediaPreflight"] == file_receipt(media_path),
+        candidate["bundle"] == file_receipt(bundle_path),
         "SHADOW_EVIDENCE_HASH_MISMATCH",
     )
     bundle = json.loads(bundle_path.read_bytes())
-    media = json.loads(media_path.read_bytes())
+    media = verified_candidate_media(directory, candidate)
     check_presentation(bundle)
-    check_audio(media)
     viewer_path = directory / "viewer-proof.json"
     require(
         candidate["viewerProof"] == file_receipt(viewer_path)
@@ -120,9 +108,7 @@ def verify_clip(directory, candidate, source):
         rules_sha=bundle["source"]["rulesHash"],
     )
     require(
-        media["status"] == "passed"
-        and media["videoSha256"] == candidate["video"]["sha256"]
-        and media["bundleSha256"] == bundle["bundleSha256"],
+        media["bundleSha256"] == bundle["bundleSha256"],
         "SHADOW_MEDIA_BINDING_MISMATCH",
     )
     files = {
@@ -315,6 +301,7 @@ def build_day(
     *,
     gate,
     caption_pool,
+    bound_inputs=None,
 ):
     require(
         not output.exists()
@@ -328,15 +315,14 @@ def build_day(
     )
     reference_plan = json.loads(reference_raw)
     slots = checked_slots(reference_plan)
-    require(ledger.resolve() == gate.LEDGER.resolve(), "CANONICAL_LEDGER_PATH_REQUIRED")
+    inputs, private_path, gate_binding = nightly_gate_inputs(gate, ledger, bound_inputs)
     ledger_raw = ledger.read_bytes()
     ledger_digest = sha256(ledger_raw).hexdigest()
     ledger_value = gate.parse(ledger_raw)
-    inputs = gate.Inputs()
     live = history(gate, ledger_value, datetime.now(UTC), inputs)
     captions_raw = inputs.read(caption_pool, gate.CAPTION_POOL_SHA)
     captions = gate.parse(captions_raw)
-    private = gate.parse(inputs.read(gate.PRIVATE, gate.PRIVATE_SHA))
+    private = gate.parse(inputs.read(private_path, gate.PRIVATE_SHA))
     approved = {
         row["sha256"]
         for row in captions["captions"]
@@ -350,6 +336,7 @@ def build_day(
         ledger_digest,
         gate.CAPTION_POOL_SHA,
         day_indices=(day_index,),
+        gate_binding=gate_binding,
     )
     seal = pick["poolSealSha256"]
     primaries, reserves = pick["days"][day_index], pick["fallbacks"]
@@ -455,9 +442,14 @@ def main():
     ):
         parser.add_argument(f"--{key}", type=Path, required=True)
     parser.add_argument("--reference-sha", required=True)
+    parser.add_argument("--locations", type=Path)
+    parser.add_argument("--locations-sha")
     parser.add_argument("--day-index", type=int, choices=(0, 1), default=0)
     args = parser.parse_args()
+    if (args.locations is None) != (args.locations_sha is None):
+        parser.error("--locations and --locations-sha must be used together")
     try:
+        gate, bound_inputs = load_nightly_gate(args)
         blockers = build_day(
             args.pick,
             args.ledger,
@@ -465,8 +457,9 @@ def main():
             args.reference_sha,
             args.day_index,
             args.output.resolve(),
-            gate=load_gate(args.gate, args.policy),
+            gate=gate,
             caption_pool=args.caption_pool,
+            bound_inputs=bound_inputs,
         )
     except PlanError as error:
         print(f"SHADOW_HELD {error.reason}")
