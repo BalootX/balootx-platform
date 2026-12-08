@@ -39,28 +39,41 @@ or deployment authorization.
 ## Retired research diagnostics
 
 The **profile yield benchmark** compared natural simulation and OR-Tools-guided
-deal construction on matched seeds. It measured screening yield per CPU hour
-using engine-realized outcomes and bounded late-game checks against the actual
-deal. Evidence from this benchmark was limited to screening. Promotion required
-a separate observer-safe audit.
+deal construction on matched seeds, using a configurable seed start and count
+per profile. Its JSON report recorded per-seed outcomes and per-lane rates. The
+historical `qualifiedPerCpuHour` field counted screening-qualified traces per
+elapsed wall-clock hour across the whole lane, measured with
+`time.perf_counter()`. `secondsPerQualified` used the same wall time.
+Qualification used engine-realized project and kabout outcomes or a bounded
+late-game check against the actual deal, depending on the profile. Evidence
+from this benchmark was limited to screening. Promotion required a separate
+observer-safe audit.
 
 ```sh
 git show 4536821a3b64e4a4e9207bc9115f4d26a4bcb0d0:scripts/benchmark_research_profile_yield.py
 ```
 
-The **retained lineup resimulation pilot** replayed the same constructed
-deals with different agent lineups and compared action drift, qualification,
-and runtime. Its findings were limited to the selected retained cases. The
-source pin recovers the code. The retained database and content-addressed
-trace store stay in their existing custody.
+The **retained lineup resimulation pilot** sampled cases by qualification
+quality from a retained SQLite database and loaded their complete traces from
+a content-addressed store. It held the constructed deal and pre-play prefix
+fixed while resimulating play with different agent lineups. Its JSON report
+recorded per-case action drift and qualification, wall-clock and process CPU
+time in seconds for resimulation and qualification, and per-lineup summaries.
+Its findings were limited to the selected retained cases. The source pin
+recovers the code. The retained database and trace store stay in their
+existing custody.
 
 ```sh
 git show 4536821a3b64e4a4e9207bc9115f4d26a4bcb0d0:scripts/run_retained_lineup_resimulation_pilot.py
 ```
 
-The **Native V3 candidate screen** used structural witnesses to find candidates
-and independently reverified exact bid-root evidence for its screening
-survivors. The screen left earlier bids in constructed lines unassessed and
+The **Native V3 candidate screen** read a JSON batch spec that selected a
+frozen bundle revision, budgets, and candidate constraints. It used structural
+witnesses to find candidates and independently reverified exact complete-state
+evidence at the initial bid or final constructed purchase for its screening
+survivors. In purchase mode, earlier bids remained unassessed. The screen
+wrote JSON plans and, when executed, authority and per-candidate evidence
+plus a summary with elapsed wall time and process CPU time in seconds. It
 reported zero qualified rounds. Full qualification required Native V3
 all-decision admission and the video interestingness check.
 
