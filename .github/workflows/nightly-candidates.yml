@@ -52,11 +52,12 @@ jobs:
         with:
           path: ~/.npm
           key: ${{ runner.os }}-node22-remotion-${{ hashFiles('src/baloot_platform/video/remotion/package-lock.json') }}
-      - name: Install the locked Remotion dependencies
+      - name: Project source and install the locked Remotion dependencies
         timeout-minutes: 3
-        working-directory: src/baloot_platform/video/remotion
         run: |
-          (cd "$GITHUB_WORKSPACE" && python -B -c 'from scripts.render_kickoff import project_nightly_checkout; project_nightly_checkout()')
+          tree=$(python -B -c 'import os; from scripts.render_kickoff import project_nightly_checkout; print(project_nightly_checkout(os.environ["GITHUB_SHA"]))')
+          echo "BALOOT_NIGHTLY_SOURCE_TREE=$tree" >> "$GITHUB_ENV"
+          cd src/baloot_platform/video/remotion
           npm ci --omit=dev --ignore-scripts --no-audit --no-fund
       - &ffmpeg-cache
         id: ffmpeg-cache
@@ -98,7 +99,7 @@ jobs:
           remaining=$(( BALOOT_NIGHTLY_JOB_DEADLINE - $(date +%s) ))
           (( remaining > 0 ))
           timeout --kill-after=10s "${remaining}s" python -B -P scripts/nightly_candidates.py \
-            --run-id "$GITHUB_RUN_ID" --source "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --source "$GITHUB_SHA" --source-tree "$BALOOT_NIGHTLY_SOURCE_TREE" \
             --native-library build/native-release/libbaloot_native.so \
             --rounds 144 --target 5 --shard "$SHARD" --out "$RUNNER_TEMP/nightly-candidates"
       - name: Ensure an index exists after an early failure
@@ -152,10 +153,10 @@ jobs:
           digest-mismatch: error
       - name: Seal and verify the candidate pool
         run: |
-          python -B -c 'from scripts.render_kickoff import project_nightly_checkout; project_nightly_checkout()'
+          tree=$(python -B -c 'import os; from scripts.render_kickoff import project_nightly_checkout; print(project_nightly_checkout(os.environ["GITHUB_SHA"]))')
           python -m pip install .
           python -B -P scripts/nightly_candidates.py \
-            --run-id "$GITHUB_RUN_ID" --source "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" --source "$GITHUB_SHA" --source-tree "$tree" \
             --seal-shards "$RUNNER_TEMP/shards" --out "$RUNNER_TEMP/nightly-pool"
           (cd "$RUNNER_TEMP/nightly-pool" && sha256sum --check --strict SHA256SUMS.txt)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

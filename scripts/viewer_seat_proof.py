@@ -203,6 +203,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", type=Path, required=True)
     parser.add_argument("--fixture-sha256", required=True)
+    parser.add_argument("--projected-source", help="Verified commit ID captured before hosted source projection")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--native-library", type=Path)
     parser.add_argument("--backend", choices=("auto", "native", "ortools"), default="auto")
@@ -211,10 +212,19 @@ def main():
     parser.add_argument("--cp-work-per-deal", type=float, default=1)
     args = parser.parse_args()
     repo = RULES_PATH.parents[2]
-    source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True, timeout=10).strip()
-    if subprocess.run(["git", "diff", "--quiet", source, "--", "configs", "native", "scripts", "src", "pyproject.toml"],
-                      cwd=repo, timeout=10).returncode:
-        parser.error("proof source must match the checked-out commit")
+    if args.projected_source is not None:
+        from scripts import render_kickoff
+
+        source = args.projected_source
+        try:
+            render_kickoff.verify_projected_source(repo, source)
+        except ValueError as error:
+            parser.error(str(error))
+    else:
+        source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True, timeout=10).strip()
+        if subprocess.run(["git", "diff", "--quiet", source, "--", "configs", "native", "scripts", "src", "pyproject.toml"],
+                          cwd=repo, timeout=10).returncode:
+            parser.error("proof source must match the checked-out commit")
     receipt = prove_fixture(args.fixture.read_bytes(), fixture_sha=args.fixture_sha256, source_sha=source,
                             maximum_allocations=args.maximum_allocations, maximum_nodes=args.maximum_nodes,
                             cp_work=args.cp_work_per_deal, backend=args.backend, native_library=args.native_library)

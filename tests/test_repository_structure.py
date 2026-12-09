@@ -198,13 +198,13 @@ def test_nightly_pickup_retains_the_renderer_picker_and_gate_imports(root):
         if path.startswith(("assets/", "native/", "src/baloot_platform/video/remotion/"))
     }
     inputs.update({"scripts/render-kickoff.json", "scripts/render-kickoff.schema.json"})
-    exclusions = render_kickoff.load_policy()["excludedPaths"]
+    exclusions = render_kickoff.load_policy()["nightlyExcludedPaths"]
     blocked = sorted(path for path in inputs if render_kickoff.source_path_is_excluded(path, exclusions))
-    assert not blocked, f"excludedPaths removes producing inputs: {blocked}"
+    assert not blocked, f"nightlyExcludedPaths removes producing inputs: {blocked}"
 
 
 def test_nightly_workflow_retains_executed_paths_and_projects_producers(root):
-    exclusions = render_kickoff.load_policy()["excludedPaths"]
+    exclusions = render_kickoff.load_policy()["nightlyExcludedPaths"]
     pending = {".github/workflows/nightly-candidates.yml"}
     workflows = set()
     while pending:
@@ -220,7 +220,7 @@ def test_nightly_workflow_retains_executed_paths_and_projects_producers(root):
             steps = job["steps"]
             projection = next(
                 index for index, step in enumerate(steps)
-                if "project_nightly_checkout()" in step.get("run", "")
+                if "project_nightly_checkout(" in step.get("run", "")
             )
             for index, step in enumerate(steps):
                 run = step.get("run", "")
@@ -239,16 +239,24 @@ def test_nightly_workflow_retains_executed_paths_and_projects_producers(root):
 
 
 @pytest.mark.parametrize(("change", "path", "excluded"), [
-    ("modified", "DESIGN.md", True),
-    ("modified", "src/baloot_platform/service/foundry_dashboard/e2e/foundry_ortools_operator.spec.ts", True),
-    ("modified", "tests/test_research_scenario_v4.py", True),
-    ("modified", "src/baloot_platform/service/foundry_dashboard/.gitattributes", False),
-    ("modified", "tests/fixtures/nightly-input.json", False),
-    ("added", "tests/test_new_input.py", False),
-    ("added", "new-producer-input.json", False),
+    ("M", "DESIGN.md", True),
+    ("M", "src/baloot_platform/service/foundry_dashboard/e2e/foundry_ortools_operator.spec.ts", True),
+    ("M", "tests/test_research_scenario_v4.py", True),
+    ("M", "src/baloot_platform/service/foundry_dashboard/.gitattributes", False),
+    ("M", ".gitattributes", False),
+    ("M", "src/.gitattributes", False),
+    ("M", "tests/.gitattributes", False),
+    ("D", "native/tests/native_tests.cpp", False),
+    ("M", "assets/audio/voice_packs/ar_sa_baloot_v2_smooth/manifest.json", False),
+    ("M", "docs/nightly_defaults.json", False),
+    ("M", "tests/fixtures/nightly-input.json", False),
+    ("M", "scripts/render-kickoff.json", False),
+    ("T", "DESIGN.md", False),
+    ("A", "tests/test_new_input.py", False),
+    ("A", "new-producer-input.json", False),
 ])
 def test_nightly_pickup_exclusions_are_explicit(change, path, excluded):
-    paths = render_kickoff.load_policy()["excludedPaths"]
+    paths = render_kickoff.load_policy()["nightlyExcludedPaths"]
     assert render_kickoff.nightly_change_is_excluded(change, [path], paths) is excluded
 
 
@@ -275,15 +283,19 @@ def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypat
     git("init", "--quiet", "--template=")
     git("add", "--", ".")
     git("-c", "user.name=Test Bot", "-c", "user.email=test@example.invalid", "commit", "-qm", "Synthetic checkout")
-    pinned = git("rev-parse", "HEAD", "HEAD^{tree}")
-    render_kickoff.project_nightly_checkout(tmp_path)
-    assert git("rev-parse", "HEAD", "HEAD^{tree}") == pinned
-    assert git("status", "--porcelain") == ""
+    source, tree = git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
+    assert git("show", "HEAD:docs/ENGINE_GUIDE_AR.md") == files["docs/ENGINE_GUIDE_AR.md"]
+    assert render_kickoff.project_nightly_checkout(source, tmp_path) == tree
+    with pytest.raises(ValueError, match="cannot verify render source with git show"):
+        git("show", "HEAD:docs/ENGINE_GUIDE_AR.md")
+    assert not (tmp_path / ".git").exists()
+    with pytest.raises(ValueError, match="cannot verify render source with git"):
+        git("--git-dir", str(tmp_path / ".git"), "show", "HEAD:docs/ENGINE_GUIDE_AR.md")
 
     # Exercise the actual read operations after applying the same projection
     # used by the producing workflow.
     monkeypatch.chdir(tmp_path)
-    exclusions = render_kickoff.load_policy()["excludedPaths"]
+    exclusions = render_kickoff.load_policy()["nightlyExcludedPaths"]
     for stem, extension, readable in (("nightly", "_defaults.json", True), ("ENGINE", "_GUIDE_AR.md", False)):
         targets = (
             Path(os.path.join("docs", f"{stem}{extension}")),
@@ -293,7 +305,7 @@ def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypat
         for target in targets:
             if readable:
                 assert target.read_text(encoding="utf-8") == "{}"
-                assert not render_kickoff.nightly_change_is_excluded("modified", [target.as_posix()], exclusions)
+                assert not render_kickoff.nightly_change_is_excluded("M", [target.as_posix()], exclusions)
             else:
                 with pytest.raises(FileNotFoundError):
                     target.read_text(encoding="utf-8")
@@ -304,6 +316,14 @@ def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypat
         "native/tests/example.cpp", "src/baloot_platform/resources/assets/audio/example/README.md",
     ):
         assert Path(name).read_text(encoding="utf-8") == files[name]
+
+
+def test_nightly_first_post_cutoff_is_a_pickup_deadline(root: Path) -> None:
+    runbook = (root / "DELIVERY.md").read_text(encoding="utf-8")
+    rule, = (line for line in runbook.splitlines() if line.startswith("- At the first-post freeze,"))
+    assert "on D-2 only" in rule
+    assert "If no eligible pool has been picked up by 18:00 UTC on D-2" in rule
+    assert "drop that first-post date and notify the Master that turn" in rule
 
 
 def test_workspace_root_is_the_repository_root(root: Path) -> None:

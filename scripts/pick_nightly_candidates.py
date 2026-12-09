@@ -10,6 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from urllib.parse import urlsplit, urlunsplit
@@ -46,8 +47,6 @@ INDEX = "candidate-index.json"
 PUBLIC_SOURCE = "public-source.json"
 PICKS = 2 * SLOT_COUNT
 MAXIMUM_POOL_AGE = timedelta(hours=36)
-# GitHub Compare returns at most this many changed files, even with pagination.
-COMPARE_FILE_LIMIT = 300
 
 
 def gh(*args, timeout=30):
@@ -164,68 +163,47 @@ def valid_source_sha(value):
     return isinstance(value, str) and render_kickoff.SOURCE_SHA.fullmatch(value) is not None
 
 
-def unchanged_pool_source_tree(source, main, excluded_paths):
-    """Verify the complete GitHub comparison for two distinct commits."""
-    require(valid_source_sha(source) and valid_source_sha(main), "PUBLIC_POOL_COMPARE_UNAVAILABLE")
-    endpoint = f"repos/{PUBLIC_REPO}/compare/{source}...{main}"
-    try:
-        comparison = json.loads(gh("api", "--hostname", PUBLIC_HOST, endpoint))
-        status = comparison["status"]
-        behind = comparison["behind_by"]
-        ahead = comparison["ahead_by"]
-        total = comparison["total_commits"]
-        base = comparison["base_commit"]
-        base_sha = base["sha"]
-        base_tree = base["commit"]["tree"]["sha"]
-        merge_base = comparison["merge_base_commit"]["sha"]
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
-        raise PlanError("PUBLIC_POOL_COMPARE_UNAVAILABLE") from exc
-    require(
-        status in ("ahead", "identical", "behind", "diverged")
-        and all(type(count) is int and count >= 0 for count in (behind, ahead, total))
-        and base_sha == source
-        and valid_source_sha(base_tree)
-        and valid_source_sha(merge_base),
-        "PUBLIC_POOL_COMPARE_UNAVAILABLE",
-    )
-    require(
-        status in ("ahead", "identical") and behind == 0 and merge_base == source,
-        "PUBLIC_POOL_NOT_MAIN_ANCESTOR",
-    )
+def public_pool_history(checkout, source, main, policy):
+    """Classify a stale run using each parent-to-child change in protected main."""
+    if not valid_source_sha(source) or not valid_source_sha(main):
+        return "UNAVAILABLE"
 
-    # The unpaginated response caps commits and returns only the bounded file list.
-    files = comparison.get("files")
-    commits = comparison.get("commits")
-    require(
-        isinstance(files, list) and len(files) < COMPARE_FILE_LIMIT
-        and isinstance(commits, list) and len(commits) == total,
-        "PUBLIC_POOL_COMPARE_TRUNCATED",
-    )
-    require(
-        status == "ahead" and ahead == total and commits
-        and isinstance(commits[-1], dict) and commits[-1].get("sha") == main,
-        "PUBLIC_POOL_COMPARE_UNAVAILABLE",
-    )
-    for file in files:
-        require(
-            isinstance(file, dict)
-            and file.get("status") in ("added", "removed", "modified", "renamed", "copied", "changed", "unchanged"),
-            "PUBLIC_POOL_COMPARE_UNAVAILABLE",
-        )
-        change = file["status"]
-        names = [file.get("filename")]
-        if change in ("renamed", "copied") or "previous_filename" in file:
-            names.append(file.get("previous_filename"))
-        for name in names:
-            require(
-                isinstance(name, str) and all(part not in {"", ".", ".."} for part in name.split("/")),
-                "PUBLIC_POOL_COMPARE_UNAVAILABLE",
+    def git(*args):
+        return render_kickoff.git(checkout, *args, timeout=policy["gitTimeoutSeconds"]["local"])
+
+    try:
+        if git("rev-parse", "--is-shallow-repository") != "false":
+            return "UNAVAILABLE"
+        history = git("rev-list", "--reverse", "--parents", f"{source}..{main}").splitlines()
+        parent = source
+        for row in history:
+            commits = row.split()
+            if len(commits) != 2 or commits[1] != parent or not valid_source_sha(commits[0]):
+                return "NONLINEAR_OR_NOT_ANCESTOR"
+            parent = commits[0]
+        if parent != main:
+            return "NONLINEAR_OR_NOT_ANCESTOR"
+
+        producing_paths_changed = False
+        for row in history:
+            child, parent = row.split()
+            changes = git(
+                "diff-tree", "-r", "--no-commit-id", "--name-status", "-z", "--no-renames",
+                "--no-relative", "--ignore-submodules=none", parent, child, "--",
             )
-        require(
-            render_kickoff.nightly_change_is_excluded(change, names, excluded_paths),
-            "PUBLIC_POOL_NOT_CURRENT_MAIN",
-        )
-    return base_tree
+            if not changes:
+                continue
+            fields = changes.removesuffix("\0").split("\0")
+            if not changes.endswith("\0") or len(fields) % 2:
+                return "UNAVAILABLE"
+            for change, name in zip(fields[::2], fields[1::2], strict=True):
+                if not all(part not in {"", ".", ".."} for part in name.split("/")):
+                    return "UNAVAILABLE"
+                if not render_kickoff.nightly_change_is_excluded(change, [name], policy["nightlyExcludedPaths"]):
+                    producing_paths_changed = True
+    except ValueError:
+        return "UNAVAILABLE"
+    return "PRODUCING_PATH_CHANGED" if producing_paths_changed else "REVIEWED_EXCLUSIONS_ONLY"
 
 
 def fetch_public_pool(output, *, dispatch_run_id=None):
@@ -251,6 +229,12 @@ def fetch_public_pool(output, *, dispatch_run_id=None):
             run = download_dispatch_pool(repo, pool, dispatch_run_id, policy, now)
         main = render_kickoff.public_main_head(policy)
         checked_at = datetime.now(UTC)
+        source = run.get("headSha")
+        if source != main:
+            raise PlanError(
+                "PUBLIC_POOL_NOT_CURRENT_MAIN",
+                public_source_history=public_pool_history(checkout, source, main, policy),
+            )
         timeout = policy["gitTimeoutSeconds"]["local"]
         try:
             tree = render_kickoff.git(checkout, "rev-parse", "--verify", f"{main}^{{tree}}", timeout=timeout)
@@ -260,14 +244,6 @@ def fetch_public_pool(output, *, dispatch_run_id=None):
             render_kickoff.verify_public_authority(checkout, main, Path(__file__).resolve(), timeout=timeout)
         except ValueError as exc:
             raise PlanError("PUBLIC_POOL_PICKUP_AUTHORITY_STALE") from exc
-        source = run.get("headSha")
-        source_binding = {}
-        if source != main:
-            source_binding = {
-                "schemaVersion": 2,
-                "sourceCommit": source,
-                "sourceTree": unchanged_pool_source_tree(source, main, policy["excludedPaths"]),
-            }
         record = {
             "runId": run["databaseId"],
             "runCreatedAt": run["createdAt"],
@@ -275,7 +251,6 @@ def fetch_public_pool(output, *, dispatch_run_id=None):
             "mainTree": tree,
             "checkedAt": checked_at.isoformat(timespec="seconds"),
             "poolSealSha256": sha256((pool / SEAL).read_bytes()).hexdigest(),
-            **source_binding,
         }
         write_handoff(bundle / PUBLIC_SOURCE, record)
         bundle.rename(output)
@@ -283,23 +258,18 @@ def fetch_public_pool(output, *, dispatch_run_id=None):
 
 def verify_public_source(path, index, seal, now):
     record = render_kickoff.read_object(path, "public pool source record")
-    legacy_keys = {"runId", "runCreatedAt", "mainHead", "mainTree", "checkedAt", "poolSealSha256"}
-    source_keys = ("mainHead", "mainTree")
-    if record.keys() != legacy_keys:
-        source_keys = ("sourceCommit", "sourceTree")
-        require(
-            record.keys() == legacy_keys.union(source_keys, {"schemaVersion"})
-            and type(record["schemaVersion"]) is int and record["schemaVersion"] == 2,
-            "PUBLIC_POOL_SOURCE_RECORD_INVALID",
-        )
     require(
-        type(record["runId"]) is int
-        and type(index["runId"]) is int
-        and all(valid_source_sha(record[key]) for key in {"mainHead", "mainTree", *source_keys}),
+        record.keys() == {"runId", "runCreatedAt", "mainHead", "mainTree", "checkedAt", "poolSealSha256"},
         "PUBLIC_POOL_SOURCE_RECORD_INVALID",
     )
     require(
-        (record["runId"], record[source_keys[0]], record[source_keys[1]], record["poolSealSha256"])
+        type(record["runId"]) is int
+        and type(index["runId"]) is int
+        and all(valid_source_sha(record[key]) for key in ("mainHead", "mainTree")),
+        "PUBLIC_POOL_SOURCE_RECORD_INVALID",
+    )
+    require(
+        (record["runId"], record["mainHead"], record["mainTree"], record["poolSealSha256"])
         == (index["runId"], index["sourceCommit"], index["sourceTree"], seal),
         "PUBLIC_POOL_SOURCE_MISMATCH",
     )
@@ -991,6 +961,8 @@ def main():
             gate, bound_inputs = load_nightly_gate(args)
             prepare(args, gate, bound_inputs=bound_inputs)
     except PlanError as error:
+        if history := error.details.get("public_source_history"):
+            print(f"PUBLIC_POOL_SOURCE_HISTORY {history}", file=sys.stderr)
         if counts := error.details.get("selection_counts"):
             receipt = json.dumps(counts, sort_keys=True, separators=(",", ":"))
             print(f"NIGHTLY_PICK_HOLD_COUNTS {receipt}")

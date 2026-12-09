@@ -13,7 +13,8 @@
     "discovery": 30,
     "fetch": 60
   },
-  "excludedPaths": [
+  "excludedPaths": ["docs", "tests"],
+  "nightlyExcludedPaths": [
     "AGENTS.md",
     "CLAUDE.md",
     "DELIVERY.md",
