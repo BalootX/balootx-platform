@@ -43,6 +43,21 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "controlled_clock: test supplies scripted clock readings")
 
 
+def pytest_collection_modifyitems(config, items):
+    if config.option.collectonly:
+        return
+    unsupported = []
+    for item in items:
+        if (item.get_closest_marker("requires_windows") and os.name != "nt"
+                or item.get_closest_marker("requires_capped_windows")
+                and (os.name != "nt" or not os.environ.get("BALOOT_CPU_JOB_NAME"))):
+            unsupported.append(item)
+    if unsupported:
+        config.hook.pytest_deselected(items=unsupported)
+        excluded = set(unsupported)
+        items[:] = [item for item in items if item not in excluded]
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_make_collect_report(collector):
     from deterministic_work import deterministic_work_clock_v1, solver_test_module

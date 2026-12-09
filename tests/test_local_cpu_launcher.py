@@ -10,6 +10,7 @@ import pytest
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
+@pytest.mark.requires_windows
 def test_launcher_restores_missing_add_type_temp_directory(tmp_path):
     root = Path(__file__).resolve().parents[1]
     missing = tmp_path / "removed" / "compiler"
@@ -25,6 +26,7 @@ def test_launcher_restores_missing_add_type_temp_directory(tmp_path):
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
 @pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.requires_windows
 def test_direct_python_runtime_enforces_cap_once_and_fails_closed(monkeypatch, refused):
     from baloot_platform.config import _enforce_local_cpu_ceiling, platform_root
 
@@ -121,6 +123,7 @@ def test_inherited_cpu_ceiling_requires_live_kernel_limits(monkeypatch, tmp_path
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
+@pytest.mark.requires_capped_windows
 def test_current_capped_process_has_verified_inherited_limits():
     from baloot_platform.config import _verified_inherited_cpu_ceiling
 
@@ -130,6 +133,7 @@ def test_current_capped_process_has_verified_inherited_limits():
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
+@pytest.mark.requires_windows
 def test_verified_inherited_cpu_ceiling_skips_nested_launcher(monkeypatch):
     import baloot_platform.config as config
 
@@ -257,6 +261,7 @@ try {
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
+@pytest.mark.requires_windows
 def test_local_cpu_cap_rejects_invalid_config_and_is_inherited(tmp_path):
     root = Path(__file__).resolve().parents[1]
     launcher = root / "scripts/run_local_capped.ps1"
