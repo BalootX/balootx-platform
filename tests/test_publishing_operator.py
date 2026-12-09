@@ -689,7 +689,7 @@ def test_gate_readback_after_interrupted_denial_keeps_the_known_terminal(tmp_pat
     with monkeypatch.context() as faults:
         faults.setattr(_FileSlot, "set_pending_action", stop_before_settlement)
         with pytest.raises(SimulatedCrash):
-            harness.run()
+            harness.run(verify_no_dispatch_settlement=lambda proof: True)
     gate = gate_client(lambda raw: gate_reply(harness, "gate_readback", 10))
     ports = harness.ports(verify_no_dispatch_settlement=lambda proof: True)
     assert readback_slot_gate(harness.schedule, gate=gate, ports=ports).settled_readback
