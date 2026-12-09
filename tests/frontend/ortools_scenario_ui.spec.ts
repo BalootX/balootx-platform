@@ -52,14 +52,14 @@ describe('Scenario Studio request lifecycle', () => {
     const context = {
       studioRef: {current: {querySelectorAll: () => []} as object | null},
       fingerprintRef: {current: 'bundle-A-payload'},
+      payloadFingerprint: 'bundle-A-payload',
+      pendingRequest: {current: null as AbortController | null},
       launchBlockReason: null, launchStatusBlocked: false,
       recipePayload: () => ({configuration: {schemaVersion: 1, bundleRevisionId: 'bundle-A'}}),
-      validation: {valid: true}, validatedFingerprint: 'bundle-A-payload',
-      estimate: {valid: true, launchAdmissible: true}, estimatedFingerprint: 'bundle-A-payload',
+      validationFresh: true, estimateFresh: true,
       request: vi.fn().mockReturnValueOnce(pending).mockResolvedValue({runCode: 'run-A'}),
       createRecipeAndRun: vi.fn().mockResolvedValue({run: {runCode: 'run-A'}}),
-      setValidation: vi.fn(), setValidatedFingerprint: vi.fn(),
-      setEstimate: vi.fn(), setEstimatedFingerprint: vi.fn(),
+      updateAuthoring: vi.fn(),
       setActiveRunCode: vi.fn(), setMessage: vi.fn(), setBusy: vi.fn(),
       refresh: vi.fn().mockResolvedValue(undefined), onOpenRun: vi.fn(),
       t: (key: string) => key,
@@ -71,17 +71,33 @@ describe('Scenario Studio request lifecycle', () => {
   }
 
   for (const action of ['validate', 'estimate', 'run'] as const) {
-    test.each(['current', 'changed', 'unmounted'] as const)(`${action} response for %s studio`, async (state) => {
+    test.each(['current', 'changed', 'unmounted', 'aborted'] as const)(`${action} response for %s studio`, async (state) => {
       const {context, handler, resolve} = await setup();
       const completion = handler(action);
       expect(context.request).toHaveBeenCalledTimes(1);
       if (state === 'changed') context.fingerprintRef.current = 'bundle-B-payload';
       if (state === 'unmounted') context.studioRef.current = null;
-      resolve({valid: true, launchAdmissible: true});
+      if (state === 'aborted') context.pendingRequest.current?.abort();
+      const response = {valid: true, launchAdmissible: true};
+      resolve(response);
       await completion;
       const accepted = state === 'current';
-      expect(context.setValidation).toHaveBeenCalledTimes(Number(accepted && action === 'validate'));
-      expect(context.setEstimate).toHaveBeenCalledTimes(Number(accepted && action !== 'validate'));
+      expect(context.updateAuthoring).toHaveBeenCalledTimes(Number(accepted));
+      if (accepted) {
+        const field = action === 'validate' ? 'validation' : 'estimate';
+        const update = context.updateAuthoring.mock.calls[0][0];
+        const receipts = {
+          fingerprint: context.payloadFingerprint,
+          validation: {valid: true},
+          estimate: {valid: false},
+        };
+        expect(update({draft: null, receipts})).toEqual({
+          draft: null, receipts: {...receipts, [field]: response},
+        });
+        expect(update({draft: null, receipts: {...receipts, fingerprint: 'bundle-B-payload'}})).toEqual({
+          draft: null, receipts: {fingerprint: context.payloadFingerprint, [field]: response},
+        });
+      }
       expect(context.createRecipeAndRun).toHaveBeenCalledTimes(Number(accepted && action === 'run'));
       expect(context.onOpenRun).toHaveBeenCalledTimes(Number(accepted && action === 'run'));
       expect(context.setBusy.mock.calls).toEqual([[true], [false]]);
