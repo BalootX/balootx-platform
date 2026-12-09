@@ -299,7 +299,7 @@ function postButton(frame: Frame) {
 }
 
 function click(frame: Frame) {
-  return postButton(frame).evaluate((button: HTMLButtonElement) => button.click());
+  return postButton(frame).click();
 }
 
 function events(frame: Frame) {
@@ -350,6 +350,10 @@ test('arms the checked-in guard bytes before the first input', async ({page}) =>
   expect(await observations(page.mainFrame())).toEqual([]);
 
   const button = postButton(page.mainFrame());
+  const box = await button.boundingBox();
+  expect(box).not.toBeNull();
+  await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2);
+  expect(await observations(page.mainFrame())).toEqual([]);
   await button.click();
   expect(await button.getAttribute('data-activated')).toBeNull();
   expect(await observations(page.mainFrame())).toContainEqual(expect.objectContaining({
@@ -472,6 +476,18 @@ test('blocks keyboard, synthetic touch, alternate click and both form methods', 
   expect((await observations(frame)).filter(event => event.blocked).map(event => event.type)).toEqual(expect.arrayContaining([
     'keydown', 'keyup', 'touchstart', 'touchend', 'auxclick', 'submit', 'form.requestSubmit', 'form.submit',
   ]));
+});
+
+test('refuses a page-scripted click after authorization', async ({page}) => {
+  const frame = await openFixture(page);
+  await arm(page, frame);
+  await frame.evaluate(() => {
+    (document.querySelector('button') as HTMLButtonElement).click();
+  });
+  expect(await events(frame)).toEqual([]);
+  expect(await observations(frame)).toContainEqual(expect.objectContaining({
+    type: 'click', blocked: true, reason: 'NOT_AUTHORIZED',
+  }));
 });
 
 test('counts Chromium OOPIF targets, binds the Post frame and re-arms on navigation', async ({page}) => {
@@ -766,13 +782,13 @@ test('refuses at the margin and holds the day for a real synchronous listener ov
   expect(submissions).toEqual(['POST']);
   await frame.waitForFunction(() => window.__balootCutoffGuard?.completion().pending === 0);
   await frame.evaluate(() => { window.cutoffTestEvents.length = 0; });
-  const overrun = await postButton(frame).evaluate((button: HTMLButtonElement, start) => {
+  await frame.evaluate((start) => {
     window.cutoffTestSlowListener = true;
     window.startCutoffTestClock(start);
-    const before = window.realCutoffTestTime();
-    button.click();
-    return window.realCutoffTestTime() - before;
   }, deadline - margin - 100);
+  const before = Date.now();
+  await postButton(frame).click();
+  const overrun = Date.now() - before;
   const completion = await frame.evaluate(() => window.cutoffTestHandlerTime);
   expect(completion).toBeGreaterThanOrEqual(deadline);
   const receipt = JSON.stringify({synthetic_stall_dispatch_ms: overrun, admit_margin_ms: margin, deadline_utc_ms: deadline,

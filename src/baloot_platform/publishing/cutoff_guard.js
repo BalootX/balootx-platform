@@ -136,7 +136,10 @@ function installCutoffGuard(config) {
   function checkEvent(event) {
     if (event.type.startsWith("key") && !["Enter", " ", "Spacebar"].includes(event.key)) return;
     const path = event.composedPath();
-    const postControlEvent = authorizedControl?.isConnected && path.includes(authorizedControl);
+    // Only a browser-delivered activation can use the authorized control's path.
+    // Page code can dispatch a matching click, so the composed path alone is not
+    // proof that the native operator generated the activation.
+    const postControlEvent = event.isTrusted && authorizedControl?.isConnected && path.includes(authorizedControl);
     // The trusted default submit can follow propagation of the approved click.
     const submitFromControl = event.type === "submit" && authorizedControl?.isConnected && event.target === authorizedControl.form
       && (event.submitter == null || event.submitter === authorizedControl)
@@ -156,10 +159,9 @@ function installCutoffGuard(config) {
   }
 
   const events = [
-    "pointerdown", "pointerup", "pointercancel", "pointermove", "pointerrawupdate",
-    "pointerover", "pointerout", "pointerenter", "pointerleave", "gotpointercapture", "lostpointercapture",
-    "mousedown", "mouseup", "mousemove", "mouseover", "mouseout", "mouseenter", "mouseleave",
-    "touchstart", "touchend", "touchcancel", "touchmove",
+    "pointerdown", "pointerup", "pointercancel",
+    "mousedown", "mouseup",
+    "touchstart", "touchend", "touchcancel",
     "click", "auxclick", "dblclick", "contextmenu", "keydown", "keyup", "keypress", "submit",
   ];
   for (const type of events) {
