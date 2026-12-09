@@ -38,6 +38,12 @@ The keys in `providers` are the `providerId` values clients send. Each row decla
 
 Use HTTPS URLs throughout. Redirect URIs may use HTTP on localhost or loopback. A public client omits `client_secret_env`. Leave the registry unconfigured with no legacy variables, or publish an empty `providers` object, to disable OIDC sign-in.
 
+Give the service direct HTTPS access to the provider endpoints. For each new connection, the request thread makes one hostname lookup using the operating system resolver. Every returned address must be public. The service dials a checked address and verifies TLS against the original hostname. Registry writes, revision validation, and profile loading remain local. Set resolver timeouts on the host. The callback checks its remaining budget when the resolver returns and sets HTTP timeouts from that budget before each provider request.
+
+Provider responses use identity or gzip encoding. The limit is 128 KiB on the wire and after decompression, including all gzip members. The token, Discovery, signing-key and parsing stages share the configured callback timeout. TLS and each socket read and write use the remaining budget. Responses that cross the deadline are discarded before sign-in continues.
+
+Publish at most 16 public signing keys with RSA moduli of 4096 bits or less. Supported EC curves are P-256, P-384, P-521 and secp256k1. A newly discovered signing-key URL takes effect after it serves a usable key set over the checked connection.
+
 ### Approve confidential registrations in the deployment
 
 Set `BALOOT_OIDC_CREDENTIAL_BINDINGS` to a JSON array in the deployment environment. Each entry approves the exact provider key, issuer, client ID, full token endpoint URL and secret environment variable. The array contains references. Supply the secret values separately through the deployment secret store. Workers and MCP do not need these settings.

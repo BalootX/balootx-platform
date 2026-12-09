@@ -2,7 +2,7 @@ name: ci
 
 on:
   schedule:
-    - cron: '0 20 * * *'
+    - cron: '7 2,8,14,20 * * *'
   workflow_dispatch:
     inputs:
       viewer-seat-proof:
@@ -22,7 +22,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened]
   merge_group:
     types: [checks_requested]
     branches: [main]
@@ -43,15 +43,14 @@ env:
   CMAKE_BUILD_PARALLEL_LEVEL: '4'
   PYTHONPATH: src
 
-# Share four runner slots across all repository workflows.
+# Keep four slot positions for protected main and merge groups.
 jobs:
   plan:
-    if: >-
-      ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') &&
-          (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
-    concurrency: &hosted-slot-1
-      group: balootx-hosted-1
+    # Keep planning outside the numbered producer queues.
+    concurrency:
+      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}plan
       queue: max
     timeout-minutes: 5
     outputs:
@@ -62,6 +61,8 @@ jobs:
       video_worker: ${{ steps.plan.outputs.video_worker }}
       docker_constraints: ${{ steps.plan.outputs.docker_constraints }}
       tests: ${{ steps.plan.outputs.tests }}
+      hosted-group-prefix: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}
+      hosted-job-slots: ${{ steps.plan.outputs.hosted-job-slots }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,15 +72,20 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          # Standing PR budget is 5. Restore it when pending PR jobs stay under 20 for 2 h or by 2026-12-11T10:00Z.
+          # Restore it immediately if the release-cut CI queues.
+          PR_HOSTED_SLOT_COUNT: '10'
         run: python3 -P scripts/ci_scope.py plan
 
   preflight:
     if: ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
-    concurrency: &hosted-slot-2
-      group: balootx-hosted-2
+    concurrency: &hosted-gate
+      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}gate
       queue: max
     timeout-minutes: 8
+    outputs:
+      tier3-jobs: ${{ steps.tier3-inventory.outputs.jobs }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -112,16 +118,24 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install 'pytest>=8.3' 'PyYAML>=6.0' 'ruff>=0.11' 'jsonschema>=4.23'
       - run: |
-          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py
+          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py
           python -m compileall -q src scripts sdk/python
           python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py \
             tests/test_package_resources.py::test_generated_package_resources_match_authoritative_files
+      - name: Resolve scheduled provider job names
+        id: tier3-inventory
+        if: github.event_name == 'schedule'
+        env:
+          TIER3_GATE_NAME: &ci-gate-name >-
+            ${{ github.event_name == 'schedule' && 'Nightly full suite result' ||
+                github.event_name == 'workflow_dispatch' && 'CI diagnostic result' || 'ci-gate' }}
+        run: python -I ci/tier3.py inventory
 
   dependency-review:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     concurrency: &hosted-slot-3
-      group: balootx-hosted-3
+      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}3
       queue: max
     timeout-minutes: 5
     steps:
@@ -133,10 +147,12 @@ jobs:
 
   python-version-smoke:
     needs: plan
-    if: github.event_name == 'pull_request'
+    if: >-
+      github.event_name == 'pull_request' &&
+      (needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]')
     runs-on: ubuntu-24.04
-    concurrency: &hosted-slot-4
-      group: balootx-hosted-4
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['python-version-smoke'] }}
       queue: max
     timeout-minutes: 10
     steps:
@@ -154,7 +170,9 @@ jobs:
     needs: [plan, commit-screen]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.docker_constraints == 'true' }}
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-2
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['docker-constraints'] }}
+      queue: max
     timeout-minutes: 3
     steps:
       - *checkout
@@ -165,7 +183,9 @@ jobs:
     needs: [plan, identity-postgres]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-4
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['postgres-configuration'] }}
+      queue: max
     timeout-minutes: 5
     services:
       postgres:
@@ -218,7 +238,9 @@ jobs:
     needs: [plan, preflight]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-4
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['identity-postgres'] }}
+      queue: max
     timeout-minutes: 5
     steps:
       - *checkout
@@ -249,7 +271,9 @@ jobs:
       (needs.python-wheelhouse.result == 'success' ||
        (needs.plan.outputs.full == 'false' && needs.python-wheelhouse.result == 'skipped'))
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-3
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['foundry'] }}
+      queue: max
     timeout-minutes: 10
     defaults:
       run:
@@ -436,10 +460,12 @@ jobs:
           BALOOT_FOUNDRY_AUDIT_BASE_CSS: ${{ github.event_name == 'pull_request' && format('{0}/foundry-audit-base.css', runner.temp) || '' }}
       - name: Retain the tested Foundry build for dev
         id: dev-foundry-upload
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: >-
+          success() && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || (github.event_name == 'schedule' && github.ref_protected))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dev-foundry-${{ github.run_attempt }}
+          name: &dev-foundry-name dev-foundry-${{ github.run_attempt }}
           path: ${{ runner.temp }}/foundry-dashboard
           if-no-files-found: error
           retention-days: 1
@@ -468,7 +494,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.sdk == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-3
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['sdks'] }}
+      queue: max
     timeout-minutes: 8
     steps:
       - *checkout
@@ -477,6 +505,17 @@ jobs:
         with:
           go-version: '1.23'
           cache: false
+      - name: Verify Go SDK module identity
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+          from scripts.verify_qa_journey import GO_PACKAGE
+
+          metadata = json.loads(subprocess.check_output(["go", "mod", "edit", "-json"], cwd="sdk/go", timeout=10))
+          if metadata["Module"]["Path"] != GO_PACKAGE:
+              raise SystemExit("Go SDK module path differs from the QA journey contract")
+          PY
       - run: npx --yes --package typescript@5.8.3 tsc -p sdk/typescript/tsconfig.json --noEmit
       - run: node --experimental-strip-types --test sdk/typescript/src/client.test.mjs
       - run: go test ./...
@@ -487,7 +526,7 @@ jobs:
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
     concurrency: &hosted-matrix
-      group: balootx-hosted-${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).producer[strategy.job-index] }}
       queue: max
     timeout-minutes: 10
     strategy:
@@ -532,7 +571,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-3
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['ffmpeg-packages'] }}
+      queue: max
     timeout-minutes: 6
     steps:
       - *checkout
@@ -575,7 +616,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-4
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['native-build'] }}
+      queue: max
     timeout-minutes: 10
     steps:
       - *checkout
@@ -648,7 +691,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.full == 'true'
     runs-on: windows-latest
-    concurrency: *hosted-slot-1
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['python-windows'] }}
+      queue: max
     timeout-minutes: 10
     steps:
       - *checkout
@@ -934,7 +979,9 @@ jobs:
     needs: [plan, python-fast-run, python-backend-run, python-heavy]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-3
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['python-coverage'] }}
+      queue: max
     timeout-minutes: 8
     steps:
       - *checkout
@@ -951,7 +998,9 @@ jobs:
     needs: [plan, python-wheelhouse, ffmpeg-packages]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-2
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['media-inputs'] }}
+      queue: max
     timeout-minutes: 10
     steps:
       - *checkout
@@ -984,7 +1033,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.remotion == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-4
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['remotion-checks'] }}
+      queue: max
     timeout-minutes: 10
     defaults:
       run:
@@ -1003,7 +1054,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.video_worker == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-4
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['remotion-image-parity'] }}
+      queue: max
     timeout-minutes: 20
     steps:
       - *checkout
@@ -1140,7 +1193,9 @@ jobs:
     needs: [plan, media-inputs, remotion-image-parity]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-matrix
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).media[strategy.job-index] }}
+      queue: max
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -1333,7 +1388,9 @@ jobs:
     needs: [plan, media-render]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-1
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['media-release-smoke'] }}
+      queue: max
     timeout-minutes: 25
     env:
       SOURCE_DATE_EPOCH: '315532800'
@@ -1497,13 +1554,12 @@ jobs:
   ci-gate:
     outputs:
       dev-foundry-artifact-id: ${{ needs.foundry.outputs.dev-artifact-id }}
-    name: >-
-      ${{ github.event_name == 'schedule' && 'Nightly full suite result' ||
-          github.event_name == 'workflow_dispatch' && 'CI diagnostic result' || 'ci-gate' }}
+      tier3-jobs: ${{ needs.preflight.outputs.tier3-jobs }}
+    name: *ci-gate-name
     needs: [plan, preflight, commit-screen, dependency-review, python-version-smoke, docker-constraints, identity-postgres, postgres-configuration, foundry, sdks, python-affected, python-wheelhouse, ffmpeg-packages, native-build, native-sanitizers, python-windows, python-fast-run, python-backend-run, python-heavy, python-coverage, media-inputs, remotion-checks, remotion-image-parity, media-render, media-release-smoke]
     if: ${{ always() && !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-2
+    concurrency: *hosted-gate
     timeout-minutes: 5
     permissions:
       contents: read
@@ -1514,7 +1570,7 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - name: Require an independent verdict on critical changes
-        if: (github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.event_name == 'merge_group'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1534,13 +1590,7 @@ jobs:
       - id: validate-results
         env:
           CI_RESULTS: ${{ toJSON(needs) }}
-          IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
-        run: |
-          if [[ "$IS_DRAFT" == true ]]; then
-            echo '::error::Draft PR. Mark ready for review to run CI.'
-            exit 1
-          fi
-          python3 -P scripts/ci_scope.py gate
+        run: python3 -P scripts/ci_scope.py gate
       - name: Retain the nightly rollup
         if: ${{ !cancelled() && github.event_name == 'schedule' && steps.validate-results.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1554,13 +1604,17 @@ jobs:
     needs: [ci-gate]
     # Override implicit success() so expected upstream skips do not suppress a green gate.
     if: >-
-      !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      needs.ci-gate.result == 'success'
+      !cancelled() && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' &&
+      (github.event_name == 'push' || (github.event_name == 'schedule' && github.ref_protected))
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-4
+    concurrency:
+      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}4
+      queue: max
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
+      security-events: read
       id-token: write
       attestations: write
     steps:
@@ -1574,10 +1628,25 @@ jobs:
             echo '::error::Expected a numeric Foundry artifact ID from ci-gate.'
             exit 1
           fi
+      - if: github.event_name == 'schedule'
+        uses: *download-artifact
+        with:
+          name: nightly-full-result-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tier3-full
+          digest-mismatch: error
+      - name: Require scheduled producer, artifact and managed CodeQL evidence
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TIER3_JOBS: ${{ needs.ci-gate.outputs.tier3-jobs }}
+          FOUNDRY_ARTIFACT_ID: ${{ needs.ci-gate.outputs.dev-foundry-artifact-id }}
+          FOUNDRY_ARTIFACT_NAME: *dev-foundry-name
+        run: python -I ci/tier3.py security
       - uses: *download-artifact
         with:
           artifact-ids: ${{ needs.ci-gate.outputs.dev-foundry-artifact-id }}
           path: ${{ runner.temp }}/dev-foundry
+          digest-mismatch: error
       - name: Replace packaged Foundry with the tested build
         shell: python
         run: |
@@ -1644,13 +1713,28 @@ jobs:
         env:
           BUNDLE_PATH: ${{ steps.dev-attestation.outputs.bundle-path }}
         run: cp -- "$BUNDLE_PATH" "$RUNNER_TEMP/dev-runtime.intoto.jsonl"
+      - name: Verify the scheduled runtime's provenance and record LKGR
+        if: github.event_name == 'schedule'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FOUNDRY_ARTIFACT_ID: ${{ needs.ci-gate.outputs.dev-foundry-artifact-id }}
+          FOUNDRY_ARTIFACT_NAME: *dev-foundry-name
+        run: |
+          gh attestation verify "$RUNNER_TEMP/dev-runtime.tar.gz" --repo "$GITHUB_REPOSITORY" \
+            --bundle "$RUNNER_TEMP/dev-runtime.intoto.jsonl" --source-ref "$GITHUB_REF" \
+            --source-digest "$GITHUB_SHA" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+            --signer-digest "$GITHUB_SHA" --format json \
+            > "$RUNNER_TEMP/tier3-runtime-provenance.json"
+          python -I ci/tier3.py lkgr
       - name: Publish the attested dev runtime
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dev-runtime-${{ github.sha }}-${{ github.run_attempt }}
+          name: ${{ format('{0}-{1}-{2}', github.event_name == 'schedule' && 'tier3-lkgr-runtime' || 'dev-runtime', github.sha, github.run_attempt) }}
           path: |
             ${{ runner.temp }}/dev-runtime.tar.gz
             ${{ runner.temp }}/dev-runtime.intoto.jsonl
+            ${{ github.event_name == 'schedule' && format('{0}/tier3-lkgr.json', runner.temp) || '' }}
           compression-level: 0
           if-no-files-found: error
           retention-days: 1

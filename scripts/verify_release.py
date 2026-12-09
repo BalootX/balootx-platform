@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src"
 if str(SOURCE) not in sys.path:
     sys.path.insert(0, str(SOURCE))
-from baloot_platform.filesystem import atomic_write_text  # noqa: E402
+from baloot_platform.filesystem import acquire_file_lock, atomic_write_text  # noqa: E402
 
 VERSION = str(
     tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
@@ -101,28 +101,12 @@ def _terminate_process_tree(
 
 
 def _acquire_single_flight_lock():
-    LOCK.parent.mkdir(parents=True, exist_ok=True)
-    handle = LOCK.open("a+b")
-    handle.seek(0, os.SEEK_END)
-    if handle.tell() == 0:
-        handle.write(b"0")
-        handle.flush()
-    handle.seek(0)
     try:
-        if os.name == "nt":
-            import msvcrt
-
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return acquire_file_lock(LOCK)
     except OSError as exc:
-        handle.close()
         raise RuntimeError(
             "another verify_release.py process is already active"
         ) from exc
-    return handle
 
 
 def _pytest_failure_nodes(output: str) -> list[str]:

@@ -1,5 +1,6 @@
 """Hosted workflow policy and its fail-closed producer contract."""
 import ast
+from hashlib import sha256
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
 from ipaddress import IPv4Address, IPv6Address
 import json
@@ -18,7 +19,7 @@ import yaml
 from jsonschema import Draft202012Validator, ValidationError
 
 from ci import commit_screen, critical_review, source_literals
-from ci import review_verdict_poster
+from ci import review_verdict_poster, tier3
 from scripts import ci_scope
 from scripts import run_required_pytest
 from scripts import verify_qa_journey
@@ -850,6 +851,11 @@ def test_commit_screen_workflow_contract(root):
     assert shared["permissions"] == {"contents": "read"}
     assert set(shared["jobs"]) == {"screen"}
     job = shared["jobs"]["screen"]
+    assert job["concurrency"] == {
+        "group": "balootx-commit-screen-${{ github.event_name == 'push' && "
+        "github.ref == 'refs/heads/main' && 'main' || github.event_name }}",
+        "queue": "max",
+    }
     assert "permissions" not in job and job["timeout-minutes"] > 0
     assert not job.get("continue-on-error")
     assert job["steps"][0]["with"] == {"fetch-depth": 0, "persist-credentials": False}
@@ -915,11 +921,12 @@ def test_commit_screen_workflow_loads_only_trusted_evaluator(root, tmp_path, scr
 def test_hosted_ci_contract(root):
     workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
     triggers = workflow[True]  # PyYAML's YAML 1.1 spelling of on.
-    assert triggers["schedule"] == [{"cron": "0 20 * * *"}]
+    assert triggers["schedule"] == [{"cron": "7 2,8,14,20 * * *"}]
     assert triggers["push"] == {"branches": ["main"]}
     assert triggers["merge_group"] == {"types": ["checks_requested"], "branches": ["main"]}
     assert "pull_request_target" not in triggers
     assert not {"paths", "paths-ignore"} & triggers["pull_request"].keys()
+    assert triggers["pull_request"]["types"] == ["opened", "synchronize", "reopened"]
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
     main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main' && "
@@ -943,18 +950,20 @@ def test_hosted_ci_contract(root):
         "github.event_name == 'workflow_dispatch' && 'CI diagnostic result' || 'ci-gate' }}"
     )
     assert " ".join(jobs["plan"]["if"].split()) == (
-        "${{ !inputs.viewer-seat-proof && " + NO_QA_JOURNEY +
-        " && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}"
+        "${{ !inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}"
     )
     assert jobs["plan"]["steps"][0]["with"]["fetch-depth"] == 2
-    assert jobs["plan"]["steps"][-1]["env"] == {
-        "PR_BASE": "${{ github.event.pull_request.base.sha }}",
-        "PR_HEAD": "${{ github.event.pull_request.head.sha }}",
-    }
+    plan_env = jobs["plan"]["steps"][-1]["env"]
+    assert set(plan_env) == {"PR_BASE", "PR_HEAD", "PR_HOSTED_SLOT_COUNT"}
+    assert plan_env["PR_BASE"] == "${{ github.event.pull_request.base.sha }}"
+    assert plan_env["PR_HEAD"] == "${{ github.event.pull_request.head.sha }}"
     assert jobs["dependency-review"]["if"] == "github.event_name == 'pull_request'"
     smoke = jobs["python-version-smoke"]
     assert smoke["needs"] == "plan"
-    assert smoke["if"] == "github.event_name == 'pull_request'"
+    assert smoke["if"] == (
+        "github.event_name == 'pull_request' && "
+        "(needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]')"
+    )
     assert smoke["steps"][1]["with"]["python-version"] == "3.12"
     assert "python -m pytest" in smoke["steps"][-1]["run"]
     assert set(jobs["python-affected"]["needs"]) == {"plan", *ci_scope.TEST_SETUP}
@@ -965,9 +974,8 @@ def test_hosted_ci_contract(root):
         assert jobs[job]["if"] == predicate
     gate_step, nightly_receipt = jobs["ci-gate"]["steps"][-2:]
     assert gate_step["id"] == "validate-results"
-    assert gate_step["env"]["IS_DRAFT"] == "${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}"
-    draft_guard, gate_command = gate_step["run"].split("python3 -P scripts/ci_scope.py gate")
-    assert "exit 1" in draft_guard and not gate_command.strip()
+    assert gate_step["env"] == {"CI_RESULTS": "${{ toJSON(needs) }}"}
+    assert gate_step["run"] == "python3 -P scripts/ci_scope.py gate"
     assert nightly_receipt["if"] == (
         "${{ !cancelled() && github.event_name == 'schedule' && steps.validate-results.outcome != 'skipped' }}"
     )
@@ -990,7 +998,7 @@ def test_hosted_ci_contract(root):
     assert jobs["ci-gate"]["permissions"] == {"contents": "read", "pull-requests": "read"}
     review_step = next(step for step in jobs["ci-gate"]["steps"] if "GH_TOKEN" in step.get("env", {}))
     assert review_step["if"] == (
-        "(github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.event_name == 'merge_group'"
+        "github.event_name == 'pull_request' || github.event_name == 'merge_group'"
     )
     assert review_step["env"]["GH_TOKEN"] == "${{ github.token }}"
     assert review_step["env"]["REVIEW_BASE"] == "${{ github.event.merge_group.base_sha }}"
@@ -1861,6 +1869,15 @@ def test_qa_journey_dispatch_rejects_unknown_and_conflicting_choices(root, monke
         exec(validate, {})
 
 
+def test_go_qa_journey_uses_the_sdk_module_identity(root):
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
+    steps = workflow["jobs"]["sdks"]["steps"]
+    proof = next(step for step in steps if step.get("name") == "Verify Go SDK module identity")
+    assert '["go", "mod", "edit", "-json"], cwd="sdk/go"' in proof["run"]
+    assert 'metadata["Module"]["Path"] != GO_PACKAGE' in proof["run"]
+    assert "from scripts.verify_qa_journey import GO_PACKAGE" in proof["run"]
+
+
 @pytest.mark.parametrize("defect", [None, "skipped", "failed", "missing", "repeated", "no-package-pass", "cached"])
 def test_go_qa_journey_requires_complete_uncached_test_and_package_results(tmp_path, defect):
     verifier = verify_qa_journey
@@ -1951,12 +1968,14 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     runtime = jobs["dev-runtime"]
     assert runtime["needs"] == ["ci-gate"]
-    assert runtime["if"] == (
-        "!cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' "
-        "&& needs.ci-gate.result == 'success'"
+    assert " ".join(runtime["if"].split()) == (
+        "!cancelled() && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' && "
+        "(github.event_name == 'push' || (github.event_name == 'schedule' && github.ref_protected))"
     )
     assert runtime["permissions"] == {
         "contents": "read",
+        "actions": "read",
+        "security-events": "read",
         "id-token": "write",
         "attestations": "write",
     }
@@ -1965,14 +1984,17 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
         for step in jobs["foundry"]["steps"]
         if step.get("name") == "Retain the tested Foundry build for dev"
     )
-    assert foundry["if"] == "success() && github.event_name == 'push' && github.ref == 'refs/heads/main'"
+    assert foundry["if"] == (
+        "success() && github.ref == 'refs/heads/main' && "
+        "(github.event_name == 'push' || (github.event_name == 'schedule' && github.ref_protected))"
+    )
     assert jobs["foundry"]["outputs"]["dev-artifact-id"] == (
         "${{ steps." + foundry["id"] + ".outputs.artifact-id }}"
     )
     assert jobs["ci-gate"]["outputs"]["dev-foundry-artifact-id"] == (
         "${{ needs.foundry.outputs.dev-artifact-id }}"
     )
-    checkout, require_artifact, download, stage, smoke, attest, bundle, publish = runtime["steps"]
+    checkout, require_artifact, full, codeql, download, stage, smoke, attest, bundle, verify, publish = runtime["steps"]
     assert checkout["uses"].startswith("actions/checkout@")
     assert checkout["with"]["persist-credentials"] is False
     artifact_id = "${{ needs.ci-gate.outputs.dev-foundry-artifact-id }}"
@@ -1982,6 +2004,7 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
     assert download["with"] == {
         "artifact-ids": artifact_id,
         "path": "${{ runner.temp }}/dev-foundry",
+        "digest-mismatch": "error",
     }
     assert stage["shell"] == "python"
     assert "docker build --target runtime" in smoke["run"]
@@ -1989,16 +2012,966 @@ def test_dev_runtime_publication_follows_the_exact_main_gate(root):
     assert all(path in smoke["run"] for path in ("/healthz", "/readyz", "/foundry", "/foundry-assets/assets/"))
     assert attest["with"]["subject-path"] == "${{ runner.temp }}/dev-runtime.tar.gz"
     assert bundle["env"]["BUNDLE_PATH"] == "${{ steps.dev-attestation.outputs.bundle-path }}"
-    assert publish["with"]["name"] == "dev-runtime-${{ github.sha }}-${{ github.run_attempt }}"
+    assert full["if"] == codeql["if"] == verify["if"] == "github.event_name == 'schedule'"
+    assert full["with"]["name"] == "nightly-full-result-${{ github.run_attempt }}"
+    assert full["with"]["digest-mismatch"] == "error"
+    assert codeql["run"] == "python -I ci/tier3.py security"
+    inventory = next(step for step in jobs["preflight"]["steps"] if step.get("id") == "tier3-inventory")
+    assert inventory["if"] == "github.event_name == 'schedule'"
+    assert inventory["env"]["TIER3_GATE_NAME"] == jobs["ci-gate"]["name"]
+    assert jobs["preflight"]["outputs"]["tier3-jobs"] == "${{ steps.tier3-inventory.outputs.jobs }}"
+    assert jobs["ci-gate"]["outputs"]["tier3-jobs"] == "${{ needs.preflight.outputs.tier3-jobs }}"
+    assert codeql["env"]["TIER3_JOBS"] == "${{ needs.ci-gate.outputs.tier3-jobs }}"
+    assert codeql["env"]["FOUNDRY_ARTIFACT_ID"] == verify["env"]["FOUNDRY_ARTIFACT_ID"] == artifact_id
+    assert codeql["env"]["FOUNDRY_ARTIFACT_NAME"] == verify["env"]["FOUNDRY_ARTIFACT_NAME"] == foundry["with"]["name"]
+    assert '--source-ref "$GITHUB_REF"' in verify["run"] and '--source-digest "$GITHUB_SHA"' in verify["run"]
+    assert '--signer-digest "$GITHUB_SHA" --format json' in verify["run"]
+    assert verify["shell"] == "bash"
+    assert verify["run"].splitlines()[-1] == "python -I ci/tier3.py lkgr"
+    assert publish["with"]["name"] == (
+        "${{ format('{0}-{1}-{2}', github.event_name == 'schedule' && 'tier3-lkgr-runtime' || "
+        "'dev-runtime', github.sha, github.run_attempt) }}"
+    )
     assert publish["with"]["path"].splitlines() == [
         "${{ runner.temp }}/dev-runtime.tar.gz",
         "${{ runner.temp }}/dev-runtime.intoto.jsonl",
+        "${{ github.event_name == 'schedule' && format('{0}/tier3-lkgr.json', runner.temp) || '' }}",
     ]
 
 
-@pytest.mark.skipif(os.name == "nt", reason="hosted producer uses Linux Bash and Docker")
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("pass", None),
+        ("older-analysis-error", None),
+        ("earlier-independent-analysis", None),
+        ("overlapping-analyses", "ambiguous latest managed CodeQL analysis"),
+        ("pending", "incomplete or failed"),
+        ("failed-rerun", "incomplete or failed"),
+        ("newer-run-pending", "latest default CodeQL run is incomplete or failed"),
+        ("old-run-rerun", "latest default CodeQL attempt is incomplete or failed"),
+        ("older-green-rerun-masks-missing-job", "five configured"),
+        ("older-failed-run", None),
+        ("ambiguous-run-time", "ambiguous latest managed CodeQL run"),
+        ("incomplete-page", "incomplete GitHub response"),
+        ("invalid-run-id", "positive, unique provider IDs"),
+        ("invalid-attempt", "positive provider attempt"),
+        ("duplicate-run-id", "positive, unique provider IDs"),
+        ("missing-job", "five configured"),
+        ("failed-job", "provider job is incomplete"),
+        ("carried-job", "provider job is incomplete"),
+        ("wrong-job-run", "provider job is incomplete"),
+        ("duplicate-job-id", "positive, unique provider IDs"),
+        ("invalid-job-time", "explicit UTC"),
+        ("missing-analysis", "missing managed"),
+        ("wrong-sha", "missing managed"),
+        ("failed-analysis", "latest managed CodeQL analysis is failed or incomplete"),
+        (
+            "newer-analysis-error",
+            "latest managed CodeQL analysis is failed or incomplete",
+        ),
+        (
+            "newer-analysis-wrong-tool",
+            "latest managed CodeQL analysis is failed or incomplete",
+        ),
+        ("zero-rules", "latest managed CodeQL analysis is failed or incomplete"),
+        ("wrong-mode", "build mode differs"),
+        ("duplicate-analysis-id", "positive, unique provider IDs"),
+        ("invalid-analysis-id", "positive, unique provider IDs"),
+        ("invalid-analysis-time", "explicit UTC"),
+        ("duplicate-upload-id", "unique, non-zero provider SARIF IDs"),
+        ("failed-upload", "upload processing is incomplete"),
+        ("high", "open high"),
+        ("critical", "open critical"),
+        ("invalid-alerts", "invalid alert evidence"),
+        ("alerts-unavailable", "synthetic API failure"),
+        ("analyses-unavailable", "synthetic API failure"),
+        ("wrong-initial-head", "protected main differs"),
+        ("drift", "protected main differs"),
+        ("attempt-changed", "changed during qualification"),
+        ("analysis-changed", "changed during qualification"),
+    ],
+)
+def test_tier3_managed_codeql_requires_complete_exact_evidence(
+    monkeypatch, case, message
+):
+    head, other = "a" * 40, "b" * 40
+    attempt = 2 if case in {"failed-rerun", "carried-job"} else 1
+    modes = {
+        "actions": "none",
+        "c-cpp": "none",
+        "go": "autobuild",
+        "javascript-typescript": "none",
+        "python": "none",
+    }
+    run = {
+        "id": 5,
+        "run_attempt": attempt,
+        "event": "dynamic",
+        "path": "dynamic/github-code-scanning/codeql",
+        "head_branch": "main",
+        "head_sha": head,
+        "created_at": "2026-12-04T10:00:00Z",
+        "run_started_at": "2026-12-04T10:00:01Z",
+        "status": "completed",
+        "conclusion": "success",
+    }
+    jobs = [
+        {
+            "name": f"Analyze ({lang})",
+            "id": i,
+            "head_sha": head,
+            "head_branch": "main",
+            "run_id": 5,
+            "run_attempt": attempt,
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-04T10:00:01Z",
+            "completed_at": "2026-12-04T10:00:03Z",
+        }
+        for i, lang in enumerate(modes, 1)
+    ]
+    analyses = []
+    for i, (lang, mode) in enumerate(modes.items(), 11):
+        category = f"/language:{lang}"
+        analyses.append(
+            {
+                "id": i,
+                "sarif_id": f"00000000-0000-0000-0000-{i:012x}",
+                "commit_sha": head,
+                "ref": "refs/heads/main",
+                "category": category,
+                "analysis_key": "dynamic/github-code-scanning/codeql:analyze",
+                "rules_count": 10,
+                "error": "",
+                "warning": "synthetic informational warning",
+                "tool": {"name": "CodeQL"},
+                "created_at": "2026-12-04T12:00:02Z",
+                "environment": json.dumps({"build-mode": mode}),
+            }
+        )
+    if case == "pending":
+        run["status"] = "in_progress"
+    if case == "failed-rerun":
+        run["conclusion"] = "failure"
+    if case == "invalid-run-id":
+        run["id"] = False
+    if case == "invalid-attempt":
+        run["run_attempt"] = 0
+    if case == "missing-job":
+        jobs.pop()
+    if case == "failed-job":
+        jobs[-1]["conclusion"] = "failure"
+    if case == "carried-job":
+        jobs[-1]["run_attempt"] = 1
+    if case == "wrong-job-run":
+        jobs[-1]["run_id"] = 2
+    if case == "duplicate-job-id":
+        jobs[-1]["id"] = jobs[0]["id"]
+    if case == "invalid-job-time":
+        jobs[-1]["completed_at"] = "2026-12-04T10:00:03"
+    if case == "missing-analysis":
+        analyses.pop()
+    if case == "wrong-sha":
+        analyses[-1]["commit_sha"] = other
+    if case == "failed-analysis":
+        analyses[-1]["error"] = "synthetic failure"
+    if case == "zero-rules":
+        analyses[-1]["rules_count"] = 0
+    if case == "duplicate-analysis-id":
+        analyses[-1]["id"] = analyses[0]["id"]
+    if case == "invalid-analysis-id":
+        analyses[-1]["id"] = 0
+    if case == "invalid-analysis-time":
+        analyses[-1]["created_at"] = "2026-12-04T11:00:02+01:00"
+    if case == "duplicate-upload-id":
+        analyses[-1]["sarif_id"] = analyses[0]["sarif_id"]
+    if case == "earlier-independent-analysis":
+        analyses[-1]["created_at"] = "2026-12-04T09:59:59Z"
+    if case == "wrong-mode":
+        analyses[-1]["environment"] = analyses[-1]["environment"].replace(
+            '"none"', '"autobuild"'
+        )
+    if case in {
+        "overlapping-analyses",
+        "older-analysis-error",
+        "newer-analysis-error",
+        "newer-analysis-wrong-tool",
+    }:
+        row = analyses[0]
+        created_at = {
+            "overlapping-analyses": row["created_at"],
+            "older-analysis-error": "2026-12-04T01:00:00Z",
+            "newer-analysis-error": "2026-12-04T13:00:00Z",
+            "newer-analysis-wrong-tool": "2026-12-04T13:00:00Z",
+        }[case]
+        analyses.append(
+            {
+                **row,
+                "id": 90,
+                "sarif_id": "00000000-0000-0000-0000-000000000090",
+                "created_at": created_at,
+                "error": "synthetic upload error"
+                if case.endswith("analysis-error")
+                else "",
+                "tool": {"name": "other"}
+                if case == "newer-analysis-wrong-tool"
+                else row["tool"],
+            }
+        )
+    analyses.sort(key=lambda row: row["created_at"], reverse=True)
+    calls = []
+    rerun = {**run, "run_attempt": 2, "run_started_at": "2026-12-04T10:30:00Z"}
+    older_rerun = {
+        **rerun,
+        "id": 4,
+        "created_at": "2026-12-04T09:55:00Z",
+        "conclusion": "failure",
+    }
+
+    if case == "older-green-rerun-masks-missing-job":
+        older_rerun["conclusion"] = "success"
+
+    def api(path, **params):
+        calls.append(f"{path}:terminal" if params.get("page") == 2 else path)
+        if path == "branches/main":
+            drifted = case == "wrong-initial-head" or (
+                case == "drift" and calls.count(path) > 1
+            )
+            return {"protected": True, "commit": {"sha": other if drifted else head}}
+        if path == "actions/runs":
+            assert params["head_sha"] == head and params["event"] == "dynamic"
+            rows = [run]
+            if case in {"old-run-rerun", "older-green-rerun-masks-missing-job"}:
+                rows.append(older_rerun)
+            if case == "older-failed-run":
+                rows.insert(
+                    0,
+                    {
+                        **run,
+                        "id": 99,
+                        "created_at": "2026-12-04T09:55:00Z",
+                        "conclusion": "failure",
+                    },
+                )
+            if case == "ambiguous-run-time":
+                rows.append({**run, "id": 4})
+            if case == "duplicate-run-id":
+                rows.append({**run, "run_attempt": 2})
+            if case == "newer-run-pending":
+                rows.insert(
+                    0,
+                    {
+                        **run,
+                        "id": 6,
+                        "created_at": "2026-12-04T10:01:00Z",
+                        "status": "in_progress",
+                    },
+                )
+            if case == "attempt-changed" and calls.count(path) > 1:
+                rows[-1] = rerun
+            return {
+                "total_count": len(rows) + (case == "incomplete-page"),
+                "workflow_runs": rows,
+            }
+        if path == "actions/runs/4/attempts/2":
+            return older_rerun
+        if path == "actions/runs/5/attempts/2":
+            return run if attempt == 2 else rerun
+        if path == "actions/runs/4/attempts/2/jobs" and case == "older-green-rerun-masks-missing-job":
+            older_jobs = [{**job, "run_id": 4, "run_attempt": 2} for job in jobs]
+            return {"total_count": len(older_jobs), "jobs": older_jobs}
+        if path.startswith("actions/runs/5/attempts/") and path.endswith("/jobs"):
+            current = jobs[:-1] if case == "older-green-rerun-masks-missing-job" else jobs
+            if case == "attempt-changed" and calls.count("actions/runs") > 1:
+                assert path == "actions/runs/5/attempts/2/jobs"
+                current = [{**job, "run_attempt": 2} for job in jobs]
+            else:
+                assert path == f"actions/runs/5/attempts/{attempt}/jobs"
+            return {"total_count": len(current), "jobs": current}
+        if path == "code-scanning/analyses":
+            if params.get("page") == 2:
+                return []
+            assert params == {
+                "paginate": True,
+                "ref": "refs/heads/main",
+                "sort": "created",
+                "direction": "desc",
+                "per_page": 100,
+            }
+            if case == "analyses-unavailable":
+                raise ValueError("synthetic API failure")
+            if case == "analysis-changed" and calls.count(path) > 1:
+                return [[{**analyses[0], "id": 201}, *analyses[1:]]]
+            return [analyses]
+        if path.startswith("code-scanning/sarifs/"):
+            assert path.rsplit("/", 1)[-1] in {row["sarif_id"] for row in analyses}
+            return {
+                "processing_status": "pending"
+                if case == "failed-upload"
+                else "complete",
+                "errors": None,
+            }
+        assert path == "code-scanning/alerts"
+        assert params == {
+            "ref": "refs/heads/main",
+            "state": "open",
+            "severity": params["severity"],
+            "per_page": 1,
+        }
+        if case == "alerts-unavailable":
+            raise ValueError("synthetic API failure")
+        if case == "invalid-alerts":
+            return {}
+        return [{"number": 1}] if case == params["severity"] else []
+
+    monkeypatch.setattr(tier3, "api", api)
+    if message:
+        with pytest.raises(ValueError, match=message):
+            tier3.managed_evidence(head)
+    else:
+        evidence = tier3.managed_evidence(head)
+        assert calls[0] == calls[-1] == "branches/main"
+        assert calls.count("actions/runs") == calls.count("code-scanning/analyses") == 2
+        assert calls.count("code-scanning/analyses:terminal") == 2
+        assert calls.count("code-scanning/alerts") == 2
+        assert evidence["runId"] == 5
+        assert evidence["runAttempt"] == attempt
+        assert evidence["jobs"] == {job["name"]: job["id"] for job in jobs}
+        assert {analysis["analysisId"] for analysis in evidence["analyses"]} == set(
+            range(11, 16)
+        )
+        assert {path for path in calls if path.startswith("code-scanning/sarifs/")} == {
+            f"code-scanning/sarifs/{row['sarif_id']}"
+            for row in analyses
+            if row["id"] != 90
+        }
+
+
+@pytest.mark.parametrize(
+    ("status", "conclusion"),
+    [
+        ("completed", "failure"),
+        ("completed", "cancelled"),
+        ("queued", None),
+        ("in_progress", None),
+    ],
+)
+def test_tier3_newer_bad_run_cannot_fall_back_to_older_success(
+    monkeypatch, status, conclusion
+):
+    head = "a" * 40
+    old = {
+        "id": 90,
+        "run_attempt": 1,
+        "event": "dynamic",
+        "path": "dynamic/github-code-scanning/codeql",
+        "head_branch": "main",
+        "head_sha": head,
+        "created_at": "2026-12-04T10:00:00Z",
+        "status": "completed",
+        "conclusion": "success",
+    }
+    new = {
+        **old,
+        "id": 1,
+        "created_at": "2026-12-04T10:01:00Z",
+        "status": status,
+        "conclusion": conclusion,
+    }
+    monkeypatch.setattr(
+        tier3,
+        "api",
+        lambda path, **params: {"total_count": 2, "workflow_runs": [old, new]},
+    )
+    with pytest.raises(
+        ValueError, match="latest default CodeQL run is incomplete or failed"
+    ):
+        tier3.latest_managed_attempt(head)
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("newer-green-rerun", None),
+        ("missing-attempt-order", "cannot establish managed CodeQL rerun order"),
+        ("stale-attempt-order", "cannot establish managed CodeQL rerun order"),
+        ("attempt-detail-disagrees", "changed or could not be confirmed"),
+        ("newer-queued-rerun", "latest default CodeQL attempt is incomplete or failed"),
+        ("latest-run-red", "latest default CodeQL run is incomplete or failed"),
+    ],
+)
+def test_tier3_orders_reruns_only_from_provider_attempt_metadata(
+    monkeypatch, case, message
+):
+    head = "a" * 40
+    old = {
+        "id": 5,
+        "run_attempt": 2,
+        "event": "dynamic",
+        "path": "dynamic/github-code-scanning/codeql",
+        "head_branch": "main",
+        "head_sha": head,
+        "created_at": "2026-12-04T10:00:00Z",
+        "run_started_at": "2026-12-04T13:00:00Z",
+        "status": "completed",
+        "conclusion": "success",
+    }
+    recent = {**old, "id": 6, "run_attempt": 1, "created_at": "2026-12-04T12:00:00Z"}
+    if case == "missing-attempt-order":
+        old["run_started_at"] = None
+    if case == "stale-attempt-order":
+        old["run_started_at"] = old["created_at"]
+    if case == "latest-run-red":
+        recent["conclusion"] = "failure"
+    if case == "newer-queued-rerun":
+        old.update(status="queued", conclusion=None, run_started_at=None)
+    detail = {
+        **old,
+        "created_at": "2026-12-04T13:00:01Z"
+        if case in {"newer-green-rerun", "newer-queued-rerun"}
+        else old["created_at"],
+        "run_attempt": 1 if case == "attempt-detail-disagrees" else old["run_attempt"],
+    }
+
+    def api(path, **params):
+        if path == "actions/runs":
+            return {"total_count": 2, "workflow_runs": [recent, old]}
+        assert path == "actions/runs/5/attempts/2"
+        return detail
+
+    monkeypatch.setattr(tier3, "api", api)
+    if message:
+        with pytest.raises(ValueError, match=message):
+            tier3.latest_managed_attempt(head)
+    else:
+        assert tier3.latest_managed_attempt(head) == (6, 1)
+
+
+@pytest.mark.parametrize(
+    ("status", "conclusion", "attempt_minute", "veto"),
+    [
+        ("completed", "failure", 20, True),
+        ("completed", "cancelled", 20, True),
+        ("in_progress", None, 20, True),
+        ("queued", None, 20, True),
+        ("completed", "failure", 10, True),
+        ("completed", "failure", 5, False),
+        ("completed", "success", 20, False),
+    ],
+)
+def test_tier3_every_newer_managed_attempt_can_veto_promotion(
+    monkeypatch, status, conclusion, attempt_minute, veto
+):
+    head = "a" * 40
+    selected = {
+        "id": 6,
+        "run_attempt": 1,
+        "event": "dynamic",
+        "path": "dynamic/github-code-scanning/codeql",
+        "head_branch": "main",
+        "head_sha": head,
+        "created_at": "2026-12-04T12:10:00Z",
+        "run_started_at": "2026-12-04T12:10:00Z",
+        "status": "completed",
+        "conclusion": "success",
+    }
+    attempt_created = f"2026-12-04T12:{attempt_minute:02}:00Z"
+    observed = {
+        **selected,
+        "id": 5,
+        "run_attempt": 2,
+        "created_at": "2026-12-04T12:04:00Z",
+        "run_started_at": None if status == "queued" else attempt_created,
+        "status": status,
+        "conclusion": conclusion,
+    }
+    later_green_rerun = {
+        **selected,
+        "id": 4,
+        "run_attempt": 2,
+        "created_at": "2026-12-04T12:01:00Z",
+        "run_started_at": "2026-12-04T12:30:00Z",
+    }
+
+    def api(path, **params):
+        if path == "actions/runs":
+            return {
+                "total_count": 3,
+                "workflow_runs": [selected, later_green_rerun, observed],
+            }
+        if path == "actions/runs/5/attempts/2":
+            return {**observed, "created_at": attempt_created}
+        assert path == "actions/runs/4/attempts/2"
+        return {**later_green_rerun, "created_at": later_green_rerun["run_started_at"]}
+
+    monkeypatch.setattr(tier3, "api", api)
+    if veto:
+        with pytest.raises(
+            ValueError, match="default CodeQL attempt is incomplete or failed"
+        ):
+            tier3.latest_managed_attempt(head)
+    else:
+        assert tier3.latest_managed_attempt(head) == (6, 1)
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("complete", None),
+        ("exact-boundary", None),
+        ("short-intermediate-page", "incomplete CodeQL analysis pagination"),
+        ("truncated-at-boundary", "incomplete CodeQL analysis pagination"),
+        ("truncated-after-short-page", "incomplete CodeQL analysis pagination"),
+        ("overlap", "positive, unique provider IDs"),
+        ("out-of-order", "ambiguous CodeQL analysis pagination order"),
+    ],
+)
+def test_tier3_requires_complete_ordered_analysis_pages(monkeypatch, case, message):
+    first = [{"id": i, "created_at": "2026-12-04T10:00:00Z"} for i in range(1, 101)]
+    second = [{"id": 101, "created_at": "2026-12-04T09:00:00Z"}]
+    pages = [first, second]
+    if case in {"exact-boundary", "truncated-at-boundary"}:
+        pages = [first]
+    if case == "short-intermediate-page":
+        first.pop()
+    if case == "overlap":
+        second[0]["id"] = 100
+    if case == "out-of-order":
+        second[0]["created_at"] = "2026-12-04T11:00:00Z"
+
+    def api(path, **params):
+        assert path == "code-scanning/analyses"
+        if params.get("paginate") is True:
+            return pages
+        assert params["page"] == len(pages) + 1
+        return second if case.startswith("truncated-") else []
+
+    monkeypatch.setattr(tier3, "api", api)
+    if message:
+        with pytest.raises(ValueError, match=message):
+            tier3.code_scanning_analyses()
+    else:
+        assert tier3.code_scanning_analyses() == [row for page in pages for row in page]
+
+
+@pytest.fixture
+def tier3_full_suite():
+    source = {
+        "event": "schedule",
+        "ref": "refs/heads/main",
+        "head": "a" * 40,
+        "tree": "b" * 40,
+        "runId": "123",
+        "runAttempt": "2",
+    }
+    producers = {
+        name: details["result"]
+        for name, details in full_gate_results("schedule").items()
+    }
+    return source, {
+        **source,
+        "eventHead": source["head"],
+        "profile": "full",
+        "result": "success",
+        "producers": producers,
+    }
+
+
+def test_tier3_requires_green_full_suite_from_the_scheduled_attempt(tier3_full_suite):
+    source, full = tier3_full_suite
+    tier3.verify_full_suite(source, full)
+    with pytest.raises(ValueError, match="full-suite"):
+        tier3.verify_full_suite(source, {**full, "result": "failure"})
+    with pytest.raises(ValueError, match="different source or attempt"):
+        tier3.verify_full_suite(source, {**full, "runAttempt": "1"})
+    with pytest.raises(ValueError, match="missing its producer results"):
+        tier3.verify_full_suite(source, {**full, "producers": None})
+    with pytest.raises(ValueError, match="CI producers differ"):
+        tier3.verify_full_suite(
+            source,
+            {**full, "producers": {**full["producers"], "python-coverage": "failure"}},
+        )
+    del full["producers"]["python-coverage"]
+    with pytest.raises(ValueError, match="CI producers differ"):
+        tier3.verify_full_suite(source, full)
+
+
+@pytest.fixture
+def tier3_inventory(root):
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
+    return tier3.scheduled_inventory(workflow["jobs"], "Nightly full suite result")
+
+
+def test_tier3_inventory_expands_matrix_legs_and_transitive_prerequisites(
+    tier3_inventory,
+):
+    assert tier3_inventory["python-backend-run"] == [
+        f"python-backend-run ({version}, {shard})"
+        for version in ("3.12", "3.13")
+        for shard in range(1, 5)
+    ]
+    assert tier3_inventory["native-sanitizers"] == [
+        "native-sanitizers (address)",
+        "native-sanitizers (undefined, -fno-sanitize-recover=all)",
+    ]
+    assert tier3.scheduled_inventory(
+        {
+            "ci-gate": {"needs": ["coverage"]},
+            "coverage": {"needs": "wheel"},
+            "wheel": {},
+        },
+        "result",
+    ) == {"ci-gate": ["result"], "coverage": ["coverage"], "wheel": ["wheel"]}
+
+
+@pytest.mark.parametrize(
+    ("defect", "message"),
+    [
+        (None, None),
+        ("current-attempt-changed", "current provider CI run or attempt differs"),
+        ("carried-matrix-leg", "provider job is incomplete"),
+        ("carried-prerequisite", "provider job is incomplete"),
+        ("carried-gate", "provider job is incomplete"),
+        ("missing-matrix-leg", "missing required provider jobs"),
+        ("missing-prerequisite", "missing required provider jobs"),
+        ("ambiguous-job", "ambiguous scheduled provider job"),
+        ("duplicate-job-id", "positive, unique provider IDs"),
+        ("partial-jobs-page", "incomplete GitHub response"),
+        ("missing-inventory", "inventory differs"),
+        ("ambiguous-inventory", "ambiguous scheduled provider inventory"),
+        ("stale-artifact-name", "Foundry artifact does not match"),
+        ("mismatched-artifact-id", "Foundry artifact does not match"),
+        ("stale-artifact-clock", "Foundry artifact does not match"),
+        ("artifact-wrong-run", "Foundry artifact does not match"),
+        ("expired-artifact", "Foundry artifact does not match"),
+        ("ambiguous-artifact", "exactly one Foundry artifact"),
+        ("missing-artifact", "exactly one Foundry artifact"),
+    ],
+)
+def test_tier3_requires_provider_jobs_and_foundry_from_current_attempt(
+    monkeypatch,
+    tier3_full_suite,
+    tier3_inventory,
+    defect,
+    message,
+):
+    source, full = tier3_full_suite
+    inventory = tier3_inventory
+    run = {
+        "id": 123,
+        "run_attempt": 2,
+        "event": "schedule",
+        "path": ".github/workflows/ci.yml",
+        "head_branch": "main",
+        "head_sha": source["head"],
+    }
+    names = {
+        name: full["producers"].get(key, "success")
+        for key, legs in inventory.items()
+        for name in legs
+    }
+    jobs = [
+        {
+            "id": i,
+            "name": name,
+            "head_sha": source["head"],
+            "head_branch": "main",
+            "run_id": 123,
+            "run_attempt": 2,
+            "status": "completed",
+            "conclusion": conclusion,
+            "started_at": "2026-12-04T10:00:01Z",
+            "completed_at": "2026-12-04T10:00:03Z",
+        }
+        for i, (name, conclusion) in enumerate(names.items(), 1)
+    ]
+    jobs_by_name = {row["name"]: row for row in jobs}
+    artifact = {
+        "id": 891,
+        "name": "dev-foundry-2",
+        "expired": False,
+        "created_at": "2026-12-04T10:00:02Z",
+        "workflow_run": {"id": 123, "head_branch": "main", "head_sha": source["head"]},
+    }
+    artifacts = [artifact]
+    leg = "python-backend-run (3.12, 4)"
+    if defect == "current-attempt-changed":
+        run["run_attempt"] = 3
+    if defect == "carried-matrix-leg":
+        jobs_by_name[leg]["run_attempt"] = 1
+    if defect == "carried-prerequisite":
+        jobs_by_name["ffmpeg-packages"]["run_attempt"] = 1
+    if defect == "carried-gate":
+        jobs_by_name["Nightly full suite result"]["run_attempt"] = 1
+    if defect == "missing-matrix-leg":
+        jobs.remove(jobs_by_name[leg])
+    if defect == "missing-prerequisite":
+        jobs.remove(jobs_by_name["ffmpeg-packages"])
+    if defect == "ambiguous-job":
+        jobs.append({**jobs_by_name[leg], "id": 999})
+    if defect == "duplicate-job-id":
+        jobs_by_name[leg]["id"] = jobs_by_name["foundry"]["id"]
+    if defect == "missing-inventory":
+        del inventory["ffmpeg-packages"]
+    if defect == "ambiguous-inventory":
+        inventory["foundry"] = inventory["preflight"]
+    if defect == "stale-artifact-name":
+        artifact["name"] = "dev-foundry-1"
+    if defect == "mismatched-artifact-id":
+        artifact["id"] = 890
+    if defect == "stale-artifact-clock":
+        artifact["created_at"] = "2026-12-04T09:00:02Z"
+    if defect == "artifact-wrong-run":
+        artifact["workflow_run"]["id"] = 222
+    if defect == "expired-artifact":
+        artifact["expired"] = True
+    if defect == "ambiguous-artifact":
+        artifacts.append({**artifact, "id": 892})
+    if defect == "missing-artifact":
+        artifacts.clear()
+
+    def api(path, **params):
+        if path == "actions/runs/123":
+            return run
+        if path == "actions/runs/123/attempts/2/jobs":
+            return {
+                "total_count": len(jobs) + (defect == "partial-jobs-page"),
+                "jobs": jobs,
+            }
+        assert path == "actions/runs/123/artifacts"
+        assert params["name"] == "dev-foundry-2"
+        return {"total_count": len(artifacts), "artifacts": artifacts}
+
+    monkeypatch.setattr(tier3, "api", api)
+    if message:
+        with pytest.raises(ValueError, match=message):
+            tier3.ci_attempt_evidence(source, full, inventory, 891, "dev-foundry-2")
+    else:
+        receipt = tier3.ci_attempt_evidence(
+            source, full, inventory, 891, "dev-foundry-2"
+        )
+        assert receipt["jobs"] == {
+            name: jobs_by_name[name]["id"]
+            for name, conclusion in names.items()
+            if conclusion == "success"
+        }
+        assert receipt["foundryArtifact"] == {
+            "id": 891,
+            "name": "dev-foundry-2",
+            "jobId": jobs_by_name["foundry"]["id"],
+        }
+
+
+@pytest.mark.parametrize(
+    ("defect", "message"),
+    [
+        (None, None),
+        ("run", "attestation"),
+        ("attempt", "attestation"),
+        ("event", "attestation"),
+        ("unverified", "attestation"),
+        ("unexpected-runner", "GitHub-hosted runner"),
+        ("missing-runner", "GitHub-hosted runner"),
+        ("main-drift", "protected main differs"),
+        ("main-drift-after-alerts", "protected main differs"),
+        ("codeql-rerun", "changed across signing"),
+        ("codeql-rerun-after-alerts", "changed during qualification"),
+        ("analysis-replaced", "changed across signing"),
+        ("analysis-replaced-after-alerts", "changed during qualification"),
+        ("job-replaced-after-alerts", "changed during qualification"),
+        ("upload-pending-after-signing", "upload processing is incomplete"),
+        ("ci-rerun-after-alerts", "current provider CI run or attempt differs"),
+        ("high-after-signing", "open high"),
+        ("critical-after-signing", "open critical"),
+        ("alerts-unavailable-after-signing", "synthetic alert read failure"),
+        ("different-foundry", "artifact differs"),
+    ],
+)
+def test_tier3_marks_lkgr_only_with_current_evidence(
+    monkeypatch, tmp_path, tier3_full_suite, defect, message
+):
+    source, full = tier3_full_suite
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/project")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("FOUNDRY_ARTIFACT_ID", "891")
+    monkeypatch.setenv("FOUNDRY_ARTIFACT_NAME", "dev-foundry-2")
+    monkeypatch.setattr(tier3, "identity", lambda: source)
+    monkeypatch.setattr(tier3.sys, "argv", ["tier3.py", "lkgr"])
+    run_id = "456" if defect == "run" else "123"
+    attempt = "1" if defect == "attempt" else "2"
+    event = "push" if defect == "event" else "schedule"
+    invocation = (
+        f"https://github.com/example/project/actions/runs/{run_id}/attempts/{attempt}"
+    )
+    predicate = {
+        "buildDefinition": {
+            "internalParameters": {
+                "github": {"event_name": event, "runner_environment": "github-hosted"}
+            }
+        },
+        "runDetails": {"metadata": {"invocationId": invocation}},
+    }
+    certificate = {}
+    if defect != "missing-runner":
+        certificate["runnerEnvironment"] = (
+            "isolated-runner" if defect == "unexpected-runner" else "github-hosted"
+        )
+    verified = (
+        []
+        if defect == "unverified"
+        else [
+            {
+                "verificationResult": {
+                    "signature": {"certificate": certificate},
+                    "statement": {"predicate": predicate},
+                }
+            }
+        ]
+    )
+    upload = "00000000-0000-0000-0000-000000000011"
+    codeql = {
+        "head": source["head"],
+        "runId": 5,
+        "runAttempt": 1,
+        "jobs": {"Analyze (python)": 8},
+        "analyses": [
+            {"category": "/language:python", "analysisId": 17, "sarifId": upload}
+        ],
+    }
+    ci = {
+        "foundryArtifact": {
+            "id": 890 if defect == "different-foundry" else 891,
+            "name": "dev-foundry-2",
+        }
+    }
+    (tmp_path / "tier3-full").mkdir()
+    (tmp_path / "tier3-full/nightly-full-result.json").write_text(json.dumps(full))
+    (tmp_path / "tier3-codeql.json").write_text(
+        json.dumps({**source, "managed": codeql, "ciAttempt": ci})
+    )
+    (tmp_path / "tier3-runtime-provenance.json").write_text(json.dumps(verified))
+    runtime = tmp_path / "dev-runtime.tar.gz"
+    bundle = tmp_path / "dev-runtime.intoto.jsonl"
+    runtime.write_bytes(b"synthetic runtime")
+    bundle.write_bytes(b"synthetic bundle")
+    calls = []
+    alerts = []
+
+    def managed_state(head):
+        assert head == source["head"]
+        calls.append("managed-state")
+        if defect == "codeql-rerun" or (
+            alerts and defect == "codeql-rerun-after-alerts"
+        ):
+            return {**codeql, "runAttempt": 2}
+        if defect == "analysis-replaced" or (
+            alerts and defect == "analysis-replaced-after-alerts"
+        ):
+            return {**codeql, "analyses": [{**codeql["analyses"][0], "analysisId": 18}]}
+        if alerts and defect == "job-replaced-after-alerts":
+            return {**codeql, "jobs": {"Analyze (python)": 9}}
+        return codeql
+
+    def api(path, **params):
+        calls.append(path)
+        if path == "branches/main":
+            drift = defect == "main-drift" or (
+                alerts and defect == "main-drift-after-alerts"
+            )
+            return {
+                "protected": True,
+                "commit": {"sha": "c" * 40 if drift else source["head"]},
+            }
+        if path == "actions/runs/123":
+            return {
+                "id": 123,
+                "run_attempt": 3 if alerts and defect == "ci-rerun-after-alerts" else 2,
+                "event": "schedule",
+                "path": ".github/workflows/ci.yml",
+                "head_branch": "main",
+                "head_sha": source["head"],
+            }
+        if path == f"code-scanning/sarifs/{upload}":
+            return {
+                "processing_status": "pending"
+                if defect == "upload-pending-after-signing"
+                else "complete",
+                "errors": None,
+            }
+        assert path == "code-scanning/alerts"
+        assert params["ref"] == "refs/heads/main" and params["state"] == "open"
+        severity = params["severity"]
+        alerts.append(severity)
+        if defect == "alerts-unavailable-after-signing":
+            raise ValueError("synthetic alert read failure")
+        return [{"number": 1}] if defect == f"{severity}-after-signing" else []
+
+    monkeypatch.setattr(tier3, "managed_state", managed_state)
+    monkeypatch.setattr(tier3, "api", api)
+    destination = tmp_path / "tier3-lkgr.json"
+    if message:
+        with pytest.raises(ValueError, match=message):
+            tier3.main()
+        assert not destination.exists()
+    else:
+        tier3.main()
+        assert calls == [
+            "branches/main",
+            "actions/runs/123",
+            "managed-state",
+            f"code-scanning/sarifs/{upload}",
+            "code-scanning/alerts",
+            "code-scanning/alerts",
+            "managed-state",
+            "actions/runs/123",
+            "branches/main",
+        ]
+        assert alerts == ["high", "critical"]
+        receipt = json.loads(destination.read_bytes())
+        final = receipt.pop("finalCodeqlAlerts")
+        assert tier3.utc_timestamp(final.pop("observedAt"))
+        assert final == {
+            "head": source["head"],
+            "runId": 5,
+            "runAttempt": 1,
+            "openAlerts": {"high": 0, "critical": 0},
+        }
+        assert receipt == {
+            **source,
+            "kind": "lkgr",
+            "fullSuite": full,
+            "codeql": codeql,
+            "ciAttempt": ci,
+            "foundryArtifactId": "891",
+            "runtimeSha256": sha256(runtime.read_bytes()).hexdigest(),
+            "attestationSha256": sha256(bundle.read_bytes()).hexdigest(),
+        }
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [subprocess.CalledProcessError(1, "gh"), subprocess.TimeoutExpired("gh", 20)],
+)
+def test_tier3_api_failure_never_yields_evidence(monkeypatch, failure):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/project")
+
+    def unavailable(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(tier3.subprocess, "check_output", unavailable)
+    with pytest.raises(ValueError, match="did not provide usable Tier 3 evidence"):
+        tier3.api("code-scanning/alerts", severity="critical")
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="hosted producer uses Linux Bash and Docker"
+)
 @pytest.mark.parametrize("final_state", ["running healthy", "exited starting"])
-def test_dev_runtime_waits_for_startup_before_using_the_published_port(root, tmp_path, final_state):
+def test_dev_runtime_waits_for_startup_before_using_the_published_port(
+    root, tmp_path, final_state
+):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     smoke = next(
         step["run"]
@@ -2121,6 +3094,27 @@ def test_workflow_only_cancels_superseded_runs_of_the_same_pr(root):
         ),
         "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
     }
+
+
+def test_main_fast_guard_runs_every_push_without_blocking_pr_slots(root):
+    workflow = yaml.load((root / ".github/workflows/main-fast.yml").read_bytes(), Loader=yaml.BaseLoader)
+    assert workflow["on"] == {"push": {"branches": ["main"]}}
+    assert workflow["concurrency"] == {
+        "group": "main-fast-guard",
+        "cancel-in-progress": "true",
+    }
+    assert workflow["permissions"] == {"contents": "read"}
+    jobs = workflow["jobs"]
+    assert set(jobs) == {"main-python-integration", "main-foundry-build"}
+    for job in jobs.values():
+        assert not {"concurrency", "if", "needs", "continue-on-error"} & job.keys()
+        assert all("if" not in step and "continue-on-error" not in step for step in job["steps"])
+    smoke = next(
+        step["run"] for step in jobs["main-python-integration"]["steps"]
+        if step.get("name") == "Check packaged API and run fast integration"
+    )
+    assert "python -I -c" in smoke and "require_verified_configuration()" in smoke
+    assert "python -m scripts.run_required_pytest" in smoke
 
 
 def test_foundry_requires_checkout_and_installed_bundle_parity_before_browser_tests(root):
@@ -2821,13 +3815,18 @@ def test_nightly_rollup_retains_exact_source_and_available_producer_results(tmp_
     ({f"docs/{__name__}.md"}, set()),
     ({ci_scope.FOUNDRY + "main.tsx"}, {"foundry", "remotion-image-parity", "python-affected", *ci_scope.TEST_SETUP}),
     ({"sdk/go/client.go"}, {"sdks", "python-affected", *ci_scope.TEST_SETUP}),
+    ({"sdk/go/go.mod"}, {"sdks", "python-affected", *ci_scope.TEST_SETUP}),
+    ({"sdk/go/go.sum"}, {"sdks", "python-affected", *ci_scope.TEST_SETUP}),
+    ({"sdk/typescript/tsconfig.json"}, {"sdks", "python-affected", *ci_scope.TEST_SETUP}),
     ({f"docs/{__name__}.md", ci_scope.FOUNDRY + "main.tsx", "sdk/typescript/src/client.ts"},
      {"foundry", "sdks", "remotion-image-parity", "python-affected", *ci_scope.TEST_SETUP}),
 ])
 def test_gate_requires_exact_scoped_producers(root, paths, producers):
     selection = ci_scope.scoped_plan(paths)
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
-    required = producers | {"plan", "preflight", "commit-screen", "dependency-review", "python-version-smoke"}
+    required = producers | {"plan", "preflight", "commit-screen", "dependency-review"}
+    if "python-affected" in producers:
+        required.add("python-version-smoke")
     results = {job: {"result": "success" if job in required else "skipped"} for job in jobs["ci-gate"]["needs"]}
     results["plan"]["outputs"] = {key: json.dumps(value) for key, value in selection.items()}
     ci_scope.validate_results("pull_request", results)
@@ -2847,7 +3846,7 @@ def test_gate_requires_exact_scoped_producers(root, paths, producers):
 
 @pytest.mark.parametrize("path", [
     "ci/TIMINGS.md",
-    "sdk/go/go.mod", "sdk/typescript/package.json", ci_scope.FOUNDRY + "../package-lock.json",
+    "sdk/typescript/package.json", ci_scope.FOUNDRY + "../package-lock.json",
     "tests/conftest.py", "tests/test_ci_hosted_contract.py", "tests/test_core.py",
     "tests/test_research_ortools_unified_executor.py", "tests/test_unmeasured.py",
     "docs/architecture/authority-map.json", "src/baloot_platform/core/rules.py",
@@ -2957,33 +3956,173 @@ def test_file_receipts_reject_unexpected_skip_xfail_and_xpass(phase):
         isolated.validate_execution(receipt, allowed)
 
 
-def test_hosted_workflows_share_four_non_cancelling_job_groups(root):
+PROTECTED_HOSTED_PREFIX = (
+    "balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || "
+    "github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}"
+)
+PLANNED_HOSTED_PREFIX = "${{ needs.plan.outputs.hosted-group-prefix }}"
+PLANNED_HOSTED_SLOT = "${{ fromJSON(needs.plan.outputs.hosted-job-slots)"
+CI_GATING_GROUPS = {"plan": "plan", "preflight": "gate", "ci-gate": "gate"}
+FIXED_HOSTED_GROUPS = {
+    **CI_GATING_GROUPS, "dependency-review": 3, "qa-journey": 3, "dev-runtime": 4,
+}
+
+
+def planned_hosted_slot(job_id, job):
+    group = job["concurrency"]["group"]
+    if job_id in FIXED_HOSTED_GROUPS:
+        assert group == f"{PROTECTED_HOSTED_PREFIX}{FIXED_HOSTED_GROUPS[job_id]}", job_id
+        return "fixed"
+
+    needs = job["needs"]
+    assert needs == "plan" or isinstance(needs, list) and "plan" in needs, job_id
+    prefix = PLANNED_HOSTED_PREFIX + PLANNED_HOSTED_SLOT
+    if "matrix" not in job.get("strategy", {}):
+        assert group == prefix + f".single['{job_id}'] }}}}", (job_id, group)
+        return "single"
+    family = "media" if job_id == "media-render" else "producer"
+    assert group == prefix + f".{family}[strategy.job-index] }}}}", (job_id, group)
+    return family
+
+
+def test_hosted_workflows_give_main_and_merge_groups_four_separate_heavy_slots(root):
     workflow_dir = root / ".github/workflows"
     workflows = sorted([*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")])
     assert workflows
     local_workflows = {f"./.github/workflows/{path.name}" for path in workflows}
-    fixed_groups = {f"balootx-hosted-{slot}" for slot in range(1, 5)}
-    matrix_group = "balootx-hosted-${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}"
-    used_groups = set()
+    legacy_matrix_slot = "balootx-hosted-${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}"
+    mapping = ci_scope.hosted_job_slots(None)
+    single_jobs = set()
+    used_slots = set()
 
     for workflow in workflows:
+        if workflow.name in {"commit-screen.yml", "main-fast.yml"}:
+            continue
         jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
+        if workflow.name == "ci.yml":
+            assert jobs["plan"]["outputs"]["hosted-group-prefix"] == PROTECTED_HOSTED_PREFIX
         for job_id, job in jobs.items():
             if "uses" in job:
                 assert job["uses"] in local_workflows
                 assert "concurrency" not in job, (workflow.name, job_id)
                 continue
-
             rule = job["concurrency"]
             assert rule["queue"] == "max" and not rule.get("cancel-in-progress"), (workflow.name, job_id)
-            group = rule["group"]
-            assert group in fixed_groups or group == matrix_group, (workflow.name, job_id, group)
-            if group == matrix_group:
+
+            if workflow.name == "ci.yml":
+                family = planned_hosted_slot(job_id, job)
+                if family == "single":
+                    single_jobs.add(job_id)
+                    used_slots.add(mapping[family][job_id])
+            elif rule["group"] == legacy_matrix_slot:
                 assert "matrix" in job["strategy"], (workflow.name, job_id)
             else:
-                used_groups.add(group)
+                assert rule["group"] in {f"balootx-hosted-{n}" for n in range(1, 5)}, (workflow.name, job_id)
 
-    assert used_groups == fixed_groups
+    assert single_jobs == set(mapping["single"])
+    assert used_slots == set(range(1, 5))
+    for family in ("producer", "media"):
+        assert mapping[family][:8] == [1, 2, 3, 4] * 2 and set(mapping[family][8:]) == {4}
+
+
+def test_ci_gating_jobs_have_disjoint_hosted_groups(root):
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
+    jobs = workflow["jobs"]
+    gates = {job_id: jobs[job_id]["concurrency"]["group"].casefold() for job_id in CI_GATING_GROUPS}
+    heavy_expressions = {
+        job["concurrency"]["group"].casefold()
+        for job_id, job in jobs.items()
+        if job_id not in FIXED_HOSTED_GROUPS and "uses" not in job
+    }
+    for job_id, group in gates.items():
+        assert group not in heavy_expressions, f"{job_id} uses a heavy job's concurrency expression"
+
+    for event in workflow[True]:  # PyYAML loads `on` as True.
+        family = {"push": "main-", "merge_group": "merge-"}.get(event, "")
+        prefix = f"balootx-hosted-{family}"
+        groups = {job_id: group.replace(PROTECTED_HOSTED_PREFIX, prefix) for job_id, group in gates.items()}
+        for job_id, group in groups.items():
+            assert "${{" not in group, f"{job_id} has an unrecognized concurrency expression: {group}"
+
+        settings = (
+            (str(count) for count in range(1, ci_scope.MAX_PR_HOSTED_SLOTS + 1))
+            if event == "pull_request" else (None,)
+        )
+        for setting in settings:
+            slots = ci_scope.hosted_job_slots(setting)
+            heavy_groups = {f"{prefix}{slot}" for slot in [
+                *slots["single"].values(), *slots["producer"], *slots["media"],
+            ]}
+            collisions = {job_id: group for job_id, group in groups.items() if group in heavy_groups}
+            assert not collisions, f"{event}, PR slot count {setting}: gating jobs share heavy groups {collisions}"
+
+
+@pytest.mark.parametrize("count", [1, 5, 10])
+def test_pr_heavy_jobs_use_exactly_the_configured_slots(root, tmp_path, monkeypatch, count):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    plan = jobs["plan"]
+    step = next(step for step in plan["steps"] if step.get("id") == "plan")
+    assert plan["outputs"]["hosted-job-slots"] == "${{ steps.plan.outputs.hosted-job-slots }}"
+    setting = step["env"]["PR_HOSTED_SLOT_COUNT"]
+    assert isinstance(setting, str)
+    ci_scope.hosted_job_slots(setting)
+    outputs = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    monkeypatch.setenv("PR_HOSTED_SLOT_COUNT", str(count))
+    monkeypatch.setattr(ci_scope.sys, "argv", ["ci_scope.py", "plan"])
+    monkeypatch.setattr(ci_scope, "current_plan", lambda *_: {})
+
+    ci_scope.main()
+    key, value = outputs.read_text(encoding="utf-8").strip().split("=", 1)
+    assert key == "hosted-job-slots"
+    mapping = json.loads(value)
+    available = set(range(1, count + 1))
+    used_slots = set()
+    for job_id, job in jobs.items():
+        if "uses" in job:
+            continue
+        family = planned_hosted_slot(job_id, job)
+        if family == "fixed":
+            continue
+        if family == "single":
+            slots = [mapping[family][job_id]]
+        else:
+            matrix = job["strategy"]["matrix"]
+            if "include" in matrix:
+                size = len(matrix["include"])
+            else:
+                size = 1
+                for axis in matrix.values():
+                    if isinstance(axis, str):
+                        pr_values = re.fullmatch(r"\$\{\{ fromJSON\(github.event_name == 'pull_request' "
+                                                 r"&& '([^']+)' \|\| '[^']+'\) \}\}", axis)
+                        assert pr_values, (job_id, axis)
+                        axis = json.loads(pr_values[1])
+                    size *= len(axis)
+            slots = mapping[family][:size]
+            assert len(slots) == size, job_id
+        assert set(slots) <= available, (job_id, slots, count)
+        used_slots.update(slots)
+    assert used_slots == available
+
+    heavy_jobs = ("foundry", "sdks", "native-build", "remotion-image-parity")
+    heavy_slots = {mapping["single"][job] for job in heavy_jobs}
+    assert len(heavy_slots) == min(count, len(heavy_jobs))
+
+
+@pytest.mark.parametrize("setting", ["0", "11", "1.5", ""])
+def test_pr_plan_rejects_invalid_hosted_slot_count(tmp_path, monkeypatch, setting):
+    outputs = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    monkeypatch.setenv("PR_HOSTED_SLOT_COUNT", setting)
+    monkeypatch.setattr(ci_scope.sys, "argv", ["ci_scope.py", "plan"])
+    monkeypatch.setattr(ci_scope, "current_plan", lambda *_: {})
+
+    with pytest.raises(ValueError, match="PR_HOSTED_SLOT_COUNT must be an integer from 1 to 10"):
+        ci_scope.main()
+    assert not outputs.exists()
 
 
 def test_code_coverage_report_reuses_one_required_shard_artifact(root):
@@ -3030,6 +4169,32 @@ def test_python_job_deadline_and_ortools_wheelhouse_follow_the_matrix(root, monk
     assert '"$RUNNER_TEMP/ci-venv/bin/python" -I -c' in verify["run"]
     assert "from ortools.sat.python import cp_model; cp_model.CpModel()" in verify["run"]
     assert any(step.get("with", {}).get("name") == "python-runtime-${{ matrix.python }}" for step in heavy["steps"])
+
+
+def test_grpc_generators_use_one_pinned_compiler(root, monkeypatch):
+    from importlib.metadata import PackageNotFoundError
+    import sys
+
+    from scripts import generate_grpc, generate_operations_grpc
+
+    pinned, = (
+        line for line in (root / "requirements-docker.txt").read_text(encoding="utf-8").splitlines()
+        if line.startswith("grpcio-tools==")
+    )
+    assert generate_operations_grpc.protoc_command is generate_grpc.protoc_command
+    monkeypatch.setattr(generate_grpc, "version", lambda _: pinned.removeprefix("grpcio-tools=="))
+    assert generate_grpc.protoc_command() == [sys.executable, "-m", "grpc_tools.protoc"]
+
+    monkeypatch.setattr(generate_grpc, "version", lambda _: "0.0.0")
+    with pytest.raises(RuntimeError, match="grpc-dev extra"):
+        generate_operations_grpc.main()
+
+    def missing(name):
+        raise PackageNotFoundError(name)
+
+    monkeypatch.setattr(generate_grpc, "version", missing)
+    with pytest.raises(RuntimeError, match="grpc-dev extra"):
+        generate_grpc.main()
 
 
 def test_only_exact_pr_merge_diff_can_select_scoped_work(tmp_path, monkeypatch):
@@ -3083,7 +4248,9 @@ def test_merge_group_plan_binds_checkout_and_event_context(tmp_path, monkeypatch
     monkeypatch.setattr(ci_scope, "git", checkout)
     ci_scope.main()
     pairs = dict(line.split("=", 1) for line in outputs.read_text(encoding="utf-8").splitlines())
-    assert {key: json.loads(value) for key, value in pairs.items()} == ci_scope.current_plan()
+    assert {key: json.loads(value) for key, value in pairs.items()} == {
+        **ci_scope.current_plan(), "hosted-job-slots": ci_scope.hosted_job_slots(None),
+    }
     outputs.unlink()
     for key, wrong in (("GITHUB_REF", "refs/heads/main"), ("GITHUB_SHA", base_sha)):
         with monkeypatch.context() as patch, pytest.raises(ValueError, match="does not match the merge group head"):
@@ -3107,7 +4274,9 @@ def test_scheduled_plan_requires_protected_main_and_the_event_checkout(tmp_path,
     monkeypatch.setattr(ci_scope, "git", lambda *_: head.encode("ascii"))
     ci_scope.main()
     pairs = dict(line.split("=", 1) for line in outputs.read_text(encoding="utf-8").splitlines())
-    assert {key: json.loads(value) for key, value in pairs.items()} == ci_scope.current_plan()
+    assert {key: json.loads(value) for key, value in pairs.items()} == {
+        **ci_scope.current_plan(), "hosted-job-slots": ci_scope.hosted_job_slots(None),
+    }
     outputs.unlink()
     for key, value, error in (
         ("GITHUB_REF", "refs/heads/topic", "requires protected main"),

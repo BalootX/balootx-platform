@@ -12,13 +12,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from baloot_platform.video.media_validation import (  # noqa: E402
+    MP4Snapshot,
     compare_source_frame,
+    measure_encoded_loudness,
     media_tool,
-    probe_loudness,
     probe_media,
-    validate_loudness,
+    stable_mp4,
+    validate_audio_finishing,
+    validate_media_loudness,
     validate_media_probe,
-    validate_release_loudness_target,
 )
 from baloot_platform.video.render_bundle import RenderBundleV1  # noqa: E402
 from baloot_platform.filesystem import atomic_write_text  # noqa: E402
@@ -56,20 +58,23 @@ def verify_media(item: dict[str, Any], *, ffmpeg: Path, ffprobe: Path) -> dict[s
     if not bundle.verify():
         raise RuntimeError(f"stale or invalid render bundle: {bundle_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    video_hash = sha256(video)
+    with stable_mp4(video) as snapshot:
+        return _verify_media_snapshot(item, bundle, manifest, snapshot, ffmpeg=ffmpeg, ffprobe=ffprobe)
+
+
+def _verify_media_snapshot(
+    item: dict[str, Any], bundle: RenderBundleV1, manifest: dict[str, Any], snapshot: MP4Snapshot,
+    *, ffmpeg: Path, ffprobe: Path,
+) -> dict[str, Any]:
+    video: Path = item["video"]
     if (
         manifest.get("bundleSha256") != bundle.bundle_sha256
-        or manifest.get("video", {}).get("sha256") != video_hash
-        or manifest.get("video", {}).get("bytes") != video.stat().st_size
+        or manifest.get("video", {}).get("sha256") != snapshot.sha256
+        or manifest.get("video", {}).get("bytes") != snapshot.size
     ):
-        raise RuntimeError(f"render manifest does not pin the current bundle and video: {manifest_path}")
-    audio_finishing = manifest.get("audioFinishing")
-    validate_release_loudness_target(
-        audio_finishing.get("loudness") if isinstance(audio_finishing, dict) else None
-    )
-
+        raise RuntimeError(f"render manifest does not pin the current bundle and video: {item['manifest']}")
     timeline = bundle.value["timeline"]
-    probe = probe_media(video, ffprobe=ffprobe)
+    probe = probe_media(snapshot.path, ffprobe=ffprobe)
     validate_media_probe(
         probe,
         width=int(bundle.value["render"]["width"]),
@@ -79,8 +84,20 @@ def verify_media(item: dict[str, Any], *, ffmpeg: Path, ffprobe: Path) -> dict[s
         expected_frames=int(timeline["totalFrames"]),
         audio_rate=48_000,
     )
-    loudness = probe_loudness(video, ffmpeg=ffmpeg)
-    validate_loudness(loudness)
+    audio_finishing = manifest.get("audioFinishing")
+    validate_audio_finishing(
+        audio_finishing, video_sha256=snapshot.sha256, video_size=snapshot.size,
+        bundle_sha256=bundle.bundle_sha256, audio=probe["audio"],
+    )
+    loudness = measure_encoded_loudness(snapshot, ffmpeg=ffmpeg, ffprobe=ffprobe)
+    audio_evidence = {
+        "bundleSha256": bundle.bundle_sha256,
+        "audioFinishing": audio_finishing,
+        "loudness": loudness,
+    }
+    validate_media_loudness(
+        audio_evidence, video_sha256=snapshot.sha256, video_size=snapshot.size, audio=probe["audio"],
+    )
 
     segments = {segment["stage"]: segment for segment in timeline["segments"]}
     comparisons = []
@@ -90,22 +107,21 @@ def verify_media(item: dict[str, Any], *, ffmpeg: Path, ffprobe: Path) -> dict[s
             raise RuntimeError(f"missing source checkpoint: {source}")
         frame = int(segments[stage]["startFrame"]) + int(offset)
         comparison = compare_source_frame(
-            video, source, frame=frame, fps=int(bundle.value["render"]["fps"]), ffmpeg=ffmpeg,
+            snapshot.path, source, frame=frame, fps=int(bundle.value["render"]["fps"]), ffmpeg=ffmpeg,
         )
         comparison["sourceSha256"] = sha256(source)
         comparisons.append(comparison)
 
     return {
         "path": video.relative_to(ROOT).as_posix(),
-        "bytes": video.stat().st_size,
-        "sha256": video_hash,
+        "bytes": snapshot.size,
+        "sha256": snapshot.sha256,
         "width": int(probe["video"]["width"]),
         "height": int(probe["video"]["height"]),
-        "bundlePath": bundle_path.relative_to(ROOT).as_posix(),
-        "bundleSha256": bundle.bundle_sha256,
+        "bundlePath": item["bundle"].relative_to(ROOT).as_posix(),
         "renderer": bundle.value["renderer"],
         "mediaProbe": probe,
-        "loudness": loudness,
+        **audio_evidence,
         "sourceComparisons": comparisons,
     }
 

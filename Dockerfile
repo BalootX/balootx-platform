@@ -30,7 +30,7 @@ PY
 python -m pip install --dry-run --ignore-installed -r /tmp/verifier-requirements.txt
 SH
 
-FROM node:26-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS remotion-build
+FROM node:26-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS remotion-build
 WORKDIR /remotion
 COPY src/baloot_platform/video/remotion/package.json src/baloot_platform/video/remotion/package-lock.json ./
 RUN --mount=type=cache,id=balootx-remotion-npm,target=/root/.npm,sharing=locked sha256sum package-lock.json > .lock-sha256 && npm ci --ignore-scripts
@@ -116,7 +116,7 @@ ENV BALOOT_NATIVE_LIBRARY=/tmp/native/libbaloot_native.so
 RUN --mount=type=cache,target=/root/.cache/pip wheel_path="$(echo /app/dist/baloot_platform-*.whl)" && python -m pip install --no-cache-dir "${wheel_path}[${VERIFIER_EXTRAS}]" && PYTHONPATH=src pytest -q && ctest --test-dir /tmp/native --output-on-failure
 
 FROM python-base AS verifier
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked apt-get update && apt-get install -y --no-install-recommends git ffmpeg && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/dist/*.whl /tmp/
 COPY --from=build /tmp/native/libbaloot_native.so /usr/local/lib/libbaloot_native.so
 COPY --from=build /tmp/native/libbaloot_native.so /app/build/native-release/libbaloot_native.so
