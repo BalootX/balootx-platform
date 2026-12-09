@@ -279,14 +279,19 @@ class LauncherFixtureJob:
             if row["status"] != "budget-exceeded":
                 row["role"] = roles.get(row["pid"], "unexpected")
 
-    def stop(self, process, deadline):
+    def stop(self, process, deadline, *, record_termination):
         # The hosted job timeout bounds the Win32 cleanup calls. The caller saves the trace first.
         outcome = {"method": "fixture_job", "errors": []}
         try:
             if self._assigned:
                 # Both handles refer to the same job. Explicit termination works
                 # while both are open. The close backstop needs the last handle closed.
-                self._terminate(self._handle, 1)
+                terminated = False
+                try:
+                    self._terminate(self._handle, 1)
+                    terminated = True
+                finally:
+                    record_termination(terminated)
             elif process.poll() is None:
                 # An assignment failure leaves only the launcher at the unopened stdin gate.
                 process.kill()

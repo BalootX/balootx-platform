@@ -317,6 +317,11 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
                     print(detail, file=sys.stderr)
 
         cleanup = {}
+
+        def record_termination(succeeded):
+            cleanup["terminationSucceeded"] = succeeded
+            write_parent()
+
         try:
             if fixture:
                 observed["fixture"] = trace_dir.name
@@ -333,7 +338,7 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
                     cleanup["startedAt"] = monotonic()
                     cleanup_deadline = cleanup["startedAt"] + _FIXTURE_CLEANUP_SECONDS
                     write_parent()
-                    cleanup.update(fixture.stop(process, cleanup_deadline))
+                    cleanup.update(fixture.stop(process, cleanup_deadline, record_termination=record_termination))
                     for reader in (getattr(process, "stdout_thread", None), getattr(process, "stderr_thread", None)):
                         if reader is not None:
                             reader.join(max(0, cleanup_deadline - monotonic()))

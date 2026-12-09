@@ -79,6 +79,7 @@ def test_trace_launcher_distinguishes_timeout_states(case):
     cleanup = evidence["cleanup"]
     assert not cleanup["errors"], cleanup
     assert cleanup["method"] == "fixture_job"
+    assert cleanup["terminationSucceeded"] is True, cleanup
     assert deadline <= cleanup["startedAt"] <= cleanup["finishedAt"]
     assert cleanup["finishedAt"] - cleanup["startedAt"] <= _FIXTURE_CLEANUP_SECONDS
     assert all(start <= eof <= cleanup["finishedAt"] for eof in evidence["afterCleanupPipeEof"].values())
