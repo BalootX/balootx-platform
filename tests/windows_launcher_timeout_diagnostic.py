@@ -17,6 +17,39 @@ from test_local_cpu_launcher import (
 _SNAPSHOT_CLEANUP_MARGIN_SECONDS = 0.1
 
 
+def _assert_snapshot_members(snapshot, roles):
+    from scripts.windows_launcher_timeout_fixture import EXECUTABLE_LABELS
+
+    member_pids = snapshot["memberPidsBeforeStop"]
+    assert member_pids == sorted(set(member_pids)) and all(pid > 0 for pid in member_pids)
+    rows = snapshot["memberIdentitiesBeforeStop"]
+    assert [row["pid"] for row in rows] == member_pids
+    assert len(member_pids) == snapshot["assignedProcessesBeforeStop"]
+    role_by_pid = {identity["pid"]: name for name, identity in roles.items()}
+    for row in rows:
+        assert row["status"] == "resolved", row
+        assert row.get("role") == role_by_pid.get(row["pid"], "unexpected"), row
+        assert set(row) == {"pid", "role", "status", "parentPid", "created", "executable"}, row
+        assert type(row["parentPid"]) is int and row["parentPid"] >= 0, row
+        assert type(row["created"]) is int and row["created"] > 0, row
+        assert row["executable"] in EXECUTABLE_LABELS, row
+    return set(member_pids)
+
+
+def test_snapshot_members_reject_partial_resolution():
+    snapshot = {
+        "assignedProcessesBeforeStop": 2,
+        "memberPidsBeforeStop": [100, 101],
+        "memberIdentitiesBeforeStop": [
+            {"pid": 100, "role": "launcher", "status": "resolved", "parentPid": 99,
+             "created": 123, "executable": "python.exe"},
+            {"pid": 101, "role": "unexpected", "status": "unresolved", "error": "access-denied"},
+        ],
+    }
+    with pytest.raises(AssertionError, match="access-denied"):
+        _assert_snapshot_members(snapshot, {"launcher": {"pid": 100}})
+
+
 @pytest.mark.skipif(
     os.name != "nt" or not os.environ.get("BALOOT_LAUNCHER_TRACE_DIR"), reason="Hosted Windows launcher diagnostic",
 )
@@ -25,7 +58,6 @@ def test_trace_launcher_distinguishes_timeout_states(case):
     from scripts.windows_launcher_timeout_fixture import (
         EXECUTABLE_LABELS,
         SNAPSHOT_BUDGET_SECONDS,
-        UNRESOLVED_ERRORS,
         LauncherFixtureJob,
     )
 
@@ -54,45 +86,23 @@ def test_trace_launcher_distinguishes_timeout_states(case):
     assert cleanup["snapshotStatus"] == "completed", cleanup
     assert not cleanup["snapshotErrors"], cleanup
     assert cleanup["after"]["active"] == 0
-    member_pids = cleanup["memberPidsBeforeStop"]
-    assert member_pids == sorted(set(member_pids)) and all(pid > 0 for pid in member_pids)
     role_names = ("launcher",) if case == "launcher-running" else ("launcher", "descendant")
     roles = {name: json.loads((trace_dir / f"role-{name}.json").read_bytes()) for name in role_names}
     for name, identity in roles.items():
         assert identity["role"] == name and identity["pid"] > 0 and identity["parentPid"] > 0
         assert identity["executable"] in EXECUTABLE_LABELS
 
-    rows = cleanup["memberIdentitiesBeforeStop"]
-    assert [row["pid"] for row in rows] == member_pids
-    assert len(member_pids) == cleanup["assignedProcessesBeforeStop"]
-    role_by_pid = {identity["pid"]: name for name, identity in roles.items()}
-    for row in rows:
-        assert row["status"] != "budget-exceeded", row
-        assert row.get("role") == role_by_pid.get(row["pid"], "unexpected"), row
-        fields = {"pid", "role", "status"}
-        if row["status"] == "resolved":
-            assert set(row) == fields | {"parentPid", "created", "executable"}, row
-            assert type(row["parentPid"]) is int and row["parentPid"] >= 0, row
-            assert type(row["created"]) is int and row["created"] > 0, row
-            assert row["executable"] in EXECUTABLE_LABELS, row
-        elif row["status"] == "unresolved":
-            assert set(row) == fields | {"error"} and row["error"] in UNRESOLVED_ERRORS, row
-        else:
-            assert row["status"] == "not-in-job" and set(row) == fields, row
-
-    resolved_role_pids = {(row["role"], row["pid"]) for row in rows if row["status"] == "resolved"}
+    member_pids = _assert_snapshot_members(cleanup, roles)
     if case == "launcher-running":
         assert evidence["exitTiming"] == "running_at_deadline" and evidence["sampleExitCode"] is None
         assert evidence["exitObservation"] is None and evidence["pipeEof"]["stderr"] is None
-        assert ("launcher", roles["launcher"]["pid"]) in resolved_role_pids, rows
-        assert {evidence["launcherPid"], roles["launcher"]["pid"]} <= set(member_pids)
+        assert {evidence["launcherPid"], roles["launcher"]["pid"]} <= member_pids
         assert cleanup["rootExitCode"] == 1
     else:
         assert evidence["exitTiming"] == "observer_by_deadline" and evidence["sampleExitCode"] == 0
         assert start <= evidence["exitObservation"]["at"] <= deadline and evidence["exitObservation"]["code"] == 0
         assert start <= evidence["pipeEof"]["stderr"] <= deadline
-        assert ("descendant", roles["descendant"]["pid"]) in resolved_role_pids, rows
-        assert {roles["launcher"]["spawnedPid"], roles["descendant"]["pid"]} <= set(member_pids)
+        assert {roles["launcher"]["spawnedPid"], roles["descendant"]["pid"]} <= member_pids
         assert cleanup["rootExitCode"] == 0
 
     snapshot_started = cleanup["snapshotStartedAt"]

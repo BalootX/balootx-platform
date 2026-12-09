@@ -16,7 +16,6 @@ _WIN32_LOOKUP_ERRORS = {
     1067: "gone",  # ERROR_PROCESS_ABORTED
     1168: "gone",  # ERROR_NOT_FOUND
 }
-UNRESOLVED_ERRORS = frozenset(_WIN32_LOOKUP_ERRORS.values()) | {"error"}
 
 
 def _executable_label(image):
