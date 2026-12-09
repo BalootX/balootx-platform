@@ -72,5 +72,3 @@ Each `qa-journey-<choice>-results` artifact retains the dispatched commit and tr
 Each `media-render` shard requires a `media-stage-logs-<shard>-attempt-<attempt>` artifact. Its `status.json` binds the workflow stages and child receipts to the checkout commit and tree, Actions run and attempt, and shard. It records failed, cancelled and never-started stages, and retains stage logs and child receipts. A cancelled job can retain partial logs when the runner reaches finalization. If GitHub stops the runner before upload, use the Actions cancellation record and treat diagnostics as unavailable.
 
 The [public producer admission preflight](../DELIVERY.md#manual-render-kickoff) runs the checksum and installed dependency comparisons inside the selected worker. Use the deployed launcher's source-bound admission record to qualify that worker.
-
-CODEOWNERS protects the CI control plane, including the gate, plan, coverage guard, launchers, and their startup and import paths. Media and release verifiers are product checks reviewed with the product. Existing ownership of verifier scripts governs review of changes to those files.
