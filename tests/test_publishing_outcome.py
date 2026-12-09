@@ -38,7 +38,8 @@ def intent():
         approval_authority_sha256="1" * 64, intent_id=derive_intent_id("a" * 64, OPEN),
     )
     return Intent(
-        handoff, "2" * 64, "3" * 64, "4" * 64, sha256(ledger_bytes([])).hexdigest(), "https://example.test/post/", OPEN,
+        handoff, "2" * 64, "3" * 64, "4" * 64, sha256(ledger_bytes([])).hexdigest(),
+        "https://example.test/@fixture-account/video/", OPEN,
     )
 
 
@@ -466,6 +467,62 @@ def test_gate_history_receipt_for_zero_has_pinned_slot_and_exact_counters(tmp_pa
         assert type(row["nativeSubmitPresses"]) is type(row["nativeSubmitPressPairs"]) is int
         assert row["nativeSubmitPresses"] == row["nativeSubmitPressPairs"] == 0
         assert set(row).isdisjoint({"id", "url", "postId"})
+
+
+def test_confirmed_history_receipt_binds_actual_caption_account_and_native_range(tmp_path, intent):
+    proof = evidence_for(intent)
+    with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
+        claim(slot, intent)
+        terminal = record_outcome(slot, intent, proof, ACK)
+        raw = history_receipt(LedgerUpdate(intent, terminal, None))
+    assert raw == encode_reply({
+        "account": "fixture-account", "actualPublicCaptionSha256": proof.post.caption_sha256,
+        "artifactSha256": intent.handoff.clip_sha256, "captionSha256": intent.handoff.caption_sha256,
+        "id": proof.post.post_id, "nativeSubmitPressPairs": 1, "nativeSubmitPresses": 1,
+        "packetId": intent.handoff.packet_id, "platform": "TikTok", "postedAtUtcRange": [EMITTED, ACK],
+        "slotUtc": OPEN, "status": "POSTED_ACTUAL_CAPTION_CONFIRMED", "url": proof.post.url, "utc": ACK,
+    })
+    reversed_proof = replace(proof, started_at_utc=LATER)
+    with pytest.raises(ValueError, match="proof mismatch"):
+        history_receipt(LedgerUpdate(intent, replace(terminal, evidence=reversed_proof), None))
+
+
+def test_confirmed_history_rejects_a_bound_but_noncanonical_permalink(tmp_path, intent):
+    intent = replace(intent, permalink_prefix="https://example.test/@fixture-account/other/")
+    with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
+        claim(slot, intent)
+        terminal = record_outcome(slot, intent, evidence_for(intent), ACK)
+        with pytest.raises(ValueError, match="canonical account permalink"):
+            history_receipt(LedgerUpdate(intent, terminal, None))
+
+
+def test_custody_refusal_is_durable_before_second_readback(tmp_path, intent):
+    state = FileSlotState(tmp_path)
+    calls = []
+    with state.lock(intent.handoff.intent_id) as slot:
+        claim(slot, intent)
+        terminal = record_outcome(slot, intent, evidence_for(intent), ACK)
+        update = LedgerUpdate(intent, terminal, None)
+
+        def interrupted(raw):
+            calls.append(json.loads(raw)["operation"])
+            if len(calls) == 1:
+                return absence_reply(update)
+            if len(calls) == 2:
+                return CommandReply(2, b"")
+            raise KeyboardInterrupt()
+
+        with pytest.raises(KeyboardInterrupt):
+            sync_custody(slot, command_writer(interrupted, intent), update)
+        assert slot.read("custody-refusal") == {"update_sha256": update.sha256}
+
+    def read_only(raw):
+        assert json.loads(raw)["operation"] == "readback"
+        return absence_reply(update)
+
+    with state.lock(intent.handoff.intent_id) as slot:
+        assert sync_custody(slot, command_writer(read_only, intent), update, read_only=True) == "REFUSED"
+    assert calls == ["readback", "compare_and_append", "readback"]
 
 
 def test_cleared_day_receipt_can_be_replaced_only_by_a_later_hold(tmp_path):

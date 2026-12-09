@@ -22,9 +22,10 @@ CustodyStatus = Literal["VERIFIED", "REFUSED", "UNKNOWN"]
 Record = Literal[
     "gate-admission", "gate-conflict", "intent", "terminal", "reconciliation", "withdrawal", "post-ack-health",
     "custody-attempt", "custody-check", "custody-staged", "custody-refusal", "custody-unknown-intake", "master-notice",
-    "gate-nonrelease", "gate-hold-resolved",
+    "gate-nonrelease", "gate-hold-resolved", "no-dispatch-proof",
 ]
 _POST_ID = re.compile(r"[0-9]{19}")
+_POST_PERMALINK = re.compile(r"https://[a-z0-9]+(?:[.-][a-z0-9]+)+/@([A-Za-z0-9_.-]+)/video/[0-9]{19}")
 _CONFIRMATION_WINDOW = timedelta(seconds=120)
 
 
@@ -314,7 +315,7 @@ class DispatchEvidence:
         observed = observed_time(self.observed_at_utc)
         post = self.post
         if (
-            started < parse_utc(intent.handoff.deadline_utc)
+            started <= observed and started < parse_utc(intent.handoff.deadline_utc)
             and (reconciled or (self.acknowledged is True and observed - started <= _CONFIRMATION_WINDOW))
             and _POST_ID.fullmatch(post.post_id)
             and post.url == intent.permalink_prefix + post.post_id
@@ -696,10 +697,15 @@ def history_receipt(update: LedgerUpdate) -> bytes:
     """Encode outcome evidence for the gate's pinned packet evidence directory."""
     handoff = update.intent.handoff
     effective = update.reconciliation or update.terminal
-    proof = effective.observation if update.reconciliation is not None else effective.evidence
+    reconciled = update.reconciliation is not None
+    proof = effective.observation if reconciled else effective.evidence
+    recorded_at = effective.recorded_at_utc if reconciled else effective.observed_at_utc
     if proof is None or effective.status not in ("NOT_POSTED", "CONFIRMED"):
         raise ValueError("history receipt requires a resolved terminal")
-    if proof.status(update.intent, reconciled=update.reconciliation is not None) != effective.status:
+    if (
+        not proof.scoped_to(update.intent, recorded_at)
+        or proof.status(update.intent, reconciled=reconciled) != effective.status
+    ):
         raise ValueError("history receipt proof mismatch")
     posted = effective.status == "CONFIRMED"
     receipt = {
@@ -710,7 +716,14 @@ def history_receipt(update: LedgerUpdate) -> bytes:
         "nativeSubmitPressPairs": proof.native_press_pairs,
     }
     if posted:
-        receipt.update(id=proof.post.post_id, url=proof.post.url)
+        post = proof.post
+        permalink = _POST_PERMALINK.fullmatch(post.url)
+        if permalink is None:
+            raise ValueError("history receipt requires a canonical account permalink")
+        receipt.update(
+            id=post.post_id, url=post.url, account=permalink[1], actualPublicCaptionSha256=post.caption_sha256,
+            postedAtUtcRange=[proof.started_at_utc, proof.observed_at_utc],
+        )
     return _encode(receipt) + b"\n"
 
 
@@ -752,6 +765,8 @@ def sync_custody(
         try:
             writer.compare_and_append(update)
         except CustodyRefused:
+            if slot.commit_once("custody-refusal", mark).value != mark:
+                raise OSError("custody refusal readback mismatch")
             status = "REFUSED"
         except (CustodyUncertain, OSError):
             # The request may have reached custody. Its readback decides.
@@ -765,7 +780,5 @@ def sync_custody(
     ):
         return "VERIFIED"
     if proof is None and status == "REFUSED":
-        if slot.commit_once("custody-refusal", mark).value != mark:
-            raise OSError("custody refusal readback mismatch")
         return "REFUSED"
     return "UNKNOWN"
