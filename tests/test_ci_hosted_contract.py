@@ -3962,16 +3962,16 @@ PROTECTED_HOSTED_PREFIX = (
 )
 PLANNED_HOSTED_PREFIX = "${{ needs.plan.outputs.hosted-group-prefix }}"
 PLANNED_HOSTED_SLOT = "${{ fromJSON(needs.plan.outputs.hosted-job-slots)"
-# These jobs start before planning, must report even if planning fails, or only run outside PRs.
-FIXED_HOSTED_SLOTS = {
-    "plan": 1, "preflight": 2, "dependency-review": 3, "ci-gate": 2, "qa-journey": 3, "dev-runtime": 4,
+CI_GATING_GROUPS = {"plan": "plan", "preflight": "gate", "ci-gate": "gate"}
+FIXED_HOSTED_GROUPS = {
+    **CI_GATING_GROUPS, "dependency-review": 3, "qa-journey": 3, "dev-runtime": 4,
 }
 
 
 def planned_hosted_slot(job_id, job):
     group = job["concurrency"]["group"]
-    if job_id in FIXED_HOSTED_SLOTS:
-        assert group == f"{PROTECTED_HOSTED_PREFIX}{FIXED_HOSTED_SLOTS[job_id]}", job_id
+    if job_id in FIXED_HOSTED_GROUPS:
+        assert group == f"{PROTECTED_HOSTED_PREFIX}{FIXED_HOSTED_GROUPS[job_id]}", job_id
         return "fixed"
 
     needs = job["needs"]
@@ -3985,7 +3985,7 @@ def planned_hosted_slot(job_id, job):
     return family
 
 
-def test_hosted_workflows_give_main_and_merge_groups_four_separate_slots(root):
+def test_hosted_workflows_give_main_and_merge_groups_four_separate_heavy_slots(root):
     workflow_dir = root / ".github/workflows"
     workflows = sorted([*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")])
     assert workflows
@@ -4014,8 +4014,6 @@ def test_hosted_workflows_give_main_and_merge_groups_four_separate_slots(root):
                 if family == "single":
                     single_jobs.add(job_id)
                     used_slots.add(mapping[family][job_id])
-                elif family == "fixed":
-                    used_slots.add(FIXED_HOSTED_SLOTS[job_id])
             elif rule["group"] == legacy_matrix_slot:
                 assert "matrix" in job["strategy"], (workflow.name, job_id)
             else:
@@ -4025,6 +4023,38 @@ def test_hosted_workflows_give_main_and_merge_groups_four_separate_slots(root):
     assert used_slots == set(range(1, 5))
     for family in ("producer", "media"):
         assert mapping[family][:8] == [1, 2, 3, 4] * 2 and set(mapping[family][8:]) == {4}
+
+
+def test_ci_gating_jobs_have_disjoint_hosted_groups(root):
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
+    jobs = workflow["jobs"]
+    gates = {job_id: jobs[job_id]["concurrency"]["group"].casefold() for job_id in CI_GATING_GROUPS}
+    heavy_expressions = {
+        job["concurrency"]["group"].casefold()
+        for job_id, job in jobs.items()
+        if job_id not in FIXED_HOSTED_GROUPS and "uses" not in job
+    }
+    for job_id, group in gates.items():
+        assert group not in heavy_expressions, f"{job_id} uses a heavy job's concurrency expression"
+
+    for event in workflow[True]:  # PyYAML loads `on` as True.
+        family = {"push": "main-", "merge_group": "merge-"}.get(event, "")
+        prefix = f"balootx-hosted-{family}"
+        groups = {job_id: group.replace(PROTECTED_HOSTED_PREFIX, prefix) for job_id, group in gates.items()}
+        for job_id, group in groups.items():
+            assert "${{" not in group, f"{job_id} has an unrecognized concurrency expression: {group}"
+
+        settings = (
+            (str(count) for count in range(1, ci_scope.MAX_PR_HOSTED_SLOTS + 1))
+            if event == "pull_request" else (None,)
+        )
+        for setting in settings:
+            slots = ci_scope.hosted_job_slots(setting)
+            heavy_groups = {f"{prefix}{slot}" for slot in [
+                *slots["single"].values(), *slots["producer"], *slots["media"],
+            ]}
+            collisions = {job_id: group for job_id, group in groups.items() if group in heavy_groups}
+            assert not collisions, f"{event}, PR slot count {setting}: gating jobs share heavy groups {collisions}"
 
 
 @pytest.mark.parametrize("count", [1, 5, 10])
