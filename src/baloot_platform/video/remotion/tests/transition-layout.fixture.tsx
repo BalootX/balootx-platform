@@ -78,6 +78,37 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
         range.selectNodeContents(name);
         return new Set(Array.from(range.getClientRects(), rect => rect.top)).size;
       });
+      const pairSelectors = {
+        notice: [".rhead.research-notice"],
+        hud: [".broadcast-hud"],
+        namePill: [selectors.namePills],
+        roleBadge: [".tag"],
+        announcement: [".call"],
+        projectTray: [".ptray"],
+        projectBadge: [".project-badge"],
+        prompt: [selectors.prompt],
+        choices: [".decision-choices"],
+        answer: [selectors.reveal],
+        back: [".seat-dock .back", ".back-stack"],
+        handCard: [selectors.hand, ".observer-hand"],
+        playedCard: [selectors.played, ".trick-zone"],
+        setupCard: [".setup-deck .deck, .setup-deck .purchase-card", ".setup-deck"],
+        social: [".social"],
+      } as const;
+      const pairedRoles = Object.entries(pairSelectors).flatMap(([role, [selector, stackSelector]]) => {
+        const stacks = stackSelector ? Array.from(root.querySelectorAll(stackSelector)) : [];
+        const elements = Array.from(root.querySelectorAll(selector));
+        return measure(selector, true).flatMap((box, index) => {
+          if (!box.visible) return [];
+          const element = elements[index];
+          const placement = (role === "roleBadge" ? element.parentElement : element)?.getAttribute("class")
+            ?.match(/(?:call-at|tray-at|tags)-(north|west|south|east)/);
+          const stack = stackSelector ? stacks.indexOf(element.closest(stackSelector)!) : -1;
+          return [{...box, id: `${role}:${index}`, role, seat: placement?.[1],
+            projectAnnouncement: element.classList.contains("call-proj"),
+            stack: stack < 0 ? null : `${role}:${stack}`}];
+        });
+      });
       const table = root.querySelector(".play-table");
       const trick = table?.querySelector<HTMLElement>(".trick-zone");
       if (!table || !trick) throw new Error("synthetic clip table or trick zone is missing");
@@ -104,7 +135,7 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
         fontPx: parseFloat(textStyle.fontSize),
         whiteSpace: textStyle.whiteSpace,
       }));
-      setSafeAreaGeometry(JSON.stringify({bounds, essential, trickState, seatElements, sideNameLines}));
+      setSafeAreaGeometry(JSON.stringify({bounds, essential, trickState, seatElements, sideNameLines, pairedRoles}));
     };
     void capture().catch(cancelRender);
   }, [frame, width, height]);

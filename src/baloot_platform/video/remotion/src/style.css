@@ -518,21 +518,21 @@
 }
 
 .backs-north {
-  top: calc(var(--north-fan-top) - 29px);
+  top: calc(var(--north-fan-top) - 26px);
   left: calc(50% - var(--seat-fan-width) / 2);
-  transform: rotate(180deg) scale(0.62);
+  transform: rotate(180deg) scale(0.6);
 }
 
 .backs-west {
   top: 720px;
   left: 40px;
-  transform: rotate(90deg);
+  transform: rotate(90deg) scale(0.88);
 }
 
 .backs-east {
   top: 720px;
   left: 820px;
-  transform: rotate(-90deg);
+  transform: rotate(-90deg) scale(0.88);
 }
 
 .fan .back {
@@ -578,6 +578,7 @@
 }
 
 .seat-dock :is(.row-west, .row-east) .name {
+  line-height: 1.4;
   overflow-wrap: anywhere;
   white-space: normal;
 }
@@ -711,7 +712,7 @@
 
 /* Leave room above the play prompt for the tilted card. */
 .lane-south.is-play-prompt {
-  top: calc(var(--prompt-top) - 70px);
+  top: calc(var(--prompt-top) - 82px);
 }
 
 /* Answer-only reveal: tags, name pill and choice badge share the lane bottom,
@@ -725,11 +726,11 @@
   align-self: end;
 }
 
-.lane-south.is-reveal .lane-start {
+.lane-south .lane-start {
   max-width: 100%;
 }
 
-.lane-south.is-reveal .seat-tags {
+.lane-south .seat-tags {
   flex-wrap: wrap;
   justify-content: flex-start;
 }
@@ -778,10 +779,10 @@
   flex-direction: column;
 }
 
-/* A combined callout grows down from the score plaque into the space beside the north seat. */
+/* A combined callout grows down from the plaque, including the protruding medallion. */
 .lane-north .lane-end:has(> .call-play):has(> .ptray) {
   align-self: start;
-  margin-top: calc(var(--hud-top) + var(--hud-height) + 16px - var(--north-row-top));
+  margin-top: calc(var(--hud-top) + var(--hud-height) + 24px - var(--north-row-top));
 }
 
 .lane-spacer {
@@ -1116,6 +1117,7 @@
 .south-callouts > :is(.call, .ptray, .project-badge) {
   position: relative;
   inset: auto;
+  direction: rtl;
   max-width: 100%;
 }
 
@@ -1141,7 +1143,7 @@
 
 .call-at-west.call-play::after,
 .call-at-east.call-play::after {
-  top: -11px;
+  top: -6px;
   left: calc(50% - 11px);
   border-right: 0;
   border-bottom: 0;

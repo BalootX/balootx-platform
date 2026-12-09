@@ -9,7 +9,7 @@ import {parseValidatedRenderBundle} from "../scripts/render-options.mjs";
 import {createRenderOutput, writeRenderEvidence} from "../scripts/render-output.mjs";
 import {playbackMotionTiming} from "../src/playback-timing.mjs";
 
-const [inputPath, output, noticeFitPath, r8Path] = process.argv.slice(2);
+const [inputPath, output, noticeFitPath, r8Path, r8NorthPath] = process.argv.slice(2);
 const repository = fileURLToPath(new URL("../../../../../", import.meta.url));
 const bytes = await readFile(inputPath);
 const bundleData = parseValidatedRenderBundle(bytes);
@@ -188,6 +188,48 @@ function assertSeatClearance({bounds, trickState, seatElements, sideNameLines}, 
   return closest;
 }
 
+function measureRoleClearance({pairedRoles, bounds, trickState, sideNameLines}, fixture, checkpoint) {
+  assert.ok(pairedRoles.some(({role}) => role === "notice") && pairedRoles.some(({role}) => role === "hud"),
+    "pairwise geometry includes the notice and score plaque");
+  if (checkpoint.projectSample) {
+    const {seat, nameLines, badges, simultaneous} = checkpoint.projectSample;
+    assert.deepEqual(sideNameLines, [nameLines, nameLines]);
+    assert.equal(pairedRoles.filter(box => box.seat === seat && box.role === "roleBadge").length, badges);
+    assert.equal(pairedRoles.some(box => box.seat === seat && box.projectAnnouncement), simultaneous,
+      `${seat} project announcement matches the sampled window`);
+    assert.ok(pairedRoles.some(box => box.seat === seat && box.role === "projectTray"), `${seat} revealed its project cards`);
+  }
+
+  const {width, height} = fixture.render;
+  const {left_px, top_px, right_px, bottom_px} = fixture.presentation.safe_areas;
+  const minima = {};
+  const violations = [];
+  for (const [index, first] of pairedRoles.entries()) {
+    assert.ok(first.left >= left_px && first.top >= top_px
+      && first.right <= width - right_px && first.bottom <= height - bottom_px,
+    `${first.id} is outside the content area: ${JSON.stringify(first)}`);
+    for (const second of pairedRoles.slice(index + 1)) {
+      // Faces within a fan, deal stack or trick have intentional occlusion.
+      // Their individual rectangles still have to clear every other role.
+      if (first.stack && first.stack === second.stack) continue;
+      const gapPx = gap(first, second);
+      const pair = {first: first.id, second: second.id, seats: [first.seat, second.seat], gapPx};
+      const key = [first.role, second.role].sort().join("/");
+      if (!minima[key] || gapPx < minima[key].gapPx) minima[key] = pair;
+      if (gapPx < minimumSeatClearancePx) violations.push(pair);
+    }
+  }
+  if (trickState.playProgress < 1 && bounds.played.length) {
+    const card = bounds.played.at(-1);
+    const [clip] = bounds.table;
+    const gapPx = Math.min(card.top - clip.top, clip.right - card.right, clip.bottom - card.bottom, card.left - clip.left);
+    const pair = {first: "entering card", second: "rug clip edge", gapPx};
+    minima.cardFlight = pair;
+    if (gapPx < 33) violations.push(pair);
+  }
+  return {minima, violations};
+}
+
 async function measure(name, frames, {motionFrame, fixture = bundleData, fixtureBytes = bytes} = {}) {
   const {width, height} = fixture.render;
   const layoutBinding = {
@@ -224,6 +266,7 @@ async function measure(name, frames, {motionFrame, fixture = bundleData, fixture
         if (checkpoint.expectedCountdown !== undefined) {
           assert.equal(row.countdownText, checkpoint.expectedCountdown, `rendered countdown at frame ${frame}`);
         }
+        row.roleClearance = measureRoleClearance(row.safeAreaGeometry, fixture, checkpoint);
         const expected = {...checkpoint, width, height, playDecision: decisionKind === "play", binding};
         row.validation = checkpoint.buyerVisible === undefined
           ? checkLayoutGeometry(geometry, expected, table)
@@ -236,6 +279,7 @@ async function measure(name, frames, {motionFrame, fixture = bundleData, fixture
           if (checkpoint.flight) row.cardFlightClearancePx = assertCardFlight(row.safeAreaGeometry, checkpoint.flight);
           row.closestSeatToPlayed = assertSeatClearance(row.safeAreaGeometry, checkpoint);
         }
+        assert.deepEqual(row.roleClearance.violations, [], "essential roles clear one another by 12 px and the entering card clears the rug edge by 33 px");
         row.validation = {...row.validation, status: "passed"};
       } catch (error) {
         row.validation = error.validation ?? {...row.validation, status: "failed", error: String(error)};
@@ -353,6 +397,95 @@ async function measureRoundSeatClearance(name, template, {r8 = false} = {}) {
   }
 }
 
+function projectTiming(fixture, owner) {
+  const {replay, replayCount} = flightReplay(fixture);
+  const plays = playsFrom(fixture);
+  const {layout, timeline} = fixture.presentation;
+  const turn = trick => plays.findIndex(play => play.seat === owner && play.trickIndex === trick - 1);
+  const announced = turn(layout.project_announcement_trick);
+  const revealed = turn(layout.project_reveal_trick);
+  assert.ok(announced >= 0 && revealed > announced && revealed < replayCount, "fixture replays both project turns");
+  const interval = replay.durationFrames / replayCount;
+  const deadline = replay.startFrame + announced * interval + timeline.project_call_seconds * fixture.render.fps;
+  const start = replay.startFrame + revealed * interval;
+  return {revealed, interval, start, deadline};
+}
+
+function moveDecisionToProjectTurn(fixture, owner, {revealed, interval}) {
+  const {card} = playsFrom(fixture)[revealed];
+  for (const stage of ["context", "continuation"]) {
+    layer(fixture, stage, "public-lifecycle").pauseBeforePlayIndex = revealed;
+  }
+  layer(fixture, "question", "decision-prompt").actingSeat = owner;
+  Object.assign(layer(fixture, "reveal", "analysis"), {
+    selectedAction: card.code,
+    recommendedAction: {card},
+  });
+  // A short synthetic pause shows the answer while both governed project windows are open.
+  const duration = {replay: revealed * interval, question: 12, continuation: (playsFrom(fixture).length - revealed) * interval};
+  let start = 0;
+  for (const segment of fixture.timeline.segments) {
+    segment.startFrame = segment.startTime.numerator = start;
+    segment.durationFrames = segment.durationTime.numerator = duration[segment.stage] ?? segment.durationFrames;
+    start += segment.durationFrames;
+  }
+  fixture.timeline.totalFrames = start;
+  const {timelineSha256: _, ...timeline} = fixture.timeline;
+  fixture.timeline.timelineSha256 = sha256(JSON.stringify(canonical(timeline)));
+}
+
+async function measureProjectCases(label, template, owner, presets, {reveal = false} = {}) {
+  const timing = projectTiming(template, owner);
+  const {projects, buyer, dealer} = layer(template, "continuation", "public-lifecycle");
+  assert.ok(projects.some(project => project.owner === owner && project.revealed && project.cards.length),
+    "fixture has a recorded scoring project for the rotated seat");
+  for (const exportPreset of presets) {
+    for (const observer of seatRing) {
+      for (const [nameLines, playerName] of [[1, "A"], [2, "Example Player"]]) {
+        const {bundleSha256: _, ...fixture} = structuredClone(template);
+        fixture.exportPreset = exportPreset;
+        fixture.observerSeat = observer;
+        fixture.audioCues = [];
+        fixture.identity.players = Object.fromEntries(seatRing.map(seat =>
+          [seat, seat === observer && nameLines === 2 ? "Alexandria Example" : playerName]));
+        const hand = playsFrom(fixture).filter(play => play.seat === observer).map(play => play.card);
+        for (const scene of fixture.scenes) {
+          scene.observer = observer;
+          const observerLifecycle = scene.layers.find(({id}) => id === "observer-lifecycle");
+          if (observerLifecycle) observerLifecycle.content.initialHandCards = hand;
+        }
+        const seat = seatRing[(seatRing.indexOf(owner) - seatRing.indexOf(observer) + 6) % 4];
+        const frame = Math.ceil(timing.start + playbackMotionTiming(timing.interval, fixture.presentation.motion).flightFrames);
+        const simultaneous = frame < timing.deadline;
+        assert.equal(simultaneous, reveal, "the fixture covers the expected overlap window");
+        const projectSample = {seat, nameLines, badges: Number(buyer === owner) + Number(dealer === owner), simultaneous};
+        const frames = [{phase: "replay", frame, buyerVisible: true, projectSample,
+          samples: [simultaneous ? "simultaneous-project-announcement-and-tray" : "project-tray-after-announcement"]}];
+        const name = `${label}-${exportPreset}-${observer}-${nameLines}-line`;
+        const run = async (fixture, frames, name) => {
+          const serialized = JSON.stringify({...fixture, bundleSha256: sha256(JSON.stringify(canonical(fixture)))});
+          await writeRenderEvidence(path.join(output, `${name}-bundle.json`), serialized);
+          return measure(name, frames, {fixture: parseValidatedRenderBundle(Buffer.from(serialized)), fixtureBytes: serialized});
+        };
+        const rows = await run(fixture, frames, name);
+        const failures = rows.filter(({validation}) => validation.status !== "passed");
+        if (reveal && observer === owner) {
+          moveDecisionToProjectTurn(fixture, owner, timing);
+          const segment = fixture.timeline.segments.find(({stage}) => stage === "reveal");
+          const frame = segment.startFrame;
+          assert.ok(frame < timing.deadline, "the viewer's announcement survives into the answer");
+          const revealRows = await run(fixture, [{phase: "reveal", frame, samples: ["viewer-project-at-answer-reveal"],
+            projectSample}], `${name}-reveal`);
+          failures.push(...revealRows.filter(({validation}) => validation.status !== "passed"));
+        }
+        assert.deepEqual(failures.map(({phase, frame, validation, roleClearance}) => ({
+          phase, frame, validation, violations: roleClearance?.violations,
+        })), [], `see ${name} layout evidence`);
+      }
+    }
+  }
+}
+
 function decisionSetupCheckpoints(fixture) {
   const setup = fixture.timeline.segments.find(({stage}) => stage === "setup");
   assert.ok(setup, "the qualified decision fixture includes recorded setup");
@@ -412,6 +545,8 @@ try {
   assert.equal(transition.validation.status, "failed");
   assert.deepEqual(transition.validation.disallowedIntersections?.map(({first, second}) => [first, second]),
     [["promptPill:0", "researchNotice:0"]]);
+  assert.ok(transition.roleClearance.violations.some(({first, second}) => first === "notice:0" && second === "prompt:0"),
+    "the pairwise measurement records the planted notice and prompt collision");
   console.log(`Moving overlap: transition sampling rejected frame ${transition.frame} for prompt/notice contact.`);
 
   assert.deepEqual(decisionRows.filter(({validation}) => validation.status !== "passed"), [],
@@ -454,6 +589,17 @@ try {
   assert.ok(r8Lifecycle.projects.some(({owner, kind, cards, revealed}) =>
     owner === "west" && kind === "siri" && cards.length === 3 && revealed), "fixture includes west's revealed Siri");
   await measureRoundSeatClearance("r8-siri-round", r8, {r8: true});
+  const r8North = parseValidatedRenderBundle(await readFile(r8NorthPath));
+  const r8NorthLifecycle = layer(r8North, "context", "public-lifecycle");
+  assert.equal(r8North.observerSeat, "north");
+  assert.ok(r8NorthLifecycle.projects.some(({owner, kind, cards, revealed}) =>
+    owner === "south" && kind === "siri" && cards.length === 3 && revealed), "fixture includes south's revealed Siri");
+  const presets = ["decision_clip", "hooked_flagship"];
+  await measureProjectCases("r8-north-siri", r8North, "south", presets, {reveal: true});
+  // At the recorded cadence, the west Siri's second turn follows its call window.
+  await measureProjectCases("r8-west-siri", r8, "west", presets);
+  const decisionLifecycle = layer(bundleData, "continuation", "public-lifecycle");
+  await measureProjectCases("buyer-project", bundleData, decisionLifecycle.buyer, presets, {reveal: true});
 } finally {
   await browser.close({silent: true});
 }
