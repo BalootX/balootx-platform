@@ -1,4 +1,4 @@
-Follows engineering standard r51.
+Follows engineering standard r53.
 
 # BalootX delivery
 
@@ -235,6 +235,36 @@ The [viewer-seat workflow](.github/workflows/viewer-seat-proof.yml) can run the 
 - Qualify the route with one scheduled or approved manual server run that exits zero and reports `qaStatus: PASS` in `shadow-day.json`. Record its exit status, both `NEVER_POST` outputs and the verified `SHA256SUMS.txt`. Exact media QA and the approved clip release gate still control publication.
 - The clip gate keeps its audit rows in a private evidence store. Each row records the gate and ledger hashes.
 - Require independent media QA, [engine-interest and viewer-seat proof](docs/RESEARCH_SCENARIO_V4.md#engine-interest-v1), the [approved clip presentation](DESIGN.md#rendered-clips), caption policy and a current per-platform publication history. Hold a failing or unverified clip and record the reason.
+
+### Scheduled shadow slot preparation
+
+Run the [shadow builder's slot command](scripts/build_nightly_shadow_day.py) in the offline receiving environment. The [UTC timer schedule](scripts/nightly-shadow-schedule.json) sealed by the deployed Git revision owns the start and deadline for each key. Generate the timer from those rows. Stage the dated nightly pick, its pool and the matching `PASS` shadow day before the first slot. Supply the shadow `SHA256SUMS.txt` digest from the trusted receiving handoff. Keep those inputs read-only, with stable paths, for the day. Use the same pinned gate, policy, caption and location inputs as the shadow builder and mount the current canonical ledger read-only.
+
+```sh
+python -B -m scripts.build_nightly_shadow_day \
+  --prepare-slot "$SLOT_UTC" \
+  --day-index "$DAY_INDEX" --pick "$PICK" \
+  --shadow-day "$SHADOW_DAY" --shadow-seal-sha "$SHADOW_SEAL_SHA" \
+  --reference "$REFERENCE" --reference-sha "$REFERENCE_SHA" \
+  --ledger "$LEDGER" --caption-pool "$CAPTION_POOL" \
+  --gate "$GATE" --policy "$POLICY" --locations "$LOCATIONS" \
+  --locations-sha "$LOCATIONS_SHA" --output "$SLOT_RECORDS" \
+  --slot-authority "$SLOT_AUTHORITY"
+```
+
+Use the same pre-created private `SLOT_RECORDS` directory across runs. Give the receiving service a separate `SLOT_AUTHORITY` directory owned by its service account with mode `0700`. Keep both outside the checkout and give record consumers access only to `SLOT_RECORDS`. `SLOT_AUTHORITY` holds the exact schedule and canonical ledger snapshot needed to verify historical results. Keep it under the same private custody and retention as the canonical ledger.
+
+A clip must pass at least one sealed combination for the exact slot and pass the current canonical history screen. A verified TikTok post with no explicit slot occupies the slot if its verified post time falls between the scheduled start and the deadline, exclusive of the deadline. A range that crosses either boundary leaves occupancy uncertain.
+
+The first invocation for a slot syncs its admission with the deployed schedule bytes, the boot ID and the deadline projected onto Linux `CLOCK_BOOTTIME`, which counts suspend time. Live preparation and reuse require both that deadline and a fresh bounded UTC sample to be before the cutoff. Clock disagreement holds the slot, and a changed boot ends live authority. Each live check verifies fresh canonical history under the sealed pick's locations identity and resolved locator.
+
+The command syncs the receipt, binding and completion frame before verifying them. It then syncs the verification result and exact ledger snapshot in `SLOT_AUTHORITY`, and rechecks live authority. Reconciliation recomputes the verification from the receipt, frame, protected evidence and the schedule saved at admission. Missing or invalid evidence yields `UNKNOWN` and preserves the original files.
+
+Use a persistent UTC calendar timer with triggers at scheduled starts and deadlines. On each activation, reconcile expired keys from the configured schedule and earlier admissions, including keys removed by a schedule update. Run `--reconcile-slot "$SLOT_UTC" --output "$SLOT_RECORDS" --slot-authority "$SLOT_AUTHORITY"`. A verified result reports `HISTORICAL`, the original `historicalOutcome`, the SKIP reason or exact clip decision, and `preparationAuthority: EXPIRED`. Reconciliation writes `UNKNOWN` for a missed slot even when nightly artifacts are unavailable. Collect each outcome even when the command returns nonzero.
+
+`PREPARED` binds the exact clip digest, slot, branch and evidence. `SKIP` records the no-post reason. `UNKNOWN` covers unverified inputs or history and an exceeded live deadline. A repeated invocation validates and reads the existing record for that UTC slot, including an `UNKNOWN`. JSON logs identify the run and slot. `PREPARED`, `SKIP` and `HISTORICAL` exit zero. `UNKNOWN` and failures to write a record exit nonzero.
+
+Every record carries `NEVER_POST`, `submissionAttempts: 0` and `gateStatus: STANDING_ADMISSION_AT_HANDOFF`. The operator handoff runs standing admission with the slot-bound release packet, independent media QA approval and fresh Studio predecessor evidence.
 
 ### Manual render kickoff
 

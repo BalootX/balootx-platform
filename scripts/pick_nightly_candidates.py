@@ -229,9 +229,8 @@ def verify_public_source(path, index, seal, now):
     )
 
 
-def verified_pool(directory, run=None):
-    seal = (directory / SEAL).read_bytes()
-    paths = set()
+def verified_seal(directory, seal):
+    paths = {}
     for line in seal.decode("ascii").splitlines():
         digest, path = line.split("  ", 1)
         parts = PurePosixPath(path).parts
@@ -254,17 +253,22 @@ def verified_pool(directory, run=None):
             not member.is_symlink() and notice._sha256(member) == digest,
             "POOL_HASH_MISMATCH",
         )
-        paths.add(path)
+        paths[path] = digest
     require(
-        paths
+        paths.keys()
         == {
             p.relative_to(directory).as_posix()
             for p in directory.rglob("*")
             if p.is_file() and p != directory / SEAL
-        }
-        and INDEX in paths,
+        },
         "POOL_SEAL_COVERAGE_MISMATCH",
     )
+    return paths
+
+
+def verified_pool(directory, run=None):
+    seal = (directory / SEAL).read_bytes()
+    require(INDEX in verified_seal(directory, seal), "POOL_SEAL_COVERAGE_MISMATCH")
     index = json.loads((directory / INDEX).read_bytes())
     require(
         index["schemaVersion"] == 1
@@ -764,12 +768,12 @@ def select(gate, rows, captions, live):
     raise hold("INSUFFICIENT_DIVERSE_CANDIDATES", best_depth + 1)
 
 
-def load_nightly_gate(args):
+def load_nightly_gate(args, *, input_files=None):
     if args.locations is None:
         return load_gate(args.gate, args.policy), None
     pins = render_kickoff.load_policy().get("offlineGate")
     require(pins is not None, "OFFLINE_GATE_UNCONFIGURED")
-    return load_portable_gate(args, pins)
+    return load_portable_gate(args, pins, input_files=input_files)
 
 
 def nightly_gate_inputs(gate, ledger, bound_inputs):
