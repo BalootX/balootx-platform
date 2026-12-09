@@ -1265,7 +1265,16 @@ def test_dashboard_connects_operator_workflow_and_governed_configuration(root):
     assert "<RenderOutputCard job={renderJob} />" in source
     assert '<video controls playsInline preload="metadata"' in source
     assert 'href="/studio"' not in source
-    assert "date.format(new Date(item.updatedAt))" in source
+    assert "function profileComparisonMetadata(profile: ConfigProfile)" in main_source
+    assert "date.format(new Date(profile.updatedAt))" in main_source
+    assert (
+        r"{`\u2066${item.revisionId}\u2069 · ${profileComparisonMetadata(item)}`}"
+        in main_source
+    )
+    assert '<bdi dir="ltr">{comparisonReference.revisionId}</bdi>' in main_source
+    assert "{profileComparisonMetadata(comparisonReference)}" in main_source
+    assert '<dd><bdi dir="ltr">{value.left.revisionId}</bdi></dd>' in main_source
+    assert '<dd><bdi dir="ltr">{value.right.revisionId}</bdi></dd>' in main_source
     assert "foundry-finalist-${analysisJob.jobId}-${candidate.candidateHash}" in source
     assert "readiness(right) - readiness(left)" in source
     assert "Date.parse(right.createdAt) - Date.parse(left.createdAt)" in source
