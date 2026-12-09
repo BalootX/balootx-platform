@@ -183,6 +183,7 @@ def test_observer_safe_review_clip_render(root: Path, tmp_path: Path):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows long-path process boundary")
+@pytest.mark.requires_windows
 def test_media_command_uses_extended_executable_with_short_argv_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

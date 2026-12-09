@@ -17,6 +17,10 @@ from typing import Any
 from baloot_platform.config import build_bundle
 from baloot_platform.service.container import build_container
 from baloot_platform.version import __version__
+try:
+    from scripts.run_isolated_pytest import release_prerequisites
+except ModuleNotFoundError:
+    from run_isolated_pytest import release_prerequisites
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -161,7 +165,7 @@ def authority_check() -> dict[str, Any]:
     }
 
 
-def container_suite_commands() -> tuple[list[str], ...]:
+def container_suite_commands(holds: dict[str, str] | None = None) -> tuple[list[str], ...]:
     excluded_files = {
         selection for selection in SOURCE_ONLY_TESTS if "::" not in selection
     }
@@ -170,6 +174,9 @@ def container_suite_commands() -> tuple[list[str], ...]:
         for path in sorted((ROOT / "tests").glob("test_*.py"))
         if str(path.relative_to(ROOT)).replace("\\", "/") not in excluded_files
     )
+    if holds is None:
+        holds = {}
+    holds.update(release_prerequisites(ROOT, set(test_files), os.name))
     shards = tuple(
         test_files[index::CONTAINER_SUITE_SHARD_COUNT]
         for index in range(CONTAINER_SUITE_SHARD_COUNT)
@@ -177,7 +184,7 @@ def container_suite_commands() -> tuple[list[str], ...]:
     commands: list[list[str]] = []
     deselections = tuple(
         selection
-        for selection in (*SOURCE_ONLY_TESTS, *ISOLATED_CONTAINER_TESTS)
+        for selection in (*SOURCE_ONLY_TESTS, *ISOLATED_CONTAINER_TESTS, *holds)
         if "::" in selection
     )
     for files in shards:
@@ -303,7 +310,15 @@ def main() -> None:
                 | {"selection": selection}
             )
         shard_failures: list[dict[str, Any]] = []
-        suite_commands = container_suite_commands()
+        holds: dict[str, str] = {}
+        suite_commands = container_suite_commands(holds)
+        for node, reason in holds.items():
+            print(f"[verify] HOLD {node}: {reason}", flush=True)
+        checks.append({
+            "name": "container-test-prerequisites",
+            "status": "passed",
+            "prerequisiteHolds": holds,
+        })
         for index, command in enumerate(suite_commands, start=1):
             try:
                 checks.append(

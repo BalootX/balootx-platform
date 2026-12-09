@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -14,9 +16,111 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from scripts.ci_known_failures import is_known
 FILE_SAFETY_SECONDS = 840.0
 FAST_SHARDS = 3
+LANE_MARKERS = {
+    "posix": {"requires_windows", "requires_capped_windows", "requires_private_inputs"},
+    "nt": {"requires_posix", "requires_capped_windows", "requires_private_inputs"},
+}
+WINDOWS_MARKERS = {"windows": "requires_windows", "capped-windows": "requires_capped_windows"}
+PRIVATE_MARKER = "requires_private_inputs"
+
+
+def reject_failure_lists(root: Path) -> None:
+    for path in sorted((root / "ci").rglob("*")):
+        if (path.is_file() and path.suffix in {".json", ".toml", ".txt", ".yaml", ".yml"}
+                and re.search(r"skip|xfail|(?:known|expected)[_-]fail|quarantine", path.stem, re.I)
+                and path.relative_to(root).as_posix() != "ci/flaky-quarantine.json"):
+            raise ValueError(f"CI has only one failure list: remove {path.relative_to(root)}")
+
+
+def test_declarations(root: Path, file: str) -> dict[str, tuple[str, str | None]]:
+    """Read the single routing prerequisite declared on each test."""
+    markers = set.union(*LANE_MARKERS.values())
+
+    def in_scope(statements, prefix):
+        for statement in statements:
+            if isinstance(statement, ast.ClassDef):
+                yield from in_scope(statement.body, f"{prefix}{statement.name}::")
+            elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)) and statement.name.startswith("test_"):
+                node = prefix + statement.name
+                routes = []
+                for decorator in statement.decorator_list:
+                    mark = decorator.func if isinstance(decorator, ast.Call) else decorator
+                    qualified = ast.unparse(mark)
+                    name = qualified.removeprefix("pytest.mark.")
+                    if qualified.startswith("pytest.mark.") and name in markers:
+                        routes.append((name, decorator))
+                if not routes:
+                    continue
+                if len(routes) != 1:
+                    raise ValueError(f"{node}: test routing declarations must name one prerequisite")
+                name, decorator = routes[0]
+                variable = None
+                if name == PRIVATE_MARKER:
+                    if (not isinstance(decorator, ast.Call) or decorator.keywords or len(decorator.args) != 1
+                            or not isinstance(decorator.args[0], ast.Constant)
+                            or not isinstance(decorator.args[0].value, str)
+                            or not re.fullmatch(r"BALOOT[A-Z0-9_]+", decorator.args[0].value)):
+                        raise ValueError(f"{node}: private history requires a named input")
+                    variable = decorator.args[0].value
+                elif isinstance(decorator, ast.Call):
+                    raise ValueError(f"{node}: platform declarations take no arguments")
+                yield node, (name, variable)
+
+    source = (root / file).read_bytes()
+    if b"requires_" not in source:
+        return {}
+    return dict(in_scope(ast.parse(source, filename=file).body, file + "::"))
+
+
+def _public_test_files(root: Path) -> set[str]:
+    return {path.relative_to(root).as_posix() for path in (root / "tests").glob("test_*.py")}
+
+
+def windows_selectors(root: Path) -> dict[str, set[str]]:
+    """Preflight and Windows execution use the same inventory of platform declarations."""
+    selection = {profile: set() for profile in WINDOWS_MARKERS}
+    for file in sorted(_public_test_files(root)):
+        for node, (mark, _) in test_declarations(root, file).items():
+            for profile, required_mark in WINDOWS_MARKERS.items():
+                if mark == required_mark:
+                    selection[profile].add(node)
+    return selection
+
+
+def validate_test_routing(root: Path) -> None:
+    tests = root / "tests"
+    collected_files = {path.relative_to(root).as_posix() for pattern in ("test_*.py", "*_test.py")
+                       for path in tests.rglob(pattern)}
+    if unassigned := collected_files - _public_test_files(root):
+        raise ValueError(f"pytest files have no required job: {', '.join(sorted(unassigned))}")
+    for profile, nodes in windows_selectors(root).items():
+        if not nodes:
+            raise ValueError(f"required pytest platform job has no declared nodes: {profile}")
+
+
+def lane_deselections(root: Path, file: str, system: str) -> set[str]:
+    return {node for node, (mark, _) in test_declarations(root, file).items() if mark in LANE_MARKERS[system]}
+
+
+def release_prerequisites(root: Path, files: set[str], system: str) -> dict[str, str]:
+    skipped = {}
+    for file in sorted(files):
+        for node, (mark, variable) in test_declarations(root, file).items():
+            if mark not in LANE_MARKERS[system]:
+                continue
+            if variable:
+                supplied = os.environ.get(variable)
+                if not supplied or not Path(supplied).exists():
+                    skipped[node] = f"optional historical input {variable} is unavailable"
+            else:
+                skipped[node] = "requires the platform or capped launcher selected by hosted CI"
+    return skipped
+
+
+def planned_deselections(nodes, selectors: set[str]) -> set[str]:
+    return {node for node in nodes if node.split("[", 1)[0] in selectors or node in selectors}
 
 
 def node_sharded_files(history: dict) -> set[str]:
@@ -26,7 +130,7 @@ def node_sharded_files(history: dict) -> set[str]:
 
 
 def fast_files(history: dict) -> list[str]:
-    inventory = {path.relative_to(ROOT).as_posix() for path in ROOT.glob("tests/test_*.py")}
+    inventory = _public_test_files(ROOT)
     legacy, versioned = node_sharded_files(history), set(history.get("versionedNodeShardedFiles", []))
     if legacy & versioned:
         raise ValueError("legacy and per-version node profiles must be disjoint")
@@ -83,56 +187,48 @@ def job_seconds_remaining(fallback: int) -> int:
     return max(0, int(int(deadline) - time.time()))
 
 
-def validate_execution(execution: dict, expected_skips: dict | None = None, *, expected_deselections=()) -> dict:
-    if (execution["exitstatus"] not in (0, 1) or execution["collectionIssues"]
+def quarantined_call(node: str, event: dict) -> bool:
+    if event["outcome"] != "quarantined":
+        return False
+    from ci import flaky_quarantine
+
+    return flaky_quarantine.allows_call_failure(node, event)
+
+
+def quarantine_nodes() -> set[str]:
+    if os.environ.get("BALOOT_CI_FLAKY_QUARANTINE") != "1":
+        return set()
+    from ci import flaky_quarantine
+
+    return set(flaky_quarantine.load())
+
+
+def validate_execution(execution: dict, *, expected_deselections=(),
+                       required_nodes=(), allow_quarantine: bool = False) -> dict:
+    if (execution["exitstatus"] != 0 or execution["collectionIssues"]
             or sorted(execution["deselected"]) != sorted(expected_deselections)):
         raise ValueError("pytest failed, unexpectedly deselected tests, or skipped/failed collection")
-    expected_skips = expected_skips or {}
     nodes, reports = execution["collected"], execution["reports"]
     if not nodes or len(nodes) != len(set(nodes)) or set(nodes) != set(reports):
         raise ValueError("no tests executed or collected tests have no execution receipt")
-    known = []
+    required_nodes = set(required_nodes)
+    if required_nodes - set(nodes):
+        raise ValueError("quarantine nodes are missing from the execution receipt")
     for node, phases in reports.items():
         if not phases:
             raise ValueError(f"incomplete test phases: {node}")
-        expected = ["setup", "teardown"] if phases[0]["outcome"] != "passed" else ["setup", "call", "teardown"]
-        if [event["phase"] for event in phases] != expected:
-            raise ValueError(f"incomplete or failed test phases: {node}")
         for event in phases:
             phase, outcome = event["phase"], event["outcome"]
             if event.get("xfail"):
                 raise ValueError(f"unexpected pytest xfail/xpass in {phase}: {node}")
             if outcome == "skipped":
-                if phase not in {"setup", "call"} or expected_skips.get(node) != (phase, event.get("skipReason")):
-                    raise ValueError(f"unexpected pytest skip in {phase}: {node}: {event.get('skipReason')}")
-            elif outcome != "passed":
-                if not is_known(node, event):
-                    raise ValueError(f"incomplete or failed test phases: {node}")
-                known.append(node)
-    if bool(execution["exitstatus"]) != bool(known):
-        raise ValueError("pytest failed outside the known resource failures")
+                raise ValueError(f"unexpected pytest skip in {phase}: {node}: {event.get('skipReason')}")
+            elif outcome != "passed" and not (allow_quarantine and quarantined_call(node, event)):
+                raise ValueError(f"incomplete or failed test phases: {node}")
+        if [event["phase"] for event in phases] != ["setup", "call", "teardown"]:
+            raise ValueError(f"incomplete or failed test phases: {node}")
     calls = sum(event["phase"] == "call" for phases in reports.values() for event in phases)
-    all_skipped = all(any(event["outcome"] == "skipped" for event in phases) for phases in reports.values())
-    if not calls and not all_skipped and not known:
-        raise ValueError("no test call executed and tests were not all skipped")
-    return {"callCount": calls, "allSkipped": all_skipped,
-            **({"knownFailures": sorted(set(known))} if known else {})}
-
-
-def expected_skip_phases(available: set[str], *, policy: Path | None = None) -> dict[str, tuple[str, str]]:
-    allowed = {}
-    policy = policy if policy is not None else ROOT / "ci/expected-pytest-skips.txt"
-    for line in policy.read_text(encoding="utf-8").splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        entry, separator, reason = line.partition(" # ")
-        phase, _, node = entry.partition(" ")
-        path, marker, test = node.partition("::")
-        if (not separator or not reason.strip() or path not in available or not marker or not test
-                or phase not in {"setup", "call"} or node in allowed):
-            raise ValueError("expected skips require unique repository test nodes, a phase, and a reason")
-        allowed[node] = phase, reason.strip()
-    return allowed
+    return {"callCount": calls}
 
 
 def schedule(files: list[str], history: dict) -> list[tuple[str, bool]]:
@@ -209,7 +305,8 @@ def run(
     if len(serial) != len(set(serial)) or not set(serial) <= available:
         raise ValueError("serial files must be unique repository test files")
     serial = set(serial)
-    allowed = expected_skip_phases(available)
+    required_nodes = quarantine_nodes()
+    allow_quarantine = os.environ.get("BALOOT_CI_FLAKY_QUARANTINE") == "1"
     planned = schedule(files, history)
     resources = {"beforeAffinity": resource_snapshot()}
     # Descendants inherit this affinity even if a native library ignores thread caps.
@@ -248,7 +345,7 @@ def run(
         log = output / (Path(path).stem + ".log")
         execution = output / (Path(path).stem + ".execution.json")
         clear_outputs(execution, execution.with_suffix(".jsonl"), log)
-        evidence = {"callCount": 0, "allSkipped": False}
+        evidence = {"callCount": 0}
         error = None
         with tempfile.TemporaryDirectory(prefix="baloot-ci-", dir=os.environ.get("RUNNER_TEMP")) as runtime:
             env = isolated_environment(runtime)
@@ -258,6 +355,7 @@ def run(
                 env["COVERAGE_FILE"] = str(coverage_files[path])
                 python_args[:0] = ["-m", "coverage", "run", "--branch", "--source=src/baloot_platform"]
             env["BALOOT_PYTEST_FILE_BUDGET"] = "1" if work_file_budget(path, file_timeout, history) else "0"
+            selectors = lane_deselections(ROOT, path, os.name)
             with log.open("w", encoding="utf-8") as capture:
                 try:
                     if not file_timeout:
@@ -266,16 +364,19 @@ def run(
                         ["timeout", "--signal=TERM", "--kill-after=10s", str(file_timeout),
                          sys.executable, *python_args, "-q", "--override-ini=addopts=",
                          f"--override-ini=cache_dir={runtime}/pytest-cache", "--basetemp", f"{runtime}/tmp",
-                         "-p", "scripts.run_heavy_pytest", path],
+                         "-p", "scripts.run_heavy_pytest", path,
+                         *(f"--deselect={node}" for node in sorted(selectors))],
                         cwd=ROOT, env=env, stdout=capture, stderr=subprocess.STDOUT, check=False,
                         start_new_session=True,
                     )
                     code = result.returncode
                     if code in (0, 1):
                         try:
-                            evidence = validate_execution(json.loads(execution.read_text(encoding="utf-8")), allowed)
-                            if evidence["callCount"] == 0 and not evidence.get("knownFailures"):
-                                raise ValueError("zero call phases: no tests executed in file")
+                            required = {node for node in required_nodes if node.split("::", 1)[0] == path}
+                            receipt = json.loads(execution.read_text(encoding="utf-8"))
+                            expected = planned_deselections(receipt["collected"] + receipt["deselected"], selectors)
+                            evidence = validate_execution(receipt, expected_deselections=expected,
+                                                          required_nodes=required, allow_quarantine=allow_quarantine)
                         except (OSError, ValueError, KeyError, TypeError) as exc:
                             code, error = 1, f"invalid execution receipt: {exc}"
                             capture.write("\n" + error + "\n")
@@ -295,12 +396,8 @@ def run(
         results.append(result)
         with (output / "results.jsonl").open("a", encoding="utf-8") as receipt:
             receipt.write(json.dumps(result) + "\n")
-        status = "PASS" if result["returncode"] == 0 else "KNOWN_FAILURES" if result.get("knownFailures") else "FAIL"
+        status = "PASS" if result["returncode"] == 0 else "FAIL"
         print(f"{status} {result['file']} ({result['seconds']}s, exit {result['returncode']})", flush=True)
-        if result.get("knownFailures"):
-            print("Known resource failures: " + ", ".join(result["knownFailures"]), flush=True)
-        if result["allSkipped"]:
-            print(f"ALL SKIPPED {result['file']}", flush=True)
         if status == "FAIL":
             print(f"::error file={result['file']}::exit {result['returncode']}; timeout={result['timedOut']}", flush=True)
             with (output / (Path(result["file"]).stem + ".log")).open("rb") as capture:
@@ -317,10 +414,9 @@ def run(
         if path in serial:
             record(execute(path, heavy))
     (output / "results.json").write_text(json.dumps(sorted(results, key=lambda row: row["file"]), indent=2) + "\n", encoding="utf-8")
-    failed = sum(row["returncode"] != 0 and not row.get("knownFailures") for row in results)
+    failed = sum(row["returncode"] != 0 for row in results)
     resources["afterTests"] = resource_snapshot()
     (output / "resources.json").write_text(json.dumps(resources, indent=2) + "\n", encoding="utf-8")
-    print("All-skipped files: " + ", ".join(row["file"] for row in results if row["allSkipped"]), flush=True)
     print(f"{failed} of {len(results)} Python test files had unexpected failures", flush=True)
     if report_code_coverage and failed == 0:
         fragments = [str(path) for path in coverage_files.values() if path.is_file()]

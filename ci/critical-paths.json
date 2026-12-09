@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "reviewerAccountIds": [357558349],
+  "exactHeadPaths": ["ci/flaky-quarantine.json"],
   "testCoveragePaths": [
     "tests/**",
     "native/tests/**",
@@ -65,7 +66,9 @@
       "configs/identity/**",
       "configs/security/**",
       "src/baloot_platform/resources/configs/identity/**",
-      "src/baloot_platform/resources/configs/security/**"
+      "src/baloot_platform/resources/configs/security/**",
+      "tests/test_mcp_builtin.py",
+      "tests/test_v8_api_sakka.py"
     ],
     "personal-and-customer-data": [
       "migrations/**",
@@ -93,6 +96,12 @@
       "src/baloot_platform/video/captions.py",
       "src/baloot_platform/video/render_projection.py"
     ],
+    "project-safety-rules": [
+      "tests/test_observer_information_projection.py",
+      "tests/test_research_information_set_evidence.py",
+      "tests/test_research_v4_observer_safety.py",
+      "tests/test_scene_timeline.py"
+    ],
     "repo-settings-branch-protection-and-release-gates": [
       ".github/**",
       "ci/**",
@@ -101,14 +110,25 @@
       "ci/commit_screen.py",
       "schemas/contracts/commit-identities-v1.schema.json",
       "scripts/ci_scope.py",
-      "scripts/ci_known_failures.py",
       "scripts/run_isolated_pytest.py",
       "scripts/run_heavy_pytest.py",
       "release/**",
       "scripts/check_release_readiness.py",
       "scripts/verify_release.py",
       "src/baloot_platform/release_scope.py",
-      "src/baloot_platform/video/**"
+      "src/baloot_platform/video/**",
+      "tests/test_ci_*.py",
+      "tests/test_heavy_pytest.py",
+      "tests/test_isolated_pytest.py",
+      "tests/test_repository_structure.py",
+      "tests/test_media_render_artifact.py",
+      "tests/test_remotion_image_parity.py",
+      "tests/test_combined_finalist_policy_pilot.py",
+      "tests/test_local_cpu_launcher.py",
+      "tests/test_v18_hitl_governance.py",
+      "tests/test_v20_asan_verifier_portability.py",
+      "tests/test_verifier_preflight.py",
+      "tests/test_v8_identity_sakka.py"
     ]
   }
 }

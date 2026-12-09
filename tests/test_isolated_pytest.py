@@ -254,8 +254,6 @@ def test_parallel_files_keep_all_failures_timeouts_and_runtime_isolation(tmp_pat
         target.parent.mkdir(exist_ok=True)
         target.touch()
     (tmp_path / ".github").mkdir()
-    (tmp_path / "ci").mkdir()
-    (tmp_path / "ci/expected-pytest-skips.txt").write_text("")
     (tmp_path / ".github/python-test-durations.json").write_text(json.dumps({
         "seconds": {files[6]: 2400, files[5]: 1489, files[0]: 100},
         "shardSeconds": {files[4]: 935.58},
@@ -327,8 +325,6 @@ def test_timing_sensitive_files_wait_for_pool_join_and_keep_coverage_and_limits(
         "shardSeconds": {parallel[2]: 21} if parallel else {},
         "incompleteFiles": [serial[0]], "serialFiles": serial, "coverageReportMaxFileSeconds": 20,
     }))
-    (tmp_path / "ci").mkdir()
-    (tmp_path / "ci/expected-pytest-skips.txt").write_text("")
     monkeypatch.setattr(lane, "ROOT", tmp_path)
     monkeypatch.setattr(lane, "job_seconds_remaining", lambda _: 1100 if not joined else 500)
     monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(16)), raising=False)
@@ -406,8 +402,7 @@ def test_invalid_serial_inventory_fails_before_work(tmp_path, monkeypatch, seria
     assert not (tmp_path / "results").exists()
 
 
-@pytest.mark.parametrize("allowlisted", [False, True])
-def test_real_fast_receipts_reject_unexpected_skips_xfails_and_no_execution(tmp_path, monkeypatch, capsys, allowlisted):
+def test_real_fast_receipts_reject_unexpected_skips_xfails_and_no_execution(tmp_path, monkeypatch):
     sources = {
         "test_mixed.py": """import pytest
 def test_pass(): pass
@@ -429,16 +424,19 @@ def test_xpass(): pass
         "test_collect_only.py": "def test_not_run(): raise AssertionError('must not execute')\n",
         "test_empty.py": "# No test cases.\n",
         "test_deselected.py": "def test_kept(): pass\ndef test_filtered(): raise AssertionError('not selected')\n",
+        "test_platform.py": """import pytest
+def test_pass(): pass
+@pytest.mark.requires_windows
+@pytest.mark.parametrize('value', [1, 2])
+def test_windows(value): raise AssertionError('wrong platform')
+""",
     }
     (tmp_path / "tests").mkdir()
     for name, source in sources.items():
         (tmp_path / "tests" / name).write_text(source)
     (tmp_path / ".github").mkdir()
     (tmp_path / ".github/python-test-durations.json").write_text('{"seconds": {}, "incompleteFiles": []}')
-    (tmp_path / "ci").mkdir()
-    (tmp_path / "ci/expected-pytest-skips.txt").write_text(
-        "setup tests/test_skipped.py::test_skip # Windows-only fixture\n"
-        "setup tests/test_mixed.py::test_skip # Windows-only fixture\n" if allowlisted else "")
+    (tmp_path / "pytest.ini").write_text("[pytest]\nmarkers = requires_windows\n")
     repository = lane.ROOT
     monkeypatch.setattr(lane, "ROOT", tmp_path)
     monkeypatch.setattr(os, "sched_getaffinity", lambda _: {0}, raising=False)
@@ -452,10 +450,10 @@ def test_xpass(): pass
     def execute(command, **kwargs):
         assert {key for key in kwargs["env"] if key.startswith("PYTEST_")} == {"PYTEST_DISABLE_PLUGIN_AUTOLOAD"}
         kwargs["env"]["PYTHONPATH"] = str(repository)
-        command = [*command[4:-1], f"--rootdir={tmp_path}", f"--confcutdir={tmp_path}", command[-1]]
-        if command[-1].endswith("test_collect_only.py"):
+        command = [*command[4:], f"--rootdir={tmp_path}", f"--confcutdir={tmp_path}"]
+        if "tests/test_collect_only.py" in command:
             command.insert(-1, "--collect-only")  # rc=0 must still fail without a call receipt.
-        if command[-1].endswith("test_deselected.py"):
+        if "tests/test_deselected.py" in command:
             command[-1:-1] = ["-k", "kept"]
         return run(command, **kwargs, timeout=30)
 
@@ -463,13 +461,14 @@ def test_xpass(): pass
     output = tmp_path / "results"
     assert lane.run([f"tests/{name}" for name in sources], output, workers=1) == 1
     results = {row["file"]: row for row in json.loads((output / "results.json").read_text())}
-    assert results["tests/test_mixed.py"]["returncode"] == (0 if allowlisted else 1)
-    assert results["tests/test_mixed.py"]["callCount"] == int(allowlisted)
+    assert results["tests/test_mixed.py"]["returncode"] == 1
     skipped = results["tests/test_skipped.py"]
-    assert skipped["returncode"] == 1 and skipped["allSkipped"] is allowlisted and skipped["callCount"] == 0
-    assert ("zero call phases" if allowlisted else "unexpected pytest skip") in skipped["error"]
-    console = capsys.readouterr().out
-    assert ("ALL SKIPPED tests/test_skipped.py" in console) is allowlisted
+    assert skipped["returncode"] == 1 and skipped["callCount"] == 0
+    assert "unexpected pytest skip" in skipped["error"]
+    assert results["tests/test_platform.py"]["returncode"] == 0
+    platform_receipt = json.loads((output / "test_platform.execution.json").read_bytes())
+    assert platform_receipt["deselected"] == ["tests/test_platform.py::test_windows[1]",
+                                               "tests/test_platform.py::test_windows[2]"]
     for name in ("test_xfail", "test_xpass"):
         assert results[f"tests/{name}.py"]["returncode"] == 1
         assert "unexpected pytest xfail/xpass" in results[f"tests/{name}.py"]["error"]
@@ -502,8 +501,6 @@ def test_zero_exit_without_fresh_valid_execution_receipt_fails(tmp_path, monkeyp
     (tmp_path / "tests/test_sample.py").touch()
     (tmp_path / ".github").mkdir()
     (tmp_path / ".github/python-test-durations.json").write_text('{"seconds": {}, "incompleteFiles": []}')
-    (tmp_path / "ci").mkdir()
-    (tmp_path / "ci/expected-pytest-skips.txt").write_text("")
     monkeypatch.setattr(lane, "ROOT", tmp_path)
     monkeypatch.setattr(os, "sched_getaffinity", lambda _: {0}, raising=False)
     monkeypatch.setattr(os, "sched_setaffinity", lambda *_: None, raising=False)
@@ -530,21 +527,6 @@ def test_zero_exit_without_fresh_valid_execution_receipt_fails(tmp_path, monkeyp
     assert lane.run(["tests/test_sample.py"], output, workers=1) == 1
     result = json.loads((tmp_path / "results/results.json").read_text())[0]
     assert result["returncode"] == 1 and result["error"].startswith("invalid execution receipt")
-
-
-def test_expected_skips_require_a_unique_inventory_node_phase_and_reason(tmp_path, monkeypatch):
-    monkeypatch.setattr(lane, "ROOT", tmp_path)
-    (tmp_path / "ci").mkdir()
-    target = tmp_path / "ci/expected-pytest-skips.txt"
-    node = "tests/test_sample.py::test_case"
-    row = f"setup {node} # Windows-only\n"
-    target.write_text("# Explicit exceptions only\n" + row)
-    assert lane.expected_skip_phases({"tests/test_sample.py"}) == {node: ("setup", "Windows-only")}
-    for text in (node, f"setup {node} # ", "setup tests/missing.py::test_case # Windows-only",
-                 "setup tests/test_sample.py # Windows-only", f"teardown {node} # Windows-only", row * 2):
-        target.write_text(text)
-        with pytest.raises(ValueError, match="unique repository test nodes, a phase, and a reason"):
-            lane.expected_skip_phases({"tests/test_sample.py"})
 
 
 def test_heavy_schedule_uses_history_threshold_and_incomplete_list_without_deselecting():

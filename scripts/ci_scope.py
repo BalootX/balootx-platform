@@ -10,9 +10,10 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from ci.critical_review import pull_request_merge
+from ci import flaky_quarantine
+from ci.critical_review import POLICY_PATH, path_patterns, pull_request_merge
 from scripts.run_heavy_pytest import HEAVY_SHARDS, validate_union
-from scripts.run_isolated_pytest import fast_files, node_sharded_files, validate_shards
+from scripts.run_isolated_pytest import WINDOWS_MARKERS, fast_files, node_sharded_files, test_declarations, validate_shards
 
 HISTORY = Path(".github/python-test-durations.json")
 VERSIONS = ("3.12", "3.13")
@@ -64,14 +65,10 @@ SDK_TESTS = {
     "tests/test_v20_protocol_ui_performance.py",
 }
 SDK_BUILD_INPUTS = {"sdk/go/go.mod", "sdk/go/go.sum", "sdk/typescript/tsconfig.json"}
-CI_TESTS = {
-    "tests/test_heavy_pytest.py", "tests/test_isolated_pytest.py",
-    "tests/test_repository_structure.py", "tests/test_media_render_artifact.py",
-    "tests/test_remotion_image_parity.py",
-    "tests/test_combined_finalist_policy_pilot.py", "tests/test_local_cpu_launcher.py",
-    "tests/test_v18_hitl_governance.py", "tests/test_v20_asan_verifier_portability.py", "tests/test_verifier_preflight.py",
-    "tests/test_v8_identity_sakka.py",
-}
+CI_CLASS = "repo-settings-branch-protection-and-release-gates"
+CI_TEST_PATHS = path_patterns(
+    json.loads((ROOT / POLICY_PATH).read_bytes())["classes"][CI_CLASS], CI_CLASS, POLICY_PATH,
+)
 
 
 def git(*args: str) -> bytes:
@@ -134,18 +131,22 @@ def scoped_plan(paths: set[str]) -> dict | None:
             sdk = True
             tests.update(SDK_TESTS)
         elif (re.fullmatch(r"tests/test_[a-zA-Z0-9_]+\.py", path)
-              and path not in CI_TESTS and not path.startswith("tests/test_ci_")):
+              and not any(pattern.fullmatch(path) for pattern in CI_TEST_PATHS)):
             changed_tests.add(path)
         else:
             return None
     if has_repository_reference(documents, changed_tests):
         return None
     tests.update(changed_tests)
+    tests.update(node.split("::", 1)[0] for node in flaky_quarantine.load(ROOT))
     if tests:
         history = json.loads((ROOT / HISTORY).read_bytes())
         seconds = history["shardSeconds"]
         if (not tests <= set(fast_files(history)) or not tests <= seconds.keys()
                 or sum(seconds[path] for path in tests) > 600):
+            return None
+        if any(mark in WINDOWS_MARKERS.values() for file in tests
+               for mark, _ in test_declarations(ROOT, file).values()):
             return None
     # Foundry UI is the scoped change class included in the worker's COPY src.
     return {
@@ -229,7 +230,7 @@ def validate_nightly_results(results: dict) -> None:
         path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
 
 
-def validate_coverage(receipts: Path, head: str, history: dict, event: str) -> dict:
+def validate_coverage(receipts: Path, head: str, history: dict, event: str, *, allow_quarantine: bool = False) -> dict:
     """Verify every shard for the event's Python versions."""
     files = fast_files(history)
     coverage = {}
@@ -249,12 +250,12 @@ def validate_coverage(receipts: Path, head: str, history: dict, event: str) -> d
         coverage[f"backend-{version}"] = validate_union(
             backend, head, sorted(history["versionedNodeShardedFiles"]),
             python=version, seconds=history["nodeSeconds"][version],
-            shards=history["versionedNodeShards"],
+            shards=history["versionedNodeShards"], allow_quarantine=allow_quarantine,
         )
         heavy = [json.loads(path.read_bytes()) for path in receipts.glob(f"python-heavy-{version}-*/receipt.json")]
         coverage[f"heavy-{version}"] = validate_union(
             heavy, head, sorted(node_sharded_files(history)), python=version,
-            seconds=history["heavyNodeSeconds"], shards=HEAVY_SHARDS,
+            seconds=history["heavyNodeSeconds"], shards=HEAVY_SHARDS, allow_quarantine=allow_quarantine,
         )
     return coverage
 
@@ -314,7 +315,8 @@ def main() -> None:
             validate_results(event, results)
     elif mode == "coverage":
         coverage = validate_coverage(Path(sys.argv[2]), os.environ["GITHUB_SHA"],
-                                     json.loads(HISTORY.read_bytes()), os.environ["GITHUB_EVENT_NAME"])
+                                     json.loads(HISTORY.read_bytes()), os.environ["GITHUB_EVENT_NAME"],
+                                     allow_quarantine=os.environ.get("BALOOT_CI_VERIFY_QUARANTINE") == "1")
         print(json.dumps(coverage, indent=2))
     else:
         raise ValueError(f"unknown CI mode: {mode}")

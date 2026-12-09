@@ -61,7 +61,15 @@ where = ["src"]
 addopts = "-q"
 testpaths = ["tests"]
 pythonpath = ["src"]
-markers = ["real_clock: test intentionally exercises wall-clock, timeout, CPU, or cancellation behavior"]
+markers = [
+  "real_clock: test intentionally exercises wall-clock, timeout, CPU, or cancellation behavior",
+  "quarantine_protected: test enforces a rule that must always block CI",
+  "quarantine_eligible: test has been classified as eligible for quarantine",
+  "requires_windows: test exercises native Windows behavior",
+  "requires_posix: test exercises POSIX behavior or inputs",
+  "requires_capped_windows: test requires the Windows capped launcher",
+  "requires_private_inputs: test uses approved inputs outside the public repository",
+]
 
 [tool.setuptools.package-data]
 "baloot_platform.video" = [

@@ -7,7 +7,6 @@
 /scripts/*.pyd @BalootX/maintainers
 /scripts/*.pyc @BalootX/maintainers
 /scripts/ci_scope.py @BalootX/maintainers
-/scripts/ci_known_failures.py @BalootX/maintainers
 /scripts/run_isolated_pytest.py @BalootX/maintainers
 /scripts/run_heavy_pytest.py @BalootX/maintainers
 /scripts/run_required_pytest.py @BalootX/maintainers
@@ -18,7 +17,6 @@
 /tests/test_ci_hosted_contract.py @BalootX/maintainers
 /tests/test_repository_structure.py @BalootX/maintainers
 /tests/test_media_render_artifact.py @BalootX/maintainers
-/tests/test_ci_known_failures.py @BalootX/maintainers
 /tests/test_isolated_pytest.py @BalootX/maintainers
 /tests/test_heavy_pytest.py @BalootX/maintainers
 /tests/test_remotion_image_parity.py @BalootX/maintainers
