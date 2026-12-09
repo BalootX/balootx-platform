@@ -9,7 +9,7 @@ import {
   useTable,
 } from '@tanstack/react-table';
 import './styles.css';
-import {researchRunStatusLabel} from './shared/presentation';
+import {researchRunStatusLabel, type DrawerFocusFallback, type DrawerState} from './shared/presentation';
 import {configurationEditorArrayOptions, configurationEditorArrayItemSchema, configurationEditorChange, configurationEditorEntries, configurationEditorEnum, configurationEditorEnumTitle, configurationEditorEnumMessageKey, configurationEditorExpressionChoices, configurationEditorExpressionChoice, configurationEditorSelectExpression, configurationEditorObjectArrayAdd, configurationEditorObjectArrayRemove, configurationEditorObjectArraySchema, configurationEditorObjectValue, configurationEditorSchema, configurationPreviewComponents, openConfigurationRevision} from './features/configuration/model';
 import {
   mergeResearchPatch,
@@ -432,8 +432,6 @@ type CompilerCoverageSummary = {
 type DomainCapabilitiesResponse = {
   compilerV3?: {compiledDomain?: {coverage?: CompilerCoverageSummary}};
 };
-type DrawerState = {kind: string; title: string; subtitle?: string; content: ReactNode; audit?: JsonObject} | null;
-
 function assertPreparedObserver(prepared: ResearchPreparedRender, requested: SeatName): ResearchPreparedRender {
   const source=prepared.source;
   if (
@@ -2221,13 +2219,14 @@ function App() {
     }
   };
 
-  const openResearchRun = async (item: ResearchRun) => {
+  const openResearchRun = async (item: ResearchRun, focusFallback?: DrawerFocusFallback) => {
     const stillOpen = setDrawer({
       kind:'research-run',
       title:`${t("workflow.research_run_details")} · ${item.runCode}`,
       subtitle:researchRunStatusLabel(item),
       content:<><p className="drawer-lead">{t("workflow.sakka_library_loading")}</p>{(item.status === 'queued' || item.status === 'running') && <div className="research-run-actions"><button type="button" className="danger" disabled={busy} onClick={() => void cancelResearchRun(item)}>{t('workflow.research_run_cancel')}</button></div>}</>,
       audit:item as unknown as JsonObject,
+      focusFallback,
     });
     try {
       const [current, stats, recipe] = await Promise.all([
@@ -2241,6 +2240,7 @@ function App() {
         subtitle:researchRunStatusLabel(current),
         content:<ResearchRunDetails key={current.runCode} run={current} recipe={recipe} stats={stats} busy={busy} onCancel={cancelResearchRun} onRetry={retryResearchRun} onResults={()=>{setDrawer(null);selectView('research');}} loadSequentialSearchReceipts={()=>api<ResearchSequentialSearchReceiptPage>(`/api/v2/research-runs/${encodeURIComponent(current.runCode)}/sequential-search-receipts?offset=0&limit=25`)} loadRun={()=>api<ResearchRun>(`/api/v2/research-runs/${encodeURIComponent(current.runCode)}`)} loadStats={()=>api<ResearchStats>(`/api/v2/research-runs/${encodeURIComponent(current.runCode)}/stats`)} onSnapshot={(nextRun, nextStats)=>setDrawer((open)=>open?.kind === 'research-run' ? {...open, subtitle:researchRunStatusLabel(nextRun), audit:{run:nextRun as unknown as JsonValue,stats:nextStats ?? (open.audit?.stats as JsonValue)}} : open)} PerformanceSummary={ResearchPerformanceSummary} />,
         audit:{run:current as unknown as JsonValue,stats},
+        focusFallback,
       });
     } catch(error) { if (stillOpen()) setMessage(researchRecipeErrorMessage(error)); }
   };
@@ -3720,7 +3720,12 @@ function Drawer({state, onClose}: {state:NonNullable<DrawerState>; onClose:()=>v
     if (dialog && !dialog.open) dialog.showModal();
   }, []);
   const close = () => dialogRef.current?.close();
-  return <dialog ref={dialogRef} className="drawer-layer" aria-modal="true" aria-labelledby="drawer-title" onClose={onClose} onMouseDown={(event) => event.target === event.currentTarget && close()}><aside className="drawer"><header><div><span>{state.subtitle}</span><h2 id="drawer-title">{state.title}</h2></div><button type="button" autoFocus onClick={close} aria-label={t("evidence.m_45c61be18c6c")}>×</button></header><div className="drawer-body">{state.content}{state.audit && <details className="audit-details"><summary>{t("evidence.m_97b7815c26dc")}</summary><pre dir="ltr">{JSON.stringify(state.audit,null,2)}</pre></details>}</div></aside></dialog>;
+  const handleClose = () => {
+    const fallback = state.focusFallback;
+    if (fallback && !fallback.opener.isConnected) fallback.getTarget()?.focus();
+    onClose();
+  };
+  return <dialog ref={dialogRef} className="drawer-layer" aria-modal="true" aria-labelledby="drawer-title" onClose={handleClose} onMouseDown={(event) => event.target === event.currentTarget && close()}><aside className="drawer"><header><div><span>{state.subtitle}</span><h2 id="drawer-title">{state.title}</h2></div><button type="button" autoFocus onClick={close} aria-label={t("evidence.m_45c61be18c6c")}>×</button></header><div className="drawer-body">{state.content}{state.audit && <details className="audit-details"><summary>{t("evidence.m_97b7815c26dc")}</summary><pre dir="ltr">{JSON.stringify(state.audit,null,2)}</pre></details>}</div></aside></dialog>;
 }
 
 createRoot(document.getElementById('root')!).render(<App />);

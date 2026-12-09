@@ -2,7 +2,7 @@ import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useStat
 
 import type {JsonObject, JsonValue} from '../../shared/json';
 import {hasFoundryCopy, number, t, tCatalog} from '../../shared/localization';
-import {researchRunStatusLabel, scenarioStatusLabel} from '../../shared/presentation';
+import {researchRunStatusLabel, scenarioStatusLabel, type DrawerFocusFallback} from '../../shared/presentation';
 import {researchRunDisplayStatus} from './model';
 import type {ConfigBundle, ConfigProfile} from '../configuration/model';
 import {
@@ -125,7 +125,7 @@ type ScenarioStudioProps = {
   setBusy: (value: boolean) => void;
   setMessage: (value: string) => void;
   refresh: () => Promise<void>;
-  onOpenRun: (item: ResearchRun) => void;
+  onOpenRun: (item: ResearchRun, focusFallback?: DrawerFocusFallback) => void;
   onOpenResult: (item: ResearchResult, queryStillActive: () => boolean) => void;
   runs: ResearchRun[];
 };
@@ -3214,6 +3214,8 @@ export function ScenarioStudio({
     }
   };
   const activeRun = runs.find((run)=>run.runCode===activeRunCode);
+  const visibleRuns = runs.slice(0, 8);
+  const olderSelectedRun = activeRun && !visibleRuns.includes(activeRun) ? activeRun : undefined;
   const activeRunStatus = activeRun?.status ?? '';
   const activeRunProgress = jsonObject(activeRun?.campaignAccounting ?? activeRun?.campaignProgress);
   const currentSolverCounters = jsonObject(activeRunProgress.currentSolverCounters);
@@ -3873,7 +3875,24 @@ export function ScenarioStudio({
         </div>
       </header>
       <div className="scenario-grid">
-        <label className="field-label"><span>{t('workflow.research_scenario_facet_run')}</span><select ref={resultRunFilter} value={activeRunCode} onChange={(event)=>setActiveRunCode(event.target.value)}><option value="">{t('workflow.research_scenario_facet_all')}</option>{runs.map((run)=><option value={run.runCode} key={run.runCode}>{run.runCode}</option>)}</select></label>
+        <div className="scenario-run-filter">
+          <label className="field-label">
+            <span>{t('workflow.research_scenario_facet_run')}</span>
+            <select ref={resultRunFilter} value={activeRunCode} onChange={(event)=>setActiveRunCode(event.target.value)}>
+              <option value="">{t('workflow.research_scenario_facet_all')}</option>
+              {runs.map((run)=><option value={run.runCode} key={run.runCode}>{run.runCode}</option>)}
+            </select>
+          </label>
+          {olderSelectedRun && (
+            <button type="button" className="secondary" aria-haspopup="dialog"
+              onClick={(event)=>onOpenRun(olderSelectedRun, {
+                opener: event.currentTarget,
+                getTarget: () => resultRunFilter.current,
+              })}>
+              {t('workflow.research_run_details')}
+            </button>
+          )}
+        </div>
         <label className="field-label"><span>{t('workflow.research_scenario_group_by')}</span><select value={resultGroupBy} onChange={(event)=>setResultGroupBy(event.target.value as ResearchV4ResultFacetName|'')}><option value="">{t('workflow.research_group_none')}</option>{groupFields.map((field)=><option value={resultFacetParameters[field]} key={field}>{facetLabels[field]}</option>)}</select></label>
         {facetFields.map((field)=><label className="field-label" key={field}><span>{facetLabels[field]}</span>{field==='exactStateId'?<input dir="ltr" pattern="STATE-[A-F0-9]{20}" maxLength={26} value={resultFilters.exactStateId??''} onChange={(event)=>setResultFilters((current)=>({...current,exactStateId:event.target.value.toUpperCase()||undefined}))}/>:<select value={resultFilters[field]??''} onChange={(event)=>setResultFilters((current)=>({...current,[field]:event.target.value||undefined}))}><option value="">{t('workflow.research_scenario_facet_all')}</option>{facetOptions[field].map((value)=><option value={value} key={value}>{resultFacetValueLabel(authoringCatalog,value)}</option>)}</select>}</label>)}
       </div>
@@ -3888,7 +3907,7 @@ export function ScenarioStudio({
     </section>
 
     <section className="scenario-expression-grid">
-      <section className="panel"><h3>{t('workflow.research_runs_title')}</h3>{runs.length ? <div className="friendly-list">{runs.slice(0,8).map((run)=><button type="button" className="list-item" key={run.runCode} onClick={()=>{setActiveRunCode(run.runCode);onOpenRun(run);}}><i className={`status-dot ${researchRunDisplayStatus(run)}`}/><span className="list-copy"><b dir="ltr">{run.runCode}</b><small>{researchRunStatusLabel(run)} · {scenarioStatusLabel(String(run.scenarioStatus??''))}</small></span><span className="chevron">‹</span></button>)}</div> : <p className="empty-state">{t('workflow.research_empty_runs')}</p>}</section>
+      <section className="panel"><h3>{t('workflow.research_runs_title')}</h3>{visibleRuns.length ? <div className="friendly-list">{visibleRuns.map((run)=><button type="button" className="list-item" key={run.runCode} onClick={()=>{setActiveRunCode(run.runCode);onOpenRun(run);}}><i className={`status-dot ${researchRunDisplayStatus(run)}`}/><span className="list-copy"><b dir="ltr">{run.runCode}</b><small>{researchRunStatusLabel(run)} · {scenarioStatusLabel(String(run.scenarioStatus??''))}</small></span><span className="chevron">‹</span></button>)}</div> : <p className="empty-state">{t('workflow.research_empty_runs')}</p>}</section>
       <section className="panel"><h3>{t('workflow.research_results_title')}</h3>{provisionalResults.length?<div className="friendly-list" role="status" aria-live="polite" aria-atomic="true">{provisionalResults.map((result)=>{const candidateHash=String(result.candidateHash??'');return <article className="list-item" key={candidateHash}><i className="status-dot running"/><span className="list-copy"><b>{t('workflow.research_truth_provisional')}</b><code dir="ltr">{candidateHash}</code><small>{String(result.decisionKind??'')} · {String(result.contract??'')} · {String(result.actingSeat??'')}</small><small><span>{t('workflow.research_scenario_exact_state_id')}</span> <code dir="ltr">{String(result.exactStateId??'—')}</code> · <span>{t('workflow.research_scenario_winning_actions')}</span> {String(result.winningRootActionCount??'—')} · <span>{t('workflow.research_scenario_selected_action')}</span> <code dir="ltr">{String(result.selectedAction??'—')}</code></small></span></article>;})}</div>:null}{studioResults.length ? <div className="friendly-list">{studioResults.slice(0,Math.max(desiredResultCount,Number(activeRun?.resultCount??0))).map((result)=>{const projection=jsonObject(result.scenarioProjection);const proof=jsonObject(result.proofOutcome);const compatibility=resultRuntimeCompatibilityStatus(result);const timing=result.executionReceipt?.stageTimings;const tags=tagControlsReady&&lessonTagCatalog?lessonTagResultLabels(lessonTagCatalog,jsonObject(jsonObject(projection.lessonTags).tags)):[];return <button type="button" className="list-item" key={result.resultCode} onClick={()=>openResultFromQuery(result)}><i className={`status-dot ${String(projection.status??result.disposition)}`}/><span className="list-copy"><b dir="ltr">{result.resultCode}</b><small>{String(projection.decisionKind??'')} · {String(proof.achievedMode??'none')} · {String(proof.completionStatus??'')}</small>{tags.length?<small>{tags.map(tCatalog).join(' · ')}</small>:null}{compatibility!=='legacy'?<small>{tCatalog('research_scenario_runtime_compatibility')} · {tCatalog(`research_scenario_runtime_compatibility_${compatibility}`)}{timing?` · ${Number(timing.total??Object.values(timing).reduce((sum,value)=>sum+Number(value),0)).toFixed(3)}s`:''}</small>:null}</span><span className="chevron">‹</span></button>;})}</div> : currentResultRead?.status==='ready'&&!provisionalResults.length ? <p className="empty-state">{t('workflow.research_empty_results')}</p> : null}</section>
     </section>
   </>;
