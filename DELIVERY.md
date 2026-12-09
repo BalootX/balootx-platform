@@ -1,4 +1,4 @@
-Follows engineering standard r51.
+Follows engineering standard r52.
 
 # BalootX delivery
 
@@ -29,6 +29,7 @@ For a Tier 2 or Tier 3 failure, identify the breaking commit, revert it through 
 | [Scheduled Tier 3](#nightly-full-suite) | Full profile on protected main under `Nightly full suite result`, followed by the managed CodeQL and runtime provenance checks for LKGR. |
 | Manual dispatch | Full diagnostics under `CI diagnostic result`, the [viewer-seat proof cohort](.github/workflows/viewer-seat-proof.yml), or one [hosted QA journey](ci/TIMINGS.md#hosted-qa-journeys) with its listed coverage and retained evidence. |
 | [Nightly at 00:17 UTC or manual trigger](.github/workflows/nightly-candidates.yml) | Generates and proves synthetic deals on GitHub-hosted runners. The [pool seal](docs/RESEARCH_SCENARIO_V4.md#nightly-synthetic-pool) excludes repeated candidates, requires at least 14 admitted clips across at least three mechanisms, and retains a successful pool for three days. The [viewer-seat proof cohort](.github/workflows/viewer-seat-proof.yml) also runs and retains one receipt per pinned fixture for 30 days. The [daily private variety and caption checks](#media-release) await scheduled-run qualification. |
+| [Renderer rehearsal](#renderer-rehearsal) | Manual hosted comparison of fixed synthetic fixtures across renderer revisions. Each run publishes an attested renderer and a separately sealed `NEVER_POST` cohort. |
 | Media verification | The full profile builds the governed inputs, renders shards, checks repeatability and playback parity, decodes the sample media, and generates media and supply-chain evidence. The trick-collection sample spans the frame before the first collection through the first frame of the next play in the replay. |
 
 Reserve separate job-level concurrency keys for `plan` and for `preflight` and `ci-gate`. Keep both queues disjoint from heavy producer slots across every CI event and supported PR slot count. Hosted preflight verifies this rule. Main pushes and merge groups each have their own four producer keys and their own gating queues. PRs use the standard producer keys and the additional keys set by the PR slot count. Nightly and diagnostic jobs use the four standard producer keys. Commit screening has its own keys for topic pushes, PRs, main pushes and merge groups. These queues use the shared GitHub-hosted runner pool. GitHub-managed CodeQL runs outside the repository queues. See [runner capacity and pickup timings](ci/TIMINGS.md#ci-gating-queues).
@@ -235,6 +236,14 @@ The [viewer-seat workflow](.github/workflows/viewer-seat-proof.yml) can run the 
 - Qualify the route with one scheduled or approved manual server run that exits zero and reports `qaStatus: PASS` in `shadow-day.json`. Record its exit status, both `NEVER_POST` outputs and the verified `SHA256SUMS.txt`. Exact media QA and the approved clip release gate still control publication.
 - The clip gate keeps its audit rows in a private evidence store. Each row records the gate and ledger hashes.
 - Require independent media QA, [engine-interest and viewer-seat proof](docs/RESEARCH_SCENARIO_V4.md#engine-interest-v1), the [approved clip presentation](DESIGN.md#rendered-clips), caption policy and a current per-platform publication history. Hold a failing or unverified clip and record the reason.
+
+### Renderer rehearsal
+
+Dispatch [Renderer rehearsal cohort](.github/workflows/renderer-rehearsal.yml) on protected `main`. Select `LEGACY` and supply an exact commit on main's history, or select `SUCCESSOR` and supply the designated successor PR's current head. The latest verdict from a configured reviewer must be `VERDICT: GO` on that exact SHA. The build checks the verdict, commit and tree through the GitHub API before checking out the successor. Supply `layout-table-sha256` as the approved hash for that commit. Dispatch once per renderer revision using the same workflow revision for the fixed fixture set.
+
+`renderer-image-<attempt>` contains the OCI archive, its manifest, `renderer-source.json` and a signed build-provenance bundle. The signing job verifies the transfer and admitted source before attesting. The read-only build and render jobs use the same image bytes. Use `gh attestation verify` with the local bundle, a trusted root and the run's protected-main signer workflow, ref and commit. Verify the archive, manifest and source record as subjects of the same signed statement. The source record binds the renderer commit, tree, cohort and successor PR to the OCI manifest digest, Docker config digest and layout table hash. Check its values against the planned pins and check the manifest descriptor against the OCI archive's index.
+
+The workflow seals the cohort after verifying both pinned fixtures and every required video and evidence receipt against the files. Check both artifact ZIP hashes against the Actions API. Rehash every member of `renderer-rehearsal-NEVER_POST-<attempt>` against its `SHA256SUMS.txt` and check that `rehearsal-index.json` carries the same renderer record, run ID and attempt. Both artifacts are retained for the [workflow's qualification window](.github/workflows/renderer-rehearsal.yml).
 
 ### Manual render kickoff
 

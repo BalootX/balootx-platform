@@ -2,6 +2,7 @@
 import ast
 from hashlib import sha256
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
+from io import BytesIO
 from ipaddress import IPv4Address, IPv6Address
 import json
 import os
@@ -10,6 +11,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tarfile
 import tomllib
 from types import SimpleNamespace
 from xml.etree import ElementTree
@@ -18,7 +20,7 @@ import pytest
 import yaml
 from jsonschema import Draft202012Validator, ValidationError
 
-from ci import commit_screen, critical_review, source_literals
+from ci import commit_screen, critical_review, render_rehearsal, source_literals
 from ci import review_verdict_poster, tier3
 from scripts import ci_scope
 from scripts import run_required_pytest
@@ -3661,6 +3663,226 @@ def test_nightly_candidates_serializes_runs_and_retains_failure_evidence(root):
     assert finalize["if"] == upload["if"] == "${{ !cancelled() }}"
     assert upload["with"]["path"] == "${{ runner.temp }}/nightly-candidates/"
     assert upload["with"]["if-no-files-found"] == "error"
+
+
+@pytest.fixture
+def rehearsal_workflow(root):
+    return yaml.safe_load((root / ".github/workflows/renderer-rehearsal.yml").read_bytes())
+
+
+def test_renderer_rehearsal_attests_before_rendering_and_retains_separate_artifacts(rehearsal_workflow):
+    workflow = rehearsal_workflow
+    inputs = workflow[True]["workflow_dispatch"]["inputs"]
+    assert set(workflow[True]) == {"workflow_dispatch"}
+    assert set(inputs) == {"cohort", "source-sha", "layout-table-sha256"}
+    assert inputs["cohort"]["options"] == ["LEGACY", "SUCCESSOR"]
+    assert workflow["env"]["SUCCESSOR_PR"] == "390"
+    assert workflow["permissions"] == {"contents": "read"}
+    assert int(workflow["env"]["RETENTION_DAYS"]) >= 30
+
+    build, sign, render = (workflow["jobs"][name] for name in ("build", "sign", "render"))
+    assert all(job["runs-on"] == "ubuntu-24.04" for job in (build, sign, render))
+    assert build["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert sign["permissions"] == {"id-token": "write", "attestations": "write"}
+    assert render["permissions"] == {"contents": "read"}
+    assert all(job["concurrency"] == build["concurrency"] for job in (sign, render))
+    assert sign["needs"] == "build" and render["needs"] == "sign"
+    assert build["steps"][0]["with"]["ref"] == "${{ github.sha }}"
+    assert build["steps"][1]["id"] == "source"
+    assert build["steps"][2]["with"]["ref"] == render["steps"][1]["with"]["ref"] == "${{ inputs.source-sha }}"
+
+    for job, previous in ((sign, "build"), (render, "sign")):
+        transfer = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/download-artifact@"))
+        assert transfer["with"]["artifact-ids"] == "${{ needs." + previous + ".outputs.artifact-id }}"
+        assert transfer["with"]["digest-mismatch"] == "error"
+        assert transfer["with"]["merge-multiple"] is True
+    assert all("checkout" not in step.get("uses", "") and "docker" not in step.get("run", "")
+               for step in sign["steps"])
+    assert sign["steps"][1]["env"]["SUBJECTS_SHA256"] == "${{ needs.build.outputs.subjects-sha256 }}"
+    assert sign["steps"][2]["with"]["subject-checksums"] == "${{ runner.temp }}/renderer-image/subjects.sha256"
+    run = next(step["run"] for step in render["steps"] if "docker run" in step.get("run", ""))
+    assert all(flag in run for flag in ("--pull=never", "--network none", "--read-only"))
+    assert sign["steps"][-1]["with"]["name"] == "renderer-image-${{ github.run_attempt }}"
+    assert render["steps"][-1]["with"]["name"] == "renderer-rehearsal-NEVER_POST-${{ github.run_attempt }}"
+    assert all(job["steps"][-1]["with"]["retention-days"] == "${{ env.RETENTION_DAYS }}" for job in (sign, render))
+
+
+@pytest.mark.parametrize(("cohort", "fault", "error"), [
+    ("LEGACY", None, None),
+    ("LEGACY", "not_main_ancestor", "false"),
+    ("SUCCESSOR", None, None),
+    ("SUCCESSOR", "approved_head_moved", "false"),
+    ("SUCCESSOR", "live_head_without_its_own_go", "exact successor SHA"),
+    ("SUCCESSOR", "no_verdict", "from a configured reviewer"),
+    ("SUCCESSOR", "wrong_reviewer", "from a configured reviewer"),
+    ("SUCCESSOR", "newer_no_go", "NO_GO verdict"),
+    ("SUCCESSOR", "fork", "false"),
+    ("SUCCESSOR", "branch_input", "Supply full source commit"),
+    ("refs/heads/unrelated", None, "Select LEGACY or SUCCESSOR"),
+])
+def test_renderer_rehearsal_admits_only_main_history_or_the_reviewed_pr(
+    root, rehearsal_workflow, tmp_path, cohort, fault, error,
+):
+    repository = "example/project"
+    main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True, timeout=10).strip()
+    sha, tree, other_head = "a" * 40, "c" * 40, "e" * 40
+    reviewers = json.loads((root / "ci/critical-paths.json").read_bytes())["reviewerAccountIds"]
+    reviewer = max(reviewers) + 1 if fault == "wrong_reviewer" else reviewers[0]
+    approved = other_head if fault == "live_head_without_its_own_go" else sha
+    comments = [] if fault == "no_verdict" else [{"id": 1, "user": {"id": reviewer}, "body": f"VERDICT: GO {approved}"}]
+    if fault == "newer_no_go":
+        comments.append({"id": 2, "user": {"id": reviewer}, "body": f"VERDICT: NO_GO {sha}"})
+    prefix = f"repos/{repository}"
+    responses = {
+        f"{prefix}/compare/{sha}...{main}?per_page=1": {
+            "status": "diverged" if fault == "not_main_ancestor" else "ahead",
+            "merge_base_commit": {"sha": sha},
+        },
+        f"{prefix}/pulls/390": {
+            "state": "open",
+            "head": {
+                "sha": other_head if fault == "approved_head_moved" else sha,
+                "repo": {"full_name": "fork/project" if fault == "fork" else repository},
+            },
+            "base": {"repo": {"full_name": repository}, "ref": "main"},
+        },
+        f"{prefix}/issues/390/comments?per_page=100": [comments[:1], comments[1:]],
+        f"{prefix}/git/commits/{sha}": {"sha": sha, "tree": {"sha": tree}},
+    }
+    response_path = tmp_path / "responses.json"
+    response_path.write_text(json.dumps(responses), encoding="utf-8")
+    fake_gh = tmp_path / "gh"
+    fake_gh.write_text("""#!/bin/bash
+set -eu
+test "$1" = api
+jq -e --arg path "${!#}" '.[$path]' "$RESPONSES"
+""", encoding="ascii")
+    fake_gh.chmod(0o700)
+    output = tmp_path / "output"
+    admit = rehearsal_workflow["jobs"]["build"]["steps"][1]["run"]
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", admit], cwd=root,
+        env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+             "RESPONSES": str(response_path), "GITHUB_OUTPUT": str(output),
+             "GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true", "GITHUB_REPOSITORY": repository,
+             "GITHUB_SHA": main, "COHORT": cohort, "SUCCESSOR_PR": "390", "LAYOUT_SHA256": "d" * 64,
+             "SOURCE_SHA": "refs/heads/unrelated" if fault == "branch_input" else sha},
+        capture_output=True, text=True, timeout=10,
+    )
+    if error:
+        assert result.returncode != 0
+        assert error in result.stdout + result.stderr
+        assert not output.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert output.read_text(encoding="ascii") == f"tree={tree}\n"
+
+
+@pytest.mark.parametrize("fault", [None, "transfer", "crossed_source", "wrong_config_revision"])
+def test_renderer_rehearsal_signer_verifies_the_transferred_source(rehearsal_workflow, tmp_path, fault):
+    sha, tree, table = "a" * 40, "b" * 40, "c" * 64
+    config = json.dumps({"config": {"Labels": {
+        "org.opencontainers.image.revision": "d" * 40 if fault == "wrong_config_revision" else sha,
+    }}}).encode("utf-8")
+    config_hash = sha256(config).hexdigest()
+    manifest = json.dumps({"config": {"digest": f"sha256:{config_hash}"}}).encode("utf-8")
+    manifest_hash = sha256(manifest).hexdigest()
+    index = json.dumps({"manifests": [{
+        "mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": f"sha256:{manifest_hash}",
+    }]}).encode("utf-8")
+    with tarfile.open(tmp_path / "renderer.oci.tar", "w") as archive:
+        for name, data in (("index.json", index), (f"blobs/sha256/{manifest_hash}", manifest),
+                           (f"blobs/sha256/{config_hash}", config)):
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            archive.addfile(member, BytesIO(data))
+    (tmp_path / "renderer-manifest.json").write_bytes(manifest)
+    (tmp_path / "renderer-source.json").write_text(json.dumps({
+        "schemaVersion": 1, "cohort": "SUCCESSOR", "sourceCommit": sha, "sourceTree": tree,
+        "sourcePullRequest": 390, "layoutTableSha256": "e" * 64 if fault == "crossed_source" else table,
+        "imageDigest": f"sha256:{manifest_hash}", "imageId": f"sha256:{config_hash}",
+    }), encoding="utf-8")
+    subjects = "".join(f"{sha256((tmp_path / name).read_bytes()).hexdigest()}  {name}\n"
+                       for name in ("renderer.oci.tar", "renderer-manifest.json", "renderer-source.json"))
+    (tmp_path / "subjects.sha256").write_text(subjects, encoding="ascii")
+    if fault == "transfer":
+        (tmp_path / "renderer.oci.tar").write_bytes(b"changed archive")
+    verify = rehearsal_workflow["jobs"]["sign"]["steps"][1]["run"]
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", verify], cwd=tmp_path,
+        env={**os.environ, "RUNNER_TEMP": str(tmp_path), "COHORT": "SUCCESSOR", "SOURCE_SHA": sha,
+             "SOURCE_TREE": tree, "SUCCESSOR_PR": "390", "LAYOUT_SHA256": table,
+             "SUBJECTS_SHA256": sha256(subjects.encode("ascii")).hexdigest()},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert (result.returncode == 0) == (fault is None), result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("fault", [
+    None, "wrong_renderer", "posting_allowed", "no_candidates", "missing_case",
+    "extra_case", "duplicate_case", "missing_layout_receipt", "wrong_fixture_id",
+    "changed_video", "changed_evidence", "extra_file", "symlink",
+])
+def test_renderer_rehearsal_seal_binds_all_members(root, tmp_path, fault):
+    table = b"synthetic layout table"
+    renderer = {"sourceCommit": "a" * 40, "layoutTableSha256": sha256(table).hexdigest()}
+    cases = []
+    for name in render_rehearsal.FIXTURES:
+        fixture = (root / "examples/research-r8" / name).read_bytes()
+        directory = tmp_path / Path(name).stem
+        directory.mkdir()
+        case = {"id": json.loads(fixture)["scenarioId"], "directory": directory.name}
+        files = {"fixture.json": fixture, "candidate-layout-table.json": table}
+        receipts = {}
+        for file in (*render_rehearsal.CASE_FILES.values(), *render_rehearsal.LAYOUT_FILES):
+            data = files.get(file, file.encode("ascii"))
+            (directory / file).write_bytes(data)
+            receipts[file] = {"file": file, "sha256": sha256(data).hexdigest()}
+        case.update({field: receipts[file] for field, file in render_rehearsal.CASE_FILES.items()})
+        case["fullLayout"] = [receipts[file] for file in render_rehearsal.LAYOUT_FILES]
+        cases.append(case)
+
+    if fault == "missing_case":
+        cases.pop()
+    elif fault == "extra_case":
+        cases.append({"directory": "unapproved"})
+    elif fault == "duplicate_case":
+        cases[0] = cases[1]
+    elif fault == "wrong_fixture_id":
+        cases[0]["id"] = cases[1]["id"]
+    elif fault == "missing_layout_receipt":
+        cases[0]["fullLayout"].pop()
+    elif fault == "changed_video":
+        (directory / "candidate.mp4").write_bytes(b"changed video")
+    elif fault == "changed_evidence":
+        (directory / "candidate-layout.json").write_bytes(b"changed evidence")
+    elif fault == "extra_file":
+        (directory / "unlisted.json").write_bytes(b"unlisted")
+    elif fault == "symlink":
+        (directory / "candidate.mp4").unlink()
+        (directory / "candidate.mp4").symlink_to(directory / "bundle.json")
+
+    index = {
+        "schemaVersion": 1, "status": "NEVER_POST", "synthetic": True,
+        "postingAuthorized": fault == "posting_allowed",
+        "renderer": {} if fault == "wrong_renderer" else renderer, "runId": 123, "runAttempt": 2,
+    }
+    if fault != "no_candidates":
+        index["candidates"] = cases
+    (tmp_path / "rehearsal-index.json").write_text(json.dumps(index), encoding="utf-8")
+    sums = tmp_path / "SHA256SUMS.txt"
+    if fault:
+        with pytest.raises(ValueError, match="Rehearsal"):
+            render_rehearsal.seal(renderer, tmp_path, 123, 2)
+        assert not sums.exists()
+    else:
+        render_rehearsal.seal(renderer, tmp_path, 123, 2)
+        members = sorted(file.relative_to(tmp_path).as_posix()
+                         for file in tmp_path.rglob("*") if file.is_file() and file != sums)
+        assert len(members) == 21
+        assert sums.read_text(encoding="ascii").splitlines() == [
+            f"{sha256((tmp_path / name).read_bytes()).hexdigest()}  {name}" for name in members
+        ]
 
 
 def test_full_ci_installs_pinned_ffmpeg_once_per_consumer(root):
