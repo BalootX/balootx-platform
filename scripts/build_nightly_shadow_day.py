@@ -965,15 +965,27 @@ def write_slot_record(args, destination, directory, custody_path, custody, admis
     return handoff, False, verified
 
 
-def slot_authority(path, output):
-    reason = "PRIVATE_SLOT_AUTHORITY_DIRECTORY_REQUIRED"
+def private_slot_path(path, reason):
     require(path is not None and not path.is_symlink(), reason)
-    authority = path.resolve(strict=True)
-    require(authority != output and authority not in output.parents and output not in authority.parents
-            and not any((parent / ".git").exists() for parent in (authority, *authority.parents)), reason)
-    status = authority.stat()
-    require(authority.is_dir() and status.st_uid == os.geteuid() and S_IMODE(status.st_mode) == 0o700, reason)
-    return authority
+    directory = path.resolve(strict=True)
+    require(directory.is_dir() and not any((parent / ".git").exists() for parent in (directory, *directory.parents)),
+            reason)
+    return directory
+
+
+@contextmanager
+def open_private_slot_directory(path, reason):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        status = os.fstat(descriptor)
+        require(status.st_uid == os.geteuid() and S_IMODE(status.st_mode) == 0o700, reason)
+        yield descriptor, Path(f"/proc/self/fd/{descriptor}")
+    finally:
+        os.close(descriptor)
+
+
+def prepared_slot_response(record, admission):
+    return {"event": "nightly_slot_preparation", **record, "expiry": admission.expiry()}
 
 
 def received_preparation():
@@ -1000,6 +1012,10 @@ def accept_slot_response(received, destination, custody_path, admission):
         verification = custody_path / destination.with_suffix(".verified.json").name
         sample = verified_slot_sample(verification, commit, admission)
     require(commit.record["outcome"] == "PREPARED", "INVALID_PREPARED_RESPONSE")
+    # JSON equality keeps types distinct, including booleans and integer fields.
+    expected_response = prepared_slot_response(commit.record, admission)
+    require(json.dumps(received, sort_keys=True) == json.dumps(expected_response, sort_keys=True),
+            "INVALID_PREPARED_RESPONSE")
     return commit.record, True, sample
 
 
@@ -1020,23 +1036,17 @@ def run_slot(args):
         stamp = utc_stamp(scheduled)
         slot = event["slotUtc"] = utc_text(stamp)
         require(not args.override_deadline, "CALLER_SLOT_DEADLINE_UNSUPPORTED")
-        output = args.output.resolve(strict=True)
-        require(
-            output.is_dir() and not any((parent / ".git").exists() for parent in (output, *output.parents)),
-            "PRIVATE_SLOT_RECORD_DIRECTORY_REQUIRED",
-        )
-        authority = slot_authority(args.slot_authority, output)
-        destination = output / f"{slot.replace(':', '')}.json"
-        directory = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
-        try:
+        record_directory_reason = "PRIVATE_SLOT_RECORD_DIRECTORY_REQUIRED"
+        authority_reason = "PRIVATE_SLOT_AUTHORITY_DIRECTORY_REQUIRED"
+        output = private_slot_path(args.output, record_directory_reason)
+        authority = private_slot_path(args.slot_authority, authority_reason)
+        require(authority != output and authority not in output.parents and output not in authority.parents,
+                authority_reason)
+        with open_private_slot_directory(output, record_directory_reason) as (directory, record_path):
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            custody = os.open(authority, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                status = os.fstat(custody)
-                require(status.st_uid == os.geteuid() and S_IMODE(status.st_mode) == 0o700,
-                        "PRIVATE_SLOT_AUTHORITY_DIRECTORY_REQUIRED")
+            destination = record_path / f"{slot.replace(':', '')}.json"
+            with open_private_slot_directory(authority, authority_reason) as (custody, custody_path):
                 fcntl.flock(custody, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                custody_path = Path(f"/proc/self/fd/{custody}")
                 admission, args.scheduled_slots = load_slot_admission(
                     custody_path / destination.with_suffix(".admission.json").name, custody, stamp,
                     create=received is None,
@@ -1047,15 +1057,12 @@ def run_slot(args):
                     )
                 else:
                     record, reused, verified = accept_slot_response(received, destination, custody_path, admission)
-            finally:
-                os.close(custody)
-        finally:
-            os.close(directory)
         if verified is not None:
             admission.sample(verified.utc, verified)
-        event.update(outcome=record["outcome"], reason=record.get("reason"), reused=reused)
         if record["outcome"] == "PREPARED":
-            event["expiry"] = admission.expiry()
+            event = prepared_slot_response(record, admission)
+        else:
+            event.update(outcome=record["outcome"], reason=record.get("reason"), reused=reused)
     except PlanError as error:
         event.update(outcome="UNKNOWN", reason=error.reason)
     except BlockingIOError:
