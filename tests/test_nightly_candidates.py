@@ -1915,14 +1915,14 @@ def test_scheduled_slot_handoff(tmp_path, monkeypatch, capsys, nightly_pick, cas
     if case == "tampered":
         (shadow_dir / shadow.COMBINATIONS).write_bytes(b"{}")
     output = tmp_path / "slot-records"
-    output.mkdir()
+    output.mkdir(mode=0o700)
     if case in ("ledger-at-link", "interrupted", "deadline-at-completion", "commit-time"):
         link = os.link
 
         def link_receipt(source, target):
             nonlocal now, tick
             link(source, target)
-            if target.parent == output and target.name == slot.replace(":", "") + ".json":
+            if target.parent.resolve() == output and target.name == slot.replace(":", "") + ".json":
                 if case in ("ledger-at-link", "interrupted"):
                     job.ledger.write_bytes(b"{}")
                 if case == "interrupted":
@@ -1971,7 +1971,10 @@ def test_scheduled_slot_handoff(tmp_path, monkeypatch, capsys, nightly_pick, cas
     assert record["scheduleTimeZone"] == "UTC"
     assert record["slotUtc"] == record["deduplicationKey"] == slot
     assert record["runId"] == first_log["runId"]
-    assert not first_log["reused"]
+    if outcome == "PREPARED":
+        assert {key: first_log[key] for key in record} == record
+    else:
+        assert not first_log["reused"]
     assert (record["outcome"], record.get("branch"), record.get("reason")) == (outcome, branch, reason)
     if case == "commit-time":
         assert datetime.fromisoformat(record["recordedAtUtc"]) < now
@@ -1993,7 +1996,11 @@ def test_scheduled_slot_handoff(tmp_path, monkeypatch, capsys, nightly_pick, cas
     monkeypatch.setattr(shadow, "slot_decision", lambda *_args, **_kwargs: pytest.fail("slot was prepared twice"))
     sys.argv[sys.argv.index("--prepare-slot") + 1] = stamp.isoformat()
     assert shadow.main() == int(outcome == "UNKNOWN")
-    assert json.loads(capsys.readouterr().out)["reused"] is True
+    repeated_log = json.loads(capsys.readouterr().out)
+    if outcome == "PREPARED":
+        assert repeated_log == first_log
+    else:
+        assert repeated_log["reused"] is True
     assert {item: item.read_bytes() for item in output.iterdir()} == saved
     assert len(seen_history) == int(case not in {"late", "tampered"})
 
@@ -2029,7 +2036,7 @@ def test_scheduled_slot_records_argument_failure(tmp_path, monkeypatch, capsys, 
     monkeypatch.setattr(shadow, "datetime", SimpleNamespace(now=lambda _: stamp, fromisoformat=datetime.fromisoformat))
     monkeypatch.setattr(shadow, "boottime_ns", lambda: 0)
     output = tmp_path / "records"
-    output.mkdir()
+    output.mkdir(mode=0o700)
     argv = ["shadow", "--prepare-slot", stamp.isoformat(), "--output", str(output),
             "--slot-authority", str(private_slot_authority(tmp_path))]
     for key in ("pick", "ledger", "reference", "gate", "policy", "caption-pool", "locations", "shadow-day"):
@@ -2073,7 +2080,7 @@ def slot_commit_job(tmp_path, monkeypatch, capsys):
     start = datetime(2026, 1, 1, 9, tzinfo=UTC)
     slot = shadow.utc_text(start)
     output = tmp_path / "records"
-    output.mkdir()
+    output.mkdir(mode=0o700)
     receipt = output / (slot.replace(":", "") + ".json")
     authority = private_slot_authority(tmp_path)
     clock = SimpleNamespace(now=start + timedelta(minutes=1), tick=0, outcome="PREPARED")
@@ -2237,7 +2244,7 @@ def test_scheduled_slot_commit_boundary(slot_commit_job, monkeypatch, artifact, 
             active = None
 
     def tracked_open(path, mode="r", *args, **kwargs):
-        if path == job.commit and mode == "a+b":
+        if mode == "a+b" and path.resolve() == job.commit:
             return tracked_completion(path, mode, *args, **kwargs)
         return open_path(path, mode, *args, **kwargs)
 
@@ -2341,7 +2348,7 @@ def test_scheduled_slot_restart_after_commit_link_fault(slot_commit_job, monkeyp
     link = os.link
 
     def link_then_interrupt(source, target):
-        if target != job.commit:
+        if target.resolve() != job.commit:
             return link(source, target)
         if fault == "ledger":
             job.ledger.write_bytes(b"new canonical history")
@@ -2378,11 +2385,12 @@ def test_scheduled_slot_reuse_rejects_a_changed_deadline(slot_commit_job):
 
 def test_scheduled_slot_retry_rechecks_canonical_history(slot_commit_job, monkeypatch):
     job = slot_commit_job
-    assert job.execute()[0] == 0
+    initial = job.execute()
+    assert initial[0] == 0
     receipt = job.receipt.read_bytes()
     journal = job.commit.read_bytes()
     monkeypatch.setattr(shadow, "slot_decision", lambda *_: pytest.fail("re-prepared the slot"))
-    assert job.execute()[1]["reused"] is True
+    assert job.execute() == initial
     job.ledger.write_text(json.dumps({"records": [{
         "status": "CONFIRMED", "platform": "TikTok", "slotUtc": json.loads(receipt)["slotUtc"],
     }]}), encoding="utf-8")
@@ -2534,6 +2542,70 @@ def test_scheduled_slot_receiver_refuses_delayed_prepared_response(slot_commit_j
     assert (code, stale["outcome"], stale["reason"], stale["submissionAttempts"]) == (
         1, "UNKNOWN", "SLOT_PREPARATION_DEADLINE_EXCEEDED", 0,
     )
+
+
+def test_scheduled_slot_receiver_binds_every_prepared_field_to_the_receipt(slot_commit_job):
+    job = slot_commit_job
+    code, prepared = job.execute()
+    assert code == 0
+    receipt = json.loads(job.receipt.read_bytes())
+    assert prepared == {"event": "nightly_slot_preparation", **receipt, "expiry": prepared["expiry"]}
+    assert job.execute("accept", received=prepared) == (0, prepared)
+    directories = (job.receipt.parent, job.authority)
+    original = {path: path.read_bytes() for directory in directories for path in directory.iterdir()}
+
+    replacements = {
+        "event": "other", "schemaVersion": float(receipt["schemaVersion"]),
+        "status": "OTHER", "postingAuthorized": 0, "submissionAttempts": False,
+        "gateStatus": "OTHER", "scheduleTimeZone": "OTHER", "deduplicationKey": "other",
+        "slotUtc": shadow.utc_text(job.start + timedelta(hours=3)), "deadlineUtc": shadow.utc_text(job.start),
+        "scheduleSha256": "f" * 64, "outcome": "SKIP", "runId": "f" * 32,
+        "recordedAtUtc": shadow.utc_text(job.start), "historyObservedAtUtc": shadow.utc_text(job.start),
+        "branch": "RESERVE", "clipId": "candidate-fedcba9876543210-1", "clipSha256": "f" * 64,
+        "captionSha256": "f" * 64, "evidence": {**receipt["evidence"], "ledgerSha256": "f" * 64},
+        "expiry": {**prepared["expiry"], "bootDeadlineNs": prepared["expiry"]["bootDeadlineNs"] + 1},
+    }
+    assert replacements.keys() == prepared.keys()
+    changes = [{**prepared, key: value} for key, value in replacements.items()]
+    changes += [{name: value for name, value in prepared.items() if name != key} for key in prepared]
+    for section in ("evidence", "expiry"):
+        changes.extend({**prepared, section: {**prepared[section], key: None}} for key in prepared[section])
+    changes.append({**prepared, "unverifiedField": "synthetic"})
+    for changed in changes:
+        code, rejected = job.execute("accept", received=changed)
+        assert (code, rejected["outcome"], rejected["submissionAttempts"]) == (1, "UNKNOWN", 0), changed
+        assert {path: path.read_bytes() for directory in directories for path in directory.iterdir()} == original
+
+
+@pytest.mark.parametrize("mode", ["prepare", "accept"])
+@pytest.mark.parametrize("violation", ["0777", "foreign-owner"])
+def test_scheduled_slot_holds_unsafe_record_directory(slot_commit_job, monkeypatch, mode, violation):
+    job = slot_commit_job
+    received = None
+    if mode == "accept":
+        code, received = job.execute()
+        assert code == 0
+    output = job.receipt.parent
+    if violation == "0777":
+        output.chmod(0o777)
+    else:
+        directory = output.stat()
+        stat_fd = os.fstat
+
+        def foreign_owner_on_record_fd(fd):
+            status = stat_fd(fd)
+            if (status.st_dev, status.st_ino) == (directory.st_dev, directory.st_ino):
+                return SimpleNamespace(st_mode=status.st_mode, st_uid=os.geteuid() + 1)
+            return status
+
+        monkeypatch.setattr(os, "fstat", foreign_owner_on_record_fd)
+    directories = (output, job.authority)
+    original = {path: path.read_bytes() for directory in directories for path in directory.iterdir()}
+    code, rejected = job.execute(mode, received=received)
+    assert (code, rejected["outcome"], rejected["reason"], rejected["submissionAttempts"]) == (
+        1, "UNKNOWN", "PRIVATE_SLOT_RECORD_DIRECTORY_REQUIRED", 0,
+    )
+    assert {path: path.read_bytes() for directory in directories for path in directory.iterdir()} == original
 
 
 def test_scheduled_slot_reuse_rejects_twelve_millisecond_step_across_fsync(slot_commit_job, monkeypatch):
