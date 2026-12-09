@@ -93,6 +93,9 @@
       "src/baloot_platform/video/render_projection.py"
     ],
     "repo-settings-branch-protection-and-release-gates": [
+      "AGENTS.md",
+      "DELIVERY.md",
+      "ci/TIMINGS.md",
       ".github/**",
       "ci/**",
       "ci/review_verdict_poster.py",

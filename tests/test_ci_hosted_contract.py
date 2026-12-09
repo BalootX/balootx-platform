@@ -1179,6 +1179,9 @@ def review_history(tmp_path, monkeypatch, root):
     ("ci/critical-paths.json", None, False, (), False, "needs a VERDICT"),
     ("ci/critical_review.py", None, False, (), False, "needs a VERDICT"),
     ("ci/expected-pytest-skips.txt", None, False, (), False, "needs a VERDICT"),
+    ("AGENTS.md", None, False, (), False, "needs a VERDICT"),
+    ("DELIVERY.md", None, False, (), False, "needs a VERDICT"),
+    ("ci/TIMINGS.md", None, False, (), False, "needs a VERDICT"),
     ("README.md", None, False, (), False, None),
 ])
 def test_critical_review_on_pull_request(review_history, monkeypatch, path, followup, remove, records, other_verdict, error):
