@@ -6,19 +6,15 @@ Follows engineering standard r53.
 
 [The CI workflow](.github/workflows/ci.yml) runs on GitHub-hosted runners.
 
-### r54 CI rollout
+### CI tiers
 
 Protected `main` accepts squash merges without an up-to-date branch or a merge queue. The CI workflow still accepts merge-group events during the migration.
 
 | Tier | Target checks and timing |
 | --- | --- |
-| Pull request | One required fail-closed `ci-gate`. A change selector chooses affected checks and the gate requires privacy screening and any applicable independent verdict. Measure time to the gate over the latest 150 first-attempt PR runs. Target p95 is at most 4 minutes, with a p50 goal of 2 minutes. |
-| Protected main push | One CI run per source SHA, with a p95 target of at most 5 minutes and a p50 goal of 3 minutes. |
-| Scheduled full suite | Run fresh browser, end-to-end, compatibility and CodeQL checks. Only the exact SHA with a green full suite and no blocking CodeQL findings qualifies as last known good (LKGR). Production requires an RC from an LKGR SHA and owner approval. |
-
-#### Shared workflow adoption
-
-The reusable r54 workflows are pending. Delivery will compare the shared and repository workflows on the same source SHA before switching. Verify the test inventory, affected selection, main-only result saves, cache-hit checks, and a fresh nightly run. Preview and production deployment are paused under [development and staging](#development-and-staging).
+| 1. Pull request | One required fail-closed `ci-gate` with `if: always()`. A change selector chooses affected format, lint, type and unit checks. The gate requires privacy screening and any applicable independent verdict. Measure p95 over the latest 150 first-attempt PR runs and record it in `.github/ci-timings.json`. Target p95 is 1 to 2 minutes. |
+| 2. Main fast guard | Every push to `main` runs build, type checks and fast integration. A shared concurrency group cancels superseded Tier 2 runs. Target is 2 to 4 minutes. |
+| 3. Main full suite | Run the full suite on `main` every six hours. Move browser, end-to-end, compatibility matrix and full CodeQL checks here, preserving their coverage. Only the exact SHA with a fully green suite and no blocking CodeQL findings qualifies as last known good (LKGR) for DEV, release candidates or staging. Production requires an RC from an LKGR SHA and owner approval. |
 
 #### DEV promotion and revert-first
 
@@ -43,7 +39,7 @@ The production DORA metrics are scoped to [v0.3.0](https://github.com/BalootX/ba
 | [Nightly at 00:17 UTC or manual trigger](.github/workflows/nightly-candidates.yml) | Generates and proves synthetic deals on GitHub-hosted runners. The [pool seal](docs/RESEARCH_SCENARIO_V4.md#nightly-synthetic-pool) excludes repeated candidates, requires at least 14 admitted clips across at least three mechanisms, and retains a successful pool for three days. The [viewer-seat proof cohort](.github/workflows/viewer-seat-proof.yml) also runs and retains one receipt per pinned fixture for 30 days. The [daily private variety and caption checks](#media-release) await scheduled-run qualification. |
 | Media verification | The full profile builds the governed inputs, renders shards, checks repeatability and playback parity, decodes the sample media, and generates media and supply-chain evidence. The trick-collection sample spans the frame before the first collection through the first frame of the next play in the replay. |
 
-Merge-group CI and protected main push CI each use four job-level concurrency keys. PR CI, including dependency review and the lane check, uses the standard keys and can use the additional keys set by the PR slot count. Nightly and diagnostic jobs use the four standard keys. Commit screening has its own keys for topic pushes, PRs, main pushes and merge groups. Preflight checks the repository-controlled capacity against the [hosted limits](ci/hosted-limits.json). GitHub-managed CodeQL and dependency workflows run outside these keys. See the [queue limits and timing notes](ci/TIMINGS.md#commit-screening-queues).
+Reserve separate job-level concurrency keys for `plan` and for `preflight` and `ci-gate`. Keep both queues disjoint from heavy producer slots across every CI event and supported PR slot count. Hosted preflight verifies this rule. Main pushes and merge groups each have their own four producer keys and their own gating queues. PRs use the standard producer keys and the additional keys set by the PR slot count. Nightly and diagnostic jobs use the four standard producer keys. Commit screening has its own keys for topic pushes, PRs, main pushes and merge groups. These queues use the shared GitHub-hosted runner pool. GitHub-managed CodeQL runs outside the repository queues. See [runner capacity and pickup timings](ci/TIMINGS.md#ci-gating-queues).
 
 The required **ci-gate** check compares the producer results to the plan and fails on missing, failed, cancelled or unexpectedly skipped work. See [the current limits in the workflow](.github/workflows/ci.yml) and the [historical timing samples](ci/TIMINGS.md).
 
@@ -94,9 +90,9 @@ The concurrency key uses the PR number to keep same-named branches from differen
 
 Fix failed checks at the source and link the reproduction, log, trace or measurement that identifies the cause in the issue or PR. Do not rerun failures, widen deadlines or skip tests to get CI green. Keep real defects out of quarantine lists and known-failure entries. Keep authorization, privacy, migration and concurrency tests. Removing a test that only detects change requires two weeks of evidence. Follow the [test data and service rules](AGENTS.md#data-safety). Pin actions by full commit SHA, keep workflow defaults read-only, and grant writes only to jobs that need them. Keep secrets off fork runs and untrusted code off privileged triggers. A new `tests/test_*.py` file needs both `seconds` and `shardSeconds` entries in [.github/python-test-durations.json](.github/python-test-durations.json).
 
-### Main checks
+### Main fast guard
 
-The [CI workflow](.github/workflows/ci.yml) builds and installs compatible wheels and verifies the installed configuration. Main and scheduled runs execute the full Python inventory on both supported interpreters. Foundry type-checks and builds once from its lockfile. The test shards report the ten slowest Python cases in the main run summary.
+[The main fast guard](.github/workflows/main-fast.yml) runs on every push to protected `main`. One job builds and installs the Python wheel, verifies its packaged configuration and requires the selected integration nodes to pass. The other type-checks and builds Foundry from its lockfile. A newer push cancels the superseded fast guard. The guard, legacy full CI and commit screening have separate concurrency keys and use the same shared GitHub-hosted runners. Legacy full CI writes the existing dependency caches until scheduled Tier 3 takes over the full profile.
 
 ### Nightly full suite
 
@@ -116,11 +112,7 @@ BalootX QA files a Kind Bug issue titled `Nightly full suite red: <date>` the sa
 
 BalootX QA owns tests at every layer, the end-to-end journey catalogue, coverage, red and flaky tests, nightly results, and the pre-release sweep. QA routes pipeline faults to BalootX Delivery.
 
-The Python shards share a deadline derived from each job's timeout. Hosted pytest and the Foundry runners use the [test budgets and deadlines](.github/test-budgets.json). Each slow case records its own added and expiry dates with hosted evidence. Preflight validates the schema, checks the expiry and compares the effective deadlines with the PR base. Removing a slow case preserves its test layer. The Linux file runner rejects skipped collection and unexpected skip or xfail phases. [Expected skip phases](ci/expected-pytest-skips.txt) identify the exact nodes and prerequisites for checks that run outside those file lanes.
-
-#### Critical journeys and always-run tests
-
-**Pending BalootX QA catalogue, due 2026-12-10T12:00Z.** This section will link the approved critical journeys and always-run selectors once QA publishes them. The [CI settings](.github/ci-settings.json) keep `always_run` empty until then.
+The Python shards share a deadline derived from each job's timeout. Hosted pytest and Foundry Playwright use the [test budgets and deadlines](.github/test-budgets.json). Each slow case records its added date, its first ineligible UTC date and hosted timing evidence. Foundry Vitest keeps its five-second deadline. Preflight validates the schema, checks the expiry and compares the effective deadlines with the PR base. Removing a slow case preserves its test layer. The Linux file runner rejects skipped collection and unexpected skip or xfail phases. [Expected skip phases](ci/expected-pytest-skips.txt) identify the exact nodes and prerequisites for checks that run outside those file lanes.
 
 The [current archive verifier](scripts/verify_archive.py) requires a fresh pytest phase receipt for every selected file. It compares the collected nodes with the packaged test inventory and requires exactly the two Git-dependent node deselections in its source-only boundary. It accepts only the declared skip phases and reasons, including the [Windows archive policy](ci/expected-archive-windows-pytest-skips.txt). The final audit handoff verifies these receipts against the archive, source manifest, pytest configuration and clean workspace, and the report records the Python and pytest versions. Run the current verifier to produce this evidence for the final handoff. The versioned archive verifiers retain their historical replay formats.
 
@@ -218,8 +210,6 @@ The PostgreSQL migration runner keeps the OIDC policy transition and its filenam
 Use an imperative, specific title of at most 70 characters. Start the body with `Closes #n` when merging meets the issue's full Done-when, `Refs #n` for partial work, or `No issue: <public-safe reason>` for a small change without a public issue.
 
 Then add `What:` for the change, `Why:` for the reason, `Test:` for the test or other verification, and `Changelog:` for one user-facing release note or `none`.
-
-Every new PR takes one `lane:<name>` label from the [CI settings](.github/ci-settings.json). The lane check counts open PRs including drafts and reports a failure when the configured cap is exceeded. Delivery owns publisher integration and admission.
 
 ## GitHub Releases
 

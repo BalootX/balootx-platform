@@ -92,6 +92,7 @@
       "scripts/render-kickoff.json",
       "scripts/render-kickoff.schema.json",
       "src/baloot_platform/challenge/publication_service.py",
+      "src/baloot_platform/publishing/**",
       "src/baloot_platform/research/slot_sequencer.py",
       "src/baloot_platform/video/captions.py",
       "src/baloot_platform/video/render_projection.py"

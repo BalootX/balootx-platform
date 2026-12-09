@@ -1,10 +1,9 @@
-"""Validate test budgets and report timings from the existing pytest receipts."""
+"""Validate hosted test budgets and their expiry dates."""
 
 import argparse
 from datetime import UTC, date, datetime, timedelta
 import json
 import math
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -37,9 +36,9 @@ def validate(budget: dict, today: date, base: dict | None = None) -> None:
     for node, record in budget["tests"].items():
         added = date.fromisoformat(record["added"])
         expires = date.fromisoformat(record["expires"])
-        if not added <= today or not added <= expires <= added + timedelta(days=30):
+        if added > today or not added < expires <= added + timedelta(days=30):
             raise ValueError(f"{node} must have an added date and expire within 30 days.")
-        if expires < today:
+        if today >= expires:
             raise ValueError(f"{node} expired on {expires}. Remove the exception after fixing the test.")
         if record["p95_seconds"] <= budget["layers"][layer_for_case(budget, node)]["p95_seconds"]:
             raise ValueError(f"{node} does not exceed its p95 target.")
@@ -72,30 +71,10 @@ def python_timeout(budget: dict, node: str) -> int:
     return standard
 
 
-def slowest_pytest(receipts: Path) -> list[tuple[float, str]]:
-    batches = [*receipts.glob("*/*.execution.json"), *receipts.glob("*/execution-*.json")]
-    timings = {}
-    for batch in batches:
-        for node, phases in json.loads(batch.read_bytes())["reports"].items():
-            if any(phase["phase"] == "call" for phase in phases):
-                seconds = sum(phase["seconds"] for phase in phases)
-                timings[node] = max(timings.get(node, 0), seconds)
-    if not timings:
-        raise ValueError("The shards did not produce pytest case timings.")
-    return sorted(((seconds, node) for node, seconds in timings.items()), reverse=True)[:10]
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base")
-    parser.add_argument("--summarize", type=Path)
     args = parser.parse_args()
-    if args.summarize is not None:
-        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as output:
-            print("### Ten slowest cases in the main Python shards\n", file=output)
-            for seconds, node in slowest_pytest(args.summarize):
-                print(f"- {seconds:.3f}s `{node}`", file=output)
-        return
     validate(load(), datetime.now(UTC).date(), base_budget(args.base) if args.base else None)
 
 

@@ -20,7 +20,7 @@ import yaml
 from jsonschema import Draft202012Validator, ValidationError
 
 from ci import commit_screen, critical_review, source_literals
-from ci import pr_hygiene, review_verdict_poster, test_budgets, tier3
+from ci import review_verdict_poster, test_budgets, tier3
 from scripts import ci_scope
 from scripts import run_required_pytest
 from scripts import verify_qa_journey
@@ -3094,8 +3094,28 @@ def test_workflow_only_cancels_superseded_runs_of_the_same_pr(root):
     assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
 
 
-def test_main_combines_packaged_runtime_and_foundry_checks_in_the_primary_workflow(root):
-    assert not (root / ".github/workflows/main-fast.yml").exists()
+def test_main_fast_guard_runs_every_push_without_blocking_pr_slots(root):
+    workflow = yaml.load((root / ".github/workflows/main-fast.yml").read_bytes(), Loader=yaml.BaseLoader)
+    assert workflow["on"] == {"push": {"branches": ["main"]}}
+    assert workflow["concurrency"] == {
+        "group": "main-fast-guard",
+        "cancel-in-progress": "true",
+    }
+    assert workflow["permissions"] == {"contents": "read"}
+    jobs = workflow["jobs"]
+    assert set(jobs) == {"main-python-integration", "main-foundry-build"}
+    for job in jobs.values():
+        assert not {"concurrency", "if", "needs", "continue-on-error"} & job.keys()
+        assert all("if" not in step and "continue-on-error" not in step for step in job["steps"])
+    smoke = next(
+        step["run"] for step in jobs["main-python-integration"]["steps"]
+        if step.get("name") == "Check packaged API and run fast integration"
+    )
+    assert "python -I -c" in smoke and "require_verified_configuration()" in smoke
+    assert "python -m scripts.run_required_pytest" in smoke
+
+
+def test_main_full_profile_checks_packaged_runtime_and_both_python_versions(root):
     workflow = yaml.load((root / ".github/workflows/ci.yml").read_bytes(), Loader=yaml.BaseLoader)
     assert workflow["on"]["push"] == {"branches": ["main"]}
     jobs = workflow["jobs"]
@@ -3959,16 +3979,16 @@ PROTECTED_HOSTED_PREFIX = (
 )
 PLANNED_HOSTED_PREFIX = "${{ needs.plan.outputs.hosted-group-prefix }}"
 PLANNED_HOSTED_SLOT = "${{ fromJSON(needs.plan.outputs.hosted-job-slots)"
-# These jobs start before planning, must report even if planning fails, or only run outside PRs.
-FIXED_HOSTED_SLOTS = {
-    "plan": 1, "preflight": 2, "dependency-review": 3, "ci-gate": 2, "qa-journey": 3, "dev-runtime": 4,
+CI_GATING_GROUPS = {"plan": "plan", "preflight": "gate", "ci-gate": "gate"}
+FIXED_HOSTED_GROUPS = {
+    **CI_GATING_GROUPS, "dependency-review": 3, "qa-journey": 3, "dev-runtime": 4,
 }
 
 
 def planned_hosted_slot(job_id, job):
     group = job["concurrency"]["group"]
-    if job_id in FIXED_HOSTED_SLOTS:
-        assert group == f"{PROTECTED_HOSTED_PREFIX}{FIXED_HOSTED_SLOTS[job_id]}", job_id
+    if job_id in FIXED_HOSTED_GROUPS:
+        assert group == f"{PROTECTED_HOSTED_PREFIX}{FIXED_HOSTED_GROUPS[job_id]}", job_id
         return "fixed"
 
     needs = job["needs"]
@@ -3982,7 +4002,7 @@ def planned_hosted_slot(job_id, job):
     return family
 
 
-def test_hosted_workflows_give_main_and_merge_groups_four_separate_slots(root):
+def test_hosted_workflows_give_main_and_merge_groups_four_separate_heavy_slots(root):
     workflow_dir = root / ".github/workflows"
     workflows = sorted([*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")])
     assert workflows
@@ -3993,7 +4013,7 @@ def test_hosted_workflows_give_main_and_merge_groups_four_separate_slots(root):
     used_slots = set()
 
     for workflow in workflows:
-        if workflow.name == "commit-screen.yml":
+        if workflow.name in {"commit-screen.yml", "main-fast.yml"}:
             continue
         jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
         if workflow.name == "ci.yml":
@@ -4011,8 +4031,6 @@ def test_hosted_workflows_give_main_and_merge_groups_four_separate_slots(root):
                 if family == "single":
                     single_jobs.add(job_id)
                     used_slots.add(mapping[family][job_id])
-                elif family == "fixed":
-                    used_slots.add(FIXED_HOSTED_SLOTS[job_id])
             elif rule["group"] == legacy_matrix_slot:
                 assert "matrix" in job["strategy"], (workflow.name, job_id)
             else:
@@ -4022,11 +4040,38 @@ def test_hosted_workflows_give_main_and_merge_groups_four_separate_slots(root):
     assert used_slots == set(range(1, 5))
     for family in ("producer", "media"):
         assert mapping[family][:8] == [1, 2, 3, 4] * 2 and set(mapping[family][8:]) == {4}
-    config = pr_hygiene.limits()
-    steps = yaml.safe_load((workflow_dir / "ci.yml").read_bytes())["jobs"]["plan"]["steps"]
-    pr_slots = int(next(step["env"]["PR_HOSTED_SLOT_COUNT"] for step in steps if step.get("id") == "plan"))
-    screen_groups = ("push", "main", "pull_request", "merge_group")
-    assert max(pr_slots, len(used_slots)) + 2 * len(used_slots) + len(screen_groups) <= config["pool"]
+
+
+def test_ci_gating_jobs_have_disjoint_hosted_groups(root):
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
+    jobs = workflow["jobs"]
+    gates = {job_id: jobs[job_id]["concurrency"]["group"].casefold() for job_id in CI_GATING_GROUPS}
+    heavy_expressions = {
+        job["concurrency"]["group"].casefold()
+        for job_id, job in jobs.items()
+        if job_id not in FIXED_HOSTED_GROUPS and "uses" not in job
+    }
+    for job_id, group in gates.items():
+        assert group not in heavy_expressions, f"{job_id} uses a heavy job's concurrency expression"
+
+    for event in workflow[True]:  # PyYAML loads `on` as True.
+        family = {"push": "main-", "merge_group": "merge-"}.get(event, "")
+        prefix = f"balootx-hosted-{family}"
+        groups = {job_id: group.replace(PROTECTED_HOSTED_PREFIX, prefix) for job_id, group in gates.items()}
+        for job_id, group in groups.items():
+            assert "${{" not in group, f"{job_id} has an unrecognized concurrency expression: {group}"
+
+        settings = (
+            (str(count) for count in range(1, ci_scope.MAX_PR_HOSTED_SLOTS + 1))
+            if event == "pull_request" else (None,)
+        )
+        for setting in settings:
+            slots = ci_scope.hosted_job_slots(setting)
+            heavy_groups = {f"{prefix}{slot}" for slot in [
+                *slots["single"].values(), *slots["producer"], *slots["media"],
+            ]}
+            collisions = {job_id: group for job_id, group in groups.items() if group in heavy_groups}
+            assert not collisions, f"{event}, PR slot count {setting}: gating jobs share heavy groups {collisions}"
 
 
 @pytest.mark.parametrize("count", [1, 5, 10])
@@ -4274,9 +4319,8 @@ def test_ambiguous_or_empty_git_diff_runs_full(monkeypatch, delta):
     assert ci_scope.current_plan("pull_request", base, head) == ci_scope.current_plan()
 
 
-def test_one_run_fits_the_project_hosted_pool(root):
+def assert_one_run_hosted_capacity(jobs):
     # Shared Actions capacity: the largest set of mutually independent jobs, weighted by matrix width.
-    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     needs = {name: set([job["needs"]] if isinstance(job.get("needs"), str) else job.get("needs", ())) for name, job in jobs.items()}
     def ancestors(name):
         found = set(needs[name])
@@ -4303,32 +4347,51 @@ def test_one_run_fits_the_project_hosted_pool(root):
             best = max(best, width(jobs[name], is_pr) + peak(index + 1, chosen | {name}, names, is_pr))
         return best
     full = jobs.keys() - {"python-affected", "viewer-seat-proof", "qa-journey"}
-    pool = pr_hygiene.limits()["pool"]
-    assert peak(0, frozenset(), sorted(full), True) <= pool
-    assert peak(0, frozenset(), sorted(full - {"dependency-review", "python-version-smoke"}), False) <= pool
+    assert peak(0, frozenset(), sorted(full), True) <= 20
+    assert peak(0, frozenset(), sorted(full - {"dependency-review", "python-version-smoke"}), False) <= 20
 
 
-@pytest.mark.parametrize(("labels", "other_prs", "error"), [
-    (["lane:delivery"], 2, None),
-    (["lane:delivery"], 3, "4 open PRs"),
-    ([], 0, "exactly one"),
-    (["lane:unknown"], 0, "exactly one"),
-    (["lane:delivery", "lane:qa"], 0, "exactly one"),
-])
-def test_hygiene_counts_drafts_and_requires_one_configured_lane(labels, other_prs, error):
-    current = {"number": 1, "labels": [{"name": label} for label in labels]}
-    drafts = [
-        {"number": number, "labels": [{"name": "lane:delivery"}], "draft": True}
-        for number in range(2, other_prs + 2)
-    ]
-    pulls = [current, *drafts, {"number": 99, "labels": [{"name": "lane:qa"}]}]
-    config = pr_hygiene.settings()
-    limit = pr_hygiene.limits()["open_pr_limit"]
-    if error is None:
-        pr_hygiene.check_lane(config, limit, pulls, 1)
-    else:
-        with pytest.raises(ValueError, match=error):
-            pr_hygiene.check_lane(config, limit, pulls, 1)
+def test_one_run_never_holds_more_than_twenty_hosted_jobs(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    assert_one_run_hosted_capacity(jobs)
+
+
+def test_one_run_rejects_twenty_one_simultaneously_eligible_legs():
+    shards = list(range(20))
+    jobs = {"producer": {"strategy": {"matrix": {"shard": shards}}}}
+    assert_one_run_hosted_capacity(jobs)
+
+    shards.append(20)
+    with pytest.raises(AssertionError):
+        assert_one_run_hosted_capacity(jobs)
+
+
+def test_r53_ci_does_not_activate_the_shared_budget_audit(root):
+    assert not (root / ".github/ci-settings.json").exists()
+    assert not (root / "ci/hosted-limits.json").exists()
+
+
+def test_advisory_lane_check_does_not_compete_with_required_producers(root):
+    # A standalone lane job in the numbered queues can displace a required check.
+    path = root / ".github/workflows/pr-hygiene.yml"
+    if path.exists():
+        for job in yaml.safe_load(path.read_bytes())["jobs"].values():
+            group = job.get("concurrency", {}).get("group", "")
+            assert not group.casefold().startswith("balootx-hosted-")
+
+
+def test_r53_ci_does_not_publish_partial_main_test_rankings(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    commands = [step.get("run", "") for step in jobs["python-coverage"]["steps"]]
+    assert any("scripts/ci_scope.py coverage" in command for command in commands)
+    assert all("--summarize" not in command for command in commands)
+
+
+def test_foundry_vitest_preserves_the_five_second_deadline(root):
+    config = root / ci_scope.FOUNDRY.removesuffix("src/") / "vitest.config.mts"
+    match = re.search(r"\btestTimeout:\s*([\d_]+),", config.read_text(encoding="utf-8"))
+    assert match is not None, "Vitest must set an explicit deadline in milliseconds"
+    assert 0 < int(match[1].replace("_", "")) <= 5_000
 
 
 def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
@@ -4336,7 +4399,6 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
     assert {row["package-ecosystem"] for row in updates} == {"github-actions", "pip", "npm", "gomod", "docker"}
     for update in updates:
         assert update["schedule"]["interval"] == "weekly"
-        assert "lane:dependencies" in update["labels"]
         group, = update["groups"].values()
         assert group == {"patterns": ["*"], "update-types": ["minor", "patch"]}
 
@@ -4356,9 +4418,9 @@ def test_hosted_test_budgets_expire_and_can_only_shrink():
     }
     narrowed = {**base, "tests": {}}
     test_budgets.validate(narrowed, added, base)
-    test_budgets.validate(base, expires, base)
+    test_budgets.validate(base, expires - timedelta(days=1), base)
     with pytest.raises(ValueError, match="expired"):
-        test_budgets.validate(base, expires + timedelta(days=1))
+        test_budgets.validate(base, expires)
     with pytest.raises(ValueError, match="within 30 days"):
         test_budgets.validate(
             {**base, "tests": {integration: {**record, "expires": (expires + timedelta(days=1)).isoformat()}}}, added)
