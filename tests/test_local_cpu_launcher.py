@@ -305,50 +305,58 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
             elif valid_observer or sample_code is not None:
                 exit_timing = "exit_first_observed_after_deadline"
         observed["exitTiming"] = exit_timing
-        snapshot = None
+
+        def write_parent():
+            try:
+                (trace_dir / "parent.json").write_text(json.dumps(observed) + "\n", encoding="utf-8")
+            except (OSError, ValueError) as error:
+                detail = f"Diagnostic parent receipt unavailable: {type(error).__name__}"
+                if failure is not None:
+                    failure.add_note(detail)
+                else:
+                    print(detail, file=sys.stderr)
+
+        cleanup = {}
         try:
             if fixture:
                 observed["fixture"] = trace_dir.name
+                observed["cleanup"] = cleanup
                 if observed["timedOut"]:
-                    snapshot = fixture.snapshot()
+                    cleanup.update(fixture.snapshot())
+        except BaseException as error:
+            cleanup["snapshotStatus"] = "error"
+            cleanup["snapshotError"] = type(error).__name__
+            raise
         finally:
-            if fixture:
-                cleanup_started = monotonic()
-                cleanup_deadline = cleanup_started + _FIXTURE_CLEANUP_SECONDS
-                cleanup = fixture.stop(process, cleanup_deadline)
-                for reader in (getattr(process, "stdout_thread", None), getattr(process, "stderr_thread", None)):
-                    if reader is not None:
-                        reader.join(max(0, cleanup_deadline - monotonic()))
-                cleanup["startedAt"] = cleanup_started
-                cleanup["finishedAt"] = monotonic()
-            # The process handle still carries its creation time after fixture cleanup.
             try:
-                observed["launcherCreated"] = _launcher_created_at(process)
-            except OSError as error:
-                observed["launcherIdentityError"] = type(error).__name__
-        if failure is not None or fixture:
-            if not fixture:
-                cleanup = _clean_traced_launcher(process, trace_dir, observed["launcherCreated"])
-            with process.observation_lock:
-                observed["afterCleanupPipeEof"] = process.pipe_eof.copy()
-                observed["afterCleanupPipeErrors"] = process.pipe_errors.copy()
-            if any(ended is None for ended in observed["afterCleanupPipeEof"].values()):
-                cleanup["errors"].append("both_pipe_eofs_not_observed_after_cleanup")
-            if snapshot is not None:
-                if snapshot["snapshotStatus"] == "completed":
-                    fixture.label_member_roles(snapshot, trace_dir)
-                cleanup.update(snapshot)
-            observed["cleanup"] = cleanup
-            if failure is not None and cleanup["errors"]:
-                failure.add_note("Diagnostic cleanup: " + ", ".join(cleanup["errors"]))
-        try:
-            (trace_dir / "parent.json").write_text(json.dumps(observed) + "\n", encoding="utf-8")
-        except (OSError, ValueError) as error:
-            detail = f"Diagnostic parent receipt unavailable: {type(error).__name__}"
-            if failure is not None:
-                failure.add_note(detail)
-            else:
-                print(detail, file=sys.stderr)
+                if fixture:
+                    cleanup["startedAt"] = monotonic()
+                    cleanup_deadline = cleanup["startedAt"] + _FIXTURE_CLEANUP_SECONDS
+                    cleanup.update(fixture.stop(process, cleanup_deadline))
+                    for reader in (getattr(process, "stdout_thread", None), getattr(process, "stderr_thread", None)):
+                        if reader is not None:
+                            reader.join(max(0, cleanup_deadline - monotonic()))
+                    cleanup["finishedAt"] = monotonic()
+                    if cleanup.get("snapshotStatus") == "completed":
+                        fixture.label_member_roles(cleanup, trace_dir)
+                # The process handle still carries its creation time after fixture cleanup.
+                try:
+                    observed["launcherCreated"] = _launcher_created_at(process)
+                except OSError as error:
+                    observed["launcherIdentityError"] = type(error).__name__
+                if failure is not None or fixture:
+                    if not fixture:
+                        cleanup = _clean_traced_launcher(process, trace_dir, observed["launcherCreated"])
+                        observed["cleanup"] = cleanup
+                    with process.observation_lock:
+                        observed["afterCleanupPipeEof"] = process.pipe_eof.copy()
+                        observed["afterCleanupPipeErrors"] = process.pipe_errors.copy()
+                    if any(ended is None for ended in observed["afterCleanupPipeEof"].values()):
+                        cleanup["errors"].append("both_pipe_eofs_not_observed_after_cleanup")
+                    if failure is not None and cleanup["errors"]:
+                        failure.add_note("Diagnostic cleanup: " + ", ".join(cleanup["errors"]))
+            finally:
+                write_parent()
     return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
 
 
