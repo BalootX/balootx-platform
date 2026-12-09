@@ -33,7 +33,7 @@ jobs:
     env:
       PIP_RETRIES: '2'
       PIP_TIMEOUT: '30'
-      PYTHONPATH: src
+      PYTHONPATH: src:.
       CMAKE_BUILD_PARALLEL_LEVEL: '4'
     steps:
       - name: Require protected main for the direct fixture
@@ -59,7 +59,7 @@ jobs:
         with:
           python-version: '3.13'
       - run: |
-          python -B -c 'from scripts.render_kickoff import project_nightly_checkout; project_nightly_checkout()'
+          python -B -c 'import os; from scripts.render_kickoff import project_nightly_checkout; project_nightly_checkout(os.environ["GITHUB_SHA"])'
           python -m pip install .
       - name: Build the native exact solver
         run: |
@@ -74,6 +74,7 @@ jobs:
           PYTHONUTF8: '1'
         run: |
           python -P scripts/viewer_seat_proof.py \
+            --projected-source "$GITHUB_SHA" \
             --fixture "$FIXTURE" \
             --fixture-sha256 "$FIXTURE_SHA256" --out "viewer-seat-${CLIP}.json" \
             --backend native --native-library build/native-release/libbaloot_native.so

@@ -140,25 +140,23 @@ reserve check failed. Only recognized public mechanism labels appear by name.
 #### Public pool pickup
 
 For a successful scheduled run or an approved dispatch, the pool's producing
-commit must equal the observed protected `main` head or be its ancestor. For
-different commits, pickup uses GitHub Compare on the two pinned SHAs. Changed
-paths affect the pool by default. The reviewed `excludedPaths` entries match
-literal files, directory contents, or a single-directory filename pattern.
-Added, copied and renamed files hold
-the pool, and `.gitattributes` stays in scope at every depth. The nightly jobs
-omit reviewed exclusions from the working tree before the producer runs.
-The commit and tree still bind the seal. Hosted preflight checks that the
-producer entry points, their imports and the literal workflow test targets
-remain available.
+commit must equal the live protected `main` head observed after download.
+A different SHA holds with `PUBLIC_POOL_NOT_CURRENT_MAIN`. Pickup reports a
+source history diagnostic by checking each parent-to-child change in the local
+checkout. Missing, shallow, nonlinear or divergent history cannot establish
+which inputs changed. The diagnostic treats changed paths as producing inputs
+by default. The reviewed `nightlyExcludedPaths` match literal files, directory
+contents or a single-directory filename pattern. Additions, renames and
+`.gitattributes` at any depth stay in scope.
+
+The nightly jobs capture the verified commit and tree, then remove the reviewed
+exclusions and the Git object store before running builds and producers. The
+original commit and tree bind the seal. Hosted preflight checks that producer
+entry points, their imports and literal workflow test targets remain available.
+Manual render and manual pool source verification use the separate
+`excludedPaths` policy.
 [Pickup policy](../scripts/render-kickoff.json)
 
-Pickup holds with `PUBLIC_POOL_NOT_CURRENT_MAIN` for a producing-path change,
-`PUBLIC_POOL_NOT_MAIN_ANCESTOR` for a non-ancestor, `PUBLIC_POOL_COMPARE_TRUNCATED`
-for incomplete or capped commit or file results, and
-`PUBLIC_POOL_COMPARE_UNAVAILABLE` for a failed or invalid comparison.
-
 `public-source.json` records the run, observed main commit and tree, and pool
-seal digest. When main has advanced, version 2 also records the producing commit
-and tree from GitHub Compare. The offline picker checks the sealed pool against
-the producing commit and tree and accepts existing records for pools produced
-at the observed main head. The 36-hour pool limit applies to both record forms.
+seal digest. The offline picker checks the sealed pool against that commit and
+tree and applies the 36-hour pool limit.

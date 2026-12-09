@@ -245,39 +245,53 @@ def sample(rules, tmp_path_factory):
     )
 
 
-def github_comparison(source, main, source_tree):
-    return {
-        "status": "ahead", "behind_by": 0, "ahead_by": 1, "total_commits": 1,
-        "base_commit": {"sha": source, "commit": {"tree": {"sha": source_tree}}},
-        "merge_base_commit": {"sha": source},
-        "commits": [{"sha": main}],
-        "files": [
-            {"status": "modified", "filename": "DESIGN.md"},
-            {"status": "modified",
-             "filename": "src/baloot_platform/service/foundry_dashboard/e2e/foundry_ortools_operator.spec.ts"},
-        ],
-    }
+def test_public_pickup_holds_after_reverted_producer_change(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
 
+    def git(*args):
+        return render_kickoff.git(checkout, *args, timeout=10)
 
-@pytest.mark.parametrize("path", [
-    "DESIGN.md",
-    "src/baloot_platform/service/foundry_dashboard/e2e/foundry_ortools_operator.spec.ts",
-    "tests/test_research_scenario_v4.py",
-])
-def test_public_pickup_allows_a_reviewed_nonproducing_change(monkeypatch, path):
-    source, main, tree = "a" * 40, "b" * 40, "c" * 40
-    comparison = github_comparison(source, main, tree)
-    comparison["files"] = [{"status": "modified", "filename": path}]
-    monkeypatch.setattr(picker, "gh", lambda *args: json.dumps(comparison).encode())
-    exclusions = render_kickoff.load_policy()["excludedPaths"]
-    assert picker.unchanged_pool_source_tree(source, main, exclusions) == tree
+    def commit(message):
+        git("add", "--", ".")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", message)
+        return git("rev-parse", "HEAD")
+
+    git("init", "--quiet", "--template=")
+    rule = checkout / "configs/rules/saudi_common_v1.yaml"
+    rule.parent.mkdir(parents=True)
+    rule.write_text("synthetic: original\n", encoding="utf-8")
+    design = checkout / "DESIGN.md"
+    design.write_text("Original design\n", encoding="utf-8")
+    source = commit("Pool source")
+    rule.write_text("synthetic: changed\n", encoding="utf-8")
+    commit("Change the producer input")
+    rule.write_text("synthetic: original\n", encoding="utf-8")
+    design.write_text("Updated design\n", encoding="utf-8")
+    main = commit("Restore input and update design")
+    assert git("diff", "--name-only", source, main) == "DESIGN.md"
+
+    def download(_repo, pool, _now):
+        pool.mkdir()
+        (pool / picker.SEAL).write_bytes(b"synthetic seal")
+        return {"headSha": source, "databaseId": 42, "createdAt": "2025-12-31T23:50:00Z"}
+
+    monkeypatch.setattr(picker, "download_pool", download)
+    monkeypatch.setattr(render_kickoff, "TRUSTED_ROOT", checkout)
+    monkeypatch.setattr(render_kickoff, "public_main_head", lambda _: main)
+    monkeypatch.setattr(render_kickoff, "verify_public_authority", lambda *_, **__: None)
+    output = tmp_path / "handoff"
+    with pytest.raises(picker.PlanError, match="PUBLIC_POOL_NOT_CURRENT_MAIN") as error:
+        picker.fetch_public_pool(output)
+    assert error.value.details["public_source_history"] == "PRODUCING_PATH_CHANGED"
+    assert not output.exists()
 
 
 @pytest.mark.parametrize(("override", "change", "error"), [
     ({}, None, None),
     ({"head_branch": "topic"}, None, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
     ({"head_sha": "topic"}, None, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
-    ({"head_sha": "b" * 40}, "diverged", "PUBLIC_POOL_NOT_MAIN_ANCESTOR"),
+    ({"head_sha": "b" * 40}, "diverged", "PUBLIC_POOL_NOT_CURRENT_MAIN"),
     ({"triggering_actor": None}, None, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
     ({"triggering_actor": {"id": 17, "type": "User"}}, None, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
     ({"triggering_actor": {"id": 18, "type": "Bot"}}, None, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
@@ -293,7 +307,7 @@ def test_public_pickup_allows_a_reviewed_nonproducing_change(monkeypatch, path):
     ({}, "new-attempt", "PUBLIC_POOL_DISPATCH_CHANGED"),
     ({}, "changed-head-on-readback", "PUBLIC_POOL_DISPATCH_CHANGED"),
     ({}, "main-moved", "PUBLIC_POOL_NOT_CURRENT_MAIN"),
-    ({}, "main-moved-docs", None),
+    ({}, "main-moved-docs", "PUBLIC_POOL_NOT_CURRENT_MAIN"),
 ])
 def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override, change, error):
     main = "a" * 40
@@ -326,16 +340,6 @@ def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override,
     def gh(*args, **kwargs):
         calls.append(args)
         if args[0] == "api":
-            if len(calls) == 4:
-                head = run["head_sha"]
-                assert args == ("api", "--hostname", "github.com",
-                                f"repos/{picker.PUBLIC_REPO}/compare/{head}...{observed_main}")
-                comparison = github_comparison(head, observed_main, tree)
-                if change == "main-moved":
-                    comparison["files"] = [{"status": "modified", "filename": "scripts/nightly_candidates.py"}]
-                elif change == "diverged":
-                    comparison.update(status="diverged", behind_by=1, merge_base_commit={"sha": "d" * 40})
-                return json.dumps(comparison).encode()
             assert args == ("api", "--hostname", "github.com", f"repos/{picker.PUBLIC_REPO}/actions/runs/42")
             snapshot = dict(run)
             if len(calls) == 3:
@@ -374,11 +378,7 @@ def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override,
         assert (output / "pool" / picker.SEAL).is_file()
         source = json.loads((output / picker.PUBLIC_SOURCE).read_bytes())
         assert source["runId"] == 42 and source["mainHead"] == observed_main and source["mainTree"] == tree
-        if change == "main-moved-docs":
-            assert (source["sourceCommit"], source["sourceTree"]) == (main, tree)
     expected = ["api", "run", "api"] if error is None or after_download else ["api"]
-    if change in {"main-moved", "main-moved-docs", "diverged"}:
-        expected.append("api")
     assert [call[0] for call in calls] == expected
 
 
@@ -1598,14 +1598,11 @@ def nightly_pick(tmp_path, monkeypatch, capsys, sealed_nightly_pool):
 
 
 @pytest.mark.parametrize("case", [
-    "match", "unrelated-main-change", "unrelated-main-source-tree-mismatch", "tree-mismatch", "expired",
-    "stale-code", "stale-policy", "missing-main",
+    "match", "tree-mismatch", "expired", "stale-code", "stale-policy", "missing-main",
 ])
 def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nightly_pick, case):
     index = json.loads((nightly_pick.artifact / picker.INDEX).read_bytes())
-    source, source_tree = index["sourceCommit"], index["sourceTree"]
-    main_moved = case.startswith("unrelated-main-")
-    main, tree = ("c" * 40, "d" * 40) if main_moved else (source, source_tree)
+    main, tree = index["sourceCommit"], index["sourceTree"]
     now = datetime(2026, 1, 1, tzinfo=UTC)
 
     def download(repo, output, observed_at):
@@ -1615,13 +1612,6 @@ def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nig
 
     monkeypatch.setattr(picker, "download_pool", download)
     monkeypatch.setattr(render_kickoff, "public_main_head", lambda policy: main)
-
-    def compare(*args):
-        assert main_moved
-        assert args == ("api", "--hostname", picker.PUBLIC_HOST, f"repos/{picker.PUBLIC_REPO}/compare/{source}...{main}")
-        return json.dumps(github_comparison(source, main, source_tree)).encode()
-
-    monkeypatch.setattr(picker, "gh", compare)
 
     def git(checkout, command, *args, **kwargs):
         assert command in ("rev-parse", "hash-object")
@@ -1644,12 +1634,6 @@ def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nig
     record = handover / picker.PUBLIC_SOURCE
     body = json.loads(record.read_bytes())
     assert body["mainHead"] == main and body["mainTree"] == tree
-    if main_moved:
-        assert body["schemaVersion"] == 2
-        assert (body["sourceCommit"], body["sourceTree"]) == (source, source_tree)
-    if case == "unrelated-main-source-tree-mismatch":
-        body["sourceTree"] = tree
-        record.write_text(json.dumps(body), encoding="utf-8")
     if case == "tree-mismatch":
         body["mainTree"] = "f" * 40
         record.write_text(json.dumps(body), encoding="utf-8")
@@ -1667,7 +1651,7 @@ def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nig
     monkeypatch.setattr(picker, "download_pool", unexpected_network)
     monkeypatch.setattr(picker, "gh", unexpected_network)
     status, message = nightly_pick.pick(verify_source=True, public_bundle=handover)
-    if case in ("match", "unrelated-main-change"):
+    if case == "match":
         assert (status, message) == (0, "NIGHTLY_PICK_READY")
         assert json.loads(nightly_pick.handoff.read_bytes())["status"] == "NEVER_POST"
     else:
@@ -1676,81 +1660,63 @@ def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nig
         assert not nightly_pick.handoff.exists()
 
 
-@pytest.mark.parametrize(("case", "reason"), [
-    ("producer", "NOT_CURRENT_MAIN"),
-    (".gitattributes", "NOT_CURRENT_MAIN"),
-    ("native/tests/native_tests.cpp", "NOT_CURRENT_MAIN"),
-    ("src/.gitattributes", "NOT_CURRENT_MAIN"),
-    ("assets/audio/voice_packs/ar_sa_baloot_v2_smooth/manifest.json", "NOT_CURRENT_MAIN"),
-    ("docs/nightly_defaults.json", "NOT_CURRENT_MAIN"),
-    ("tests/fixtures/nightly-input.json", "NOT_CURRENT_MAIN"),
-    ("unknown-new-top-level-path", "NOT_CURRENT_MAIN"),
-    ("new-test-under-reviewed-directory", "NOT_CURRENT_MAIN"),
-    ("tests/.gitattributes", "NOT_CURRENT_MAIN"),
-    ("path-policy", "NOT_CURRENT_MAIN"),
-    ("renamed-away", "NOT_CURRENT_MAIN"),
-    ("behind", "NOT_MAIN_ANCESTOR"),
-    ("file-limit", "COMPARE_TRUNCATED"),
-    ("missing-files", "COMPARE_TRUNCATED"),
-    ("commit-limit", "COMPARE_TRUNCATED"),
-    ("bad-response", "COMPARE_UNAVAILABLE"),
-    ("api-error", "COMPARE_UNAVAILABLE"),
+@pytest.mark.parametrize(("case", "diagnostic"), [
+    ("docs-only", "REVIEWED_EXCLUSIONS_ONLY"),
+    ("missing", "UNAVAILABLE"),
+    ("shallow", "UNAVAILABLE"),
+    ("merge", "NONLINEAR_OR_NOT_ANCESTOR"),
+    ("non-ancestor", "NONLINEAR_OR_NOT_ANCESTOR"),
 ])
-def test_public_pickup_holds_without_a_complete_safe_comparison(tmp_path, monkeypatch, capsys, case, reason):
-    source, main, tree = ("a" * 40, "b" * 40, "c" * 40)
-    comparison = github_comparison(source, main, tree)
-    if case == "producer":
-        comparison["files"] = [{"status": "modified", "filename": "src/baloot_platform/core/rules.py"}]
-    elif case in {
-        ".gitattributes", "native/tests/native_tests.cpp", "src/.gitattributes",
-        "assets/audio/voice_packs/ar_sa_baloot_v2_smooth/manifest.json",
-        "docs/nightly_defaults.json", "tests/fixtures/nightly-input.json", "tests/.gitattributes",
-    }:
-        status = {"native/tests/native_tests.cpp": "removed", "src/.gitattributes": "added"}
-        comparison["files"] = [{"status": status.get(case, "modified"), "filename": case}]
-    elif case in {"unknown-new-top-level-path", "new-test-under-reviewed-directory"}:
-        path = "new-producer-input.json" if case == "unknown-new-top-level-path" else "tests/test_new_input.py"
-        comparison["files"] = [{"status": "added", "filename": path}]
-    elif case == "path-policy":
-        comparison["files"] = [{"status": "modified", "filename": "scripts/render-kickoff.json"}]
-    elif case == "renamed-away":
-        comparison["files"] = [{
-            "status": "renamed", "filename": "docs/old-render-script.md",
-            "previous_filename": "src/baloot_platform/video/remotion/scripts/render-decision-clip.mjs",
-        }]
-    elif case == "behind":
-        comparison.update(status="behind", behind_by=1, merge_base_commit={"sha": main})
-    elif case == "file-limit":
-        comparison["files"] = [
-            {"status": "modified", "filename": f"docs/{i}.md"} for i in range(300)
-        ]
-    elif case == "missing-files":
-        del comparison["files"]
-    elif case == "commit-limit":
-        comparison.update(ahead_by=251, total_commits=251)
-    elif case == "bad-response":
-        comparison["files"] = [{"status": "renamed", "filename": "docs/new.md"}]
+def test_public_pickup_holds_every_stale_pool(tmp_path, monkeypatch, capsys, case, diagnostic):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+
+    def git(*args):
+        return render_kickoff.git(checkout, *args, timeout=10)
+
+    def commit(message):
+        git("add", "--", ".")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", message)
+        return git("rev-parse", "HEAD")
+
+    git("init", "--quiet", "--template=", "--initial-branch=main")
+    design = checkout / "DESIGN.md"
+    design.write_text("Original design", encoding="utf-8")
+    source = commit("Pool source")
+    if case in {"merge", "non-ancestor"}:
+        git("switch", "-qc", "side")
+        (checkout / "side.txt").touch()
+        side = commit("Side change")
+        git("switch", "-q", "main")
+    design.write_text("Revised design", encoding="utf-8")
+    main = commit("Update design")
+    if case == "merge":
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "merge", "--no-ff", "--quiet", "side")
+        main = git("rev-parse", "HEAD")
+    elif case == "non-ancestor":
+        source = side
+    elif case == "missing":
+        source = "a" * 40
+    elif case == "shallow":
+        clone = tmp_path / "shallow"
+        git("clone", "--quiet", "--depth=1", checkout.as_uri(), str(clone))
+        checkout = clone
 
     def download(_repo, pool, _now):
         pool.mkdir()
         (pool / picker.SEAL).write_bytes(b"synthetic seal")
         return {"headSha": source, "databaseId": 42, "createdAt": "2025-12-31T23:50:00Z"}
 
-    def gh(*args):
-        assert args == ("api", "--hostname", picker.PUBLIC_HOST, f"repos/{picker.PUBLIC_REPO}/compare/{source}...{main}")
-        if case == "api-error":
-            raise subprocess.CalledProcessError(1, "gh")
-        return json.dumps(comparison).encode()
-
     monkeypatch.setattr(picker, "download_pool", download)
-    monkeypatch.setattr(picker, "gh", gh)
+    monkeypatch.setattr(render_kickoff, "TRUSTED_ROOT", checkout)
     monkeypatch.setattr(render_kickoff, "public_main_head", lambda _: main)
-    monkeypatch.setattr(render_kickoff, "git", lambda *_args, **_kwargs: tree)
     output = tmp_path / "handoff"
     monkeypatch.setattr(sys, "argv", ["pick", "--fetch-public-pool", str(output)])
     assert picker.main() == 1
     assert not output.exists()
-    assert capsys.readouterr().out.strip() == f"PUBLIC_POOL_HELD PUBLIC_POOL_{reason}"
+    streams = capsys.readouterr()
+    assert streams.out.strip() == "PUBLIC_POOL_HELD PUBLIC_POOL_NOT_CURRENT_MAIN"
+    assert streams.err.strip() == f"PUBLIC_POOL_SOURCE_HISTORY {diagnostic}"
 
 
 def test_public_pickup_rejects_a_different_repository(tmp_path, monkeypatch, capsys):
@@ -1801,6 +1767,7 @@ def test_public_pickup_rejects_checkout_output_before_staging(tmp_path, monkeypa
     [
         ("current", None),
         ("stale", "MANUAL_POOL_STALE: generate and seal a pool from current main"),
+        ("foundry-attributes", "MANUAL_POOL_STALE: generate and seal a pool from current main"),
         ("different-tree", "MANUAL_POOL_SOURCE_TREE_MISMATCH: generate and seal a pool from current main"),
         ("missing-tree", "MANUAL_POOL_SOURCE_TREE_MISMATCH: generate and seal a pool from current main"),
         ("stale-authority", "MANUAL_POOL_FRESHNESS_UNVERIFIED: update the checkout and restore access to public main before retrying"),
@@ -1838,9 +1805,15 @@ def test_manual_pool_uses_live_render_source_comparison(
     git("add", ".")
     git("commit", "-m", "Original renderer")
     old = git("rev-parse", "HEAD")
-    layout.write_text("fixed renderer", encoding="utf-8")
-    git("commit", "-am", "Fix renderer")
-    source = old if case == "stale" else git("rev-parse", "HEAD")
+    if case == "foundry-attributes":
+        attributes = public / "src/baloot_platform/service/foundry_dashboard/.gitattributes"
+        attributes.parent.mkdir(parents=True)
+        attributes.write_text("*.ts text eol=crlf\n", encoding="utf-8")
+    else:
+        layout.write_text("fixed renderer", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "Update renderer source")
+    source = old if case in {"stale", "foundry-attributes"} else git("rev-parse", "HEAD")
     if case == "stale-authority":
         render_kickoff.POLICY.write_bytes(render_kickoff.POLICY.read_bytes() + b"\n")
     if case == "main-unavailable":
