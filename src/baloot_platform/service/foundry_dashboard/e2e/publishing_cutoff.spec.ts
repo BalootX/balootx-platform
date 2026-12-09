@@ -157,6 +157,7 @@ const fixture = `<!doctype html>
       admittedAt = lastCutoffClockSample();
       if (cutoffTestSlowListener) {
         // Deliberately occupy the renderer across the seal while the real clock advances.
+        startCutoffTestClock(Date.now());
         stallCutoffTestUntil(${deadline});
       }
     }, {capture: true});
@@ -298,9 +299,11 @@ function postButton(frame: Frame) {
   return frame.getByRole('button', {name: 'Post'});
 }
 
-function click(frame: Frame) {
+function clickProgrammatically(frame: Frame) {
   return postButton(frame).evaluate((button: HTMLButtonElement) => button.click());
 }
+
+const nativePostEvents = ['window:pointerdown', 'window:mousedown', 'window:pointerup', 'window:mouseup', 'window:click', 'post'];
 
 function events(frame: Frame) {
   return frame.evaluate(() => window.cutoffTestEvents);
@@ -331,48 +334,67 @@ function waitForSubmission(page: Page) {
 test('arms the checked-in guard bytes before the first input', async ({page}) => {
   const url = 'http://127.0.0.1/cutoff-fixture/shipped';
   const asset = new URL('guard.js', url).href;
+  const loadDelay = new URL('load-delay.png', url).href;
   const config = {
     deadline_ms: deadline, deadline_sha256: digest, uncertainty_ms: margin + 25,
     admit_margin_ms: margin, authorization_token: token,
   };
+  let finishLoad!: () => void;
+  const loading = new Promise<void>(resolve => { finishLoad = resolve; });
   await page.route(asset, route => route.fulfill({path: fileURLToPath(checkedInGuard), contentType: 'text/javascript'}));
+  await page.route(loadDelay, async route => {
+    await loading;
+    await route.fulfill({status: 204});
+  });
   await page.route(url, route => route.fulfill({contentType: 'text/html', body: `<!doctype html>
     <script src="guard.js"></script>
     <script>installCutoffGuard(${JSON.stringify(config)});</script>
-    <button type="button" onclick="this.dataset.activated = 'yes'">Post</button>`}));
+    <button type="button" onclick="this.dataset.activated = 'yes'">Post</button>
+    <img src="load-delay.png" alt="">`}));
 
+  const frame = page.mainFrame();
+  const button = postButton(frame);
+  await page.mouse.move(200, 200);
   const loaded = page.waitForResponse(asset);
-  await page.goto(url);
-  expect(await (await loaded).body()).toEqual(readFileSync(checkedInGuard));
-  expect(await page.evaluate(() => window.__balootCutoffGuard?.read())).toMatchObject({
-    version: 1, deadline_sha256: digest, armed: true,
-  });
-  expect(await observations(page.mainFrame())).toEqual([]);
+  try {
+    await page.goto(url, {waitUntil: 'domcontentloaded'});
+    expect(await (await loaded).body()).toEqual(readFileSync(checkedInGuard));
+    expect(await page.evaluate(() => window.__balootCutoffGuard?.read())).toMatchObject({
+      version: 1, deadline_sha256: digest, armed: true,
+    });
+    expect(await observations(frame)).toEqual([]);
+    await button.hover();
+    expect(await page.evaluate(() => document.readyState)).toBe('interactive');
+    expect(await observations(frame)).toEqual([]);
+  } finally {
+    finishLoad();
+  }
 
-  const button = postButton(page.mainFrame());
+  await page.waitForLoadState();
   await button.click();
   expect(await button.getAttribute('data-activated')).toBeNull();
-  expect(await observations(page.mainFrame())).toContainEqual(expect.objectContaining({
+  expect(await observations(frame)).toContainEqual(expect.objectContaining({
     type: 'click', blocked: true, reason: 'NOT_AUTHORIZED',
   }));
 });
 
 test('keeps pre-handshake input closed and blocks the margin and deadline ticks', async ({page}) => {
   const frame = await openFixture(page);
-  await click(frame);
+  await clickProgrammatically(frame);
   expect(await events(frame)).toEqual([]);
   expect(await observations(frame)).toContainEqual(expect.objectContaining({type: 'click', reason: 'NOT_AUTHORIZED'}));
   const current = await snapshot(page, frame);
   expect(await host.authorizeCutoffTarget(postButton(frame), current, 'unbound')).toBe(false);
   await arm(page, frame);
+  const button = postButton(frame);
   await setClock(frame, deadline - margin - 1);
-  await click(frame);
-  expect(await events(frame)).toEqual(['window:click', 'post', 'window:submit']);
+  await button.click();
+  expect(await events(frame)).toEqual([...nativePostEvents, 'window:submit']);
   for (const time of [deadline - margin, deadline - 1, deadline, deadline + 1]) {
     await setClock(frame, time);
-    await click(frame);
+    await button.click();
   }
-  expect(await events(frame)).toEqual(['window:click', 'post', 'window:submit']);
+  expect(await events(frame)).toEqual([...nativePostEvents, 'window:submit']);
   expect((await observations(frame)).filter(event => event.type === 'click' && event.state === 'NEAR_CUTOFF'))
     .toMatchObject([
       {remaining_ms: margin + 1, blocked: false},
@@ -501,7 +523,7 @@ test('counts Chromium OOPIF targets, binds the Post frame and re-arms on navigat
   expect(expired).toMatchObject({status: 'HOLD'});
   expect(expired!.expected_targets).toHaveLength(3);
   expect(expired!.armed_targets).toHaveLength(2);
-  await click(frame);
+  await clickProgrammatically(frame);
   expect(await events(frame)).toEqual([]);
 });
 
@@ -523,7 +545,7 @@ test('holds with zero host presses for an unarmed OOPIF or mismatched handshake'
   const tryPress = async (current: Snapshot | null) => {
     if (await host.authorizeCutoffTarget(postButton(frame), current, token)) {
       presses++;
-      await click(frame);
+      await postButton(frame).click();
     }
   };
   const missing = await snapshot(page, frame);
@@ -534,7 +556,7 @@ test('holds with zero host presses for an unarmed OOPIF or mismatched handshake'
   await tryPress(missing);
   expect(await events(frame)).toEqual([]);
   await setClock(frame, deadline);
-  await click(frame);
+  await clickProgrammatically(frame);
   expect(await events(frame)).toContain('post');
 
   await frame.goto(`${leafUrl}?rearmed`);
@@ -617,7 +639,7 @@ test('allows desktop only and holds independently for capability or configured e
     expect(capable!.max_touch_points).toBeGreaterThan(0);
     await expectSharedHandshake(capable!, 'invalid/touch-capable.json');
     expect(await host.authorizeCutoffTarget(postButton(touchFrame), capable, token)).toBe(false);
-    await click(touchFrame);
+    await clickProgrammatically(touchFrame);
     expect(await events(touchFrame)).toEqual([]);
   } finally {
     await context.close();
@@ -631,7 +653,7 @@ test('rechecks Chromium touch emulation when input reaches an armed document', a
   try {
     await cdp.send('Emulation.setTouchEmulationEnabled', {enabled: true, maxTouchPoints: 2});
     expect(await frame.evaluate(() => navigator.maxTouchPoints)).toBe(2);
-    await click(frame);
+    await clickProgrammatically(frame);
     expect(await events(frame)).toEqual([]);
     expect(await observations(frame)).toContainEqual(expect.objectContaining({
       type: 'click', blocked: true, reason: 'TOUCH_SESSION',
@@ -688,10 +710,28 @@ test('rejects another Post control in the same document', async ({page}) => {
   const fresh = await arm(page, frame);
   expect(fresh.target.document_id).toBe(current!.target.document_id);
   expect(fresh.post_control_id).not.toBe(current!.post_control_id);
-  await other.evaluate((node: HTMLButtonElement) => node.click());
+  await other.click();
   expect(await events(frame)).toEqual([]);
-  await click(frame);
-  expect(await events(frame)).toEqual(['window:click', 'post', 'window:submit']);
+  await postButton(frame).click();
+  expect(await events(frame)).toEqual([...nativePostEvents, 'window:submit']);
+});
+
+test('rejects programmatic Post after authorization and accepts a browser press', async ({page}) => {
+  const frame = await openFixture(page);
+  await arm(page, frame);
+  const submissions = await openSubmissionSink(page, frame);
+
+  await clickProgrammatically(frame);
+  expect(await events(frame)).toEqual([]);
+  expect(await observations(frame)).toContainEqual(expect.objectContaining({
+    type: 'click', blocked: true, reason: 'NOT_AUTHORIZED',
+  }));
+  expect(submissions).toEqual([]);
+
+  const sent = waitForSubmission(page);
+  await postButton(frame).click();
+  expect((await sent).status()).toBe(204);
+  expect(submissions).toEqual(['POST']);
 });
 
 for (const method of ['requestSubmit', 'submit'] as const) {
@@ -765,14 +805,13 @@ test('refuses at the margin and holds the day for a real synchronous listener ov
   expect((await onTime).status()).toBe(204);
   expect(submissions).toEqual(['POST']);
   await frame.waitForFunction(() => window.__balootCutoffGuard?.completion().pending === 0);
-  await frame.evaluate(() => { window.cutoffTestEvents.length = 0; });
-  const overrun = await postButton(frame).evaluate((button: HTMLButtonElement, start) => {
+  await frame.evaluate(() => {
+    window.cutoffTestEvents.length = 0;
     window.cutoffTestSlowListener = true;
-    window.startCutoffTestClock(start);
-    const before = window.realCutoffTestTime();
-    button.click();
-    return window.realCutoffTestTime() - before;
-  }, deadline - margin - 100);
+  });
+  await setClock(frame, deadline - margin - 100);
+  await postButton(frame).click();
+  const overrun = await frame.evaluate(() => window.cutoffTestDispatchSamples.at(-1));
   const completion = await frame.evaluate(() => window.cutoffTestHandlerTime);
   expect(completion).toBeGreaterThanOrEqual(deadline);
   const receipt = JSON.stringify({synthetic_stall_dispatch_ms: overrun, admit_margin_ms: margin, deadline_utc_ms: deadline,
@@ -780,7 +819,7 @@ test('refuses at the margin and holds the day for a real synchronous listener ov
   await testInfo.attach('publishing-cutoff-overrun', {body: receipt, contentType: 'application/json'});
   console.log(`Publishing cutoff overrun ${receipt}`);
   // The guard re-checks at submit, even though the earlier click already passed its listener.
-  expect(await events(frame)).toEqual(['window:click', 'post']);
+  expect(await events(frame)).toEqual(nativePostEvents);
   expect(submissions).toEqual(['POST']);
   expect(await host.readCutoffOutcome(postButton(frame), current, {
     acknowledged: true, completion_utc_ms: null, observed_utc_ms: deadline - margin - 100,
@@ -794,11 +833,8 @@ test('refuses at the margin and holds the day for a real synchronous listener ov
   await frame.goto(`${leafUrl}?fresh-margin`);
   await arm(page, frame);
   await frame.evaluate(() => { window.cutoffTestSendForm = true; });
-  await postButton(frame).evaluate((button: HTMLButtonElement, start) => {
-    window.cutoffTestSlowListener = true;
-    window.startCutoffTestClock(start);
-    button.click();
-  }, deadline - margin);
+  await setClock(frame, deadline - margin);
+  await postButton(frame).click();
   expect(await events(frame)).toEqual([]);
   expect(await frame.evaluate(() => window.cutoffTestHandlerTime)).toBeNull();
   expect(submissions).toEqual(['POST']);
@@ -810,7 +846,7 @@ test('refuses at the margin and holds the day for a real synchronous listener ov
 test('each late receipt holds independently of an earlier successful observation', async ({page}) => {
   const frame = await openFixture(page);
   const current = await arm(page, frame);
-  await click(frame);
+  await postButton(frame).click();
   await frame.waitForFunction(() => window.__balootCutoffGuard?.completion().pending === 0);
   const early = {acknowledged: true, completion_utc_ms: deadline - 1, network_submit_utc_ms: deadline - 1,
     observed_utc_ms: deadline - 1};
@@ -826,7 +862,7 @@ for (const unavailable of ['navigation', 'removed control', 'pending renderer ti
   test(`holds the day when completion is unavailable after ${unavailable}`, async ({page}) => {
     const frame = await openFixture(page, false, initScript, unavailable === 'pending renderer timer');
     const current = await arm(page, frame);
-    await click(frame);
+    await postButton(frame).click();
     expect(await events(frame)).toContain('post');
     if (unavailable === 'navigation') await frame.goto(`${leafUrl}?new-document`);
     if (unavailable === 'removed control') await postButton(frame).evaluate(node => node.remove());
@@ -847,7 +883,7 @@ test('latches a sparse rollback across fractional monotonic samples', async ({pa
   await setClock(frame, anchor, 0.10);
   expect(await frame.evaluate(() => window.__balootCutoffGuard!.read().armed)).toBe(true);
   await setClock(frame, anchor + 1999, 2000);
-  await click(frame);
+  await postButton(frame).click();
   expect(await events(frame)).toEqual([]);
   expect(await observations(frame)).toContainEqual(expect.objectContaining({
     type: 'click', blocked: true, reason: 'CLOCK_DISCONTINUITY',
@@ -864,9 +900,9 @@ for (const [reason, wall, elapsed] of [
     const frame = await openFixture(page);
     await arm(page, frame);
     await setClock(frame, wall, elapsed);
-    await click(frame);
+    await postButton(frame).click();
     await setClock(frame, anchor + 2100);
-    await click(frame);
+    await postButton(frame).click();
     expect(await events(frame)).toEqual([]);
     expect((await observations(frame)).filter(event => event.type === 'click')).toMatchObject([
       {blocked: true, reason}, {blocked: true, reason},

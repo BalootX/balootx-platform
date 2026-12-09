@@ -135,24 +135,26 @@ function installCutoffGuard(config) {
 
   function checkEvent(event) {
     if (event.type.startsWith("key") && !["Enter", " ", "Spacebar"].includes(event.key)) return;
+    const isActivation = activation.has(event.type);
     const path = event.composedPath();
     const postControlEvent = authorizedControl?.isConnected && path.includes(authorizedControl);
     // The trusted default submit can follow propagation of the approved click.
     const submitFromControl = event.type === "submit" && authorizedControl?.isConnected && event.target === authorizedControl.form
       && (event.submitter == null || event.submitter === authorizedControl)
-      && (controlIsActivating() || (event.isTrusted && event.submitter === authorizedControl
+      && (controlIsActivating() || (event.submitter === authorizedControl
           && [...controlActivations].some(activation => activation.type === "click")));
-    const clock = activationClock(event.type === "submit" ? submitFromControl : postControlEvent, event);
+    const bound = event.type === "submit" ? submitFromControl : postControlEvent;
+    const clock = activationClock(bound && (!isActivation || event.isTrusted), event);
     if (clock.reason) {
       stop(event);
       prevent(event);
-    } else if (activation.has(event.type)) {
+    } else if (isActivation) {
       if (postControlEvent && (event.type === "click" || event.type === "keydown" || event.type === "keyup")) {
         controlActivations.add(event);
       }
       trackCompletion(event, path[0]);
     }
-    record(event.type, event.timeStamp, clock);
+    if (isActivation) record(event.type, event.timeStamp, clock);
   }
 
   const events = [
