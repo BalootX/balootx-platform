@@ -1112,6 +1112,8 @@ def review_history(tmp_path, monkeypatch, root):
         file.write_text(content, encoding="utf-8")
     for name in REVIEW_REQUIRED_CI_SCRIPTS:
         (tmp_path / name).write_text("EXPECTED_COUNT = 2\n", encoding="utf-8")
+    for name in ("AGENTS.md", "DELIVERY.md", "DESIGN.md", "ci/TIMINGS.md"):
+        (tmp_path / name).write_text("# Synthetic documentation\n", encoding="utf-8")
     git("add", ".")
     git("commit", "-qm", "base")
     base = git("rev-parse", "HEAD").decode().strip()
@@ -1179,9 +1181,10 @@ def review_history(tmp_path, monkeypatch, root):
     ("ci/critical-paths.json", None, False, (), False, "needs a VERDICT"),
     ("ci/critical_review.py", None, False, (), False, "needs a VERDICT"),
     ("ci/expected-pytest-skips.txt", None, False, (), False, "needs a VERDICT"),
-    ("AGENTS.md", None, False, (), False, "needs a VERDICT"),
-    ("DELIVERY.md", None, False, (), False, "needs a VERDICT"),
-    ("ci/TIMINGS.md", None, False, (), False, "needs a VERDICT"),
+    ("AGENTS.md", None, False, (), False, "needs a VERDICT: GO"),
+    ("DELIVERY.md", None, False, (), False, "needs a VERDICT: GO"),
+    ("DESIGN.md", None, False, (), False, "needs a VERDICT: GO"),
+    ("ci/TIMINGS.md", None, False, (), False, "needs a VERDICT: GO"),
     ("README.md", None, False, (), False, None),
 ])
 def test_critical_review_on_pull_request(review_history, monkeypatch, path, followup, remove, records, other_verdict, error):
