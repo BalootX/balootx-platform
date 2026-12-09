@@ -280,6 +280,7 @@ class LauncherFixtureJob:
                 row["role"] = roles.get(row["pid"], "unexpected")
 
     def stop(self, process, deadline):
+        # The hosted job timeout bounds the Win32 cleanup calls. The caller saves the trace first.
         outcome = {"method": "fixture_job", "errors": []}
         try:
             if self._assigned:

@@ -332,6 +332,7 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
                 if fixture:
                     cleanup["startedAt"] = monotonic()
                     cleanup_deadline = cleanup["startedAt"] + _FIXTURE_CLEANUP_SECONDS
+                    write_parent()
                     cleanup.update(fixture.stop(process, cleanup_deadline))
                     for reader in (getattr(process, "stdout_thread", None), getattr(process, "stderr_thread", None)):
                         if reader is not None:
