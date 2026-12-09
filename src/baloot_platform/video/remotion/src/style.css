@@ -11,16 +11,16 @@
   --safe-left: 72px;
   --notice-height: 116px;
   --hud-top: calc(var(--safe-top) + 12px);
+  --hud-height: 128px;
   --north-fan-top: max(calc(var(--safe-top) + 200px), calc(var(--hud-top) + 144px));
   --seat-fan-width: 220px;
   --north-row-top: calc(var(--north-fan-top) + 94px);
   --table-top: calc(var(--north-row-top) + 66px);
-  --side-row-width: min(208px, calc((var(--canvas-width) - var(--safe-left) - var(--safe-right)) / 4));
+  --side-row-width: min(206px, calc((var(--canvas-width) - var(--safe-left) - var(--safe-right)) / 4));
   --hand-depth: 324px;
   --prompt-offset: 106px;
   --viewer-reveal-offset: 86px;
   --hand-top: calc(100% - var(--safe-bottom) - var(--hand-depth));
-  --south-callout-top: calc(var(--hand-top) - 126px);
   --prompt-top: calc(var(--hand-top) - var(--prompt-offset));
   --viewer-reveal-bottom: calc(var(--hand-top) - var(--viewer-reveal-offset));
   /* Leave the east seat row clear even when the viewer name wraps. */
@@ -127,7 +127,7 @@
   top: var(--hud-top);
   right: var(--safe-right);
   left: var(--safe-left);
-  height: 128px;
+  height: var(--hud-height);
   display: grid;
   grid-template-columns: minmax(0, 1fr) 168px minmax(0, 1fr);
   align-items: center;
@@ -518,19 +518,19 @@
 }
 
 .backs-north {
-  top: var(--north-fan-top);
+  top: calc(var(--north-fan-top) - 29px);
   left: calc(50% - var(--seat-fan-width) / 2);
-  transform: rotate(180deg);
+  transform: rotate(180deg) scale(0.62);
 }
 
 .backs-west {
-  top: 770px;
+  top: 720px;
   left: 40px;
   transform: rotate(90deg);
 }
 
 .backs-east {
-  top: 770px;
+  top: 720px;
   left: 820px;
   transform: rotate(-90deg);
 }
@@ -641,7 +641,7 @@
   z-index: 31;
   display: flex;
   justify-content: center;
-  gap: 8px;
+  gap: 12px;
 }
 
 :is(.row-west, .row-east) .seat-tags {
@@ -711,7 +711,7 @@
 
 /* Leave room above the play prompt for the tilted card. */
 .lane-south.is-play-prompt {
-  top: calc(var(--prompt-top) - 60px);
+  top: calc(var(--prompt-top) - 70px);
 }
 
 /* Answer-only reveal: tags, name pill and choice badge share the lane bottom,
@@ -776,6 +776,12 @@
   align-self: end;
   align-items: start;
   flex-direction: column;
+}
+
+/* A combined callout grows down from the score plaque into the space beside the north seat. */
+.lane-north .lane-end:has(> .call-play):has(> .ptray) {
+  align-self: start;
+  margin-top: calc(var(--hud-top) + var(--hud-height) + 16px - var(--north-row-top));
 }
 
 .lane-spacer {
@@ -908,6 +914,7 @@
 .setup-deck {
   position: absolute;
   inset: 0;
+  top: -44px;
 }
 
 .deck {
@@ -1064,25 +1071,57 @@
 }
 
 /* Standalone bubbles use canvas coordinates. Seat rows and lanes position their own bubbles. */
+.call-layer > :is(.call-at-west, .call-at-east) {
+  top: calc(var(--table-top) + 24px);
+}
+
 .call-layer > .call-at-west {
-  top: 896px;
-  left: 298px;
+  left: calc(var(--safe-left) + var(--side-row-width) + 12px);
 }
 
 .call-layer > .call-at-east {
-  top: 884px;
-  right: 290px;
+  right: calc(var(--safe-right) + var(--side-row-width) + 12px);
 }
 
 .call-layer > .call-at-south {
   bottom: 713px;
-  left: 540px;
+  left: calc(50% + 56px);
   transform: translateX(-50%);
 }
 
-.canvas > .call-at-south.call-play {
-  top: var(--south-callout-top);
-  left: 664px;
+/* The viewer's callouts flank the hand below the decision controls. */
+.south-callouts {
+  position: absolute;
+  z-index: 41;
+  top: calc(var(--hand-top) + 132px);
+  right: var(--safe-right);
+  left: var(--safe-left);
+  display: grid;
+  grid-template-columns: repeat(2, var(--side-row-width));
+  justify-content: space-between;
+  align-items: start;
+  gap: 12px;
+}
+
+.south-callouts > .call {
+  grid-column: 1;
+  justify-self: end;
+}
+
+.south-callouts > :is(.ptray, .project-badge) {
+  grid-column: 2;
+  justify-self: start;
+}
+
+.south-callouts > :is(.call, .ptray, .project-badge) {
+  position: relative;
+  inset: auto;
+  max-width: 100%;
+}
+
+.canvas:has(.south-callouts, :is(.row-west, .row-east) > .ptray) {
+  --hand-fan-span: calc(var(--canvas-width)
+    - 2 * (max(var(--safe-left), var(--safe-right)) + var(--side-row-width) + 12px) - 248px);
 }
 
 .call-at-north::after,
@@ -1170,17 +1209,17 @@
 }
 
 /* Side projects share the badge row's width with the label above the cards. */
-:is(.row-west, .row-east) > .ptray {
+:is(.row-west, .row-east, .south-callouts) > .ptray {
   flex-direction: column;
   padding-inline: 10px;
   gap: 6px;
 }
 
-:is(.row-west, .row-east) .ptray-cards {
+:is(.row-west, .row-east, .south-callouts) .ptray-cards {
   gap: 6px;
 }
 
-:is(.row-west, .row-east) .tray-card {
+:is(.row-west, .row-east, .south-callouts) .tray-card {
   width: min(56px, calc((var(--side-row-width) - 36px) / 3));
   height: auto;
 }
@@ -1197,11 +1236,6 @@
 
 .tray-at-east {
   top: 1040px;
-  right: 72px;
-}
-
-.tray-at-south {
-  top: var(--south-callout-top);
   right: 72px;
 }
 

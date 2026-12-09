@@ -908,6 +908,7 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
       </CallBubble>
     )});
   }
+  const southCallouts = playCallouts.filter(({visual}) => visual === "south");
   const tagsFor = (visualSeat: Seat): React.ReactNode => {
     const actualSeat = actualAtVisual(visualSeat);
     return <SeatTags seat={visualSeat} dealer={dealer === actualSeat} buyer={buyer === actualSeat} dealerLabel={localized("video.role.dealer")} buyerText={`${localized("video.role.buyer")} · ${bidType}`} purchaseLabel={purchaseLabel} purchaseCard={purchaseCard} />;
@@ -1071,7 +1072,13 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
       {setupAction ? <section className="call-layer" data-setup-action-index={setupActionIndex} data-setup-action-kind={String(setupAction.kind)} data-setup-actor={String(setupAction.seat)}>
         {setupCalls.filter((item) => item.visual !== "north").map((item) => item.node)}
       </section> : null}
+<<<<<<< HEAD
       {playCallouts.filter((item) => item.visual !== "north").map((item) => item.node)}
+=======
+      {southCallouts.length > 0 ? <div className="south-callouts" dir="ltr">
+        {southCallouts.map(({node}) => node)}
+      </div> : null}
+>>>>>>> 932f8c4a (Give replay project callouts separate seat space)
 
       <div className="seat-lane lane-north" dir="ltr">
         <div className="lane-side lane-start" dir="rtl">{tagsFor("north")}</div>
