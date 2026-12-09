@@ -305,27 +305,29 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
             elif valid_observer or sample_code is not None:
                 exit_timing = "exit_first_observed_after_deadline"
         observed["exitTiming"] = exit_timing
+        snapshot = None
         try:
-            observed["launcherCreated"] = _launcher_created_at(process)
-        except OSError as error:
-            observed["launcherIdentityError"] = type(error).__name__
-        if failure is not None or fixture:
-            snapshot = None
             if fixture:
                 observed["fixture"] = trace_dir.name
-                try:
-                    if observed["timedOut"]:
-                        snapshot = fixture.snapshot()
-                finally:
-                    cleanup_started = monotonic()
-                    cleanup_deadline = cleanup_started + _FIXTURE_CLEANUP_SECONDS
-                    cleanup = fixture.stop(process, cleanup_deadline)
-                    for reader in (getattr(process, "stdout_thread", None), getattr(process, "stderr_thread", None)):
-                        if reader is not None:
-                            reader.join(max(0, cleanup_deadline - monotonic()))
-                    cleanup["startedAt"] = cleanup_started
-                    cleanup["finishedAt"] = monotonic()
-            else:
+                if observed["timedOut"]:
+                    snapshot = fixture.snapshot()
+        finally:
+            if fixture:
+                cleanup_started = monotonic()
+                cleanup_deadline = cleanup_started + _FIXTURE_CLEANUP_SECONDS
+                cleanup = fixture.stop(process, cleanup_deadline)
+                for reader in (getattr(process, "stdout_thread", None), getattr(process, "stderr_thread", None)):
+                    if reader is not None:
+                        reader.join(max(0, cleanup_deadline - monotonic()))
+                cleanup["startedAt"] = cleanup_started
+                cleanup["finishedAt"] = monotonic()
+            # The process handle still carries its creation time after fixture cleanup.
+            try:
+                observed["launcherCreated"] = _launcher_created_at(process)
+            except OSError as error:
+                observed["launcherIdentityError"] = type(error).__name__
+        if failure is not None or fixture:
+            if not fixture:
                 cleanup = _clean_traced_launcher(process, trace_dir, observed["launcherCreated"])
             with process.observation_lock:
                 observed["afterCleanupPipeEof"] = process.pipe_eof.copy()
