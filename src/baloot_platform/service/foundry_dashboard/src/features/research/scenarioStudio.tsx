@@ -96,6 +96,8 @@ type ExpressionGroupDraft = {
   children: ScenarioExpressionDraft[];
 };
 
+const exactStateIdPattern = 'STATE-[A-F0-9]{20}';
+const exactStateIdFormat = new RegExp(`^${exactStateIdPattern}$`);
 const resultFacetParameters: Record<keyof ResearchV4ResultFilters,ResearchV4ResultFacetName> = {
   scenarioTemplate:'scenario_template', scenarioOrigin:'scenario_origin', scenarioStatus:'scenario_status',
   requestedProofMode:'requested_proof_mode', achievedProofMode:'achieved_proof_mode', proofCompletion:'proof_completion',
@@ -2321,7 +2323,7 @@ export function ScenarioStudio({
   const resultRunFilter = useRef<HTMLSelectElement>(null);
   const resultQueryIntent = useRef(0);
   const fingerprintRef = useRef('');
-  const studioRef = useRef<HTMLElement>(null);
+  const authoringRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (initialRunSelected.current || !runs.length) return;
@@ -2754,9 +2756,10 @@ export function ScenarioStudio({
   }, [payloadFingerprint]);
 
   const runRequest = async (action: 'validate' | 'estimate' | 'run') => {
-    const invalidControl = [...(studioRef.current?.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+    // An opening enters the recipe when its own form submits.
+    const invalidControl = [...(authoringRef.current?.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
       'input:invalid, select:invalid, textarea:invalid',
-    ) ?? [])].find((control) => !control.closest('[data-research-opening-draft]'));
+    ) ?? [])].find((control) => control.form === null);
     if (invalidControl) {
       invalidControl.reportValidity();
       return;
@@ -2769,7 +2772,7 @@ export function ScenarioStudio({
     }
     setBusy(true);
     const submittedFingerprint = fingerprintRef.current;
-    const requestIsCurrent = () => Boolean(studioRef.current)
+    const requestIsCurrent = () => Boolean(authoringRef.current)
       && fingerprintRef.current === submittedFingerprint;
     try {
       const payload = recipePayload();
@@ -3302,7 +3305,7 @@ export function ScenarioStudio({
   });
   if (activeRunCode) resultParameters.set('runCode',activeRunCode);
   Object.entries(resultFilters).forEach(([field,value])=>{
-    if (field==='exactStateId' && !/^STATE-[A-F0-9]{20}$/.test(String(value))) return;
+    if (field==='exactStateId' && !exactStateIdFormat.test(String(value))) return;
     if (value) resultParameters.set(field,value);
   });
   if (resultGroupBy) resultParameters.set('groupBy',resultGroupBy);
@@ -3819,7 +3822,7 @@ export function ScenarioStudio({
     </div></section>
     </div>
   </>;
-  const executionPanels = <>
+  const executionPanel = (
     <section className="panel scenario-actions" id="scenario-execution">
       <div className="scenario-action-buttons">
         <button type="button" className="secondary" aria-describedby="scenario-action-guidance" disabled={busy} onClick={()=>void runRequest('validate')}>{t('workflow.research_validate')}</button>
@@ -3833,6 +3836,10 @@ export function ScenarioStudio({
       <details className="audit-details"><summary>{t('workflow.research_scenario_normalized_preview')}</summary><pre dir="ltr">{(()=>{try{return JSON.stringify(recipePayload(),null,2);}catch{return t('workflow.research_scenario_preview_incomplete');}})()}</pre></details>
     </section>
 
+  );
+  const exactStateFilter = resultFilters.exactStateId ?? '';
+  const exactStateFilterInvalid = exactStateFilter !== '' && !exactStateIdFormat.test(exactStateFilter);
+  const resultPanels = <>
     {activeRun ? <section className="panel scenario-live-candidates" aria-labelledby="scenario-live-candidates-title">
        <header><div><h3 id="scenario-live-candidates-title">{t('workflow.research_event_progress')}</h3><code dir="ltr">{activeRun.runCode}</code></div><span className={`status ${researchRunDisplayStatus(activeRun)}`}>{researchRunStatusLabel(activeRun)}</span></header>
       <progress aria-label={t('workflow.research_event_progress')} max={liveProgressTarget} value={Math.min(liveProgressTarget,qualifiedReceiptCount)}/>
@@ -3875,7 +3882,19 @@ export function ScenarioStudio({
       <div className="scenario-grid">
         <label className="field-label"><span>{t('workflow.research_scenario_facet_run')}</span><select ref={resultRunFilter} value={activeRunCode} onChange={(event)=>setActiveRunCode(event.target.value)}><option value="">{t('workflow.research_scenario_facet_all')}</option>{runs.map((run)=><option value={run.runCode} key={run.runCode}>{run.runCode}</option>)}</select></label>
         <label className="field-label"><span>{t('workflow.research_scenario_group_by')}</span><select value={resultGroupBy} onChange={(event)=>setResultGroupBy(event.target.value as ResearchV4ResultFacetName|'')}><option value="">{t('workflow.research_group_none')}</option>{groupFields.map((field)=><option value={resultFacetParameters[field]} key={field}>{facetLabels[field]}</option>)}</select></label>
-        {facetFields.map((field)=><label className="field-label" key={field}><span>{facetLabels[field]}</span>{field==='exactStateId'?<input dir="ltr" pattern="STATE-[A-F0-9]{20}" maxLength={26} value={resultFilters.exactStateId??''} onChange={(event)=>setResultFilters((current)=>({...current,exactStateId:event.target.value.toUpperCase()||undefined}))}/>:<select value={resultFilters[field]??''} onChange={(event)=>setResultFilters((current)=>({...current,[field]:event.target.value||undefined}))}><option value="">{t('workflow.research_scenario_facet_all')}</option>{facetOptions[field].map((value)=><option value={value} key={value}>{resultFacetValueLabel(authoringCatalog,value)}</option>)}</select>}</label>)}
+        {facetFields.map((field) => field === 'exactStateId' ? (
+          <div className="field-label" key={field}>
+            <label htmlFor="scenario-exact-state-filter">{facetLabels[field]}</label>
+            <input id="scenario-exact-state-filter" dir="ltr" pattern={exactStateIdPattern} maxLength={26}
+              value={exactStateFilter} aria-invalid={exactStateFilterInvalid || undefined}
+              aria-describedby={exactStateFilterInvalid ? 'scenario-exact-state-filter-help' : undefined}
+              onChange={(event)=>setResultFilters((current)=>({...current,exactStateId:event.target.value.toUpperCase()||undefined}))}/>
+            {exactStateFilterInvalid ? <small id="scenario-exact-state-filter-help">
+              {t('helpers.research_scenario_exact_state_filter_format')}{' '}
+              <bdi dir="ltr">STATE-0123456789ABCDEF0123</bdi>
+            </small> : null}
+          </div>
+        ) : <label className="field-label" key={field}><span>{facetLabels[field]}</span><select value={resultFilters[field]??''} onChange={(event)=>setResultFilters((current)=>({...current,[field]:event.target.value||undefined}))}><option value="">{t('workflow.research_scenario_facet_all')}</option>{facetOptions[field].map((value)=><option value={value} key={value}>{resultFacetValueLabel(authoringCatalog,value)}</option>)}</select></label>)}
       </div>
       {resultGroups.length>0&&<div className="research-server-groups">{resultGroups.map((group)=><span key={group.value}>{resultFacetValueLabel(authoringCatalog,group.value)} <i>{group.count}</i></span>)}</div>}
       {tagControlsReady && lessonTagCatalog ? <LessonTagQueryControl catalog={lessonTagCatalog}
@@ -3892,7 +3911,7 @@ export function ScenarioStudio({
       <section className="panel"><h3>{t('workflow.research_results_title')}</h3>{provisionalResults.length?<div className="friendly-list" role="status" aria-live="polite" aria-atomic="true">{provisionalResults.map((result)=>{const candidateHash=String(result.candidateHash??'');return <article className="list-item" key={candidateHash}><i className="status-dot running"/><span className="list-copy"><b>{t('workflow.research_truth_provisional')}</b><code dir="ltr">{candidateHash}</code><small>{String(result.decisionKind??'')} · {String(result.contract??'')} · {String(result.actingSeat??'')}</small><small><span>{t('workflow.research_scenario_exact_state_id')}</span> <code dir="ltr">{String(result.exactStateId??'—')}</code> · <span>{t('workflow.research_scenario_winning_actions')}</span> {String(result.winningRootActionCount??'—')} · <span>{t('workflow.research_scenario_selected_action')}</span> <code dir="ltr">{String(result.selectedAction??'—')}</code></small></span></article>;})}</div>:null}{studioResults.length ? <div className="friendly-list">{studioResults.slice(0,Math.max(desiredResultCount,Number(activeRun?.resultCount??0))).map((result)=>{const projection=jsonObject(result.scenarioProjection);const proof=jsonObject(result.proofOutcome);const compatibility=resultRuntimeCompatibilityStatus(result);const timing=result.executionReceipt?.stageTimings;const tags=tagControlsReady&&lessonTagCatalog?lessonTagResultLabels(lessonTagCatalog,jsonObject(jsonObject(projection.lessonTags).tags)):[];return <button type="button" className="list-item" key={result.resultCode} onClick={()=>openResultFromQuery(result)}><i className={`status-dot ${String(projection.status??result.disposition)}`}/><span className="list-copy"><b dir="ltr">{result.resultCode}</b><small>{String(projection.decisionKind??'')} · {String(proof.achievedMode??'none')} · {String(proof.completionStatus??'')}</small>{tags.length?<small>{tags.map(tCatalog).join(' · ')}</small>:null}{compatibility!=='legacy'?<small>{tCatalog('research_scenario_runtime_compatibility')} · {tCatalog(`research_scenario_runtime_compatibility_${compatibility}`)}{timing?` · ${Number(timing.total??Object.values(timing).reduce((sum,value)=>sum+Number(value),0)).toFixed(3)}s`:''}</small>:null}</span><span className="chevron">‹</span></button>;})}</div> : currentResultRead?.status==='ready'&&!provisionalResults.length ? <p className="empty-state">{t('workflow.research_empty_results')}</p> : null}</section>
     </section>
   </>;
-  return <section ref={studioRef} className="scenario-studio" aria-labelledby="scenario-studio-title">
+  return <section className="scenario-studio" aria-labelledby="scenario-studio-title">
     <section className="panel scenario-studio-heading"><div><h2 id="scenario-studio-title">{t('workflow.research_scenario_title')}</h2><p>{t('workflow.research_scenario_help')}</p></div><code dir="ltr">{configuration.sha256.slice(0,16)}</code></section>
     <RuleAuthorityPanel selectedBundle={selectedBundle} officialRulesRevisionId={officialRulesRevisionId} rulesHash={rulesHash} request={request}/>
     {ortools?<OrToolsAuthorityPanel capability={scenarioResearchV4} launchBlockReason={launchBlockReason} unsupportedPredicateIds={unsupportedPredicateIds}/>:null}
@@ -3902,8 +3921,11 @@ export function ScenarioStudio({
       <a className={`journey-step ${activeRunCode?'done':validationFresh?'active':'locked'}`} href="#scenario-execution" aria-current={validationFresh&&!activeRunCode?'step':undefined}><span className="step-number">{activeRunCode?'✓':number.format(3)}</span><span><b>{t('workflow.research_validate')}</b><small>{actionGuidance}</small></span></a>
       <a className={`journey-step ${activeRunCode?'active':'locked'}`} href="#scenario-results" aria-current={activeRunCode?'step':undefined}><span className="step-number">{number.format(4)}</span><span><b>{t('workflow.research_results_title')}</b><small>{t('workflow.research_scenario_facets_help')}</small></span></a>
     </nav>
-    {scenarioAuthoringPanels}
-    {proofPanels}
-    {executionPanels}
+    <div ref={authoringRef} className="scenario-authoring-flow">
+      {scenarioAuthoringPanels}
+      {proofPanels}
+      {executionPanel}
+    </div>
+    {resultPanels}
   </section>;
 }
