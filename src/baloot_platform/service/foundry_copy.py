@@ -22,11 +22,11 @@ def load_foundry_settings_copy(root: Path) -> dict[str, str]:
         or not settings
         or any(
             not isinstance(key, str)
-            or not key.startswith("profile_schedule_")
+            or not key.startswith(("profile_schedule_", "unsaved_changes_"))
             or not isinstance(value, str)
             or not value.strip()
             for key, value in settings.items()
         )
     ):
-        raise ValueError(f"{path}: invalid profile schedule copy")
+        raise ValueError(f"{path}: invalid served Settings copy")
     return settings
