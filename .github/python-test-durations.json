@@ -11,6 +11,7 @@
   "additionalSources": {
     "tests/test_approval_authority.py": "PR #406 run 48411649014, python-fast-run (3.13, 3), artifact 16346291455: completed per-file wall seconds from results.json.",
     "tests/test_postgres_learning_list_games.py": "Scheduling weight: focused local pytest receipt on the PR branch, 1 test in 1.94s; pending a completed hosted file receipt.",
+    "tests/test_native_submit.py": "Initial scheduling weight borrowed from test_native_compact_rollout.py pending a completed hosted file receipt.",
     "tests/test_research_profile_publication_parity.py": "Scheduling weight: median completed file duration across Python 3.12 and 3.13 receipts from main runs 45405321120 and 45401279200.",
     "tests/test_research_scenario_v4_api_estimate.py": "Scheduling weight: median completed file duration across Python 3.12 and 3.13 receipts from main runs 45405321120 and 45401279200.",
     "tests/test_v9_shared_explain_review.py": "Scheduling weight: median completed file duration across Python 3.12 and 3.13 receipts from main runs 45405321120 and 45401279200.",
@@ -182,6 +183,7 @@
     "tests/test_holdout_adjudication.py": 0.804,
     "tests/test_holdout_candidates.py": 1489.03,
     "tests/test_informed_project_visibility.py": 1.018,
+    "tests/test_native_submit.py": 3.525,
     "tests/test_nightly_candidates.py": 8.313,
     "tests/test_ortools_scenario_model.py": 2400,
     "tests/test_outcome_auction.py": 1.577,
@@ -314,6 +316,7 @@
     "tests/test_native_bid_batch.py": 3.441,
     "tests/test_native_compact_rollout.py": 3.525,
     "tests/test_native_project_reveal_scope.py": 2.962,
+    "tests/test_native_submit.py": 3.525,
     "tests/test_native_witness_action_selection.py": 3.775,
     "tests/test_negative_project_prefix.py": 16.206,
     "tests/test_nightly_candidates.py": 8.313,
