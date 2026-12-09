@@ -37,7 +37,7 @@ from baloot_platform.challenge.evidence_v3 import (
 )
 from baloot_platform.core.scenario import EpisodeSpec
 from baloot_platform.core.rules import RuleBook
-from baloot_platform.filesystem import atomic_write_text
+from baloot_platform.filesystem import atomic_write_text, staged_render_output
 from baloot_platform.plugins.base import PluginDescriptor, RenderArtifacts
 
 from .render_bundle import (
@@ -50,6 +50,7 @@ from .audio_postprocess import finish_remotion_audio
 from .media_validation import (
     APPROVED_LAYOUT_TABLE,
     REMOTION_RENDERER_VERSION,
+    additional_layout_checkpoints,
     approved_layout_table_sha256,
     compare_source_frame,
     media_tool,
@@ -57,6 +58,7 @@ from .media_validation import (
     stable_mp4,
     validate_audio_finishing,
     validate_media_probe,
+    verified_layout_checkpoint,
 )
 from .perspective_adapter import build_perspective_decision_scene_package
 from .scenario_adapter import build_scenario_decision_scene_package
@@ -67,6 +69,7 @@ _CARD_LABEL = re.compile(r"(?:10|[2-9JQKA])[♠♥♦♣]")
 _LTR_ISOLATE = "\u2066"
 _POP_DIRECTIONAL_ISOLATE = "\u2069"
 _LAYOUT_PHASES = ("hook", "question", "reveal")
+_FULL_LAYOUT_RECEIPT_VERSION = 2
 WORKER_RENDERER_ROOT = Path(sysconfig.get_path("purelib")) / "baloot_platform/video/remotion"
 
 
@@ -115,7 +118,7 @@ def _json_write(path: Path, value: Mapping[str, Any]) -> None:
 
 
 def _qualified_layout_evidence(
-    work: Path, *, bundle_path: Path, bundle_sha256: str
+    work: Path, *, bundle_path: Path, bundle_sha256: str, playback_evidence: bool = False
 ) -> dict[str, Any]:
     evidence = json.loads((work / "layout-evidence.json").read_text(encoding="utf-8"))
     binding = evidence.get("binding", {})
@@ -124,8 +127,7 @@ def _qualified_layout_evidence(
     table_path = work / "layout-table.json"
     approved_sha256 = approved_layout_table_sha256()
     if (
-        evidence.get("schemaVersion") != 1
-        or evidence.get("status") != "passed"
+        evidence.get("status") != "passed"
         or binding.get("tableSha256") != approved_sha256
         or _sha256(table_path) != approved_sha256
         or binding.get("bundleFileSha256") != _sha256(bundle_path)
@@ -133,21 +135,34 @@ def _qualified_layout_evidence(
         or evidence.get("videoSha256") != _sha256(work / "render.mp4")
     ):
         raise ValueError("qualification receipt must bind the exact layout table, bundle and rendered MP4")
-    rows = evidence.get("items", [])
-    if tuple(row.get("phase") for row in rows) != _LAYOUT_PHASES:
-        raise ValueError("qualified layout checkpoint coverage is incomplete")
-    for row in rows:
-        source = row.get("source", "")
-        validation = row.get("validation", {})
-        if (
-            not source or Path(source).name != source or not source.endswith(".png")
-            or row.get("binding") != binding
-            or validation.get("tableSha256") != approved_sha256
-            or validation.get("status") != "passed"
-            or _sha256(work / source) != row.get("pngSha256")
-        ):
-            raise ValueError("qualified layout checkpoint binding mismatch")
+    bundle = json.loads(bundle_path.read_bytes())
+    for row in qualified_layout_checkpoints(evidence, bundle, playback_evidence=playback_evidence).values():
+        verified_layout_checkpoint(work, row, binding)
     return evidence
+
+
+def _export_layout_evidence(
+    work: Path, output_dir: Path, basename: str, evidence: dict[str, Any]
+) -> dict[str, Path]:
+    checkpoints = {
+        **{f"layout:{row['phase']}": row for row in evidence["items"]},
+        **additional_layout_checkpoints(evidence),
+    }
+    files = {}
+    with staged_render_output(output_dir) as staging:
+        staging.mkdir()
+        for key, row in checkpoints.items():
+            filename = f"{basename}-{key.replace(':', '-')}.png"
+            shutil.copyfile(work / row["source"], staging / filename)
+            row["source"] = filename
+            verified_layout_checkpoint(staging, row, evidence["binding"])
+            files[key] = output_dir / filename
+        table = f"{basename}-layout-table.json"
+        shutil.copyfile(work / "layout-table.json", staging / table)
+        receipt = f"{basename}-layout.json"
+        _json_write(staging / receipt, evidence)
+    files.update(layoutTable=output_dir / table, layoutGeometry=output_dir / receipt)
+    return files
 
 
 def _process_exists(pid: int) -> bool:
@@ -234,7 +249,7 @@ _ROUND_END_REPLAY_PHASES = (*_COMPLETE_REPLAY_PHASES[:-1], "continuation", "outc
 def _complete_replay_checkpoints(
     segments: Mapping[str, Mapping[str, Any]], *, pause: int, fps: int, setup_actions: int,
 ) -> tuple[list[int], list[int]]:
-    """Evidence frames and play counts for a replay decision clip (mirrors render-decision-clip.mjs)."""
+    """Evidence frames and play counts for a replay decision clip."""
     hook, setup, replay, question, reveal = (segments[stage] for stage in _COMPLETE_REPLAY_PHASES[:5])
     half = pause // 2
     sample = max(1, half - (half % 4 == 0))  # mid-trick, so no collected trick is sampled
@@ -256,6 +271,115 @@ def _complete_replay_checkpoints(
         return frames, [*counts, pause + 1, 32]
     hold = segments["hold"]
     return [*frames, hold["startFrame"] + hold["durationFrames"] - 1], [*counts, pause + 1]
+
+
+def decision_clip_checkpoints(
+    bundle: Mapping[str, Any], *, playback_evidence: bool = False, layout_only: bool = False,
+) -> dict[str, Any]:
+    """Plan still captures once for Remotion, render admission and release verification."""
+    segments = {segment["stage"]: segment for segment in bundle["timeline"]["segments"]}
+    fps = bundle["render"]["fps"]
+
+    def last(phase: str) -> int:
+        return segments[phase]["startFrame"] + segments[phase]["durationFrames"] - 1
+
+    def middle(phase: str) -> int:
+        return segments[phase]["startFrame"] + segments[phase]["durationFrames"] // 2
+
+    qualifies_layout = layout_only or bundle.get("presentation", {}).get("majlis", {}).get("research_notice") is True
+    canonical = []
+    if qualifies_layout:
+        for phase in _LAYOUT_PHASES:
+            segment = segments.get(phase, {})
+            start, duration = segment.get("startFrame"), segment.get("durationFrames")
+            if type(start) is not int or start < 0 or type(duration) is not int or duration < 1:
+                raise ValueError(f"layout gate missing or invalid {phase} segment")
+            frame = start + min(fps, duration - 1) if phase == "hook" else middle(phase)
+            canonical.append({"phase": phase, "frame": frame})
+
+    plan = {"canonical": canonical, "stills": [], "layoutReceiptVersion": _FULL_LAYOUT_RECEIPT_VERSION}
+    if layout_only:
+        return plan
+
+    continuation_scene = next((scene for scene in bundle["scenes"] if scene["stage"] == "continuation"), {})
+    lifecycle = next(
+        (layer["content"] for layer in continuation_scene.get("layers", []) if layer["id"] == "public-lifecycle"), {}
+    )
+    plays = lifecycle.get("plays")
+    if not plays:
+        plays = [play for trick in lifecycle.get("completedTricks") or () for play in trick.get("plays") or ()]
+    pause = lifecycle.get("pauseBeforePlayIndex")
+    if (playback_evidence or "replay" in segments) and (type(pause) is not int or not 1 <= pause < 32):
+        raise ValueError("decision-clip checkpoints require an interior play decision")
+    if playback_evidence and len(plays) != 32:
+        raise ValueError("decision-clip playback checks require a complete trace")
+    if "replay" in segments:
+        phases = _ROUND_END_REPLAY_PHASES if "outcome" in segments else _COMPLETE_REPLAY_PHASES
+        frames, counts = _complete_replay_checkpoints(
+            segments, pause=pause, fps=fps,
+            setup_actions=len(lifecycle.get("bidHistory") or ()) + 1 + len(lifecycle.get("escalationHistory") or ()),
+        )
+        names = ("hook", "setup", "replay", "decision", *phases[4:])
+        stills = [
+            (f"{index:02d}-{name}", frame, phase, count)
+            for index, (name, frame, phase, count) in enumerate(zip(names, frames, phases, counts, strict=True), 1)
+        ]
+    else:
+        continuation = segments["continuation"]
+        start, duration = continuation["startFrame"], continuation["durationFrames"]
+        continuation_frame = middle("continuation")
+        if playback_evidence:
+            continuation_frame = start + min(duration - 1, math.ceil(duration / (32 - pause)) - 1)
+        stills = [
+            ("01-hook", 0, None, None),
+            ("02-rewind", middle("rewind"), None, None),
+            ("03-context", last("context"), "context", pause),
+            ("04-decision", middle("question"), "question", pause),
+            ("05-reveal", middle("reveal"), "reveal", pause),
+            ("06-continuation", continuation_frame, "continuation", pause + 1 if pause is not None else None),
+        ]
+        if playback_evidence:
+            stills.append(("07-continuation-end", last("continuation"), "continuation_end", 32))
+        if "outcome" in segments and (playback_evidence or qualifies_layout):
+            stills.append(("08-outcome", middle("outcome"), "outcome", 32))
+    captured = {frame for _, frame, _, _ in stills}
+    if qualifies_layout and len(captured) != len(stills):
+        raise ValueError("layout schedule contains duplicate checkpoint frames")
+    for row in canonical:
+        if row["frame"] not in captured:
+            stills.append((f"layout-{row['phase']}", row["frame"], row["phase"], None))
+    plan["stills"] = stills
+    return plan
+
+
+def qualified_layout_checkpoints(
+    evidence: Mapping[str, Any], bundle: Mapping[str, Any], *, playback_evidence: bool,
+) -> dict[str, Mapping[str, Any]]:
+    if evidence.get("schemaVersion") != _FULL_LAYOUT_RECEIPT_VERSION:
+        raise ValueError("current layout qualification requires a full checkpoint receipt")
+    plan = decision_clip_checkpoints(bundle, playback_evidence=playback_evidence)
+    canonical = evidence.get("items")
+    additional = additional_layout_checkpoints(evidence)
+    if not additional or not isinstance(canonical, list) or any(
+        not isinstance(row, dict) or type(row.get("frame")) is not int for row in canonical
+    ):
+        raise ValueError("qualified layout checkpoint coverage is incomplete")
+    frames = [row["frame"] for row in (*canonical, *additional.values())]
+    if len(frames) != len(set(frames)):
+        raise ValueError("duplicate layout checkpoint frame across receipt lists")
+    expected_canonical = [(row["frame"], row["phase"]) for row in plan["canonical"]]
+    if [(row["frame"], row.get("phase")) for row in canonical] != expected_canonical or not expected_canonical:
+        raise ValueError("qualified layout checkpoint coverage is incomplete")
+    canonical_frames = {frame for frame, _ in expected_canonical}
+    segments = bundle["timeline"]["segments"]
+    expected_additional = {
+        frame: next(segment["stage"] for segment in segments
+                    if segment["startFrame"] <= frame < segment["startFrame"] + segment["durationFrames"])
+        for _, frame, _, _ in plan["stills"] if frame not in canonical_frames
+    }
+    if {row["frame"]: row.get("phase") for row in additional.values()} != expected_additional:
+        raise ValueError("qualified layout checkpoint coverage is incomplete")
+    return {**{f"layout:{row['phase']}": row for row in canonical}, **additional}
 
 
 def _output_tail(stream: BinaryIO) -> str:
@@ -397,43 +521,18 @@ class RemotionProfessionalRenderer:
         expected_counts = list(range(33))
         complete_replay = clip_evidence and "replay" in segments
         to_round_end = complete_replay and "outcome" in segments
-        if complete_replay:
-            pause = lifecycle.get("pauseBeforePlayIndex")
-            if type(pause) is not int or not 1 <= pause < 32 or not has_setup:
-                raise ValueError("decision-clip replay evidence requires recorded bidding and an interior play")
-            expected_frames, expected_counts = _complete_replay_checkpoints(
-                segments, pause=pause, fps=int(bundle.value["render"]["fps"]),
-                setup_actions=len(lifecycle.get("bidHistory") or ()) + 1 + len(lifecycle.get("escalationHistory") or ()),
-            )
-            if (not isinstance(items, list)
-                    or [row.get("phase") for row in items]
-                    != list(_ROUND_END_REPLAY_PHASES if to_round_end else _COMPLETE_REPLAY_PHASES)
-                    or [row.get("frame") for row in items] != expected_frames):
-                raise ValueError(
-                    "decision-clip replay evidence must cover hook, setup, replay, question, reveal "
-                    "and hold (or continuation and outcome)"
-                )
-        elif clip_evidence:
-            pause = lifecycle.get("pauseBeforePlayIndex")
-            if type(pause) is not int or not 1 <= pause < 32:
-                raise ValueError("decision-clip evidence requires an interior play decision")
-            continuation = segments["continuation"]
-            expected_frames = [segments[stage]["startFrame"] + segments[stage]["durationFrames"] // 2
-                               for stage in ("context", "question", "reveal")]
-            expected_frames[0] = segments["context"]["startFrame"] + segments["context"]["durationFrames"] - 1
-            expected_frames.extend([continuation["startFrame"] + min(continuation["durationFrames"] - 1,
-                math.ceil(continuation["durationFrames"] / (32 - pause)) - 1),
-                continuation["startFrame"] + continuation["durationFrames"] - 1])
-            expected_counts = [pause, pause, pause, pause + 1, 32]
-            phases = ["context", "question", "reveal", "continuation", "continuation_end"]
-            if "outcome" in segments:
-                outcome = segments["outcome"]
-                expected_frames.append(outcome["startFrame"] + outcome["durationFrames"] // 2)
-                expected_counts.append(32)
-                phases.append("outcome")
-            if (not isinstance(items, list) or [row.get("phase") for row in items] != phases
-                    or [row.get("frame") for row in items] != expected_frames):
-                raise ValueError("decision-clip evidence must cover context, question, reveal and continuation")
+        if clip_evidence:
+            if complete_replay and not has_setup:
+                raise ValueError("decision-clip replay evidence requires recorded bidding")
+            stills = decision_clip_checkpoints(bundle.value, playback_evidence=True)["stills"]
+            expected = [(frame, phase, count) for _, frame, phase, count in stills if count is not None]
+            if (
+                not isinstance(items, list)
+                or [(row.get("frame"), row.get("phase")) for row in items]
+                != [(frame, phase) for frame, phase, _ in expected]
+            ):
+                raise ValueError("decision-clip playback evidence must cover all scheduled playback checkpoints")
+            expected_counts = [count for _, _, count in expected]
         elif require_rendered_dom or (
             isinstance(items, list) and any(row.get("phase") == "outcome" for row in items)
         ):
@@ -989,7 +1088,7 @@ class RemotionProfessionalRenderer:
                 cancel_event=kwargs.get("cancel_event"),
             )
             layout_evidence = _qualified_layout_evidence(
-                work, bundle_path=bundle_path, bundle_sha256=bundle.bundle_sha256,
+                work, bundle_path=bundle_path, bundle_sha256=bundle.bundle_sha256, playback_evidence=playback_evidence,
             ) if qualify_layout else None
             audio_options = {"diagnose_encoded_audio": True} if kwargs.get("diagnose_encoded_audio") else {}
             audio_finishing = finish_remotion_audio(
@@ -1030,17 +1129,7 @@ class RemotionProfessionalRenderer:
                 )
                 shutil.copyfile(snapshot.path, video)
             if layout_evidence is not None:
-                for row in layout_evidence["items"]:
-                    phase = row["phase"]
-                    destination = output_dir / f"{basename}-layout-{phase}.png"
-                    shutil.copyfile(work / row["source"], destination)
-                    row["source"] = destination.name
-                    layout_files[f"layout:{phase}"] = destination
-                table_destination = output_dir / f"{basename}-layout-table.json"
-                shutil.copyfile(work / "layout-table.json", table_destination)
-                evidence_destination = output_dir / f"{basename}-layout.json"
-                _json_write(evidence_destination, layout_evidence)
-                layout_files.update(layoutTable=table_destination, layoutGeometry=evidence_destination)
+                layout_files = _export_layout_evidence(work, output_dir, basename, layout_evidence)
                 layout_geometry = {
                     "status": "passed",
                     "mode": "qualification",
@@ -1049,7 +1138,7 @@ class RemotionProfessionalRenderer:
                     "tableSha256": layout_evidence["binding"]["tableSha256"],
                     "rendererVideoSha256": layout_evidence["videoSha256"],
                     "videoSha256": _sha256(video),
-                    "evidenceSha256": _sha256(evidence_destination),
+                    "evidenceSha256": _sha256(layout_files["layoutGeometry"]),
                 }
             playback_rows: list[dict[str, Any]] = []
             playback_files: dict[str, Path] = {}
