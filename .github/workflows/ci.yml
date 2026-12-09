@@ -48,8 +48,9 @@ jobs:
   plan:
     if: ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
+    # Keep planning outside the numbered producer queues.
     concurrency:
-      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}1
+      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}plan
       queue: max
     timeout-minutes: 5
     outputs:
@@ -79,8 +80,8 @@ jobs:
   preflight:
     if: ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
-    concurrency: &hosted-slot-2
-      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}2
+    concurrency: &hosted-gate
+      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}gate
       queue: max
     timeout-minutes: 8
     outputs:
@@ -1564,7 +1565,7 @@ jobs:
     needs: [plan, preflight, commit-screen, dependency-review, python-version-smoke, docker-constraints, identity-postgres, postgres-configuration, foundry, sdks, python-affected, python-wheelhouse, ffmpeg-packages, native-build, native-sanitizers, python-windows, python-fast-run, python-backend-run, python-heavy, python-coverage, media-inputs, remotion-checks, remotion-image-parity, media-render, media-release-smoke]
     if: ${{ always() && !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-2
+    concurrency: *hosted-gate
     timeout-minutes: 5
     permissions:
       contents: read
