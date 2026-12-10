@@ -4,10 +4,53 @@
 }
 
 .canvas {
+  /* Older bundles omit the inset profile and use the original vertical margins. */
+  --safe-top: 180px;
+  --safe-right: 72px;
+  --safe-bottom: 300px;
+  --safe-left: 72px;
+  --notice-height: 116px;
+  --hud-top: calc(var(--safe-top) + 12px);
+  --hud-height: 128px;
+  --north-fan-top: max(calc(var(--safe-top) + 200px), calc(var(--hud-top) + 144px));
+  --north-fan-scale: 0.56;
+  --seat-fan-width: 220px;
+  --north-row-top: calc(var(--north-fan-top) + 94px);
+  --table-top: calc(var(--north-row-top) + 66px);
+  --side-row-width: min(206px, calc((var(--canvas-width) - var(--safe-left) - var(--safe-right)) / 4));
+  --side-fan-top: 772px;
+  --call-tail-size: 16px;
+  --replay-callout-gap: 12px;
+  --replay-call-rail-width: calc((var(--canvas-width) - var(--safe-left) - var(--safe-right)
+    - var(--seat-fan-width)) / 2 + var(--seat-lane-gap));
+  --hand-depth: 324px;
+  --seat-pill-height: 64px;
+  --viewer-pill-hand-gap: 14px;
+  --prompt-offset: 106px;
+  --viewer-reveal-offset: 86px;
+  --hand-top: calc(100% - var(--safe-bottom) - var(--hand-depth));
+  --viewer-pill-top: calc(var(--hand-top) - var(--seat-pill-height) - var(--viewer-pill-hand-gap));
+  --prompt-top: calc(var(--hand-top) - var(--prompt-offset));
+  --viewer-reveal-bottom: calc(var(--hand-top) - var(--viewer-reveal-offset));
+  /* Leave the east seat row clear even when the viewer name wraps. */
+  --reveal-center-shift: 52px;
+  --seat-lane-gap: 16px;
+  --answer-card-width: 96px;
+  --answer-panel-padding: 24px;
+  --answer-panel-border: 2px;
+  --answer-panel-width: calc(var(--answer-card-width) + 2 * (var(--answer-panel-padding) + var(--answer-panel-border)));
+  --reveal-pill-max-width: calc(var(--canvas-width) - var(--safe-left) - var(--safe-right)
+    + 2 * (var(--reveal-center-shift) - var(--side-row-width) - var(--seat-lane-gap) - var(--answer-panel-width) - 12px));
+  /* Allow for the widest card's rotated corners and translated center. */
+  --hand-fan-span: calc(var(--canvas-width) - 2 * max(var(--safe-left), var(--safe-right)) - 248px);
   overflow: hidden;
   color: var(--mj-sand);
   font-family: NotoSansArabic, Arial, sans-serif;
   background: radial-gradient(ellipse 80% 55% at 50% 46%, var(--mj-w1) 0%, var(--mj-w2) 48%, var(--mj-w3) 100%);
+}
+
+.canvas.has-research-notice {
+  --hud-top: calc(var(--safe-top) + var(--notice-height) + 28px);
 }
 
 .canvas b,
@@ -86,14 +129,14 @@
   left: 40px;
 }
 
-/* ---- Top bar (plaque default): x 72-1008, y 192-320, grid 1fr | 168 | 1fr ---- */
+/* ---- Top bar (plaque default), grid 1fr | 168 | 1fr ---- */
 .broadcast-hud {
   position: absolute;
   z-index: 50;
-  top: 192px;
-  left: 72px;
-  width: 936px;
-  height: 128px;
+  top: var(--hud-top);
+  right: var(--safe-right);
+  left: var(--safe-left);
+  height: var(--hud-height);
   display: grid;
   grid-template-columns: minmax(0, 1fr) 168px minmax(0, 1fr);
   align-items: center;
@@ -380,7 +423,7 @@
 
 /* HUD: slim (96px tall, no bars, smaller medallion). */
 .hud-slim {
-  top: 200px;
+  top: calc(var(--hud-top) + 8px);
   height: 96px;
   grid-template-columns: minmax(0, 1fr) 128px minmax(0, 1fr);
 }
@@ -473,32 +516,32 @@
   z-index: 30;
   top: 0;
   left: 0;
-  width: 0;
+  width: 100%;
   height: 0;
 }
 
 .fan {
   position: absolute;
-  width: 220px;
+  width: var(--seat-fan-width);
   height: 136px;
 }
 
 .backs-north {
-  top: 380px;
-  left: 430px;
-  transform: rotate(180deg);
+  top: calc(var(--north-fan-top) - 26px);
+  left: calc(50% - var(--seat-fan-width) / 2);
+  transform: rotate(180deg) scale(var(--north-fan-scale));
 }
 
 .backs-west {
-  top: 770px;
+  top: var(--side-fan-top);
   left: 40px;
-  transform: rotate(90deg);
+  transform: rotate(90deg) scale(0.88);
 }
 
 .backs-east {
-  top: 770px;
+  top: var(--side-fan-top);
   left: 820px;
-  transform: rotate(-90deg);
+  transform: rotate(-90deg) scale(0.88);
 }
 
 .fan .back {
@@ -515,33 +558,54 @@
 }
 
 .row-north {
-  top: 474px;
+  top: var(--north-row-top);
   left: 0;
   width: 1080px;
 }
 
 .row-west {
-  top: 900px;
-  left: 72px;
-  width: 208px;
+  left: var(--safe-left);
 }
 
 .row-east {
-  top: 900px;
-  left: 800px;
-  width: 208px;
+  right: var(--safe-right);
+}
+
+.row-west,
+.row-east {
+  top: calc(var(--side-fan-top) + 180px);
+  width: var(--side-row-width);
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.seat-dock :is(.row-west, .row-east) .seat {
+  max-width: 100%;
+  height: auto;
+  min-height: 64px;
+}
+
+.seat-dock :is(.row-west, .row-east) .name {
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.seat-dock :is(.row-west, .row-east) .count {
+  flex: none;
 }
 
 .row-south {
   z-index: 45;
-  top: 1234px;
+  top: var(--viewer-pill-top);
   left: 0;
   width: 1080px;
 }
 
 .seat {
   display: flex;
-  height: 64px;
+  height: var(--seat-pill-height);
   align-items: center;
   gap: 12px;
   padding: 6px 6px 6px 24px;
@@ -587,24 +651,43 @@
   z-index: 31;
   display: flex;
   justify-content: center;
-  gap: 8px;
+  gap: 12px;
 }
 
-.tags-west {
-  top: 976px;
-  left: 72px;
-  width: 208px;
+:is(.row-west, .row-east) .seat-tags {
+  max-width: 100%;
+  flex-direction: column;
+  align-items: center;
 }
 
-.tags-east {
-  top: 976px;
-  left: 800px;
-  width: 208px;
+:is(.row-west, .row-east) .tag {
+  max-width: 100%;
+  height: auto;
+  min-height: 40px;
+  padding: 0 12px;
+  white-space: normal;
 }
 
-/* The tilted purchase card extends 16px above the badge row. */
-.tags-east > .tag.buyer:has(.pcard) {
-  margin-top: 8px;
+:is(.row-west, .row-east) .tag.buyer:has(.pcard) {
+  padding-block: 4px;
+}
+
+:is(.row-west, .row-east) .pcard {
+  flex: none;
+  margin: 0;
+}
+
+.replay-project-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--replay-callout-gap);
+  width: 100%;
+}
+
+.row-east .replay-project-stack,
+.south-callouts .replay-project-stack {
+  align-items: flex-end;
 }
 
 /* North and south side items sit in a lane around an invisible copy of the name pill,
@@ -612,39 +695,49 @@
 .seat-lane {
   position: absolute;
   z-index: 60;
-  left: 0;
+  right: var(--safe-right);
+  left: var(--safe-left);
   display: grid;
-  width: 1080px;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
-  column-gap: 16px;
+  column-gap: var(--seat-lane-gap);
   pointer-events: none;
 }
 
 .lane-north {
-  top: 474px;
+  top: var(--north-row-top);
   grid-template-rows: 64px;
 }
 
 .lane-south {
   z-index: 31;
-  top: 1180px;
+  top: calc(var(--viewer-reveal-bottom) - 40px);
   grid-template-rows: 40px;
 }
 
-/* The play prompt starts at y 1200. Leave room above it for the tilted card. */
+/* Leave room above the play prompt for the tilted card. */
 .lane-south.is-play-prompt {
-  top: 1140px;
+  top: calc(var(--prompt-top) - 82px);
 }
 
-/* Answer-only reveal: tags, name pill and choice badge share the lane bottom (y 1220),
+/* Answer-only reveal: tags, name pill and choice badge share the lane bottom,
    badge beside the pill (column gap), all clear of the raised card below. */
 .lane-south.is-reveal {
   z-index: 55;
+  right: calc(var(--safe-right) + 2 * var(--reveal-center-shift));
 }
 
 .lane-south.is-reveal .lane-end {
   align-self: end;
+}
+
+.lane-south .lane-start {
+  max-width: 100%;
+}
+
+.lane-south .seat-tags {
+  flex-wrap: wrap;
+  justify-content: flex-start;
 }
 
 .seat-lane .reveal-reason {
@@ -654,17 +747,59 @@
 }
 
 .row-south.is-reveal {
-  top: 1156px;
+  top: calc(var(--viewer-reveal-bottom) - var(--seat-pill-height));
+  left: var(--safe-left);
+  right: calc(var(--safe-right) + 2 * var(--reveal-center-shift));
+  width: auto;
 }
 
-/* Tray bottom meets the pill-row bottom (y 538): top lands near the design's 420. */
+:is(.lane-south, .row-south).is-reveal .seat {
+  max-width: var(--reveal-pill-max-width);
+}
+
+:is(.lane-south, .row-south).is-reveal .name,
+.canvas:has(.lane-north .ptray) :is(.lane-north, .row-north) .name {
+  display: -webkit-box;
+  overflow: hidden;
+  line-height: 1;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+:is(.lane-south, .row-south).is-reveal .count,
+.canvas:has(.lane-north .ptray) :is(.lane-north, .row-north) .count {
+  flex: none;
+}
+
+.canvas:has(.lane-north .ptray) :is(.lane-north, .row-north) .seat {
+  max-width: var(--seat-fan-width);
+}
+
+/* The project stack ends at the pill row, across from the replay calls. */
 .lane-north .ptray {
+  --tray-lane-width: 100cqi;
+  max-width: 100%;
+}
+
+.lane-north .lane-end:has(> .replay-project-stack) {
   align-self: end;
+  width: 100%;
+  container-type: inline-size;
+}
+
+.lane-north .replay-project-stack {
+  align-items: flex-end;
 }
 
 .lane-spacer {
   height: 0;
   visibility: hidden;
+}
+
+.lane-north .lane-spacer {
+  min-width: var(--seat-fan-width);
 }
 
 .lane-side {
@@ -683,8 +818,8 @@
 
 .seat-lane .seat-tags,
 .seat-lane .call,
-.seat-lane .ptray,
-.seat-lane .project-badge {
+.replay-project-stack > :is(.ptray, .project-badge),
+:is(.row-west, .row-east) .seat-tags {
   position: relative;
   inset: auto;
   transform: none;
@@ -722,14 +857,14 @@
   transform: rotate(-6deg);
 }
 
-/* ---- Rug table x 150-930, y 540-1230; centre (540, 885) ---- */
+/* ---- Rug table ---- */
 .play-table {
   position: absolute;
   z-index: 10;
-  top: 540px;
+  top: var(--table-top);
+  bottom: calc(100% - var(--prompt-top) - 30px);
   left: 150px;
   width: 780px;
-  height: 690px;
   overflow: hidden;
 }
 
@@ -737,13 +872,17 @@
   position: absolute;
   top: 0;
   left: 0;
+  width: 100%;
+  height: 100%;
   filter: drop-shadow(0 26px 30px rgba(0, 0, 0, 0.55));
 }
 
 .watermark {
   position: absolute;
-  top: 102px;
+  top: calc(100% * 102 / 690);
   left: 82px;
+  width: 616px;
+  height: calc(100% * 486 / 690);
 }
 
 .trick-zone {
@@ -757,10 +896,10 @@
 
 .played {
   position: absolute;
-  top: 50%;
+  top: 46%;
   left: 50%;
-  width: 208px;
-  height: 291px;
+  width: 176px;
+  height: 246px;
   border-radius: 12px;
   box-shadow: 0 16px 28px rgba(0, 0, 0, 0.5);
   transform: translate(-50%, -50%);
@@ -768,6 +907,9 @@
 
 .motion-card {
   z-index: 12;
+  top: 50%;
+  width: 208px;
+  height: 291px;
 }
 
 .is-trick-winner {
@@ -780,6 +922,7 @@
 .setup-deck {
   position: absolute;
   inset: 0;
+  top: -44px;
 }
 
 .deck {
@@ -801,6 +944,7 @@
 
 /* ---- Call speech bubbles ---- */
 .call {
+  --call-card-width: 40px;
   position: absolute;
   z-index: 60;
   display: inline-flex;
@@ -819,8 +963,8 @@
 
 .call::after {
   position: absolute;
-  width: 16px;
-  height: 16px;
+  width: var(--call-tail-size);
+  height: var(--call-tail-size);
   border: inherit;
   background: inherit;
   content: "";
@@ -889,7 +1033,17 @@
   padding: 4px 26px 8px;
   border-color: var(--mj-team-us);
   font-size: 38px;
+  max-width: 100%;
+  white-space: normal;
   box-shadow: 0 0 0 5px color-mix(in srgb, var(--mj-team-us) 30%, transparent), 0 12px 26px rgba(0, 0, 0, 0.45);
+}
+
+.project-call-labels {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0 12px;
+  font-size: 22px;
 }
 
 .call-proj small {
@@ -910,7 +1064,7 @@
 }
 
 .call .pcard {
-  width: 40px;
+  width: var(--call-card-width);
   height: 56px;
   margin: 0;
   border-radius: 4px;
@@ -920,6 +1074,16 @@
 .minis {
   display: flex;
   gap: 6px;
+}
+
+.replay-call-stack .call-baloot .minis {
+  direction: ltr;
+  gap: 0;
+}
+
+.replay-call-stack .call-baloot .pcard + .pcard {
+  /* Keep the full-size faces and expose both indices within the call rails. */
+  margin-inline-start: calc(var(--call-card-width) / -2);
 }
 
 .chip {
@@ -935,49 +1099,108 @@
   line-height: 1;
 }
 
-/* Bubble placement: next to the player, tail pointing at them, never over table cards. */
-.call-at-north.call-setup {
-  top: 482px;
-  left: 628px;
+/* Standalone bubbles use canvas coordinates. Seat rows and lanes position their own bubbles. */
+.call-layer > :is(.call-at-west, .call-at-east) {
+  top: calc(var(--table-top) + 24px);
 }
 
-.call-at-north.call-play {
-  top: 452px;
-  left: 628px;
+.call-layer > .call-at-west {
+  left: calc(var(--safe-left) + var(--side-row-width) + 12px);
 }
 
-.call-at-west.call-setup {
-  top: 896px;
-  left: 298px;
+.call-layer > .call-at-east {
+  right: calc(var(--safe-right) + var(--side-row-width) + 12px);
 }
 
-.call-at-east.call-setup {
-  top: 884px;
-  right: 290px;
-}
-
-.call-at-west.call-play {
-  top: 1040px;
-  left: 76px;
-}
-
-.call-at-east.call-play {
-  top: 1040px;
-  right: 76px;
-}
-
-.call-at-south.call-setup {
-  bottom: 713px;
-  left: 540px;
+.call-layer > .call-at-south.call-setup {
+  /* Reserve room for the tail below the bubble as well as the pill gap. */
+  bottom: calc(100% - var(--viewer-pill-top) + var(--viewer-pill-hand-gap) + var(--call-tail-size));
+  left: calc(50% + 56px);
   transform: translateX(-50%);
 }
 
-.call-at-south.call-play {
-  bottom: 713px;
-  left: 664px;
+.replay-call-stack {
+  position: absolute;
+  z-index: 41;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--replay-callout-gap);
 }
 
-.call-at-north::after,
+.replay-call-stack > .call {
+  position: relative;
+  flex: none;
+}
+
+.replay-calls-north,
+.replay-calls-west {
+  left: var(--safe-left);
+  justify-content: flex-end;
+}
+
+.replay-calls-east {
+  right: var(--safe-right);
+}
+
+.replay-calls-north {
+  top: calc(var(--hud-top) + var(--hud-height) + var(--replay-callout-gap));
+}
+
+.canvas:has(.replay-calls-north) .lane-north .lane-start {
+  translate: 0 var(--replay-callout-gap);
+}
+
+/* The side bubbles sit between the north row and the two side fans. */
+.replay-calls-west,
+.replay-calls-east {
+  top: calc(var(--north-row-top) + var(--seat-pill-height) + var(--seat-lane-gap) + var(--replay-callout-gap));
+}
+
+.replay-call-stack:not(.replay-calls-south) {
+  width: var(--replay-call-rail-width);
+}
+
+/* The viewer's callouts flank the hand below the decision controls. */
+.south-callouts {
+  --south-callouts-hand-offset: 132px;
+  position: absolute;
+  z-index: 41;
+  top: calc(var(--hand-top) + var(--south-callouts-hand-offset));
+  right: var(--safe-right);
+  bottom: var(--safe-bottom);
+  left: var(--safe-left);
+}
+
+.replay-calls-south {
+  inset: 0 auto auto 0;
+  width: var(--side-row-width);
+  flex-direction: column;
+  padding-bottom: var(--call-tail-size);
+}
+
+.replay-calls-south > .call {
+  max-width: 100%;
+}
+
+.south-callouts .replay-project-stack {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: var(--side-row-width);
+}
+
+.replay-calls-south,
+.south-callouts .replay-project-stack {
+  /* Keep each stack's own bottom inside the inset, including the last bubble's tail. */
+  transform: translateY(min(0px, calc(var(--hand-depth) - var(--south-callouts-hand-offset) - 100%)));
+}
+
+.canvas:has(.south-callouts, :is(.row-west, .row-east) .ptray) {
+  --hand-fan-span: calc(var(--canvas-width)
+    - 2 * (max(var(--safe-left), var(--safe-right)) + var(--side-row-width) + 12px) - 248px);
+}
+
+.call-at-north.call-setup::after,
 .call-at-west.call-setup::after {
   top: calc(50% - 11px);
   left: -11px;
@@ -985,7 +1208,7 @@
   border-right: 0;
 }
 
-.call-at-east.call-setup::after {
+:is(.call-at-east.call-setup, .call-at-north.call-play)::after {
   top: calc(50% - 11px);
   right: -11px;
   border-bottom: 0;
@@ -994,7 +1217,7 @@
 
 .call-at-west.call-play::after,
 .call-at-east.call-play::after {
-  top: -11px;
+  top: -6px;
   left: calc(50% - 11px);
   border-right: 0;
   border-bottom: 0;
@@ -1015,47 +1238,68 @@
 }
 
 .ptray {
+  --tray-lane-width: var(--side-row-width);
+  --tray-group-gap: 12px;
+  --tray-card-gap: 6px;
+  --tray-padding-inline: 10px;
+  --tray-border-width: 2px;
+  --tray-card-width: 56px;
+  --tray-card-height: 78.75px;
+  --tray-max-step: calc(var(--tray-card-width) + var(--tray-card-gap));
   display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px 10px 18px;
-  border: 2px solid var(--mj-team-us);
+  flex-wrap: wrap;
+  width: min(var(--tray-lane-width), calc(var(--tray-cards) * var(--tray-card-width)
+    + (var(--tray-cards) - var(--tray-groups)) * var(--tray-card-gap)
+    + (var(--tray-groups) - 1) * var(--tray-group-gap)
+    + 2 * (var(--tray-padding-inline) + var(--tray-border-width))));
+  align-items: start;
+  justify-content: center;
+  gap: var(--tray-group-gap);
+  padding: 4px var(--tray-padding-inline);
+  border: var(--tray-border-width) solid var(--mj-team-us);
   border-radius: 18px;
   background: color-mix(in srgb, var(--mj-tile) 90%, transparent);
   box-shadow: 0 0 30px color-mix(in srgb, var(--mj-team-us) 35%, transparent), 0 12px 26px rgba(0, 0, 0, 0.5);
 }
 
-.ptray-label {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  line-height: 1.2;
+.ptray-group {
+  display: grid;
+  /* Wrap at half a card per step, then share each row's space by its number of steps. */
+  flex: var(--tray-steps) 0 calc(var(--tray-card-width) * (1 + var(--tray-steps) / 2));
+  max-width: calc(var(--tray-card-width) + var(--tray-steps) * var(--tray-max-step));
+  min-width: 0;
+  container-type: inline-size;
+  justify-items: center;
+  gap: 4px;
 }
 
-.ptray-label small {
-  color: var(--mj-muted);
-  font-size: 15px;
+.ptray-label {
+  font-size: 18px;
+  line-height: 20px;
+  white-space: nowrap;
 }
 
 .ptray-label b {
   color: var(--mj-team-us-text);
-  font-size: 32px;
 }
 
 .ptray-cards {
+  --tray-card-step: min(var(--tray-max-step), calc((100cqi - var(--tray-card-width)) / max(1, var(--tray-steps))));
   display: flex;
-  gap: 10px;
+  direction: ltr;
 }
 
 .tray-card {
-  width: 64px;
-  height: 90px;
+  width: var(--tray-card-width);
+  height: var(--tray-card-height);
+  flex: none;
+  object-fit: contain;
   border-radius: 6px;
   box-shadow: 0 4px 10px rgba(0, 0, 0, 0.4);
 }
 
-.ptray.is-dense .tray-card + .tray-card {
-  margin-right: -40px;
+.tray-card + .tray-card {
+  margin-inline-start: calc(var(--tray-card-step) - var(--tray-card-width));
 }
 
 .tray-at-north {
@@ -1070,11 +1314,6 @@
 
 .tray-at-east {
   top: 1040px;
-  right: 72px;
-}
-
-.tray-at-south {
-  bottom: 713px;
   right: 72px;
 }
 
@@ -1113,7 +1352,7 @@
 .decision-prompt {
   position: absolute;
   z-index: 55;
-  top: 1200px;
+  top: var(--prompt-top);
   left: 0;
   display: flex;
   width: 1080px;
@@ -1175,9 +1414,9 @@
 .decision-choices {
   position: absolute;
   bottom: calc(100% + 16px);
-  left: 72px;
+  right: var(--safe-right);
+  left: var(--safe-left);
   display: flex;
-  width: 936px;
   flex-wrap: wrap;
   justify-content: center;
   gap: 12px;
@@ -1213,7 +1452,7 @@
 .reason {
   width: 780px;
   overflow: hidden;
-  border: 2px solid var(--mj-brass);
+  border: var(--answer-panel-border) solid var(--mj-brass);
   border-radius: 24px;
   background: var(--mj-sand);
   color: var(--mj-ink-warm);
@@ -1240,12 +1479,12 @@
   display: flex;
   align-items: center;
   gap: 20px;
-  padding: 14px 24px 16px;
+  padding: 14px var(--answer-panel-padding) 16px;
 }
 
 .pick {
   display: flex;
-  width: 96px;
+  width: var(--answer-card-width);
   height: 100px;
   flex: none;
   flex-direction: column;
@@ -1374,7 +1613,7 @@
   color: var(--mj-team-them-text);
 }
 
-/* ---- South: social handles and the hand (212x297, y 1306-1604) ---- */
+/* ---- South: social handles and the hand ---- */
 .social {
   position: absolute;
   z-index: 9;
@@ -1408,7 +1647,7 @@
 .observer-hand {
   position: absolute;
   z-index: 40;
-  top: 1306px;
+  top: var(--hand-top);
   left: 0;
   width: 1080px;
   height: 300px;
@@ -1471,14 +1710,23 @@
   left: 40px;
   display: flex;
   width: 1000px;
-  height: 116px;
+  height: var(--notice-height);
   align-items: center;
   gap: 20px;
-  padding: 0 30px;
+  padding-block: 0;
+  padding-inline: 30px;
   border-radius: 22px;
   background: var(--mj-research-red);
   color: var(--mj-white);
   box-shadow: 0 0 0 4px var(--mj-white), 0 14px 30px rgba(0, 0, 0, 0.55);
+}
+
+.rhead.research-notice {
+  top: var(--safe-top);
+  right: var(--safe-right);
+  left: var(--safe-left);
+  width: auto;
+  box-shadow: inset 0 0 0 4px var(--mj-white), 0 14px 30px rgba(0, 0, 0, 0.55);
 }
 
 .rhead-icon {

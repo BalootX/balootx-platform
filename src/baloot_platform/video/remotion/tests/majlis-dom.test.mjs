@@ -47,7 +47,7 @@ const palette = Object.fromEntries(majlisPaletteTokens.map((token, index) => [to
 const localizations = new Proxy({}, {get: (_, key) => (typeof key === "string" ? `L(${key})` : undefined)});
 const bundle = (overrides = {}) => ({
   exportPreset: "decision_clip",
-  render: {fps: 30},
+  render: {width: 1080, height: 1920, fps: 30},
   identity: {gameSerial: "BLT-9646-44A0-AA14-ACC8", sceneId: "q", enrollmentUri: "balootx://g/BLT", players: {north: "N", west: "W", east: "E", south: "S"}},
   localizations,
   audioCues: [],
@@ -166,7 +166,9 @@ const researchNoticeBundle = (noticeStrings = {}) => {
 
 test("research notice: one approved line in the header band with a red code box and no audit marks", () => {
   const value = researchNoticeBundle();
+  value.presentation.safe_areas = {top_px: 190, right_px: 82, bottom_px: 310, left_px: 76};
   const html = render(value);
+  assert.match(html, /class="canvas majlis has-research-notice"[^>]*style="[^"]*--safe-top:190px;--safe-right:82px;--safe-bottom:310px;--safe-left:76px/);
   assert.match(html, /class="rhead research-notice" role="note"><span class="rhead-icon" aria-hidden="true">!<\/span>/);
   const lines = [...html.matchAll(/<span class="rhead-text"><span class="notice-sentence" dir="rtl">([^<]*)<\/span><\/span>/g)];
   assert.deepEqual(lines.map((line) => line[1]), [approvedNotice]);
@@ -295,37 +297,60 @@ const rule = (selector) => {
   assert.ok(match, selector);
   return match[1];
 };
-const px = (selector, property) => Number(rule(selector).match(new RegExp(`(?:^|[;\\s])${property}:\\s*(-?\\d+)px`))[1]);
+const px = (selector, property) => Number(rule(selector).match(new RegExp(`(?:^|[;\\s])${property}:\\s*(-?\\d+(?:\\.\\d+)?)px`))[1]);
 
 test("reveal: choice badge, name pills and the raised card keep a 12 px gap at every seat", () => {
   const MIN_GAP = 12;
-  const W = 1080;
+  const value = bundle();
+  const {width: W, height: H} = value.render;
   // Separation of two boxes: positive when apart on either axis, negative when they intersect.
   const gap = (a, b) => Math.max(b.x0 - a.x1, a.x0 - b.x1, b.y0 - a.y1, a.y0 - b.y1);
   const box = (x0, y0, w, h) => ({x0, y0, x1: x0 + w, y1: y0 + h});
   // Global border-box sizing: the pill is exactly .seat height tall.
   assert.match(css, /^[\s\S]*?\* \{\s*box-sizing: border-box;/);
-  const seatHeight = px(".seat", "height");
+  assert.match(rule(".seat"), /height: var\(--seat-pill-height\)/);
+  const seatHeight = px(".canvas", "--seat-pill-height");
   const [, padRight, , padLeft] = rule(".seat").match(/padding:\s*(\d+)px (\d+)px (\d+)px (\d+)px/).slice(1).map(Number);
   const seatChrome = 2 * px(".seat", "border") + padLeft + padRight + px(".count", "width") + px(".seat", "gap");
   // Badge: answer-only panel = border + band + body padding + pick box.
-  const border = px(".reason", "border");
-  const [bodyTop, bodySide, bodyBottom] = rule(".reason-body").match(/padding:\s*(\d+)px (\d+)px (\d+)px/).slice(1).map(Number);
-  const badgeW = 2 * border + 2 * bodySide + px(".pick", "width");
+  const border = px(".canvas", "--answer-panel-border");
+  const bodySide = px(".canvas", "--answer-panel-padding");
+  const [bodyTop, bodyBottom] = rule(".reason-body").match(/padding:\s*(\d+)px var\(--answer-panel-padding\) (\d+)px/).slice(1).map(Number);
+  assert.match(rule(".reason"), /border: var\(--answer-panel-border\)/);
+  assert.match(rule(".pick"), /width: var\(--answer-card-width\)/);
+  const badgeW = 2 * border + 2 * bodySide + px(".canvas", "--answer-card-width");
   const badgeH = 2 * border + px(".reason-band", "height") + bodyTop + bodyBottom + px(".pick", "height");
-  const laneBottom = px(".lane-south", "top") + Number(rule(".lane-south").match(/grid-template-rows:\s*(\d+)px/)[1]);
-  const laneGap = px(".seat-lane", "column-gap");
+  const handTop = H - px(".canvas", "--safe-bottom") - px(".canvas", "--hand-depth");
+  const laneBottom = handTop - px(".canvas", "--viewer-reveal-offset");
+  const laneGap = px(".canvas", "--seat-lane-gap");
+  assert.match(rule(".seat-lane"), /column-gap: var\(--seat-lane-gap\)/);
+  const southPillOffset = px(".canvas", rule(".row-south.is-reveal")
+    .match(/top: calc\(var\(--viewer-reveal-bottom\) - var\((--[\w-]+)\)\)/)[1]);
+  assert.match(rule(".row-north"), /top: var\(--north-row-top\)/);
+  const safeTop = px(".canvas", "--safe-top");
+  const hudTop = safeTop + Number(rule(".canvas").match(/--hud-top: calc\(var\(--safe-top\) \+ (\d+)px\)/)[1]);
+  const [fanInset, fanHudOffset] = rule(".canvas")
+    .match(/--north-fan-top: max\(calc\(var\(--safe-top\) \+ (\d+)px\), calc\(var\(--hud-top\) \+ (\d+)px\)\)/)
+    .slice(1).map(Number);
+  const northPillTop = Math.max(safeTop + fanInset, hudTop + fanHudOffset)
+    + Number(rule(".canvas").match(/--north-row-top: calc\(var\(--north-fan-top\) \+ (\d+)px\)/)[1]);
+  const sideRowTop = px(".canvas", "--side-fan-top")
+    + Number(rule(".row-west,\n.row-east").match(/top: calc\(var\(--side-fan-top\) \+ (\d+)px\)/)[1]);
+  const laneHeight = px(".lane-south", "grid-template-rows");
+  const laneTopOffset = Number(rule(".lane-south").match(/top: calc\(var\(--viewer-reveal-bottom\) - (\d+)px\)/)[1]);
+  const revealShift = px(".canvas", "--reveal-center-shift");
+  for (const selector of [".row-south.is-reveal", ".lane-south.is-reveal"]) {
+    assert.match(rule(selector), /right: calc\(var\(--safe-right\) \+ 2 \* var\(--reveal-center-shift\)\)/);
+  }
   assert.match(rule(".lane-south.is-reveal .lane-end"), /align-self:\s*end/);
   assert.match(rule(".lane-end"), /justify-self:\s*start/);
   assert.match(rule(".seat-lane .reveal-reason"), /position:\s*relative/);
   assert.ok(laneGap >= MIN_GAP, `lane column gap ${laneGap}`);
   // The raised hand card (pre-rotation size and raise come from CSS and the rendered transform).
-  const handTop = px(".observer-hand", "top");
   const cardLeft = px(".observer-hand .card", "left");
   const cardW = px(".observer-hand .card", "width");
   const cardH = px(".observer-hand .card", "height");
 
-  const value = bundle();
   // The geometry case models the production answer-only reveal layout.
   value.presentation.presentation.show_justification_text = false;
   value.identity.players.south = "South Example";
@@ -339,7 +364,12 @@ test("reveal: choice badge, name pills and the raised card keep a 12 px gap at e
     assert.match(html, /class="viewer-identity seat-row row-south is-reveal"/);
     const style = html.match(/<img class="card [^"]*is-recommended[^"]*"[^>]*style="([^"]*)"/)?.[1];
     assert.ok(style, `raised card for ${code}`);
-    const [shift, angle, raise] = style.match(/translateX\((-?[\d.]+)px\) rotate\((-?[\d.]+)deg\) translateY\((-?[\d.]+)px\)/).slice(1).map(Number);
+    const [offset, maxSpacing, fanDivisor, angle, raise] = style
+      .match(/translateX\(calc\((-?[\d.]+) \* min\((\d+)px, var\(--hand-fan-span\) \/ (\d+)\)\)\) rotate\((-?[\d.]+)deg\) translateY\((-?[\d.]+)px\)/)
+      .slice(1).map(Number);
+    const sideInset = px(".canvas", "--safe-left");
+    const fanSpan = W - 2 * sideInset - Number(rule(".canvas").match(/--hand-fan-span:.* - (\d+)px/)[1]);
+    const shift = offset * Math.min(maxSpacing, fanSpan / fanDivisor);
     assert.ok(raise < 0, "the card is raised");
     const theta = Math.abs(angle) * Math.PI / 180;
     const rotW = cardW * Math.cos(theta) + cardH * Math.sin(theta);
@@ -351,20 +381,25 @@ test("reveal: choice badge, name pills and the raised card keep a 12 px gap at e
     for (const nameWidth of [40, 160, 420]) {
       const pillW = seatChrome + nameWidth;
       const pill = (centerX, top) => box(centerX - pillW / 2, top, pillW, seatHeight);
-      const southPill = pill(W / 2, px(".row-south.is-reveal", "top"));
-      const badge = box(W / 2 + pillW / 2 + laneGap, laneBottom - badgeH, badgeW, badgeH);
+      const sideRowWidth = Number(rule(".canvas").match(/--side-row-width: min\((\d+)px/)[1]);
+      const revealCenter = W / 2 - revealShift;
+      const revealPillWidth = Math.min(pillW, 2 * (W - sideInset - sideRowWidth - revealCenter - laneGap - badgeW - MIN_GAP));
+      const southPill = box(revealCenter - revealPillWidth / 2, laneBottom - southPillOffset, revealPillWidth, seatHeight);
+      const badge = box(southPill.x1 + laneGap, laneBottom - laneTopOffset + laneHeight - badgeH, badgeW, badgeH);
+      const sidePillWidth = Math.min(sideRowWidth, pillW);
+      const sidePillHeight = Math.max(seatHeight, Math.ceil(nameWidth / (sideRowWidth - seatChrome)) * 36 + 16);
       const pills = {
         south: southPill,
-        north: pill(W / 2, px(".row-north", "top")),
-        west: pill(px(".row-west", "left") + px(".row-west", "width") / 2, px(".row-west", "top")),
-        east: pill(px(".row-east", "left") + px(".row-east", "width") / 2, px(".row-east", "top")),
+        north: pill(W / 2, northPillTop),
+        west: box(sideInset + (sideRowWidth - sidePillWidth) / 2, sideRowTop, sidePillWidth, sidePillHeight),
+        east: box(W - sideInset - (sideRowWidth + sidePillWidth) / 2, sideRowTop, sidePillWidth, sidePillHeight),
       };
       for (const [seat, seatPill] of Object.entries(pills)) {
         assert.ok(gap(badge, seatPill) >= MIN_GAP, `${code} name ${nameWidth}: badge vs ${seat} pill gap ${gap(badge, seatPill)}`);
       }
       assert.ok(gap(badge, raised) >= MIN_GAP, `${code} name ${nameWidth}: badge vs raised card gap ${gap(badge, raised)}`);
       assert.ok(gap(southPill, raised) >= MIN_GAP, `${code} name ${nameWidth}: pill vs raised card gap ${gap(southPill, raised)}`);
-      assert.equal(southPill.y1, laneBottom, "pill and badge share the lane bottom");
+      assert.equal(southPill.y1, badge.y1, "pill and badge share the lane bottom");
     }
   }
 });
@@ -385,24 +420,30 @@ test("play prompts and east name pills have clearance from role tags", () => {
   const theta = Number(rule(".pcard").match(/rotate\((-?\d+)deg\)/)[1]) * Math.PI / 180;
   const cardHalfHeight = (px(".pcard", "height") * Math.cos(theta) + px(".pcard", "width") * Math.abs(Math.sin(theta))) / 2;
   const tagHalfHeight = px(".tag", "height") / 2;
-  const southBottom = px(".lane-south.is-play-prompt", "top") + tagHalfHeight + cardHalfHeight;
-  assert.ok(southBottom < px(".decision-prompt", "top"), "south purchase card stays above the prompt");
-  const eastTop = px(".tags-east", "top") + px(".tags-east > .tag.buyer:has(.pcard)", "margin-top") + tagHalfHeight - cardHalfHeight;
-  assert.ok(eastTop > px(".row-east", "top") + px(".seat", "height"), "east purchase card stays below the name");
+  const offset = Number(rule(".lane-south.is-play-prompt").match(/top: calc\(var\(--prompt-top\) - (\d+)px\)/)[1]);
+  assert.ok(tagHalfHeight + cardHalfHeight < offset, "south purchase card stays above the prompt");
+  const sideRowGap = px(".row-west,\n.row-east", "gap");
+  const buyerPadding = px(":is(.row-west, .row-east) .tag.buyer:has(.pcard)", "padding-block");
+  assert.match(rule(":is(.row-west, .row-east) .pcard"), /margin: 0;/);
+  const eastPurchaseGap = sideRowGap + buyerPadding + px(".pcard", "height") / 2 - cardHalfHeight;
+  assert.ok(eastPurchaseGap > 0, "east purchase card stays below the name");
 });
 
 test("north tray meets the pill-row bottom", () => {
-  assert.match(rule(".lane-north .ptray"), /align-self:\s*end/);
-  const laneTop = Number(rule(".lane-north").match(/top:\s*(\d+)px/)[1]);
-  const rowHeight = Number(rule(".lane-north").match(/grid-template-rows:\s*(\d+)px/)[1]);
-  const tray = rule(".ptray");
-  const [padTop, , padBottom] = tray.match(/padding:\s*(\d+)px (\d+)px (\d+)px/).slice(1).map(Number);
-  const border = Number(tray.match(/border:\s*(\d+)px/)[1]);
-  const cardHeight = Number(rule(".tray-card").match(/height:\s*(\d+)px/)[1]);
-  const bottom = laneTop + rowHeight;
-  const top = bottom - (padTop + padBottom + 2 * border + cardHeight);
-  assert.ok(bottom <= 540, `tray bottom ${bottom} must stay above the rug top 540`);
-  assert.ok(Math.abs(top - 420) <= 5, `tray top ${top} should sit near the design's 420`);
+  assert.match(rule(".lane-north .lane-end:has(> .replay-project-stack)"), /align-self:\s*end/);
+  assert.match(rule(".lane-north"), /top:\s*var\(--north-row-top\)/);
+  assert.match(rule(".row-north"), /top:\s*var\(--north-row-top\)/);
+  assert.match(rule(".play-table"), /top:\s*var\(--table-top\)/);
+  const rowHeight = px(".lane-north", "grid-template-rows");
+  const tableGap = Number(rule(".canvas").match(/--table-top: calc\(var\(--north-row-top\) \+ (\d+)px\)/)[1]);
+  assert.ok(rowHeight <= tableGap, "tray bottom stays above the rug");
+  const padding = Number(rule(".ptray").match(/padding:\s*(\d+)px var\(--tray-padding-inline\)/)[1]);
+  assert.match(rule(".ptray"), /border: var\(--tray-border-width\)/);
+  assert.match(rule(".tray-card"), /height: var\(--tray-card-height\)/);
+  const trayHeight = 2 * (padding + px(".ptray", "--tray-border-width"))
+    + px(".ptray", "--tray-card-height")
+    + px(".ptray-label", "line-height") + px(".ptray-group", "gap");
+  assert.ok(Math.abs(rowHeight - trayHeight + 54) <= 5, "tray top stays near its designed offset from the north row");
 });
 
 async function isolateLayoutGate(t) {
@@ -420,7 +461,11 @@ async function isolateLayoutGate(t) {
 test("the calibration table qualifies exact red notice checkpoints and excludes planted contacts", async t => {
   const table = await loadLayoutTable();
   const widened = JSON.parse(table.bytes);
-  widened.rows[0].observedMaxWidth = 200;
+  const phases = ["hook", "question", "reveal"];
+  widened.rows = phases.map(phase => ({
+    phase, pair: ["namePills:1", "buyerBadge:0"], observedMaxWidth: 200,
+    observedMaxHeight: 3.8251953125, marginEachAxis: 2,
+  }));
   const bytes = Buffer.from(JSON.stringify(widened));
   const file = new URL("widened-table.json", out);
   writeFileSync(file, bytes);
@@ -433,18 +478,18 @@ test("the calibration table qualifies exact red notice checkpoints and excludes 
   writeFileSync(isolated.table, repinnedBytes);
   writeFileSync(isolated.pin, JSON.stringify({schemaVersion: 1, tableSha256: sha256(repinnedBytes)}));
   const repinnedTable = await isolated.gate.loadLayoutTable();
-  for (const phase of ["hook", "question", "reveal"]) {
+  for (const phase of phases) {
     const reveal = phase === "reveal";
     const rect = (left, top, width, height) => ({left, top, right: left + width, bottom: top + height});
     const name = rect(200, 400, 180, 40);
     const groups = {
-      promptPill: reveal ? [] : [rect(400, 280, 200, 100)],
-      namePills: [rect(40, 400, 100, 40), name, rect(900, 400, 100, 40), ...(reveal ? [rect(750, 400, 100, 40)] : [])],
-      buyerBadge: [rect(200, 436.1748046875, 167.578125, 50)],
-      dealerBadge: [rect(150, 500, 100, 40)],
+      promptPill: reveal ? [] : [rect(400, 600, 200, 100)],
+      namePills: [rect(72, 400, 100, 40), name, rect(900, 400, 100, 40), ...(reveal ? [rect(750, 400, 100, 40)] : [])],
+      buyerBadge: [rect(200, 452, 167.578125, 50)],
+      dealerBadge: [rect(150, 510, 100, 40)],
       choiceBox: reveal ? [rect(400, 630, 200, 60)] : [],
-      researchNotice: [rect(40, 40, 1000, 116)],
-      broadcastHud: [rect(40, 175, 1000, 50)],
+      researchNotice: [rect(72, 180, 936, 116)],
+      broadcastHud: [rect(72, 310, 936, 50)],
     };
     const roles = Object.fromEntries(Object.entries(groups).map(([role, rectangles]) => [role, {
       matchedCount: rectangles.length,
@@ -457,7 +502,7 @@ test("the calibration table qualifies exact red notice checkpoints and excludes 
     const result = checkLayoutGeometry(row, expected, table);
     assert.equal(result.status, "passed");
     assert.equal(result.tableSha256, sha256(table.bytes));
-    assert.deepEqual(result.designedAdjacencies.map(({width, height}) => [width, height]), [[167.578125, 3.8251953125]]);
+    assert.deepEqual(result.designedAdjacencies, []);
     const widenedBinding = {...binding, tableSha256: measurementTable.tableSha256};
     assert.throws(() => checkLayoutGeometry(
       {...row, binding: widenedBinding}, {...expected, binding: widenedBinding}, measurementTable,
@@ -467,7 +512,7 @@ test("the calibration table qualifies exact red notice checkpoints and excludes 
       {...row, binding: measurementBinding}, {...expected, binding: measurementBinding}, measurementTable,
     ).status, "measured");
     for (const [role, bounds] of [
-      ["broadcastHud", rect(40, 155, 1000, 50)],
+      ["broadcastHud", rect(72, 285, 936, 50)],
       ["dealerBadge", name],
       ["buyerBadge", rect(200, 430, 167.578125, 50)],
       ["buyerBadge", rect(200, 436.1748046875, 170, 50)],
@@ -487,9 +532,22 @@ test("the calibration table qualifies exact red notice checkpoints and excludes 
     const tableSha256 = "0".repeat(64);
     assert.throws(() => checkLayoutGeometry(row, {...expected, binding: {...binding, tableSha256}}, table), /binding mismatch/);
     const repinnedBinding = {...binding, tableSha256: repinnedTable.tableSha256};
-    assert.equal(isolated.gate.checkLayoutGeometry(
-      {...row, binding: repinnedBinding}, {...expected, binding: repinnedBinding}, repinnedTable,
-    ).status, "passed");
+    const touching = structuredClone(row);
+    Object.assign(touching.roles.buyerBadge.items[0], rect(200, 436.1748046875, 167.578125, 50));
+    const approvedContact = checkLayoutGeometry(touching, expected, table);
+    assert.equal(approvedContact.status, "passed");
+    assert.equal(approvedContact.tableSha256, sha256(table.bytes));
+    assert.deepEqual(approvedContact.designedAdjacencies.map(({width, height}) => [width, height]), [[167.578125, 3.8251953125]]);
+    const contact = isolated.gate.checkLayoutGeometry(
+      {...touching, binding: repinnedBinding}, {...expected, binding: repinnedBinding}, repinnedTable,
+    );
+    assert.equal(contact.status, "passed");
+    assert.deepEqual(contact.designedAdjacencies.map(({width, height}) => [width, height]), [[167.578125, 3.8251953125]]);
+    const tooWide = structuredClone(touching);
+    tooWide.roles.buyerBadge.items[0].right += 3;
+    assert.throws(() => isolated.gate.checkLayoutGeometry(
+      {...tooWide, binding: repinnedBinding}, {...expected, binding: repinnedBinding}, repinnedTable,
+    ), /uncalibrated intersections/);
   }
 });
 
