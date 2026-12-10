@@ -832,6 +832,63 @@ def test_commit_screen_requires_a_valid_base_policy(screen_history):
 
 
 
+@pytest.mark.parametrize(("path", "denied"), [
+    ("tests/fixtures/synthetic/example.schema.json", True),
+    ("tests/fixtures/synthetic/extra/example with spaces.SCHEMA.JSON", True),
+    ("tests/fixtures/synthetic/example.json", False),
+    ("schemas/contracts/synthetic/example.schema.json", False),
+])
+def test_commit_screen_checks_new_fixture_schema_paths(screen_history, tmp_path, path, denied, capsys):
+    file = tmp_path / path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text("{}\n", encoding="utf-8")
+    screen_history.git("add", "--", path)
+    head = screen_history.commit("Add a synthetic contract example")
+    event = screen_push(screen_history.base, head)
+
+    if denied:
+        with pytest.raises(commit_screen.ScreenError, match="protected contract path") as error:
+            commit_screen.screen("push", event, head)
+        assert path not in str(error.value)
+    else:
+        commit_screen.screen("push", event, head)
+        assert "Screened 1 commits" in capsys.readouterr().out
+
+
+def test_commit_screen_checks_modified_fixture_schema_before_later_removal(screen_history, tmp_path, capsys):
+    path = "tests/fixtures/synthetic/existing.schema.json"
+    file = tmp_path / path
+    file.parent.mkdir(parents=True)
+    file.write_text("{}\n", encoding="utf-8")
+    screen_history.git("add", "--", path)
+    before = screen_history.commit("Seed a synthetic contract example")
+    file.write_text('{"type":"object"}\n', encoding="utf-8")
+    screen_history.git("add", "--", path)
+    modified = screen_history.commit("Update a synthetic contract example")
+    screen_history.git("rm", "-q", "--", path)
+    removed = screen_history.commit("Remove the synthetic contract example")
+
+    with pytest.raises(commit_screen.ScreenError, match="protected contract path"):
+        commit_screen.screen("push", screen_push(before, removed), removed)
+
+    commit_screen.screen("push", screen_push(modified, removed), removed)
+    assert "Screened 1 commits" in capsys.readouterr().out
+
+
+def test_commit_screen_checks_moved_fixture_schema_path_in_merge_group(screen_history, tmp_path):
+    path = "tests/fixtures/synthetic"
+    (tmp_path / path).mkdir(parents=True)
+    (tmp_path / path / "example.json").write_text("{}\n", encoding="utf-8")
+    screen_history.git("add", "--", path)
+    before = screen_history.commit("Seed a synthetic data example")
+    screen_history.git("mv", f"{path}/example.json", f"{path}/example.schema.json")
+    head = screen_history.commit("Move the synthetic data example")
+    event = {"merge_group": {"base_sha": before, "head_sha": head}}
+
+    with pytest.raises(commit_screen.ScreenError, match="protected contract path"):
+        commit_screen.screen("merge_group", event, head)
+
+
 def test_commit_screen_workflow_contract(root):
     caller = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
     shared = yaml.safe_load((root / ".github/workflows/commit-screen.yml").read_bytes())

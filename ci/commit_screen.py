@@ -1,4 +1,4 @@
-"""Screen Git commit identities against the event's base policy."""
+"""Screen Git commits for approved identities and protected contract paths."""
 
 from collections import Counter
 from itertools import batched
@@ -183,6 +183,19 @@ def load_policy(base):
     return identities, set(openers)
 
 
+def reject_protected_contract_paths(revisions):
+    # Inspect each commit, including merge changes and rename destinations.
+    paths = git(
+        "log", "--format=", "--name-only", "-z", "--root", "--diff-merges=first-parent",
+        "--no-relative", "--no-renames", "--ignore-submodules=none", "--diff-filter=AMT",
+        *revisions, "--",
+    )
+    for path in paths.split(b"\0"):
+        normalized = path.lower().replace(b"\\", b"/")
+        if normalized.startswith(b"tests/fixtures/") and normalized.endswith(b".schema.json"):
+            raise ScreenError("A commit changes a protected contract path. Keep schemas at their owning paths.")
+
+
 def screen(event_name, event, candidate):
     base, revisions = event_scope(event_name, event, candidate)
     if base is None:
@@ -198,6 +211,7 @@ def screen(event_name, event, candidate):
     trailer_identities = {f"{name} <{email}>": (email, use) for (name, email), use in identities.items()}
     fields = []
     if revisions:
+        reject_protected_contract_paths(revisions)
         raw = git("log", "-z", "--encoding=UTF-8", f"--format=tformat:{COMMIT_FORMAT}", *revisions, "--")
         if raw:
             if not raw.endswith(b"\0"):
