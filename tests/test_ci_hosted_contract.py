@@ -3955,6 +3955,9 @@ def test_file_receipts_reject_unexpected_skip_xfail_and_xpass(phase):
 PR_ATTEMPT_PREFIX = (
     "${{ github.event_name == 'pull_request' && format('pr-{0}-{1}-', github.run_id, github.run_attempt) || '' }}"
 )
+PR_PRODUCER_PREFIX = (
+    "${{ github.event_name == 'pull_request' && format('pr-{0}-', github.event.pull_request.number) || '' }}"
+)
 HOSTED_GROUP_PREFIX = (
     "balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || "
     "github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}"
@@ -3963,20 +3966,22 @@ PLANNED_HOSTED_PREFIX = "${{ needs.plan.outputs.hosted-group-prefix }}"
 PLANNED_HOSTED_SLOT = "${{ fromJSON(needs.plan.outputs.hosted-job-slots)"
 CI_GATING_GROUPS = {"plan": "plan", "preflight": "gate", "ci-gate": "gate"}
 FIXED_HOSTED_GROUPS = {
-    **CI_GATING_GROUPS, "dependency-review": 3, "qa-journey": 3, "dev-runtime": 4,
+    **{job_id: f"{PR_ATTEMPT_PREFIX}{HOSTED_GROUP_PREFIX}{slot}" for job_id, slot in CI_GATING_GROUPS.items()},
+    "dependency-review": f"{PR_PRODUCER_PREFIX}balootx-hosted-1",
+    "qa-journey": "balootx-hosted-3",
+    "dev-runtime": f"{HOSTED_GROUP_PREFIX}4",
 }
 
 
 def planned_hosted_slot(job_id, job):
     group = job["concurrency"]["group"]
     if job_id in FIXED_HOSTED_GROUPS:
-        attempt = "" if job_id == "dev-runtime" else PR_ATTEMPT_PREFIX
-        assert group == f"{attempt}{HOSTED_GROUP_PREFIX}{FIXED_HOSTED_GROUPS[job_id]}", job_id
+        assert group == FIXED_HOSTED_GROUPS[job_id], job_id
         return "fixed"
 
     needs = job["needs"]
     assert needs == "plan" or isinstance(needs, list) and "plan" in needs, job_id
-    prefix = PR_ATTEMPT_PREFIX + PLANNED_HOSTED_PREFIX + PLANNED_HOSTED_SLOT
+    prefix = PLANNED_HOSTED_PREFIX + PLANNED_HOSTED_SLOT
     if "matrix" not in job.get("strategy", {}):
         assert group == prefix + f".single['{job_id}'] }}}}", (job_id, group)
         return "single"
@@ -4000,7 +4005,7 @@ def test_hosted_workflows_give_main_and_merge_groups_four_separate_heavy_slots(r
             continue
         jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
         if workflow.name == "ci.yml":
-            assert jobs["plan"]["outputs"]["hosted-group-prefix"] == HOSTED_GROUP_PREFIX
+            assert jobs["plan"]["outputs"]["hosted-group-prefix"] == PR_PRODUCER_PREFIX + HOSTED_GROUP_PREFIX
         for job_id, job in jobs.items():
             if "uses" in job:
                 assert job["uses"] in local_workflows
@@ -4041,6 +4046,7 @@ def test_ci_gating_jobs_have_disjoint_hosted_groups(root):
         family = {"push": "main-", "merge_group": "merge-"}.get(event, "")
         attempt = "pr-123-1-" if event == "pull_request" else ""
         prefix = f"{attempt}balootx-hosted-{family}"
+        producer_prefix = "pr-42-balootx-hosted-" if event == "pull_request" else prefix
         groups = {
             job_id: group.replace(PR_ATTEMPT_PREFIX + HOSTED_GROUP_PREFIX, prefix)
             for job_id, group in gates.items()
@@ -4054,7 +4060,7 @@ def test_ci_gating_jobs_have_disjoint_hosted_groups(root):
         )
         for setting in settings:
             slots = ci_scope.hosted_job_slots(setting)
-            heavy_groups = {f"{prefix}{slot}" for slot in [
+            heavy_groups = {f"{producer_prefix}{slot}" for slot in [
                 *slots["single"].values(), *slots["producer"], *slots["media"],
             ]}
             collisions = {job_id: group for job_id, group in groups.items() if group in heavy_groups}
@@ -4066,12 +4072,27 @@ def test_pr_hosted_groups_use_the_current_attempt_even_when_plan_is_reused(root)
     jobs = yaml.safe_load((workflow_dir / "ci.yml").read_bytes())["jobs"]
     # A failed-jobs rerun can reuse plan outputs from the old attempt.
     assert "github.run_attempt" not in jobs["plan"]["outputs"]["hosted-group-prefix"]
-    for job_id, job in jobs.items():
-        if job_id != "dev-runtime" and "uses" not in job:
-            assert job["concurrency"]["group"].startswith(PR_ATTEMPT_PREFIX), job_id
+    for job_id in CI_GATING_GROUPS:
+        assert jobs[job_id]["concurrency"]["group"].startswith(PR_ATTEMPT_PREFIX), job_id
 
     screen = yaml.safe_load((workflow_dir / "commit-screen.yml").read_bytes())["jobs"]["screen"]
     assert "format('pr-{0}-{1}', github.run_id, github.run_attempt)" in screen["concurrency"]["group"]
+
+
+def test_pr_producer_slots_are_shared_across_revisions_and_attempts(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    prefix = jobs["plan"]["outputs"]["hosted-group-prefix"]
+    assert prefix.startswith(PR_PRODUCER_PREFIX)
+    assert "github.run_id" not in prefix and "github.run_attempt" not in prefix
+    for job_id, job in jobs.items():
+        if "uses" in job or job_id in {*CI_GATING_GROUPS, "qa-journey", "dev-runtime"}:
+            continue
+        rule = job["concurrency"]
+        group = rule["group"]
+        expected_prefix = PR_PRODUCER_PREFIX if job_id == "dependency-review" else PLANNED_HOSTED_PREFIX
+        assert group.startswith(expected_prefix), job_id
+        assert "github.run_id" not in group and "github.run_attempt" not in group, job_id
+        assert rule["queue"] == "max" and not rule.get("cancel-in-progress"), job_id
 
 
 @pytest.mark.parametrize("count", [1, 5, 10])
@@ -4100,9 +4121,11 @@ def test_pr_heavy_jobs_use_exactly_the_configured_slots(root, tmp_path, monkeypa
         if "uses" in job:
             continue
         family = planned_hosted_slot(job_id, job)
-        if family == "fixed":
+        if job_id == "dependency-review":
+            slots = [1]
+        elif family == "fixed":
             continue
-        if family == "single":
+        elif family == "single":
             slots = [mapping[family][job_id]]
         else:
             matrix = job["strategy"]["matrix"]
