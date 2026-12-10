@@ -60,6 +60,7 @@ from baloot_platform.video.media_validation import (
 )
 from baloot_platform.video.render_bundle import RenderBundleV1
 
+from scripts import render_kickoff
 from scripts import render_research_notice as notice
 from scripts import viewer_seat_proof as viewer
 from scripts.remotion_image_parity import check_parity
@@ -215,8 +216,9 @@ def check_names(identity):
 
 
 def check_renderer_runtime(renderer_root):
+    runtime = Path(os.environ.get("BALOOTX_REMOTION_RUNTIME", renderer_root))
     if renderer_root != REMOTION or check_parity(
-        renderer_root / "node_modules", REMOTION / "package-lock.json"
+        runtime / "node_modules", REMOTION / "package-lock.json"
     ):
         raise Rejected("stale_render_runtime")
 
@@ -1277,26 +1279,29 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--source", required=True)
+    parser.add_argument("--source-projection", nargs=2, metavar=("MANIFEST", "SHA256"))
     parser.add_argument("--native-library", type=Path)
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--target", type=int)
     parser.add_argument("--shard", type=int, default=0)
     parser.add_argument("--seal-shards", type=Path)
     args = parser.parse_args()
-    source, tree = subprocess.check_output(
-        ["git", "rev-parse", "HEAD", "HEAD^{tree}"],
-        cwd=notice.ROOT,
-        text=True,
-        timeout=10,
-    ).splitlines()
-    if source != args.source or args.run_id <= 0:
+    if args.run_id <= 0:
         parser.error("the checkout or batch inputs do not match the workflow run")
-    subprocess.run(
-        ["git", "diff", "--quiet", "HEAD", "--"],
-        cwd=notice.ROOT,
-        check=True,
-        timeout=10,
-    )
+    source = args.source
+    if args.source_projection is not None:
+        manifest, manifest_sha256 = args.source_projection
+        try:
+            tree = render_kickoff.verify_projected_source(
+                notice.ROOT, source, Path(manifest), manifest_sha256, read_only=True,
+            )
+        except ValueError as error:
+            parser.error(str(error))
+    else:
+        head, tree = render_kickoff.git(notice.ROOT, "rev-parse", "HEAD", "HEAD^{tree}", timeout=10).splitlines()
+        if head != source:
+            parser.error("the checkout or batch inputs do not match the workflow run")
+        render_kickoff.git(notice.ROOT, "diff", "--quiet", "HEAD", "--", timeout=10)
     if args.seal_shards is not None:
         try:
             seal_pool(

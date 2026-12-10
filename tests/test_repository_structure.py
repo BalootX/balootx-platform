@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import ast
+from functools import cache
+from hashlib import sha256
+from importlib.util import resolve_name
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
+import symtable
 import sys
 import tomllib
 from pathlib import Path
@@ -15,6 +21,7 @@ import pytest
 from packaging.version import Version
 
 from baloot_platform.version import __version__
+from scripts import render_kickoff
 
 
 FOUNDRY_NPM = "service/foundry_dashboard"
@@ -112,14 +119,20 @@ def test_npm_lockfiles_keep_security_fixes(root, package_dir, dependency, first_
     )
 
 
-def test_runtime_and_build_directories_are_not_tracked(root: Path) -> None:
-    tracked = subprocess.run(
-        ["git", "ls-files"],
+def _tracked_files(root):
+    return set(subprocess.run(
+        ["git", "ls-files", "-z"],
         cwd=root,
         check=True,
         capture_output=True,
         text=True,
-    ).stdout.splitlines()
+        encoding="utf-8",
+        timeout=10,
+    ).stdout.rstrip("\0").split("\0"))
+
+
+def test_runtime_and_build_directories_are_not_tracked(root: Path) -> None:
+    tracked = _tracked_files(root)
     forbidden = (
         ".release-runtime/",
         ".pytest_cache/",
@@ -129,6 +142,403 @@ def test_runtime_and_build_directories_are_not_tracked(root: Path) -> None:
     )
 
     assert not [path for path in tracked if path.startswith(forbidden)]
+
+
+def _checkout_imports(root, tracked, entries):
+    modules = {
+        path.removeprefix("src/").removesuffix(".py").removesuffix("/__init__").replace("/", "."): path
+        for path in tracked if path.endswith(".py")
+    }
+    local_roots = {"baloot_platform", "scripts"}
+    packages = {name for name, path in modules.items() if path.endswith("/__init__.py")}
+    for name in modules:
+        parent = name.rpartition(".")[0]
+        while parent:
+            packages.add(parent)
+            parent = parent.rpartition(".")[0]
+
+    @cache
+    def package_exports(package):
+        path = modules.get(package)
+        if path is None:
+            return {}
+        source = (root / path).read_text(encoding="utf-8")
+        symbols = symtable.symtable(source, path, "exec").get_symbols()
+        exports = {
+            symbol.get_name(): None
+            for symbol in symbols if symbol.is_assigned() or symbol.is_imported()
+        }
+        # Lazy packages declare the destination modules in literal export tables.
+        for statement in ast.parse(source, filename=path).body:
+            if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
+                continue
+            export_table = getattr(statement.targets[0], "id", None)
+            if export_table == "_EXPORT_GROUPS":
+                for module, names in ast.literal_eval(statement.value).items():
+                    module = module if module.partition(".")[0] in local_roots else f"{package}.{module}"
+                    exports.update(dict.fromkeys(names, module))
+            elif export_table == "_EXPORTS":
+                for name, (module, _) in ast.literal_eval(statement.value).items():
+                    exports[name] = resolve_name(module, package)
+        return exports
+
+    pending = set(entries)
+    visited = set()
+
+    def follow(name, importer):
+        if name.partition(".")[0] not in local_roots:
+            return
+        assert name in modules or name in packages, f"{importer}: unresolved local import {name}"
+        while name:
+            if name in modules:
+                pending.add(modules[name])
+            name = name.rpartition(".")[0]
+
+    while pending:
+        path = pending.pop()
+        if path in visited:
+            continue
+        visited.add(path)
+        module = path.removeprefix("src/").removesuffix(".py").replace("/", ".")
+        package = module.removesuffix(".__init__") if path.endswith("/__init__.py") else module.rpartition(".")[0]
+        for node in ast.walk(ast.parse((root / path).read_bytes(), filename=path)):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    follow(alias.name, path)
+            elif isinstance(node, ast.ImportFrom):
+                name = node.module or ""
+                if node.level:
+                    name = resolve_name("." * node.level + name, package)
+                follow(name, path)
+                if name not in packages or name.partition(".")[0] not in local_roots:
+                    continue
+                for alias in node.names:
+                    member = f"{name}.{alias.name}"
+                    if member in modules or member in packages:
+                        follow(member, path)
+                    elif alias.name == "*":
+                        for target in package_exports(name).values():
+                            if target is not None:
+                                follow(target, path)
+                    else:
+                        exports = package_exports(name)
+                        assert alias.name in exports, f"{path}: unresolved local import {member}"
+                        target = exports[alias.name]
+                        if target is not None:
+                            follow(target, path)
+            elif isinstance(node, ast.Call) and node.args:
+                function = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+                argument = node.args[0]
+                if function in {"__import__", "import_module"} and isinstance(argument, ast.Constant):
+                    if isinstance(argument.value, str):
+                        follow(resolve_name(argument.value, package), path)
+    return visited
+
+
+def _projection_source_files(root):
+    if (root / ".git").exists():
+        return _tracked_files(root)
+    manifest = root / "release/source-manifest.json"
+    if manifest.is_file():
+        return set(json.loads(manifest.read_bytes())["files"])
+    # The verifier image can also be built from source without an archive manifest.
+    sources = set()
+    for directory in ("scripts", "src", "assets", "native"):
+        for current, subdirs, files in os.walk(root / directory):
+            subdirs[:] = [name for name in subdirs if name not in {"node_modules", "__pycache__"}]
+            prefix = Path(current).relative_to(root)
+            sources.update((prefix / name).as_posix() for name in files)
+    return sources
+
+
+def test_nightly_pickup_retains_the_renderer_picker_and_gate_imports(root):
+    tracked = _projection_source_files(root)
+    entries = {
+        "scripts/build_nightly_shadow_day.py",
+        "scripts/nightly_candidates.py",
+        "scripts/pick_nightly_candidates.py",
+        "scripts/render_kickoff.py",
+        "scripts/render_research_notice.py",
+        "scripts/viewer_seat_proof.py",
+        "src/baloot_platform/research/slot_sequencer.py",
+    }
+    imports = _checkout_imports(root, tracked, entries)
+    # The Remotion working tree, public assets, and the native configure tree
+    # participate independently of the Python import graph.
+    inputs = imports | {
+        path for path in tracked
+        if path.startswith(("assets/", "native/", "src/baloot_platform/video/remotion/"))
+    }
+    inputs.update({"scripts/render-kickoff.json", "scripts/render-kickoff.schema.json"})
+    exclusions = render_kickoff.load_policy()["nightlyExcludedPaths"]
+    blocked = sorted(path for path in inputs if render_kickoff.source_path_is_excluded(path, exclusions))
+    assert not blocked, f"nightlyExcludedPaths removes producing inputs: {blocked}"
+
+
+@pytest.mark.parametrize("layout", ["archive", "verifier-image"])
+def test_nightly_source_inventory_works_without_git(tmp_path, monkeypatch, layout):
+    source = tmp_path / "src/baloot_platform/video/remotion/tsconfig.json"
+    source.parent.mkdir(parents=True)
+    source.write_text("{}", encoding="utf-8")
+    generated = source.parent / "node_modules/dependency/index.js"
+    generated.parent.mkdir(parents=True)
+    generated.write_text("", encoding="utf-8")
+    relative = source.relative_to(tmp_path).as_posix()
+    if layout == "archive":
+        manifest = tmp_path / "release/source-manifest.json"
+        manifest.parent.mkdir()
+        manifest.write_text(json.dumps({"files": {relative: {}}}), encoding="utf-8")
+
+    def unexpected_git(*args, **kwargs):
+        pytest.fail("source-only verification must work without Git metadata")
+
+    monkeypatch.setattr(subprocess, "run", unexpected_git)
+    assert _projection_source_files(tmp_path) == {relative}
+
+
+@pytest.mark.parametrize("layout", ["archive", "verifier-image"])
+@pytest.mark.parametrize("statement", [
+    "from baloot_platform.video.encoded_audio_diagnostics import diagnostics",
+    "from baloot_platform.video import encoded_audio_diagnostics",
+])
+def test_nightly_source_inventory_rejects_missing_local_module(tmp_path, layout, statement):
+    paths = {
+        "scripts/nightly_candidates.py": statement,
+        "src/baloot_platform/__init__.py": "",
+        "src/baloot_platform/video/__init__.py": "",
+    }
+    for relative, text in paths.items():
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    if layout == "archive":
+        manifest = tmp_path / "release/source-manifest.json"
+        manifest.parent.mkdir()
+        manifest.write_text(json.dumps({"files": dict.fromkeys(paths, {})}), encoding="utf-8")
+    with pytest.raises(AssertionError, match=r"unresolved local import baloot_platform\.video\.encoded_audio_diagnostics"):
+        _checkout_imports(tmp_path, _projection_source_files(tmp_path), {"scripts/nightly_candidates.py"})
+
+
+def test_nightly_render_uses_verified_tsconfig(root):
+    renderer = root / "src/baloot_platform/video/remotion/scripts/render-decision-clip.mjs"
+    source = renderer.read_text(encoding="utf-8")
+    assert "webpackOverride: runtimeRoot ? verifiedTypeScriptOverride(rendererRoot) : undefined," in source
+
+
+def test_windows_archive_keeps_portable_nightly_inventory_checks(root):
+    skips = (root / "ci/expected-archive-windows-pytest-skips.txt").read_text(encoding="utf-8")
+    assert "test_nightly_projection_rejects_portable_inventory_drift" not in skips
+    for case in ("missing", "extra"):
+        assert f"test_nightly_projection_rejects_inventory_drift[{case}]" not in skips
+
+
+def test_nightly_workflow_retains_executed_paths_and_projects_producers(root):
+    exclusions = render_kickoff.load_policy()["nightlyExcludedPaths"]
+    pending = {".github/workflows/nightly-candidates.yml"}
+    workflows = set()
+    while pending:
+        workflow = pending.pop()
+        if workflow in workflows:
+            continue
+        workflows.add(workflow)
+        jobs = yaml.safe_load((root / workflow).read_bytes())["jobs"]
+        for name, job in jobs.items():
+            if "uses" in job:
+                pending.add(job["uses"].removeprefix("./"))
+                continue
+            steps = job["steps"]
+            projection = next(
+                index for index, step in enumerate(steps)
+                if " project-nightly " in step.get("run", "")
+            )
+            checkout, = [
+                index for index, step in enumerate(steps)
+                if step.get("uses", "").startswith("actions/checkout@")
+            ]
+            assert checkout < projection
+            projector = steps[projection]["run"]
+            assert 'git --no-replace-objects show "$GITHUB_SHA:scripts/render_kickoff.py"' in projector
+            assert 'project-nightly "$GITHUB_SHA" "$GITHUB_WORKSPACE" "$GITHUB_OUTPUT"' in projector
+            source_outputs = steps[projection]["id"]
+            for index, step in enumerate(steps):
+                run = step.get("run", "")
+                working_directory = step.get("working-directory", ".").removeprefix("./")
+                paths = re.findall(r"(?<![\w./-])(?:\./)?(?:native/)?tests/[\w./-]+", run)
+                modules = re.findall(r"(?<![\w-])-m\s+((?:tests|native\.tests)\.[\w.]+)", run)
+                paths.extend(module.replace(".", "/") + ".py" for module in modules)
+                if re.search(r"\b(?:pytest|unittest|tox)\b", run):
+                    assert paths, f"Declare test targets literally in {workflow}:{name}"
+                if paths or any(command in run for command in ("install-nightly-dependencies", "npm ci", "cmake ", "scripts/")):
+                    assert index >= projection, f"Project the checkout before {workflow}:{name} consumes it"
+                if "scripts/nightly_candidates.py" in run:
+                    assert '--source "$GITHUB_SHA"' in run
+                if "scripts/viewer_seat_proof.py" in run:
+                    assert '--projected-source "$GITHUB_SHA"' in run
+                if any(command in run for command in (
+                    "install-nightly-dependencies", "cmake ", "scripts/nightly_candidates.py", "scripts/viewer_seat_proof.py",
+                )):
+                    assert 'cd "$SOURCE_ROOT"' in run
+                    assert step["env"]["SOURCE_ROOT"] == f"${{{{ steps.{source_outputs}.outputs.source }}}}"
+                if "scripts/nightly_candidates.py" in run or "scripts/viewer_seat_proof.py" in run:
+                    assert '--source-projection "$SOURCE_MANIFEST" "$SOURCE_MANIFEST_SHA256"' in run
+                    assert step["env"]["SOURCE_MANIFEST"] == f"${{{{ steps.{source_outputs}.outputs.manifest }}}}"
+                    assert step["env"]["SOURCE_MANIFEST_SHA256"] == f"${{{{ steps.{source_outputs}.outputs.sha256 }}}}"
+                assert not [
+                    path for path in (working_directory, *(path.removeprefix("./") for path in paths))
+                    if render_kickoff.source_path_is_excluded(path, exclusions)
+                ], (workflow, name)
+
+
+@pytest.mark.parametrize(("path", "excluded"), [
+    ("DESIGN.md", True),
+    ("src/baloot_platform/service/foundry_dashboard/e2e/foundry_ortools_operator.spec.ts", True),
+    ("tests/test_research_scenario_v4.py", True),
+    ("src/baloot_platform/service/foundry_dashboard/.gitattributes", False),
+    (".gitattributes", False),
+    ("src/.gitattributes", False),
+    ("tests/.gitattributes", False),
+    ("native/tests/native_tests.cpp", False),
+    ("assets/audio/voice_packs/ar_sa_baloot_v2_smooth/manifest.json", False),
+    ("docs/nightly_defaults.json", False),
+    ("tests/fixtures/nightly-input.json", False),
+    ("scripts/render-kickoff.json", False),
+    ("new-producer-input.json", False),
+])
+def test_nightly_projection_exclusions_are_explicit(path, excluded):
+    paths = render_kickoff.load_policy()["nightlyExcludedPaths"]
+    assert render_kickoff.source_path_is_excluded(path, paths) is excluded
+
+
+def _make_nightly_source_fixture(checkout, files):
+    for relative, contents in files.items():
+        target = checkout / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(contents, encoding="utf-8")
+    scripts = checkout / "scripts"
+    scripts.mkdir()
+    for path in (render_kickoff.POLICY, render_kickoff.POLICY_SCHEMA):
+        (scripts / path.name).write_bytes(path.read_bytes())
+
+    def git(*args):
+        return render_kickoff.git(checkout, *args, timeout=10)
+
+    git("init", "--quiet", "--template=")
+    git("add", "--", ".")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Synthetic checkout")
+    return git
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the nightly export requires full POSIX file modes")
+def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout"
+    projected = tmp_path / "source"
+    files = {
+        "DESIGN.md": "design documentation",
+        "docs/ENGINE_GUIDE_AR.md": "engine documentation",
+        "docs/nightly_defaults.json": "{}",
+        "tests/test_unit.py": "# repository test",
+        "tests/.gitattributes": "*.txt text",
+        "tests/fixtures/nightly-input.json": "{}",
+        "src/baloot_platform/service/foundry_dashboard/e2e/example.spec.ts": "// dashboard test",
+        "native/tests/example.cpp": "// configured by the native build",
+        "src/baloot_platform/resources/assets/audio/example/README.md": "packaged documentation",
+    }
+    git = _make_nightly_source_fixture(checkout, files)
+    source, tree = git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
+    assert git("show", "HEAD:docs/ENGINE_GUIDE_AR.md") == files["docs/ENGINE_GUIDE_AR.md"]
+    retained = "native/tests/example.cpp"
+    git("update-index", "--assume-unchanged", retained)
+    (checkout / retained).write_text("// worktree edit hidden from status", encoding="utf-8")
+    assert not git("status", "--porcelain")
+    manifest = tmp_path / "nightly-source.json"
+    digest = render_kickoff.project_nightly_checkout(source, manifest, checkout, projected)
+    assert render_kickoff.verify_projected_source(projected, source, manifest, digest) == tree
+    with pytest.raises(ValueError, match="must be mounted read-only"):
+        render_kickoff.verify_projected_source(projected, source, manifest, digest, read_only=True)
+    assert (projected / retained).read_text(encoding="utf-8") == files[retained]
+    with pytest.raises(ValueError, match="cannot verify render source with git show"):
+        render_kickoff.git(projected, "show", "HEAD:docs/ENGINE_GUIDE_AR.md", timeout=10)
+    assert not (projected / ".git").exists()
+
+    # Exercise the actual read operations after applying the same projection
+    # used by the producing workflow.
+    monkeypatch.chdir(projected)
+    exclusions = render_kickoff.load_policy()["nightlyExcludedPaths"]
+    for stem, extension, readable in (("nightly", "_defaults.json", True), ("ENGINE", "_GUIDE_AR.md", False)):
+        targets = (
+            Path(os.path.join("docs", f"{stem}{extension}")),
+            Path("docs") / f"{stem}{extension}",
+            Path("docs", f"{stem}{extension}"),
+        )
+        for target in targets:
+            if readable:
+                assert target.read_text(encoding="utf-8") == "{}"
+                assert not render_kickoff.source_path_is_excluded(target.as_posix(), exclusions)
+            else:
+                with pytest.raises(FileNotFoundError):
+                    target.read_text(encoding="utf-8")
+    for name in ("DESIGN.md", "tests/test_unit.py", "src/baloot_platform/service/foundry_dashboard/e2e/example.spec.ts"):
+        assert not Path(name).exists()
+    for name in (
+        "tests/.gitattributes", "tests/fixtures/nightly-input.json",
+        "native/tests/example.cpp", "src/baloot_platform/resources/assets/audio/example/README.md",
+    ):
+        assert Path(name).read_text(encoding="utf-8") == files[name]
+
+    retained = Path("native/tests/example.cpp")
+    retained.write_text(files[retained.as_posix()] + "\n// edited after projection\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="projected source changed"):
+        render_kickoff.verify_projected_source(projected, source, manifest, digest)
+    manifest.write_bytes(manifest.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="manifest digest mismatch"):
+        render_kickoff.verify_projected_source(projected, source, manifest, digest)
+
+
+def test_nightly_first_post_cutoff_is_a_pickup_deadline(root: Path) -> None:
+    runbook = (root / "DELIVERY.md").read_text(encoding="utf-8")
+    rule, = (line for line in runbook.splitlines() if line.startswith("- At the first-post freeze,"))
+    assert "on D-2 only" in rule
+    assert "If no eligible pool has been picked up by 18:00 UTC on D-2" in rule
+    assert "drop that first-post date and notify the Master that turn" in rule
+
+
+@pytest.mark.parametrize(("case", "error"), [
+    ("missing", "inventory is missing retained files"),
+    ("extra", "inventory has an unexpected path"),
+])
+def test_nightly_projection_rejects_portable_inventory_drift(tmp_path, case, error):
+    projected = tmp_path / "source"
+    projected.mkdir()
+    if case == "extra":
+        (projected / "extra.py").write_text("# unexpected input\n", encoding="utf-8")
+    head = "a" * 40
+    payload = json.dumps({
+        "sourceHead": head,
+        "sourceTree": "b" * 40,
+        "files": {"producer.py": ["100644", "c" * 40]},
+    }).encode("utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_bytes(payload)
+    with pytest.raises(ValueError, match=error):
+        render_kickoff.verify_projected_source(projected, head, manifest, sha256(payload).hexdigest())
+
+
+@pytest.mark.parametrize("case", ["symlink", "mode"])
+@pytest.mark.skipif(os.name == "nt", reason="the nightly export requires full POSIX file modes")
+def test_nightly_projection_rejects_inventory_drift(tmp_path, case):
+    checkout = tmp_path / "checkout"
+    projected = tmp_path / "source"
+    git = _make_nightly_source_fixture(checkout, {"producer.py": "original = True\n"})
+    head = git("rev-parse", "HEAD")
+    manifest = tmp_path / "manifest.json"
+    digest = render_kickoff.project_nightly_checkout(head, manifest, checkout, projected)
+    source_file = projected / "producer.py"
+    if case == "symlink":
+        (projected / "link.py").symlink_to(source_file)
+    else:
+        source_file.chmod(0o654)
+    with pytest.raises(ValueError, match="projected source (inventory|mode)"):
+        render_kickoff.verify_projected_source(projected, head, manifest, digest)
 
 
 def test_workspace_root_is_the_repository_root(root: Path) -> None:

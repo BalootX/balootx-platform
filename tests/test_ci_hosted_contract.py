@@ -3576,7 +3576,7 @@ def test_viewer_seat_proof_dispatch_and_nightly_use_the_same_pinned_cohort(root)
             assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", step["uses"])
         assert "continue-on-error" not in step
     run, upload = proof["steps"][-2:]
-    assert "python -P scripts/viewer_seat_proof.py" in run["run"]
+    assert "python -B -P scripts/viewer_seat_proof.py" in run["run"]
     assert run["env"]["FIXTURE"] == "${{ matrix.fixture }}"
     assert '--fixture "$FIXTURE"' in run["run"]
     assert run["env"]["FIXTURE_SHA256"] == "${{ matrix.sha256 }}"
@@ -3584,7 +3584,7 @@ def test_viewer_seat_proof_dispatch_and_nightly_use_the_same_pinned_cohort(root)
     assert upload["if"] == "${{ !cancelled() && steps.proof.outcome != 'skipped' }}"
     assert upload["with"] == {
         "name": "viewer-seat-${{ matrix.clip }}",
-        "path": "viewer-seat-${{ matrix.clip }}.json",
+        "path": "${{ runner.temp }}/viewer-seat-${{ matrix.clip }}.json",
         "if-no-files-found": "error",
         "retention-days": 30,
     }

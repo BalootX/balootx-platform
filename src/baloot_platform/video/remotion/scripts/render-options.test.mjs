@@ -1,8 +1,36 @@
 import assert from "node:assert/strict";
+import {mkdtempSync, rmSync, writeFileSync} from "node:fs";
 import test from "node:test";
-import {availableParallelism} from "node:os";
+import {availableParallelism, tmpdir} from "node:os";
+import {join} from "node:path";
 import {RenderInternals} from "@remotion/renderer";
-import {cgroupCpuLimit, governedH264Options, hostSafeConcurrency} from "./render-options.mjs";
+import {cgroupCpuLimit, governedH264Options, hostSafeConcurrency, verifiedTypeScriptOverride} from "./render-options.mjs";
+
+test("hosted bundling uses the verified config with a separate runtime root", t => {
+  const root = mkdtempSync(join(tmpdir(), "remotion-tsconfig-"));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  const tsconfigPath = join(root, "tsconfig.json");
+  const tsconfigRaw = '{"compilerOptions":{"jsx":"react-jsx"}}';
+  writeFileSync(tsconfigPath, tsconfigRaw);
+  const makeLoader = () => ({
+    loader: join("dependencies", "esbuild-loader", "index.js"),
+    options: {remotionRoot: join(root, "runtime"), target: "chrome85"},
+  });
+  const typescript = {test: /\.tsx?$/, use: [makeLoader()]};
+  const javascript = {test: /\.jsx?$/, use: [makeLoader()]};
+  const config = {module: {rules: [typescript, javascript]}};
+  const override = verifiedTypeScriptOverride(root);
+  assert.equal(override(config), config);
+  for (const rule of [typescript, javascript]) {
+    assert.equal(rule.use[0].options.tsconfigRaw, tsconfigRaw);
+    assert.equal(rule.use[0].options.target, "chrome85");
+  }
+  assert.throws(() => override({module: {rules: [javascript]}}), /TS\/TSX esbuild loader is missing/);
+  const replacement = {...typescript, use: [{loader: "another-loader"}]};
+  assert.throws(() => override({module: {rules: [replacement, javascript]}}), /TS\/TSX esbuild loader is missing/);
+  rmSync(tsconfigPath);
+  assert.throws(() => verifiedTypeScriptOverride(root), {code: "ENOENT"});
+});
 
 test("all render entrypoints respect process CPU availability", () => {
   const render = {codec: "libx264", pixel_format: "yuv420p", preset: "fast", concurrency: 32, crf: 18, audio_rate: 48000};

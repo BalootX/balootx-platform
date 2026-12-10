@@ -1,7 +1,7 @@
 import {availableParallelism} from "node:os";
 import {existsSync, readFileSync} from "node:fs";
 import {execFileSync} from "node:child_process";
-import {posix} from "node:path";
+import {join, posix} from "node:path";
 import {fileURLToPath} from "node:url";
 import {RenderInternals} from "@remotion/renderer";
 
@@ -36,6 +36,28 @@ export const parseValidatedRenderBundle = input => {
 };
 
 export const readValidatedRenderBundle = inputPath => parseValidatedRenderBundle(readFileSync(inputPath));
+
+export const verifiedTypeScriptOverride = rendererRoot => {
+  const tsconfigRaw = readFileSync(join(rendererRoot, "tsconfig.json"), "utf8");
+  return config => {
+    // Remotion supplies independent esbuild rules for TypeScript and JavaScript.
+    const esbuildPath = join("esbuild-loader", "index.js");
+    const rules = config.module.rules.map(rule => ({
+      test: rule?.test,
+      loaders: (Array.isArray(rule?.use) ? rule.use : []).filter(
+        entry => typeof entry?.loader === "string" && entry.loader.endsWith(esbuildPath),
+      ),
+    }));
+    if (!rules.some(({test, loaders}) => loaders.length > 0 && test instanceof RegExp
+      && new RegExp(test).test("entry.ts") && new RegExp(test).test("entry.tsx"))) {
+      throw new Error("Remotion TS/TSX esbuild loader is missing from the hosted bundle");
+    }
+    for (const loader of rules.flatMap(rule => rule.loaders)) {
+      loader.options = {...loader.options, tsconfigRaw};
+    }
+    return config;
+  };
+};
 
 export const cgroupCpuLimit = (read = readFileSync) => {
   const text = filename => {

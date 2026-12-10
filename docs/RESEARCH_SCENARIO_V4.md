@@ -136,3 +136,29 @@ When the private picker cannot alternate mechanisms or keep distinct reserves,
 `NIGHTLY_PICK_HOLD_COUNTS` reports aggregate input, history, score and eligible
 counts. Its one-based stop slot is null when all picks completed and the
 reserve check failed. Only recognized public mechanism labels appear by name.
+
+#### Hosted producer checkout
+
+The nightly jobs export the retained files directly from the pinned Git commit.
+The reviewed `nightlyExcludedPaths` match literal files, directory contents or
+a single-directory filename pattern. Checkout attributes stay available at
+every depth. The manifest records each retained path, its Git blob ID and its
+full file mode. Before installing dependencies or building, each job mounts the
+export and manifest read-only and verifies the exact inventory, bytes and modes.
+The jobs discard the original checkout and object store before building.
+Dependencies, caches, builds and artifacts live outside the verified source.
+Hosted Remotion reads TypeScript settings from the verified export and passes
+them directly to its compiler while keeping the bundle cache writable. It
+requires an esbuild rule for both TypeScript and TSX.
+Generation, sealing and viewer-seat proof verify the same mount and manifest.
+The original commit and tree bind the seal.
+
+Hosted preflight checks that producer entry points, their imports and literal
+workflow test targets remain available. The import check rejects unresolved
+repository-local modules in checkouts and source-only distributions. Manual
+render and manual pool source verification use the separate `excludedPaths`
+policy.
+[Projection policy](../scripts/render-kickoff.json)
+
+For a successful scheduled run or an approved dispatch, pickup still requires
+the producing commit to equal the observed protected `main` head.

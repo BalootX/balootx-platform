@@ -4,12 +4,13 @@ import process from "node:process";
 import {bundle} from "@remotion/bundler";
 import {openBrowser, renderMedia, renderStill, selectComposition} from "@remotion/renderer";
 import {bt709FfmpegOverride} from "./ffmpeg-profile.mjs";
-import {governedH264Options, parseValidatedRenderBundle} from "./render-options.mjs";
+import {governedH264Options, parseValidatedRenderBundle, verifiedTypeScriptOverride} from "./render-options.mjs";
 import {createRenderOutput, writeRenderEvidence} from "./render-output.mjs";
 import {checkLayoutGeometry, fileSha256, layoutFrames, layoutMeasurementMarker, loadLayoutTable, pngHash, propsSha256, sha256} from "./layout-gate.mjs";
 
 const rendererRoot = process.cwd();
 const repositoryRoot = path.resolve(rendererRoot, "../../../..");
+const runtimeRoot = process.env.BALOOTX_REMOTION_RUNTIME;
 const assetsRoot = process.env.BALOOTX_ASSETS_ROOT ?? path.join(repositoryRoot, "assets");
 const args = process.argv.slice(2);
 const measure = args[0] === "--measure-layout";
@@ -96,10 +97,19 @@ if (!hookOnly) {
 const serveUrl = await bundle({
   entryPoint: path.join(rendererRoot, "src/index.ts"),
   publicDir: assetsRoot,
+  rootDir: runtimeRoot,
+  webpackOverride: runtimeRoot ? verifiedTypeScriptOverride(rendererRoot) : undefined,
   enableCaching: process.env.BALOOTX_DISABLE_BUNDLE_CACHE !== "1",
   onProgress: () => undefined,
 });
-const browser = await openBrowser("chrome", {chromiumOptions});
+const browser = await (async () => {
+  if (runtimeRoot) process.chdir(runtimeRoot);
+  try {
+    return await openBrowser("chrome", {chromiumOptions});
+  } finally {
+    process.chdir(rendererRoot);
+  }
+})();
 try {
 const composition = await selectComposition({serveUrl, id: "ProfessionalDecisionClip", inputProps, chromiumOptions, puppeteerInstance: browser});
 const middleFrame = stage => segment(stage).startFrame + Math.floor(segment(stage).durationFrames / 2);
