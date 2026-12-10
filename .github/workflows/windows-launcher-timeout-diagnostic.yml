@@ -265,6 +265,7 @@ jobs:
           'tests/windows_launcher_timeout_diagnostic.py::test_parent_checkpoint_survives_failed_write'
           'tests/windows_launcher_timeout_diagnostic.py::test_fixture_skips_accounting_after_checkpoint_failure'
           'tests/windows_launcher_timeout_diagnostic.py::test_snapshot_members_reject_partial_resolution'
+          'tests/windows_launcher_timeout_diagnostic.py::test_snapshot_members_reject_conflicting_descendant_pids'
           'tests/windows_launcher_timeout_diagnostic.py::test_trace_launcher_distinguishes_timeout_states[launcher-running]'
           'tests/windows_launcher_timeout_diagnostic.py::test_trace_launcher_distinguishes_timeout_states[descendant-holds-stdout]'
       - name: Retain diagnostic receipts

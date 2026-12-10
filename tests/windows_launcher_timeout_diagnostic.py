@@ -65,14 +65,27 @@ def _assert_snapshot_members(snapshot, roles):
     rows = snapshot["memberIdentitiesBeforeStop"]
     assert [row["pid"] for row in rows] == member_pids
     assert len(member_pids) == snapshot["assignedProcessesBeforeStop"]
+    for name, identity in roles.items():
+        assert identity["role"] == name and identity["pid"] > 0 and identity["parentPid"] > 0
+        assert identity["executable"] in EXECUTABLE_LABELS
+    if "descendant" in roles:
+        launcher, descendant = roles["launcher"], roles["descendant"]
+        spawned_pid = launcher["spawnedPid"]
+        assert type(spawned_pid) is int and spawned_pid == descendant["pid"], "Conflicting spawned and descendant PIDs"
+        assert descendant["parentPid"] == launcher["pid"], "Descendant parent does not match the launcher"
+        assert spawned_pid in member_pids
     role_by_pid = {identity["pid"]: name for name, identity in roles.items()}
+    assert len(role_by_pid) == len(roles)
     for row in rows:
         assert row["status"] == "resolved", row
-        assert row.get("role") == role_by_pid.get(row["pid"], "unexpected"), row
+        role = role_by_pid.get(row["pid"], "unexpected")
+        assert row.get("role") == role, row
         assert set(row) == {"pid", "role", "status", "parentPid", "created", "executable"}, row
         assert type(row["parentPid"]) is int and row["parentPid"] >= 0, row
         assert type(row["created"]) is int and row["created"] > 0, row
         assert row["executable"] in EXECUTABLE_LABELS, row
+        if role in roles:
+            assert row["parentPid"] == roles[role]["parentPid"], row
     return set(member_pids)
 
 
@@ -86,8 +99,28 @@ def test_snapshot_members_reject_partial_resolution():
             {"pid": 101, "role": "unexpected", "status": "unresolved", "error": "access-denied"},
         ],
     }
+    roles = {"launcher": {"role": "launcher", "pid": 100, "parentPid": 99, "executable": "python.exe"}}
     with pytest.raises(AssertionError, match="access-denied"):
-        _assert_snapshot_members(snapshot, {"launcher": {"pid": 100}})
+        _assert_snapshot_members(snapshot, roles)
+
+
+def test_snapshot_members_reject_conflicting_descendant_pids():
+    snapshot = {
+        "assignedProcessesBeforeStop": 2,
+        "memberPidsBeforeStop": [101, 102],
+        "memberIdentitiesBeforeStop": [
+            {"pid": 101, "role": "unexpected", "status": "resolved", "parentPid": 100,
+             "created": 123, "executable": "python.exe"},
+            {"pid": 102, "role": "descendant", "status": "resolved", "parentPid": 100,
+             "created": 124, "executable": "python.exe"},
+        ],
+    }
+    roles = {
+        "launcher": {"role": "launcher", "pid": 100, "parentPid": 99, "executable": "python.exe", "spawnedPid": 101},
+        "descendant": {"role": "descendant", "pid": 102, "parentPid": 100, "executable": "python.exe"},
+    }
+    with pytest.raises(AssertionError, match="Conflicting spawned and descendant PIDs"):
+        _assert_snapshot_members(snapshot, roles)
 
 
 @pytest.mark.skipif(
@@ -96,7 +129,6 @@ def test_snapshot_members_reject_partial_resolution():
 @pytest.mark.parametrize("case", ["launcher-running", "descendant-holds-stdout"])
 def test_trace_launcher_distinguishes_timeout_states(case):
     from scripts.windows_launcher_timeout_fixture import (
-        EXECUTABLE_LABELS,
         SNAPSHOT_BUDGET_SECONDS,
         LauncherFixtureJob,
     )
@@ -130,10 +162,6 @@ def test_trace_launcher_distinguishes_timeout_states(case):
     assert cleanup["after"]["active"] == 0
     role_names = ("launcher",) if case == "launcher-running" else ("launcher", "descendant")
     roles = {name: json.loads((trace_dir / f"role-{name}.json").read_bytes()) for name in role_names}
-    for name, identity in roles.items():
-        assert identity["role"] == name and identity["pid"] > 0 and identity["parentPid"] > 0
-        assert identity["executable"] in EXECUTABLE_LABELS
-
     member_pids = _assert_snapshot_members(cleanup, roles)
     if case == "launcher-running":
         assert evidence["exitTiming"] == "running_at_deadline" and evidence["sampleExitCode"] is None
@@ -144,7 +172,6 @@ def test_trace_launcher_distinguishes_timeout_states(case):
         assert evidence["exitTiming"] == "observer_by_deadline" and evidence["sampleExitCode"] == 0
         assert start <= evidence["exitObservation"]["at"] <= deadline and evidence["exitObservation"]["code"] == 0
         assert start <= evidence["pipeEof"]["stderr"] <= deadline
-        assert {roles["launcher"]["spawnedPid"], roles["descendant"]["pid"]} <= member_pids
         assert cleanup["rootExitCode"] == 0
 
     snapshot_started = cleanup["snapshotStartedAt"]
