@@ -9,6 +9,7 @@
     "tests/test_ortools_scenario_model.py": "103/579 cases after 2400s projects about 13491s; shard the complete node set on each Python version in the full workflow matrix."
   },
   "additionalSources": {
+    "tests/test_approval_authority.py": "PR #406 run 48411649014, python-fast-run (3.13, 3), artifact 16346291455: completed per-file wall seconds from results.json.",
     "tests/test_research_profile_publication_parity.py": "Scheduling weight: median completed file duration across Python 3.12 and 3.13 receipts from main runs 45405321120 and 45401279200.",
     "tests/test_research_scenario_v4_api_estimate.py": "Scheduling weight: median completed file duration across Python 3.12 and 3.13 receipts from main runs 45405321120 and 45401279200.",
     "tests/test_v9_shared_explain_review.py": "Scheduling weight: median completed file duration across Python 3.12 and 3.13 receipts from main runs 45405321120 and 45401279200.",
@@ -101,6 +102,7 @@
     "tests/test_agent_configuration.py": 34.159,
     "tests/test_analysis.py": 2.366,
     "tests/test_analysis_signals.py": 1.529,
+    "tests/test_approval_authority.py": 0.572,
     "tests/test_archive_verifier.py": 1.193,
     "tests/test_auction_compiler_v1.py": 45.624,
     "tests/test_audio_postprocess.py": 1.863,
@@ -206,6 +208,7 @@
     "tests/test_agent_configuration.py": 15.213,
     "tests/test_analysis.py": 3.017,
     "tests/test_analysis_signals.py": 2.742,
+    "tests/test_approval_authority.py": 0.572,
     "tests/test_archive_verifier.py": 0.581,
     "tests/test_auction_compiler_v1.py": 19.749,
     "tests/test_audio_postprocess.py": 0.83,
