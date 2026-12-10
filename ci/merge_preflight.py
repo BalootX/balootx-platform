@@ -1,6 +1,7 @@
 """Check that a PR's passing CI tested a base containing live main."""
 
 import argparse
+from datetime import datetime
 import json
 from pathlib import Path
 import re
@@ -8,7 +9,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci.tier3 import CI_WORKFLOW, complete_page, require_unique_ids
+from ci.tier3 import CI_WORKFLOW, complete_page, require_unique_ids, utc_timestamp
 
 
 REPO = "BalootX/balootx-platform"
@@ -19,7 +20,12 @@ SHA = re.compile(r"[0-9a-f]{40}")
 PR_SNAPSHOT = """
 query($owner: String!, $repo: String!, $pr: Int!) {
   repository(owner: $owner, name: $repo) {
-    pullRequest(number: $pr) { state baseRefName headRefOid autoMergeRequest { enabledAt } }
+    pullRequest(number: $pr) {
+      state baseRefName headRefOid autoMergeRequest { enabledAt }
+      timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1) {
+        nodes { ... on BaseRefChangedEvent { id createdAt currentRefName } }
+      }
+    }
     ref(qualifiedName: "refs/heads/main") { target { oid } }
   }
 }
@@ -53,7 +59,7 @@ def sha(value: str) -> str:
     return value
 
 
-def snapshot(request, pr: int) -> tuple[str, str]:
+def snapshot(request, pr: int) -> tuple[str, str, tuple[str, datetime] | None]:
     org, repo = REPO.split("/")
     data = json.loads(request(
         "contents=read,pull_requests=read", "graphql", "-f", f"query={PR_SNAPSHOT}",
@@ -64,7 +70,18 @@ def snapshot(request, pr: int) -> tuple[str, str]:
         raise Refused(f"PR #{pr} must be open and target main")
     if pull["autoMergeRequest"] is not None:
         raise Refused(f"auto-merge is armed for PR #{pr}; disarm it and rerun")
-    return sha(pull["headRefOid"]), sha(data["ref"]["target"]["oid"])
+    changes = pull["timelineItems"]["nodes"]
+    if not isinstance(changes, list) or len(changes) > 1:
+        raise Refused("GitHub returned incomplete or invalid evidence")
+    target_change = None
+    if changes:
+        change, = changes
+        if change["currentRefName"] != "main":
+            raise Refused("PR target history disagrees with live main")
+        if not isinstance(change["id"], str) or not change["id"]:
+            raise Refused("GitHub returned incomplete or invalid evidence")
+        target_change = (change["id"], utc_timestamp(change["createdAt"]))
+    return sha(pull["headRefOid"]), sha(data["ref"]["target"]["oid"]), target_change
 
 
 def api(request, path: str, permissions: str = "actions=read", *flags: str):
@@ -81,6 +98,8 @@ def tested_merge(request, pr: int, run: dict) -> str:
     # Check every call so a nested workflow cannot introduce an alternate source.
     ref = f"refs/pull/{pr}/merge"
     references = record["referenced_workflows"] or []
+    if not isinstance(references, list) or any(not isinstance(row["path"], str) for row in references):
+        raise Refused("GitHub returned incomplete or invalid evidence")
     screen = [row for row in references if row["path"].partition("@")[0] == COMMIT_SCREEN]
     if len(screen) != 1:
         raise Refused("CI attempt has no unique commit-screen provenance for the PR merge ref")
@@ -115,8 +134,9 @@ def latest_run(request, pr: int, head: str) -> dict:
     if any(type(number) is not int or number < 1 for number in run_numbers) or len(set(run_numbers)) != len(runs):
         raise Refused("GitHub did not establish the order of CI runs")
     run = max(runs, key=lambda row: row["run_number"])
-    if not run["pull_requests"]:
-        raise Refused(f"the latest ci run at {head} has no PR association")
+    pulls = [pull for pull in run["pull_requests"] or [] if pull["number"] == pr]
+    if len(pulls) != 1 or pulls[0]["base"]["ref"] != "main":
+        raise Refused(f"the latest ci run at {head} has no unique association with PR #{pr} targeting main")
     attempt = run["run_attempt"]
     if type(attempt) is not int or attempt < 1 or (
         run["path"], run["event"], run["status"], run["head_sha"], run["conclusion"]
@@ -125,7 +145,7 @@ def latest_run(request, pr: int, head: str) -> dict:
     return run
 
 
-def tested_base(request, pr: int, head: str, run: dict) -> str:
+def tested_base(request, pr: int, head: str, run: dict, target_changed_at: datetime | None) -> str:
     run_id, attempt = run["id"], run["run_attempt"]
     response = api(request, f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
     try:
@@ -147,27 +167,30 @@ def tested_base(request, pr: int, head: str, run: dict) -> str:
     parents = commit["parents"]
     if commit["sha"] != merge or len(parents) != 2 or parents[1]["sha"] != head:
         raise Refused("ci-gate did not test a two-parent merge commit for the live PR head")
+    # A rerun can still use a synthetic merge from before the PR targeted main.
+    if target_changed_at is not None and utc_timestamp(commit["committer"]["date"]) <= target_changed_at:
+        raise Refused("the tested merge predates or coincides with the PR retarget; start fresh CI on main")
     return sha(parents[0]["sha"])
 
 
 def preflight(request, pr: int) -> tuple[str, str, str]:
-    head, main = snapshot(request, pr)
+    head, main, target_change = snapshot(request, pr)
     run = latest_run(request, pr, head)
-    base = tested_base(request, pr, head, run)
-    if main != base:
-        comparison = api(request, f"compare/{main}...{base}?per_page=1", "contents=read")
-        if comparison["status"] != "ahead" or comparison["merge_base_commit"]["sha"] != main:
-            raise Refused(f"CI tested stale base {base}, current main is {main}; update the PR and rerun CI")
-
-    live_head, live_main = snapshot(request, pr)
-    if live_head != head:
-        raise Refused(f"PR #{pr} head moved during preflight; rerun for {live_head}")
-    if live_main != main:
-        raise Refused(f"main moved during preflight to {live_main}; rerun preflight")
+    base = tested_base(request, pr, head, run, target_change[1] if target_change else None)
+    if base != main:
+        raise Refused(f"CI tested a different base {base}, current main is {main}; update the PR and rerun CI")
 
     live_run = latest_run(request, pr, head)
     if any(live_run[key] != run[key] for key in RUN_IDENTITY):
         raise Refused(f"CI run or attempt changed during preflight for PR #{pr}; rerun preflight")
+
+    live_head, live_main, live_target_change = snapshot(request, pr)
+    if live_head != head:
+        raise Refused(f"PR #{pr} head moved during preflight; rerun for {live_head}")
+    if live_main != main:
+        raise Refused(f"main moved during preflight to {live_main}; rerun preflight")
+    if live_target_change != target_change:
+        raise Refused(f"PR #{pr} target changed during preflight; rerun preflight")
     return head, base, main
 
 
@@ -183,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     except Refused as exc:
         print(f"MERGE_PREFLIGHT: REFUSE {exc}")
         return 1
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, RecursionError):
         print("MERGE_PREFLIGHT: REFUSE GitHub returned incomplete or invalid evidence")
         return 1
     print(f"MERGE_PREFLIGHT: PASS {args.pr} {head} base={base} main={live_main}")

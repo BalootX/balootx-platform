@@ -4346,10 +4346,16 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
 
 @pytest.mark.parametrize(("case", "refusal"), [
     ("same base", None),
-    ("base contains main", None),
-    ("stale base", "CI tested stale base"),
+    ("retargeted", "the latest ci run"),
+    ("retarget masked by association", "the tested merge predates or coincides with the PR retarget"),
+    ("retarget same second", "the tested merge predates or coincides with the PR retarget"),
+    ("fresh CI after retarget", None),
+    ("target moves at final read", "PR #13 target changed during preflight"),
+    ("base contains main", "CI tested a different base"),
+    ("stale base", "CI tested a different base"),
     ("head moved", "PR #13 head moved during preflight"),
     ("main moved", "main moved during preflight"),
+    ("main moves at final run read", "main moved during preflight"),
     ("ci failed", "latest ci run"),
     ("newer pending run", "latest ci run"),
     ("newer pending run after first read", "latest ci run"),
@@ -4367,6 +4373,7 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
     ("explicit reusable ref", "CI attempt's reusable workflow sources disagree"),
     ("explicit reusable SHA", "CI attempt's reusable workflow sources disagree"),
     ("other reusable commit", "CI attempt's reusable workflow sources disagree"),
+    ("invalid workflow path", "GitHub returned incomplete or invalid evidence"),
     ("attempt API read failure", "GitHub evidence request failed"),
     ("run list API read failure", "GitHub evidence request failed"),
     ("duplicate rows", "CI runs must have positive, unique provider IDs"),
@@ -4381,12 +4388,12 @@ def test_merge_preflight_requires_current_ci_evidence(monkeypatch, capsys, case,
     from ci import merge_preflight
 
     head, main, merge = "a" * 40, "b" * 40, "c" * 40
-    base = "d" * 40 if case in {"base contains main", "stale base"} else main
+    base = "d" * 40 if case in {"base contains main", "stale base", "retargeted"} else main
     run = {
         "head_sha": head, "id": 42, "run_number": 11, "run_attempt": 2, "event": "pull_request",
         "path": ".github/workflows/ci.yml", "workflow_id": 9,
         "status": "completed", "conclusion": "failure" if case == "ci failed" else "success",
-        "pull_requests": [{"number": 13, "base": {"sha": "e" * 40}}],
+        "pull_requests": [{"number": 13, "base": {"sha": "e" * 40, "ref": "other" if case == "retargeted" else "main"}}],
     }
     older = dict(run, id=41, run_number=10, conclusion="success")
     pending = dict(run, id=44, run_number=12, run_attempt=1, status="queued", conclusion=None)
@@ -4429,6 +4436,8 @@ def test_merge_preflight_requires_current_ci_evidence(monkeypatch, capsys, case,
             "path": f"{merge_preflight.REPO}/.github/workflows/viewer-seat-proof.yml@{base}",
             "ref": ref, "sha": base,
         })
+    elif case == "invalid workflow path":
+        sources[0]["path"] = None
     attempt = dict(run, referenced_workflows=sources)
     if case == "checkout block from older attempt":
         attempt["run_attempt"] = 1
@@ -4451,13 +4460,25 @@ def test_merge_preflight_requires_current_ci_evidence(monkeypatch, capsys, case,
             snapshot_count += 1
             is_final = snapshot_count == 2
             armed = case == "auto-merge armed" or (is_final and case == "auto-merge armed after first read")
+            main_moved = case == "main moved" or (case == "main moves at final run read" and run_reads == 2)
+            retarget = {
+                "retarget masked by association": "2026-01-01T01:00:02Z",
+                "retarget same second": "2026-01-01T01:00:01Z",
+                "fresh CI after retarget": "2026-01-01T01:00:00Z",
+                "target moves at final read": "2026-01-01T01:00:00Z",
+            }.get(case)
+            changes = [{
+                "id": "moved" if is_final and case == "target moves at final read" else "retargeted",
+                "currentRefName": "main", "createdAt": retarget,
+            }] if retarget else []
             return json.dumps({"data": {"repository": {
                 "pullRequest": {
                     "state": "OPEN", "baseRefName": "main",
                     "headRefOid": "e" * 40 if is_final and case == "head moved" else head,
                     "autoMergeRequest": {"enabledAt": "2026-01-01T01:00:00Z"} if armed else None,
+                    "timelineItems": {"nodes": changes},
                 },
-                "ref": {"target": {"oid": "f" * 40 if is_final and case == "main moved" else main}},
+                "ref": {"target": {"oid": "f" * 40 if is_final and main_moved else main}},
             }}})
         endpoint = args[-1].removeprefix(f"repos/{merge_preflight.REPO}/")
         if endpoint == "actions/jobs/43/logs":
@@ -4483,6 +4504,7 @@ def test_merge_preflight_requires_current_ci_evidence(monkeypatch, capsys, case,
             "actions/runs/42/attempts/2/jobs?per_page=100": job_response,
             f"git/commits/{merge}": {
                 "sha": merge, "parents": [{"sha": base}, {"sha": "e" * 40 if case == "wrong parent" else head}],
+                "committer": {"date": "2026-01-01T01:00:01Z"},
             },
             f"compare/{main}...{base}?per_page=1": {
                 "status": "behind" if case == "stale base" else "ahead",
