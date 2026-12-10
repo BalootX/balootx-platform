@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
+from functools import partial
 from hashlib import sha256
 import json
 import os
@@ -15,7 +16,7 @@ from baloot_platform.publishing.contracts import SlotHandoff, derive_intent_id
 from baloot_platform.publishing.outcome import (
     CommandCustodyWriter, CommandReply, CustodyRefused, DayGrantIssue, DayGrantRevocation, DayHold, DispatchEvidence,
     FileSlotState, Intent, LedgerReadback, LedgerUpdate, PostProof, ResolutionEvidence, VerifiedDayGrant,
-    history_receipt, load_terminal, reconcile_unknown, record_outcome, require_current_day_grant, sync_custody,
+    custody_deadline, history_receipt, load_terminal, reconcile_unknown, record_outcome, require_current_day_grant,
 )
 
 
@@ -23,6 +24,13 @@ OPEN = "2030-01-01T12:00:00Z"
 EMITTED = "2030-01-01T12:00:05Z"
 ACK = "2030-01-01T12:00:07Z"
 LATER = "2030-01-01T12:03:00Z"
+
+
+def custody_clock():
+    return datetime.fromisoformat(ACK)
+
+
+sync_custody = partial(outcome.sync_custody, clock=custody_clock)
 
 
 def ledger_bytes(rows):
@@ -66,10 +74,10 @@ class FixtureLedger:
         self.imported = {}
         self.calls = 0
 
-    def check_ready(self, intent_id, expected_ledger_sha256):
+    def check_ready(self, intent_id, expected_ledger_sha256, *, deadline_utc=None):
         return sha256(self.snapshot).hexdigest() == expected_ledger_sha256
 
-    def compare_and_append(self, update):
+    def compare_and_append(self, update, *, deadline_utc=None):
         self.calls += 1
         intent = update.intent
         key = intent.handoff.intent_id
@@ -92,7 +100,7 @@ class FixtureLedger:
         self.snapshot = ledger_bytes([*rows, new_row])
         self.imported[key] = (update.sha256, new_row)
 
-    def readback(self, update):
+    def readback(self, update, *, deadline_utc=None):
         stored = self.imported.get(update.intent.handoff.intent_id)
         if stored is None:
             return None
@@ -162,7 +170,7 @@ def test_unknown_keeps_first_bytes_and_adds_attributed_read_only_receipt(tmp_pat
         assert slot.read("custody-attempt") is None and writer.calls == 0
         assert writer.snapshot == snapshot
 
-        def protected_readback(candidate):
+        def protected_readback(candidate, *, deadline_utc):
             assert candidate == update
             return LedgerReadback(update.sha256, "8" * 64)
 
@@ -375,7 +383,7 @@ def test_writer_command_enforces_independent_grant_at_append(tmp_path, intent, g
     def clock():
         return datetime.fromisoformat(ACK)
 
-    def exchange(raw):
+    def exchange(raw, timeout):
         request = json.loads(raw)
         assert raw == encode_reply(request)[:-1]
         assert request["schema_version"] == 1
@@ -405,7 +413,8 @@ def test_writer_command_enforces_independent_grant_at_append(tmp_path, intent, g
         claim(slot, intent)
         terminal = record_outcome(slot, intent, evidence_for(intent), ACK)
         update = LedgerUpdate(intent, terminal, None)
-        assert command.check_ready(intent.handoff.intent_id, intent.ledger_preimage_sha256)
+        deadline = custody_deadline(datetime.fromisoformat(intent.handoff.deadline_utc), clock)
+        assert command.check_ready(intent.handoff.intent_id, intent.ledger_preimage_sha256, deadline_utc=deadline)
         assert sync_custody(slot, command, update) == ("VERIFIED" if grant_state == "active" else "REFUSED")
         assert writer.calls == (1 if grant_state == "active" else 0)
     if grant_state in ("active", "receiver-revoked"):
@@ -419,7 +428,7 @@ def test_writer_command_enforces_independent_grant_at_append(tmp_path, intent, g
     CommandReply(10, b""), CommandReply(255, b""),
 ])
 def test_readback_refusal_or_uncertainty_cannot_authorize_an_append(tmp_path, intent, bad_reply):
-    def exchange(raw):
+    def exchange(raw, timeout):
         assert json.loads(raw)["operation"] == "readback"
         return bad_reply
 
@@ -444,7 +453,7 @@ def test_readback_requires_request_bound_absence(tmp_path, intent, mode):
             "noncanonical": b" " + absence_reply(update).stdout,
         }[mode]
 
-        def exchange(raw):
+        def exchange(raw, timeout):
             assert json.loads(raw)["operation"] == "readback"
             return CommandReply(4, invalid)
 
@@ -460,8 +469,8 @@ def test_already_present_requires_exact_canonical_readback(tmp_path, intent):
         proof = LedgerReadback(update.sha256, "8" * 64)
         replies = iter((absence_reply(update), CommandReply(10, encode_reply(asdict(proof))),
                         CommandReply(10, encode_reply(asdict(proof)))))
-        assert sync_custody(slot, command_writer(lambda raw: next(replies), intent), update) == "VERIFIED"
-        corrupt = command_writer(lambda raw: CommandReply(10, encode_reply(
+        assert sync_custody(slot, command_writer(lambda raw, timeout: next(replies), intent), update) == "VERIFIED"
+        corrupt = command_writer(lambda raw, timeout: CommandReply(10, encode_reply(
             asdict(replace(proof, update_sha256="9" * 64))
         )), intent)
         assert sync_custody(slot, corrupt, update) == "UNKNOWN"
@@ -517,7 +526,7 @@ def test_custody_refusal_is_durable_before_second_readback(tmp_path, intent):
         terminal = record_outcome(slot, intent, evidence_for(intent), ACK)
         update = LedgerUpdate(intent, terminal, None)
 
-        def interrupted(raw):
+        def interrupted(raw, timeout):
             calls.append(json.loads(raw)["operation"])
             if len(calls) == 1:
                 return absence_reply(update)
@@ -529,7 +538,7 @@ def test_custody_refusal_is_durable_before_second_readback(tmp_path, intent):
             sync_custody(slot, command_writer(interrupted, intent), update)
         assert slot.read("custody-refusal") == {"update_sha256": update.sha256}
 
-    def read_only(raw):
+    def read_only(raw, timeout):
         assert json.loads(raw)["operation"] == "readback"
         return absence_reply(update)
 

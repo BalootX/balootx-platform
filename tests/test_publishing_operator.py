@@ -17,7 +17,7 @@ from baloot_platform.publishing.operator import (
     invoke_slot_gate, publish_slot, readback_slot_gate,
 )
 from baloot_platform.publishing.outcome import (
-    DayGrantIssue, DayGrantRevocation, DispatchEvidence, FileSlotState,
+    CommandCustodyWriter, CommandReply, DayGrantIssue, DayGrantRevocation, DispatchEvidence, FileSlotState,
     LedgerReadback, LedgerUpdate, PostProof, ResolutionEvidence, VerifiedDayGrant, _FileSlot,
 )
 
@@ -72,6 +72,9 @@ class FixtureGateResult:
     hold_reason: str | None = None
     known_nonrelease: bool = False
     custody_refusal_readback: bool = False
+    gate_exit_status: int | None = None
+    child_timing: SimpleNamespace | None = None
+    tower_response_utc: str | None = None
 
     @property
     def invocation_conflict(self):
@@ -105,10 +108,10 @@ class FixtureCustody:
         self.readable = True
         self.lose_ack = False
 
-    def check_ready(self, key, expected_ledger_sha256):
+    def check_ready(self, key, expected_ledger_sha256, *, deadline_utc):
         return self.ready and expected_ledger_sha256 == "5" * 64
 
-    def compare_and_append(self, update):
+    def compare_and_append(self, update, *, deadline_utc):
         self.calls += 1
         assert self.committed is None
         self.committed = LedgerReadback(update.sha256, "7" * 64)
@@ -116,7 +119,7 @@ class FixtureCustody:
             self.readable = False
             raise OSError("injected acknowledgement loss")
 
-    def readback(self, update):
+    def readback(self, update, *, deadline_utc):
         if not self.readable:
             raise OSError("injected readback outage")
         return self.committed
@@ -312,7 +315,7 @@ class Harness:
         self.alerts.append((key, reason))
         return True
 
-    def retain_execution_receipt(self, update, raw):
+    def retain_execution_receipt(self, update, raw, deadline_utc):
         packet = self.state.root / update.intent.handoff.packet_id
         evidence = packet / "evidence"
         evidence.mkdir(parents=True, exist_ok=True)
@@ -325,7 +328,7 @@ class Harness:
         self.staged_updates[update.sha256] = update
         return sha256(committed).hexdigest()
 
-    def retain_unknown_receipt(self, update):
+    def retain_unknown_receipt(self, update, deadline_utc):
         assert update.terminal.status == "UNKNOWN" and update.reconciliation is None
         assert self.unknown_receipts.setdefault(update.sha256, update) == update
         return update.sha256
@@ -359,7 +362,7 @@ class Harness:
             ),
             retain_execution_receipt=self.retain_execution_receipt,
             retain_unknown_receipt=self.retain_unknown_receipt,
-            verify_no_dispatch_settlement=lambda proof: False,
+            verify_no_dispatch_settlement=lambda proof, deadline_utc: False,
             owner_cleared=lambda hold: hold.sha256 in self.owner_clearances, notify_master=self.notify_master,
             revoke_grant=self.revoke, alert=self.alert,
         )
@@ -648,13 +651,73 @@ def test_lost_writer_ack_holds_until_exact_readback_without_replay(tmp_path, mon
     assert harness.native_calls == harness.writer.calls == 1
 
 
+@pytest.mark.parametrize("stalled_operation", ["readback", "compare_and_append"])
+def test_custody_timeout_releases_reserved_slot_for_read_only_recovery(tmp_path, stalled_operation):
+    harness = Harness(tmp_path)
+    deadline = datetime.fromisoformat(harness.handoff.deadline_utc)
+    harness.now = deadline - timedelta(seconds=1)
+    invoked = []
+    update_digest = None
+
+    def blocked_exchange(raw, timeout):
+        nonlocal update_digest
+        request = json.loads(raw)
+        operation = request["operation"]
+        invoked.append(operation)
+        assert timeout == 1
+        if operation == "check_ready":
+            return CommandReply(0, gate_wire({"ready": True}))
+        update_digest = sha256(gate_wire(request["update"])[:-1]).hexdigest()
+        if operation == stalled_operation:
+            harness.now = deadline
+            raise TimeoutExpired("fixture-custody", timeout)
+        assert operation == "readback"
+        return CommandReply(4, gate_wire({"present": False, "update_sha256": update_digest}))
+
+    harness.writer = CommandCustodyWriter(blocked_exchange, harness.ports().grants, lambda: harness.now)
+    held = harness.run()
+    assert held.terminal.status == "CONFIRMED"
+    assert held.custody_status == "UNKNOWN" and held.hold_reason == "CUSTODY_UNKNOWN"
+    assert (harness.schedule.intent_id, "CUSTODY_UNKNOWN") in harness.alerts
+    expected_calls = ["check_ready", "readback"]
+    if stalled_operation == "compare_and_append":
+        expected_calls.append("compare_and_append")
+    assert invoked == expected_calls
+    with harness.state.lock(harness.schedule.account_hold_key) as account:
+        assert account.pending_action().intent_id == harness.schedule.intent_id
+    with harness.state.lock(harness.schedule.intent_id) as slot:
+        assert slot.read("custody-check") == {"update_sha256": update_digest}
+        attempt = slot.read("custody-attempt")
+        assert attempt == ({"update_sha256": update_digest} if stalled_operation == "compare_and_append" else None)
+
+    restarted = Harness(tmp_path)
+    restarted.now = deadline + timedelta(seconds=1)
+
+    def canonical_readback(raw, timeout):
+        request = json.loads(raw)
+        invoked.append(request["operation"])
+        assert request["operation"] == "readback" and timeout == 20
+        assert sha256(gate_wire(request["update"])[:-1]).hexdigest() == update_digest
+        return CommandReply(10, gate_wire({"update_sha256": update_digest, "committed_ledger_sha256": "7" * 64}))
+
+    restarted.writer = CommandCustodyWriter(canonical_readback, restarted.ports().grants, lambda: restarted.now)
+    recovered = publish_slot(
+        harness.schedule, harness.handoff.to_json(), None, ports=restarted.ports(),
+    )
+    assert recovered.terminal == held.terminal and recovered.custody_verified
+    assert restarted.native_calls == restarted.gate_calls == 0
+    assert invoked.count("compare_and_append") == int(stalled_operation == "compare_and_append")
+    with restarted.state.lock(harness.schedule.account_hold_key) as account:
+        assert account.pending_action() is None
+
+
 @pytest.mark.parametrize("failure", ["lost-ack", "wrong-update"])
 def test_native_unknown_reopens_original_protected_intake_without_ledger_append(tmp_path, failure):
     harness = Harness(tmp_path)
     harness.mode = "ack_lost"
 
-    def missing_ack(update):
-        harness.retain_unknown_receipt(update)
+    def missing_ack(update, deadline_utc):
+        harness.retain_unknown_receipt(update, deadline_utc)
         if failure == "lost-ack":
             raise OSError("injected lost intake acknowledgement")
         return "0" * 64
@@ -677,7 +740,7 @@ def test_native_unknown_reopens_original_protected_intake_without_ledger_append(
     with harness.state.lock(harness.schedule.intent_id) as slot:
         assert slot.read("custody-unknown-intake") == {"update_sha256": original.sha256}
 
-    def repeated_delivery(_):
+    def repeated_delivery(*_):
         pytest.fail("the verified UNKNOWN receipt was sent again")
 
     assert harness.run(retain_unknown_receipt=repeated_delivery).terminal == held.terminal
@@ -710,7 +773,7 @@ def test_known_admission_denial_requires_protected_settlement(tmp_path):
     harness.denied_checkpoints.add("admission")
     observed = []
 
-    def settle(proof):
+    def settle(proof, deadline_utc):
         observed.append(proof)
         return False
 
@@ -726,7 +789,7 @@ def test_known_admission_denial_requires_protected_settlement(tmp_path):
     assert following.run().hold_reason == "PRIOR_OUTCOME_UNRESOLVED"
     assert following.gate_calls == following.native_calls == following.writer.calls == 0
     reopened = Harness(tmp_path)
-    assert reopened.run(verify_no_dispatch_settlement=lambda proof: proof == observed[0]).terminal == first.terminal
+    assert reopened.run(verify_no_dispatch_settlement=lambda proof, deadline_utc: proof == observed[0]).terminal == first.terminal
     assert reopened.native_calls == reopened.writer.calls == 0
     following = Harness(tmp_path, "2030-01-01T13:00:00Z")
     assert following.run().terminal.status == "CONFIRMED"
@@ -745,9 +808,9 @@ def test_gate_readback_after_interrupted_denial_keeps_the_known_terminal(tmp_pat
     with monkeypatch.context() as faults:
         faults.setattr(_FileSlot, "set_pending_action", stop_before_settlement)
         with pytest.raises(SimulatedCrash):
-            harness.run(verify_no_dispatch_settlement=lambda proof: True)
+            harness.run(verify_no_dispatch_settlement=lambda proof, deadline_utc: True)
     gate = FixtureGate(None, harness.read_gate_release)
-    ports = harness.ports(verify_no_dispatch_settlement=lambda proof: True)
+    ports = harness.ports(verify_no_dispatch_settlement=lambda proof, deadline_utc: True)
     assert readback_slot_gate(harness.schedule, gate=gate, ports=ports).settled_readback
     assert harness.run().terminal.status == "NOT_POSTED"
     assert not list(tmp_path.glob("*.day-hold-*.json"))
@@ -770,7 +833,7 @@ def test_verified_absent_intent_settles_interrupted_native_reservation(tmp_path,
     slot_utc = "2030-01-01T13:00:00Z"
     held = Harness(tmp_path, slot_utc)
     assert held.run().hold_reason == "PRIOR_OUTCOME_UNRESOLVED"
-    result = harness.run(verify_no_dispatch_settlement=lambda proof: True)
+    result = harness.run(verify_no_dispatch_settlement=lambda proof, deadline_utc: True)
     assert result.hold_reason == "INTENT_VERIFIED_ABSENT" and result.terminal.status == "NOT_POSTED"
     assert harness.events == [] and harness.writer.calls == 0
     assert Harness(tmp_path, slot_utc).run().terminal.status == "CONFIRMED"
@@ -1127,23 +1190,80 @@ def test_gate_conflict_recovers_original_invocation_without_replay(tmp_path, pen
     assert restarted.native_calls == restarted.writer.calls == 0
 
 
+def fixture_child_refusal(harness, status, invocation):
+    time = harness.now
+    return FixtureGateResult(
+        status, invocation, decision={"decision": "NEVER_POST", "reasons": ["FIXTURE_HELD"], "auditRow": {}},
+        hold_reason="GATE_HELD", known_nonrelease=status == "EVIDENCE_ONLY", gate_exit_status=1,
+        child_timing=SimpleNamespace(
+            arrived_at_utc=time, reserved_at_utc=time, launched_at_utc=time, exited_at_utc=time,
+            audit_read_at_utc=time, responded_at_utc=time,
+        ),
+        tower_response_utc=harness.stamp(),
+    )
+
+
+@pytest.mark.parametrize("when", ["invoke", "readback"])
+@pytest.mark.parametrize("evidence", ["missing", "out-of-order"])
+def test_unproved_child_refusal_cannot_clear_account_hold(tmp_path, when, evidence):
+    harness = Harness(tmp_path)
+    request = harness.gate_request()
+
+    def unproved(status):
+        refused = fixture_child_refusal(harness, status, request.invocation_sha256)
+        timing = refused.child_timing
+        if evidence == "out-of-order":
+            timing.exited_at_utc = timing.audit_read_at_utc + timedelta(microseconds=1)
+        return replace(refused, child_timing=timing if evidence == "out-of-order" else None)
+
+    def invoke(candidate):
+        if when == "readback":
+            raise TimeoutExpired("fixture-gate", 1)
+        return unproved("REFUSED")
+
+    def readback(key, invocation):
+        assert (key, invocation) == (request.intent_id, request.invocation_sha256)
+        result = unproved("EVIDENCE_ONLY")
+        assert result.known_nonrelease
+        return result
+
+    gate = FixtureGate(invoke, readback)
+    invoked = invoke_slot_gate(request, gate=gate, ports=harness.ports())
+    assert invoked.status == "UNCERTAIN"
+    if when == "readback":
+        restarted = Harness(tmp_path)
+        recovered = readback_slot_gate(restarted.schedule, gate=gate, ports=restarted.ports())
+        assert recovered.status == "UNCERTAIN" and not recovered.settled_readback
+    with harness.state.lock(request.intent_id) as slot:
+        assert slot.read("terminal")["status"] == "UNKNOWN"
+        assert slot.read("gate-nonrelease") is None
+    with harness.state.lock(harness.schedule.account_hold_key) as account:
+        assert account.pending_action().gate_invocation_sha256 == request.invocation_sha256
+    later = Harness(tmp_path, "2030-01-01T13:00:00Z")
+    assert later.run().hold_reason == "DAY_HELD_GATE_UNCERTAIN"
+    assert later.gate_calls == later.native_calls == later.writer.calls == 0
+
+
 @pytest.mark.parametrize("settlement", ["verified-absence", "prechild-refusal", "child-refusal"])
 @pytest.mark.parametrize("lost_reply", [False, True])
 def test_gate_nonrelease_recovers_after_lost_reply_or_revocation(tmp_path, settlement, lost_reply):
     harness = Harness(tmp_path)
     request = harness.gate_request()
-    captured = {"decision": "NEVER_POST", "reasons": ["FIXTURE_HELD"], "auditRow": {}}
-    decision = captured if settlement == "child-refusal" else None
     status = "ABSENT" if settlement == "verified-absence" else "EVIDENCE_ONLY"
+
+    def reply(status):
+        if settlement == "child-refusal":
+            return fixture_child_refusal(harness, status, request.invocation_sha256)
+        return FixtureGateResult(status, request.invocation_sha256, known_nonrelease=status == "EVIDENCE_ONLY")
 
     def invoke(candidate):
         if lost_reply:
             raise TimeoutExpired("fixture-gate", 1)
-        return FixtureGateResult("REFUSED", request.invocation_sha256, decision=decision)
+        return reply("REFUSED")
 
     def readback(key, invocation):
         assert (key, invocation) == (request.intent_id, request.invocation_sha256)
-        return FixtureGateResult(status, invocation, decision=decision, known_nonrelease=status == "EVIDENCE_ONLY")
+        return reply(status)
 
     gate = FixtureGate(invoke, readback)
     invoked = invoke_slot_gate(request, gate=gate, ports=harness.ports(revoke_grant=lambda *_: False))
@@ -1182,7 +1302,7 @@ def test_gate_recovery_requires_protected_no_dispatch_ack_before_releasing_reser
         first = slot.read("terminal")
     proofs = []
 
-    def settle(proof):
+    def settle(proof, deadline_utc):
         proofs.append(proof)
         if len(proofs) == 1:
             raise OSError("injected protected settlement acknowledgement loss")

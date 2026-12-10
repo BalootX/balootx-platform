@@ -7,13 +7,14 @@ from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
+from subprocess import TimeoutExpired
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 
-from .contracts import SlotHandoff, _unique_members, derive_intent_id, parse_utc
+from .contracts import SlotHandoff, _SLOT_WINDOW, _unique_members, derive_intent_id, parse_utc
 from .outcome import (
-    CustodyRefused, CustodyWriter, DayHold, DispatchEvidence, Intent, LedgerUpdate,
+    CustodyRefused, CustodyTimedOut, CustodyWriter, DayHold, DispatchEvidence, Intent, LedgerUpdate,
     LockedSlot, PendingAction, ProtectedGrantAuthority, Reconciliation, ResolutionEvidence, SlotBusy, SlotState,
-    Terminal, _encode, history_receipt, is_digest, load_terminal, observed_time,
+    Terminal, _encode, custody_deadline, custody_time_left, history_receipt, is_digest, load_terminal, observed_time,
     reconcile_unknown, record_outcome, record_refusal, require_current_day_grant, sync_custody,
 )
 
@@ -168,12 +169,12 @@ class PublishingPorts:
     observe_read_only: Callable[[Intent, Terminal], ResolutionEvidence | None]
     writer: CustodyWriter
     grants: ProtectedGrantAuthority
-    # Commit and read back the gate receipt under the independently verified execution pin.
-    retain_execution_receipt: Callable[[LedgerUpdate, bytes], str]
+    # The receipt ports use their last argument as an absolute UTC deadline.
+    retain_execution_receipt: Callable[[LedgerUpdate, bytes, datetime], str]
     # Return the update digest after the protected receipt service confirms durable UNKNOWN intake.
-    retain_unknown_receipt: Callable[[LedgerUpdate], str]
+    retain_unknown_receipt: Callable[[LedgerUpdate, datetime], str]
     # Verify the bound protected acknowledgement after independent no-dispatch verification.
-    verify_no_dispatch_settlement: Callable[[NoDispatchProof], bool]
+    verify_no_dispatch_settlement: Callable[[NoDispatchProof, datetime], bool]
     # Verify explicit owner clearance for hold.sha256.
     owner_cleared: Callable[[DayHold], bool]
     # Deliver idempotently by hold.sha256 and return True after verified acceptance.
@@ -437,6 +438,40 @@ def _original_gate_invocation(slot: LockedSlot, pending: PendingAction) -> str |
     return original
 
 
+def _is_child_refusal(result: GateCommandResult | GateHold) -> bool:
+    decision = getattr(result, "decision", None)
+    return (
+        getattr(result, "gate_exit_status", None) == 1 or result.hold_reason == "GATE_HELD"
+        or isinstance(decision, dict) and decision.get("decision") == "NEVER_POST"
+    )
+
+
+def _verified_child_times(result: GateCommandResult | GateHold) -> tuple[datetime, ...] | None:
+    timing = getattr(result, "child_timing", None)
+    decision = getattr(result, "decision", None)
+    times = tuple(getattr(timing, key, None) for key in (
+        "arrived_at_utc", "reserved_at_utc", "launched_at_utc",
+        "exited_at_utc", "audit_read_at_utc", "responded_at_utc",
+    ))
+    if (
+        result.hold_reason != "GATE_HELD" or type(getattr(result, "gate_exit_status", None)) is not int
+        or result.gate_exit_status != 1 or not isinstance(decision, dict)
+        or decision.get("decision") != "NEVER_POST"
+        or any(not isinstance(value, datetime) or value.utcoffset() != timedelta(0) for value in times)
+        or times != tuple(sorted(times))
+    ):
+        return None
+    response_utc = getattr(result, "tower_response_utc", None)
+    try:
+        return times if observed_time(response_utc) == times[-1] else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _unproved_child_refusal(result: GateCommandResult | GateHold) -> bool:
+    return _is_child_refusal(result) and _verified_child_times(result) is None
+
+
 def _settle_gate_nonrelease(
     slot: LockedSlot, account: LockedSlot, ports: PublishingPorts, schedule: ScheduledSlot,
     pending: PendingAction, result: GateCommandResult,
@@ -450,6 +485,13 @@ def _settle_gate_nonrelease(
         "decision_sha256": sha256(_encode(result.decision)).hexdigest() if result.decision is not None else None,
         "audit_sha256": sha256(result.audit_bytes).hexdigest() if result.audit_bytes is not None else None,
     }
+    if _is_child_refusal(result):
+        times = _verified_child_times(result)
+        if times is None:
+            raise ValueError("unverified gate child refusal")
+        proof["child_timing_sha256"] = sha256(_encode({
+            "times_utc": [moment.isoformat() for moment in times],
+        })).hexdigest()
     if slot.commit_once("gate-nonrelease", proof).value != proof:
         raise OSError("gate non-release evidence readback mismatch")
     refusal = _refusal(slot, ports, None, "GATE_REFUSED")
@@ -488,7 +530,9 @@ def _settle_without_native(
         mark = asdict(proof)
         if slot.commit_once("no-dispatch-proof", mark).value != mark:
             raise OSError("no-dispatch proof readback mismatch")
-        verified = ports.verify_no_dispatch_settlement(proof) is True
+        deadline = custody_deadline(parse_utc(schedule.slot_utc) + _SLOT_WINDOW, ports.clock, recovery=True)
+        verified = ports.verify_no_dispatch_settlement(proof, deadline) is True
+        custody_time_left(deadline, ports.clock)
     except Exception:
         verified = False
     disposition = "VERIFIED" if verified else "UNKNOWN"
@@ -535,6 +579,8 @@ def invoke_slot_gate(
                 )
             except Exception:
                 result = GateHold("UNCERTAIN", pending.gate_invocation_sha256)
+            if _unproved_child_refusal(result):
+                result = GateHold("UNCERTAIN", pending.gate_invocation_sha256)
             if result.status == "REFUSED" and result.invocation_sha256 == pending.gate_invocation_sha256:
                 _settle_gate_nonrelease(slot, account, ports, schedule, pending, result)
                 return result
@@ -572,7 +618,8 @@ def readback_slot_gate(
             result = gate.gate_readback(pending.intent_id, invocation)
         except Exception:
             result = GateHold("UNCERTAIN", invocation)
-        if result.status == "ADMITTED":
+        unproved_child = _unproved_child_refusal(result)
+        if result.status == "ADMITTED" or unproved_child:
             result = GateHold("UNCERTAIN", invocation)
         if original is None and result.invocation_conflict:
             _record_gate_conflict(slot, pending, result.invocation_sha256)
@@ -582,7 +629,7 @@ def readback_slot_gate(
         ):
             _settle_gate_nonrelease(slot, account, ports, schedule, pending, result)
             return result
-        if original is None and (
+        if original is None and not unproved_child and (
             (terminal is not None and terminal.status == "NOT_POSTED" and local_admission is not None)
             or (result.invocation_sha256 == invocation and result.status == "EVIDENCE_ONLY"
                 and (result.settled_readback or getattr(result, "custody_refusal_readback", False)))
@@ -623,15 +670,18 @@ def _write_custody(
         mark = {"update_sha256": update.sha256}
         if slot.commit_once("custody-check", mark).value != mark:
             raise OSError("custody check binding mismatch")
+        deadline = custody_deadline(parse_utc(intent.handoff.deadline_utc), ports.clock, recovery=read_only)
         staged = slot.read("custody-staged")
         if staged is None:
             raw = history_receipt(update)
-            if ports.retain_execution_receipt(update, raw) != sha256(raw).hexdigest():
+            custody_time_left(deadline, ports.clock)
+            if ports.retain_execution_receipt(update, raw, deadline) != sha256(raw).hexdigest():
                 raise OSError("execution receipt readback mismatch")
+            custody_time_left(deadline, ports.clock)
             staged = slot.commit_once("custody-staged", mark).value
         if staged != mark:
             raise OSError("custody evidence binding mismatch")
-        status = sync_custody(slot, ports.writer, update, read_only=read_only)
+        status = sync_custody(slot, ports.writer, update, clock=ports.clock, read_only=read_only, deadline_utc=deadline)
     except Exception:
         status = "UNKNOWN"
     return PublishResult(
@@ -661,7 +711,9 @@ def _retain_unknown_receipt(slot: LockedSlot, ports: PublishingPorts, intent: In
     try:
         saved = slot.read("custody-unknown-intake")
         if saved is None:
-            confirmed = ports.retain_unknown_receipt(update)
+            deadline = custody_deadline(parse_utc(intent.handoff.deadline_utc), ports.clock, recovery=True)
+            confirmed = ports.retain_unknown_receipt(update, deadline)
+            custody_time_left(deadline, ports.clock)
             if type(confirmed) is not str or confirmed != update_sha:
                 return False
             saved = slot.commit_once("custody-unknown-intake", mark).value
@@ -966,9 +1018,14 @@ def _publish_locked(
             _fresh(proof, handoff, ports.clock)
             and ports.check_account_health(handoff, "admission") is True
             and _live_matches(ports, intent)
-            and ports.writer.check_ready(slot.intent_id, sealed.ledger_preimage_sha256) is True
             and sealed.target is not None
         )
+        if ready:
+            deadline = custody_deadline(parse_utc(handoff.deadline_utc), ports.clock)
+            ready = ports.writer.check_ready(slot.intent_id, sealed.ledger_preimage_sha256, deadline_utc=deadline) is True
+            custody_time_left(deadline, ports.clock)
+    except (CustodyTimedOut, TimeoutExpired, TimeoutError):
+        return replace(_hold_gate(slot, account, ports, pending), custody_status="UNKNOWN")
     except Exception:
         ready = False
     if not ready:
