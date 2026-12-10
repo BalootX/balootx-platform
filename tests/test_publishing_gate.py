@@ -385,6 +385,40 @@ def test_original_invoke_requires_qualified_wall_monotonic_and_tower_bounds(wall
             gate._invoke_reserved(request, clock=lambda: next(samples), reservation_verified=lambda: True)
 
 
+@pytest.mark.parametrize(("name", "stamps"), [
+    pytest.param("gate_released", {
+        "tower_arrived_utc": "2099-01-01T09:00:00.800000Z",
+        "tower_reserved_utc": "2099-01-01T09:00:00.850000Z",
+        "tower_launch_utc": "2099-01-01T09:00:00.900000Z",
+    }, id="release-before-observation"),
+    pytest.param("gate_hold", {
+        key: "2099-01-01T09:00:00.900000Z"
+        for key in (
+            "tower_arrived_utc", "tower_reserved_utc", "tower_launch_utc", "tower_child_exit_utc",
+            "tower_audit_read_utc", "tower_response_utc",
+        )
+    }, id="refusal-before-observation"),
+    pytest.param("gate_released", {
+        "tower_arrived_utc": "2099-01-01T09:00:01.250000Z",
+        "tower_reserved_utc": "2099-01-01T09:00:01.300000Z",
+        "tower_launch_utc": "2099-01-01T09:00:01.350000Z",
+    }, id="release-before-send"),
+    pytest.param("gate_hold", {
+        "tower_response_utc": "2099-01-01T09:00:03.000001Z",
+    }, id="refusal-after-receive"),
+])
+def test_terminal_invoke_binds_tower_timing_to_transport(name, stamps):
+    case = cases()[name]
+    response = json.loads(case["stdout"])
+    response["timing"].update(stamps)
+    gate = CommandStandingGate(
+        use_case(case, response=wire(response)), gate_schema(),
+        lambda request: GateClockWitness(sample(request, 0), 0, 0, 0),
+    )
+    with pytest.raises(GateUncertain, match="unverified after send"):
+        invoke(gate, original(name))
+
+
 def test_unreserved_or_expired_invoke_cannot_send():
     request = original()
     gate = CommandStandingGate(
