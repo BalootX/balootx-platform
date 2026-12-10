@@ -14,6 +14,7 @@ from ci.tier3 import CI_WORKFLOW, complete_page, require_unique_ids
 REPO = "BalootX/balootx-platform"
 COMMIT_SCREEN = f"{REPO}/.github/workflows/commit-screen.yml"
 RUN_PAGE_SIZE = 100
+RUN_IDENTITY = ("id", "run_number", "run_attempt", "workflow_id", "path", "event", "head_sha", "status", "conclusion")
 SHA = re.compile(r"[0-9a-f]{40}")
 PR_SNAPSHOT = """
 query($owner: String!, $repo: String!, $pr: Int!) {
@@ -72,8 +73,7 @@ def api(request, path: str, permissions: str = "actions=read", *flags: str):
 
 def tested_merge(request, pr: int, run: dict) -> str:
     record = api(request, f"actions/runs/{run['id']}/attempts/{run['run_attempt']}")
-    identity = ("id", "run_attempt", "workflow_id", "path", "event", "head_sha", "status", "conclusion")
-    if any(record[key] != run[key] for key in identity):
+    if any(record[key] != run[key] for key in RUN_IDENTITY):
         raise Refused("GitHub workflow evidence is from a different CI run or attempt")
 
     # Relative calls resolve to the caller's commit and carry both @SHA and the caller ref.
@@ -94,9 +94,9 @@ def tested_merge(request, pr: int, run: dict) -> str:
     return merge
 
 
-def tested_base(request, pr: int, head: str) -> str:
+def latest_run(request, pr: int, head: str) -> dict:
     pages = api(
-        request, f"actions/workflows/ci.yml/runs?event=pull_request&status=completed&head_sha={head}"
+        request, f"actions/workflows/ci.yml/runs?event=pull_request&head_sha={head}"
         f"&per_page={RUN_PAGE_SIZE}",
         "actions=read", "--paginate", "--slurp",
     )
@@ -105,18 +105,34 @@ def tested_base(request, pr: int, head: str) -> str:
         require_unique_ids(listed_runs, "CI runs")
     except ValueError as exc:
         raise Refused(str(exc)) from exc
-    runs = [run for run in listed_runs if any(pull["number"] == pr for pull in run["pull_requests"])]
+    # An unassociated run at this head could supersede the recorded success.
+    runs = [run for run in listed_runs if not run["pull_requests"] or any(
+        pull["number"] == pr for pull in run["pull_requests"]
+    )]
     if not runs:
-        raise Refused(f"no completed pull_request ci run for PR #{pr} at {head}")
+        raise Refused(f"no pull_request ci run for PR #{pr} at {head}")
+    run_numbers = [run["run_number"] for run in runs]
+    if any(type(number) is not int or number < 1 for number in run_numbers) or len(set(run_numbers)) != len(runs):
+        raise Refused("GitHub did not establish the order of CI runs")
     run = max(runs, key=lambda row: row["run_number"])
-    run_id, attempt = run["id"], run["run_attempt"]
+    if not run["pull_requests"]:
+        raise Refused(f"the latest ci run at {head} has no PR association")
+    attempt = run["run_attempt"]
     if type(attempt) is not int or attempt < 1 or (
         run["path"], run["event"], run["status"], run["head_sha"], run["conclusion"]
     ) != (CI_WORKFLOW, "pull_request", "completed", head, "success"):
-        raise Refused(f"newest completed ci run for PR #{pr} did not succeed at {head}")
+        raise Refused(f"latest ci run for PR #{pr} did not succeed at {head}")
+    return run
 
-    jobs = complete_page(api(request, f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"), "jobs")
-    require_unique_ids(jobs, "workflow jobs")
+
+def tested_base(request, pr: int, head: str, run: dict) -> str:
+    run_id, attempt = run["id"], run["run_attempt"]
+    response = api(request, f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+    try:
+        jobs = complete_page(response, "jobs")
+        require_unique_ids(jobs, "workflow jobs")
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
     gates = [job for job in jobs if job["name"] == "ci-gate"]
     if len(gates) != 1:
         raise Refused("ci run has no unique ci-gate result")
@@ -136,7 +152,8 @@ def tested_base(request, pr: int, head: str) -> str:
 
 def preflight(request, pr: int) -> tuple[str, str, str]:
     head, main = snapshot(request, pr)
-    base = tested_base(request, pr, head)
+    run = latest_run(request, pr, head)
+    base = tested_base(request, pr, head, run)
     if main != base:
         comparison = api(request, f"compare/{main}...{base}?per_page=1", "contents=read")
         if comparison["status"] != "ahead" or comparison["merge_base_commit"]["sha"] != main:
@@ -147,6 +164,10 @@ def preflight(request, pr: int) -> tuple[str, str, str]:
         raise Refused(f"PR #{pr} head moved during preflight; rerun for {live_head}")
     if live_main != main:
         raise Refused(f"main moved during preflight to {live_main}; rerun preflight")
+
+    live_run = latest_run(request, pr, head)
+    if any(live_run[key] != run[key] for key in RUN_IDENTITY):
+        raise Refused(f"CI run or attempt changed during preflight for PR #{pr}; rerun preflight")
     return head, base, main
 
 

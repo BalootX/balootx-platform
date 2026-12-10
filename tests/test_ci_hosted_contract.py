@@ -4350,10 +4350,15 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
     ("stale base", "CI tested stale base"),
     ("head moved", "PR #13 head moved during preflight"),
     ("main moved", "main moved during preflight"),
-    ("ci failed", "newest completed ci run"),
+    ("ci failed", "latest ci run"),
+    ("newer pending run", "latest ci run"),
+    ("newer pending run after first read", "latest ci run"),
+    ("late failed rerun", "latest ci run"),
+    ("late cancelled rerun", "latest ci run"),
+    ("late successful rerun", "CI run or attempt changed during preflight"),
     ("gate failed", "ci-gate did not succeed"),
     ("wrong attempt", "ci-gate did not succeed"),
-    ("run missing", "no completed pull_request ci run"),
+    ("run missing", "no pull_request ci run"),
     ("auto-merge armed", "auto-merge is armed"),
     ("auto-merge armed after first read", "auto-merge is armed"),
     ("PR-printed checkout block", "CI attempt has no unique commit-screen provenance"),
@@ -4367,6 +4372,9 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
     ("duplicate rows", "CI runs must have positive, unique provider IDs"),
     ("partial page", "incomplete GitHub response for workflow_runs"),
     ("total changes between pages", "incomplete GitHub response for workflow_runs"),
+    ("malformed jobs array", "incomplete GitHub response for jobs"),
+    ("truncated jobs", "incomplete GitHub response for jobs"),
+    ("duplicate job IDs", "workflow jobs must have positive, unique provider IDs"),
     ("wrong parent", "ci-gate did not test a two-parent merge commit"),
 ])
 def test_merge_preflight_requires_current_ci_evidence(monkeypatch, capsys, case, refusal):
@@ -4381,6 +4389,7 @@ def test_merge_preflight_requires_current_ci_evidence(monkeypatch, capsys, case,
         "pull_requests": [{"number": 13, "base": {"sha": "e" * 40}}],
     }
     older = dict(run, id=41, run_number=10, conclusion="success")
+    pending = dict(run, id=44, run_number=12, run_attempt=1, status="queued", conclusion=None)
     runs = [older, run] if case != "run missing" else [dict(run, pull_requests=[{"number": 17}])]
     pages = [{"total_count": len(runs), "workflow_runs": runs}]
     if case in {"duplicate rows", "partial page", "total changes between pages"}:
@@ -4398,6 +4407,14 @@ def test_merge_preflight_requires_current_ci_evidence(monkeypatch, capsys, case,
         "head_sha": head, "name": "ci-gate", "status": "completed",
         "conclusion": "failure" if case == "gate failed" else "success",
     }
+    other_job = dict(gate, id=45, name="producer")
+    job_response = {"total_count": 1, "jobs": [gate]}
+    if case == "malformed jobs array":
+        job_response = [{"total_count": 2, "jobs": [job]} for job in [gate, other_job]]
+    elif case == "truncated jobs":
+        job_response["total_count"] = 2
+    elif case == "duplicate job IDs":
+        job_response = {"total_count": 2, "jobs": [gate, dict(other_job, id=gate["id"])]}
     call_path = f"{merge_preflight.REPO}/.github/workflows/commit-screen.yml"
     ref = "refs/pull/13/merge"
     sources = [{"path": f"{call_path}@{merge}", "ref": ref, "sha": merge}]
@@ -4425,9 +4442,10 @@ def test_merge_preflight_requires_current_ci_evidence(monkeypatch, capsys, case,
         checkout[:0] = ["##[group]Run repository-code", "##[endgroup]"]
     log = "\n".join(f"2026-01-01T01:00:00.1234567Z {line}" for line in checkout)
     snapshot_count = 0
+    run_reads = 0
 
     def github(_helper, _permissions, *args):
-        nonlocal snapshot_count
+        nonlocal snapshot_count, run_reads
         if args[0] == "graphql":
             assert args[-1] == "pr=13"
             snapshot_count += 1
@@ -4442,21 +4460,27 @@ def test_merge_preflight_requires_current_ci_evidence(monkeypatch, capsys, case,
                 "ref": {"target": {"oid": "f" * 40 if is_final and case == "main moved" else main}},
             }}})
         endpoint = args[-1].removeprefix(f"repos/{merge_preflight.REPO}/")
-        runs_endpoint = (
-            f"actions/workflows/ci.yml/runs?event=pull_request&status=completed&head_sha={head}&per_page=100"
-        )
         if endpoint == "actions/jobs/43/logs":
             assert "--allow-escape-sequences" in args
             return log
-        if (case, endpoint) in {
-            ("attempt API read failure", "actions/runs/42/attempts/2"),
-            ("run list API read failure", runs_endpoint),
-        }:
+        if endpoint.startswith("actions/workflows/ci.yml/runs?"):
+            run_reads += 1
+            if case == "run list API read failure":
+                raise merge_preflight.Refused("GitHub evidence request failed")
+            if "status=completed" not in endpoint and (
+                case == "newer pending run" or (case == "newer pending run after first read" and run_reads == 2)
+            ):
+                return json.dumps([{"total_count": 3, "workflow_runs": [*runs, pending]}])
+            reruns = {"late failed rerun": "failure", "late cancelled rerun": "cancelled", "late successful rerun": "success"}
+            if run_reads == 2 and case in reruns:
+                rerun = dict(run, run_attempt=3, conclusion=reruns[case])
+                return json.dumps([{"total_count": 2, "workflow_runs": [older, rerun]}])
+            return json.dumps(pages)
+        if case == "attempt API read failure" and endpoint == "actions/runs/42/attempts/2":
             raise merge_preflight.Refused("GitHub evidence request failed")
         return json.dumps({
-            runs_endpoint: pages,
             "actions/runs/42/attempts/2": attempt,
-            "actions/runs/42/attempts/2/jobs?per_page=100": {"total_count": 1, "jobs": [gate]},
+            "actions/runs/42/attempts/2/jobs?per_page=100": job_response,
             f"git/commits/{merge}": {
                 "sha": merge, "parents": [{"sha": base}, {"sha": "e" * 40 if case == "wrong parent" else head}],
             },

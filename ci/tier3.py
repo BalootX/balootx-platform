@@ -82,9 +82,12 @@ def require_current_main(head: str) -> None:
 
 
 def complete_page(response: dict | list[dict], key: str, *, page_size: int | None = None) -> list[dict]:
-    pages = [response] if isinstance(response, dict) else response
     error = f"incomplete GitHub response for {key}"
-    if not isinstance(pages, list) or not pages:
+    if page_size is None and isinstance(response, dict):
+        pages = [response]
+    elif page_size is not None and isinstance(response, list) and response:
+        pages = response
+    else:
         raise ValueError(error)
     count = pages[0]["total_count"]
     rows = []
