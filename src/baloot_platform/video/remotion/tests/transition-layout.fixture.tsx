@@ -116,8 +116,8 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
         const elements = Array.from(root.querySelectorAll(selector));
         return measure(selector, true).map((box, index) => {
           const element = elements[index];
-          const side = element.closest(".row-west, .row-east");
-          const seat = side ? (side.classList.contains("row-west") ? "west" : "east") : null;
+          const side = element.closest(".row-west, .row-east, .replay-calls-west, .replay-calls-east");
+          const seat = side?.matches(".row-west, .replay-calls-west") ? "west" : side ? "east" : null;
           return {...box, role, seat, classes: element.getAttribute("class")};
         }).filter(({visible}) => visible);
       });
@@ -159,6 +159,8 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
           const stack = stackSelector ? stacks.indexOf(element.closest(stackSelector)!) : -1;
           return [{...normalize(rect), visible: true, id: `${role}:${index}`, role, seat,
             projectAnnouncement: element.classList.contains("call-proj"),
+            balootCall: element.classList.contains("call-baloot"),
+            setupCall: element.classList.contains("call-setup"),
             stack: stack < 0 ? null : `${role}:${stack}`}];
         });
       });
@@ -184,10 +186,7 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
             cards: cards.map(card => ({...card, paintRank: paintOrder.indexOf(card)})),
           };
         });
-        const lane = tray.parentElement!;
-        const laneWidth = lane.classList.contains("south-callouts")
-          ? parseFloat(getComputedStyle(lane).gridTemplateColumns.split(" ").at(-1) ?? "")
-          : lane.getBoundingClientRect().width * scaleX;
+        const laneWidth = tray.parentElement!.getBoundingClientRect().width * scaleX;
         const style = getComputedStyle(tray);
         const chrome = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight)
           + parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth);
@@ -196,6 +195,8 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
           seat: tray.getAttribute("class")?.match(/tray-at-(north|west|south|east)/)?.[1],
           visible: clipped.has(tray),
           availableWidth: laneWidth - chrome,
+          groupGap: parseFloat(style.columnGap),
+          cardGap: parseFloat(style.getPropertyValue("--tray-card-gap")),
           preferredCardWidth: parseFloat(style.getPropertyValue("--tray-card-width")),
           preferredCardHeight: parseFloat(style.getPropertyValue("--tray-card-height")),
         };

@@ -33,13 +33,40 @@ CASES = {
         Seat.SOUTH: "D7 D9 DQ H8 H10 CQ C8 C10",
         Seat.EAST: "SJ S8 S10 DJ H9 HJ C9 CJ",
     },
+    "five-card-sequence": {
+        Seat.NORTH: "S7 S9 S8 D8 D10 HQ C10 CK",
+        Seat.WEST: "SA SQ SK H7 H8 H9 H10 HJ",
+        Seat.SOUTH: "D7 D9 DQ DK HA DA C7 CA",
+        Seat.EAST: "SJ S10 CQ HK DJ CJ C8 C9",
+    },
+    "hokum-baloot": {
+        Seat.NORTH: "S7 SA D8 D10 HQ S9 C10 CK",
+        Seat.WEST: "SK SQ H7 H8 H9 C7 C8 C9",
+        Seat.SOUTH: "D7 D9 DQ DK HA H10 CQ CA",
+        Seat.EAST: "SJ S8 S10 HJ DJ CJ HK DA",
+    },
+    "hokum-five-card": {
+        Seat.NORTH: "S7 SA D8 D10 HQ S9 H7 CK",
+        Seat.WEST: "SK SQ H9 C7 C8 C9 C10 CJ",
+        Seat.SOUTH: "D7 D9 DQ DK HA H10 CQ CA",
+        Seat.EAST: "SJ S8 S10 HJ DJ H8 HK DA",
+    },
+    "dealer-buyer-baloot": {
+        Seat.NORTH: "D7 SA D8 D10 HQ S9 C10 CK",
+        Seat.WEST: "H7 H8 H9 C7 C8 SK C9 SQ",
+        Seat.SOUTH: "S7 D9 DQ DK HA H10 CQ CA",
+        Seat.EAST: "SJ S8 S10 HJ DJ CJ HK DA",
+    },
 }
 
 
-def replay_round(rules, hand_codes):
+def replay_round(rules, hand_codes, *, case):
+    dealer_buys = case == "dealer-buyer-baloot"
+    hokum = dealer_buys or case.startswith("hokum-")
+    dealer, buyer = (Seat.WEST, Seat.WEST) if dealer_buys else (Seat.EAST, Seat.NORTH)
     engine = BalootEngine(rules)
-    state = engine.create_round(seed=0, dealer=Seat.EAST)
-    deal = DealLayoutV1.build(engine.structural_domain, dealer=Seat.EAST, buyer=Seat.NORTH)
+    state = engine.create_round(seed=0, dealer=dealer)
+    deal = DealLayoutV1.build(engine.structural_domain, dealer=dealer, buyer=buyer)
     deck = [0] * engine.structural_domain.card_count
     for seat, codes in hand_codes.items():
         for position, code in zip(deal.positions_for(seat, final=True), codes.split(), strict=True):
@@ -49,23 +76,40 @@ def replay_round(rules, hand_codes):
         state.dealer, state.purchase_card.suit,
         AuctionDomainIRV1.from_rules(rules.data), state.purchase_card.rank,
     )
-    assert auction.actor == Seat.NORTH
-    auction.submit("sun")
+    while auction.actor != buyer:
+        auction.submit("pass")
+    auction.submit("hokum" if hokum else "sun")
+    while not auction.finished:
+        auction.submit("pass")
     assert engine.complete_deal_from_bid_result(state, auction.result)
     engine.prepare_projects(state)
-    for seat, code in zip(Seat, ("S7", "SA", "D7", "SJ"), strict=True):
+    if dealer_buys:
+        opening = ((Seat.SOUTH, "S7"), (Seat.EAST, "SJ"), (Seat.NORTH, "S9"), (Seat.WEST, "SK"))
+    else:
+        first = ("S7", "SK", "D7", "SJ") if hokum else ("S7", "SA", "D7", "SJ")
+        opening = zip(Seat, first, strict=True)
+    for seat, code in opening:
         assert state.current_player == seat
         engine.play_card(state, Card.parse(code))
-    assert state.current_player == Seat.WEST
     assert not any(project.revealed for project in state.projects)
-    engine.play_card(state, min(engine.legal_moves(state), key=lambda card: card.id))
-    revealed = [project for project in state.projects if project.revealed]
-    assert len(revealed) == 2 and all(project.owner == Seat.WEST for project in revealed)
+    if hokum:
+        for seat, code in ((Seat.EAST, "S8"), (Seat.NORTH, "SA"), (Seat.WEST, "SQ")):
+            assert state.current_player == seat
+            engine.play_card(state, Card.parse(code))
+        assert state.played_cards[-1].baloot
+    else:
+        assert state.current_player == Seat.WEST
+        engine.play_card(state, min(engine.legal_moves(state), key=lambda card: card.id))
+    revealed = [project for project in state.projects if project.revealed and project.owner == Seat.WEST]
+    assert len(revealed) == (1 if case == "hokum-five-card" else 2)
 
     pauses = {}
+    # The last-trick flagship pause makes the governed replay fast enough
+    # for the first-trick call to survive through West's SQ in trick two.
+    earliest_pause = 28 if hokum else 8
     while state.phase == GamePhase.PLAYING:
         choice = min(engine.legal_moves(state), key=lambda card: card.id)
-        if len(state.played_cards) >= 8 and state.current_player not in pauses:
+        if len(state.played_cards) >= earliest_pause and state.current_player not in pauses:
             pauses[state.current_player] = (state.clone(), choice)
         engine.play_card(state, choice)
     assert state.phase == GamePhase.SCORED and set(pauses) == set(Seat)
@@ -75,7 +119,7 @@ def replay_round(rules, hand_codes):
 def build_project_bundles(rules, profile):
     bundles = {}
     for case, hands in CASES.items():
-        final, pauses = replay_round(rules, hands)
+        final, pauses = replay_round(rules, hands, case=case)
         bundles[case] = []
         for seat, (before, choice) in pauses.items():
             name = f"{case}-{seat.name.lower()}"
@@ -108,7 +152,10 @@ def build_project_bundles(rules, profile):
                 "gameSerial": "LAYOUT-01",
                 "sceneId": package.scene("question").scene_id,
                 "enrollmentUri": "balootx://layout/fixture",
-                "players": {player.name.lower(): "A" for player in Seat},
+                "players": {
+                    player.name.lower(): "Example Player" if case == "five-card-sequence" and player != seat else "A"
+                    for player in Seat
+                },
             }
             for preset in ("decision_clip", "hooked_flagship"):
                 timeline = build_export_timeline(scenes=scenes, profile=profile, export_preset=preset)
@@ -121,8 +168,12 @@ def build_project_bundles(rules, profile):
 
 
 if __name__ == "__main__":
-    federation_rules = RuleBook.load(ROOT / "configs/rules/saudi_federation_2023_v8.yaml")
+    rule_profiles = ("saudi_federation_2023_v8", "saudi_common_v1")
+    profile = notice_profile()
     Path(sys.argv[1]).write_text(
-        json.dumps(build_project_bundles(federation_rules, notice_profile()), ensure_ascii=False),
+        json.dumps({
+            name: build_project_bundles(RuleBook.load(ROOT / f"configs/rules/{name}.yaml"), profile)
+            for name in rule_profiles
+        }, ensure_ascii=False),
         encoding="utf-8",
     )
