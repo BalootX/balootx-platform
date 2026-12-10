@@ -8,7 +8,7 @@ Follows engineering standard r51.
 
 ### Three-tier migration
 
-The current checks and merge queue stay in force during the transition. Verify all three replacement tiers, including PR privacy coverage, before a reviewed repository settings change removes the queue and superseded PR rules. Read back the resulting settings and confirm protected squash merges require the new PR gate.
+The current checks and [protected squash merge procedure](#merge) apply during the transition. Verify all three replacement tiers, including PR privacy coverage, before changing the required checks. Read back the reviewed repository settings and confirm protected squash merges require the new PR gate.
 
 | Tier | Target checks and timing |
 | --- | --- |
@@ -37,7 +37,7 @@ The required **ci-gate** check compares the producer results to the plan and fai
 
 The `python-fast-run (3.13, 2)` job adds `coverage.xml` to its existing shard artifact. It reports line and branch coverage from the timed fast files eligible under the [timing profile](.github/python-test-durations.json). Timing-sensitive and higher-cost files run without tracing. The job lists the measured files and applies no percentage threshold. Test-file execution receipts still qualify the full Python inventory across all required shards.
 
-On a PR, `ci-gate` loads the verdict script and policy from the first parent of the checked-out merge commit and requires its second parent to match the event's PR head. In the merge queue, it loads both from the merge group's base SHA.
+On a PR, `ci-gate` loads the verdict script and policy from the first parent of the checked-out merge commit and requires its second parent to match the event's PR head. For a `merge_group` event, it loads both from the event's base SHA.
 
 The [FFmpeg runtime profile](src/baloot_platform/video/remotion/scripts/ffmpeg-runtime.json) caps codec and filter threads for Remotion rendering and Python media verification on every host. The renderer fingerprint includes the profile.
 
@@ -183,19 +183,22 @@ The PostgreSQL migration runner keeps the OIDC policy transition and its filenam
 
 ## Merge
 
-- The `main` merge queue is the only path to trunk and uses squash merges only. Workers push their own short-lived branches without rewriting history and open PRs under the project's App identity. Merge, split or close an open PR within two days of its first push. The ruleset requires zero human approvals.
+- Protected `main` accepts direct squash merges through pull requests. The ruleset requires non-strict `ci-gate` and zero human approvals. Keep auto-merge disabled until the up-to-date requirement is live. While checks are non-strict, Delivery assigns one operator at a time from the start of preflight through confirmation of the squash merge. GitHub pins the PR head at merge time. A concurrent merge after preflight can still move `main`.
+- From a reviewed checkout, run `python3 -I ci/merge_preflight.py <pr> --app-helper "$APP_TOKEN_HELPER"`, with `APP_TOKEN_HELPER` set to the project's App-token helper path. Exit `0` means `PASS` and exit `1` means `REFUSE`. On `PASS`, immediately run `gh pr merge <pr> --squash --match-head-commit <head>` through the App helper, using the head printed by preflight.
+- Preflight requires the latest PR CI run and attempt to have succeeded, including `ci-gate` at the live head. It reads the tested merge commit from GitHub's exact attempt, verifies that its first parent equals live `main`, and checks the PR's target history. After a retarget, the tested merge commit must be newer than the target change. Preflight rechecks the run and the PR, reading live `main` in its final request. Update the PR branch and get fresh CI on `main` if the tested base or target is out of date.
+- Workers push their own short-lived branches without rewriting history and open PRs under the project's App identity. Merge, split or close an open PR within two days of its first push.
 - Branch from protected `main` and target `main` in every PR. For dependent changes, keep the follow-up unpublished until its prerequisite merges, then apply the follow-up to a fresh branch from protected `main`. Stacked PRs are unsupported because GitHub can omit commits already on another branch from the push payload, while the commit screen requires coverage of all commits outside trusted base history.
 - Changes in the [critical classes](AGENTS.md#critical-paths) require one independent full-diff review in parallel with CI. The reviewer reports all findings together and posts `VERDICT: GO <full SHA>` or `VERDICT: NO_GO <full SHA>` through the configured reviewer route. Fix every finding and its affected cases before pushing again. The same reviewer checks only the delta after a NO_GO or a change to reviewed critical files. Verify repairs with affected tests. When posting a comment verdict, use the scoped App with `pull_requests=write`, retain the publication result and check the live comments before repeating an uncertain write. A reviewer who posts new verdict input re-runs a failed `ci-gate` on that head with `gh run rerun <run-id> --failed`.
 - Include this instruction in the review-delegate brief. “Return the exact-head source verdict as soon as the independent full-diff review is complete. CI runs in parallel. The reviewer or Delivery lead posts the configured NO_GO on a blocking finding, or the configured GO as soon as every other required check passes at that head, then reruns the failed `ci-gate`.”
-- For changes covered by the live verdict gate, enable auto-merge and let the gate control admission. The engineering standard's `VERDICT.md` rule gives only the automated check authority to carry a GO forward. It uses the base-owned verdict logic and [critical path configuration](ci/critical-paths.json) on PRs and merge groups, requires the latest eligible verdict to be a GO, and compares the presence and blob IDs of every changed critical path between the reviewed SHA and the current head.
+- The engineering standard's `VERDICT.md` rule gives only the automated verdict gate authority to carry a GO forward. It uses the base-owned verdict logic and [critical path configuration](ci/critical-paths.json) on PRs and merge groups, requires the latest eligible verdict to be a GO, and compares the presence and blob IDs of every changed critical path between the reviewed SHA and the current head.
 - The same verdict evaluator checks test coverage for PRs, merge groups and the reviewer status poster. It checks the provider's file list against the watched changes in the exact PR comparison trees. Test removals, renames and ambiguous changes to tests, fixtures, collection, support or the test toolchain require review. New or appended plain pytest assertions can pass when existing module bytes and declarations are preserved. npm manifest description and keyword edits can pass when all other fields stay the same. Missing or inconsistent comparison evidence blocks admission.
-- For manual admission, including workflow edits until the App-bound cutover, require a configured reviewer's GO naming the current head before enabling auto-merge. Before pushing again, disable auto-merge and remove any queue entry. Require a GO naming the new head before re-enabling auto-merge. Any test deletion, skip or weakening requires independent review, including changes to safety-rule tests and the test-file guard allowlist. Use manual admission when the live gate misses the change.
+- When the live verdict gate does not cover a critical change, including workflow edits until the App-bound cutover, require a configured reviewer's GO naming the current head before running merge preflight. Any test deletion, skip or weakening requires independent review, including changes to safety-rule tests and the test-file guard allowlist.
 - The reviewer-only status cutover requires a complete comment snapshot verified across the GitHub APIs. Keep the existing `ci-gate` verdict step until the designated App's `review-verdict` status is required and verified on PRs and merge groups.
 - For the cutover, the authorized reviewer route records `review-verdict-input` on the exact independently reviewed PR head using the designated reviewer App. The poster checks that input alongside the base-owned review policy and emits `review-verdict` on the PR head and its merge-group commit. The writing App and PR jobs have no access to the review input route.
-- For non-critical changes, the thread that made the change opens its own PR and enables auto-merge at once. The PR merges through the queue once the required CI checks are green, with no review.
-- Main requires `ci-gate` and the CodeQL ruleset check. At verified reviewer cutover, add `review-verdict` as a required status bound to the designated reviewer App after verifying trusted statuses on PR heads and merge-group commits.
-- Delivery owns the queue, admission gates, pipeline faults, CI health and speed, releases, deploys, rollback and alerts. Workers handle each PR.
-- Act on CI and review results as they arrive. Keep host watches within the project budget and use them for queued pull requests, approved priority jumps awaiting checks, or critical pull requests with a posted verdict and pending required checks. Read other PR states through the App. Queue a green PR at its checked head when the ruleset allows it. Update its branch only for a merge conflict or an explicit up-to-date requirement.
+- For non-critical changes, the thread that made the change opens its own PR. Run the preflight and merge when the required CI checks are green. Independent review is required for critical changes.
+- The active status-check rule requires `ci-gate`. At verified reviewer cutover, add `review-verdict` as a required status bound to the designated reviewer App after verifying trusted statuses on PR heads and merge-group commits.
+- Delivery owns merge admission, pipeline faults, CI health and speed, releases, deploys, rollback and alerts. Workers handle each PR.
+- Act on CI and review results as they arrive. Keep host watches within the project budget and use them for approved priority PRs awaiting checks or critical PRs with a posted verdict and pending checks. Read other PR states through the App.
 
 ### Pull request format
 
@@ -279,14 +282,13 @@ The hosted `remotion-image-parity` job exercises this preflight with the built i
 
 ## Rollback
 
-- Apply the [revert-first procedure](#dev-promotion-and-revert-first) to Tier 2 and Tier 3 failures. For other failures on `main` or in the merge queue, revert the breaking change if the failure persists for 30 minutes. For a bad code release, start a revert branch at current `main`, run `git revert <squash-merge-sha>` and submit the revert through the [merge queue](#merge).
+- Apply the [revert-first procedure](#dev-promotion-and-revert-first) to Tier 2 and Tier 3 failures. For other failures on `main`, revert the breaking change if the failure persists for 30 minutes. For a bad code release, start a revert branch at current `main`, run `git revert <squash-merge-sha>` and submit the revert through the [merge procedure](#merge).
 - For a media release regression, stop affected releases and restore the last approved release configuration and artifact pins. Reconcile any completed or uncertain publish in the audit ledger before resuming.
 
 ## Deviations
 
 | Rule | BalootX reason | Review date |
 | --- | --- | --- |
-| Protected squash without a merge queue | The current queue remains the protected path during the three-tier migration. Remove it after all three tiers and PR privacy coverage have passed hosted verification. | 2026-12-06 |
 | `ci-gate` runs without a skip condition | The manual viewer-seat proof and QA journey lanes run their own proof checks. | 2026-12-22 |
 | Measured per-job limits in `.github/ci-timings.json` | BalootX Delivery needs [current per-job p95 samples](https://github.com/BalootX/balootx-platform/issues/156) before setting measured limits. | 2026-12-11 |
 | Release tags and GitHub Releases | The first release awaits the milestone's approved commit. BalootX Delivery tracks the [tag and GitHub Release](https://github.com/BalootX/balootx-platform/issues/102). Clips follow the [media release path](#media-release). | 2026-12-22 |
