@@ -40,14 +40,19 @@ export const readValidatedRenderBundle = inputPath => parseValidatedRenderBundle
 export const verifiedTypeScriptOverride = rendererRoot => {
   const tsconfigRaw = readFileSync(join(rendererRoot, "tsconfig.json"), "utf8");
   return config => {
-    // Remotion derives this loader's config path from its writable cache root.
-    const loaders = config.module.rules.flatMap(rule => rule.use ?? []).filter(
-      entry => typeof entry?.loader === "string" && entry.loader.endsWith(join("esbuild-loader", "index.js")),
-    );
-    if (loaders.length === 0) {
-      throw new Error("Remotion esbuild loader is missing from the hosted bundle");
+    // Remotion supplies independent esbuild rules for TypeScript and JavaScript.
+    const esbuildPath = join("esbuild-loader", "index.js");
+    const rules = config.module.rules.map(rule => ({
+      test: rule?.test,
+      loaders: (Array.isArray(rule?.use) ? rule.use : []).filter(
+        entry => typeof entry?.loader === "string" && entry.loader.endsWith(esbuildPath),
+      ),
+    }));
+    if (!rules.some(({test, loaders}) => loaders.length > 0 && test instanceof RegExp
+      && new RegExp(test).test("entry.ts") && new RegExp(test).test("entry.tsx"))) {
+      throw new Error("Remotion TS/TSX esbuild loader is missing from the hosted bundle");
     }
-    for (const loader of loaders) {
+    for (const loader of rules.flatMap(rule => rule.loaders)) {
       loader.options = {...loader.options, tsconfigRaw};
     }
     return config;

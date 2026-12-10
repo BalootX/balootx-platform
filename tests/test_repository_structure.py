@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ast
+from functools import cache
+from hashlib import sha256
 from importlib.util import resolve_name
 import json
 import os
@@ -8,6 +10,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import symtable
 import sys
 import tomllib
 from pathlib import Path
@@ -146,8 +149,51 @@ def _checkout_imports(root, tracked, entries):
         path.removeprefix("src/").removesuffix(".py").removesuffix("/__init__").replace("/", "."): path
         for path in tracked if path.endswith(".py")
     }
+    local_roots = {"baloot_platform", "scripts"}
+    packages = {name for name, path in modules.items() if path.endswith("/__init__.py")}
+    for name in modules:
+        parent = name.rpartition(".")[0]
+        while parent:
+            packages.add(parent)
+            parent = parent.rpartition(".")[0]
+
+    @cache
+    def package_exports(package):
+        path = modules.get(package)
+        if path is None:
+            return {}
+        source = (root / path).read_text(encoding="utf-8")
+        symbols = symtable.symtable(source, path, "exec").get_symbols()
+        exports = {
+            symbol.get_name(): None
+            for symbol in symbols if symbol.is_assigned() or symbol.is_imported()
+        }
+        # Lazy packages declare the destination modules in literal export tables.
+        for statement in ast.parse(source, filename=path).body:
+            if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
+                continue
+            export_table = getattr(statement.targets[0], "id", None)
+            if export_table == "_EXPORT_GROUPS":
+                for module, names in ast.literal_eval(statement.value).items():
+                    module = module if module.partition(".")[0] in local_roots else f"{package}.{module}"
+                    exports.update(dict.fromkeys(names, module))
+            elif export_table == "_EXPORTS":
+                for name, (module, _) in ast.literal_eval(statement.value).items():
+                    exports[name] = resolve_name(module, package)
+        return exports
+
     pending = set(entries)
     visited = set()
+
+    def follow(name, importer):
+        if name.partition(".")[0] not in local_roots:
+            return
+        assert name in modules or name in packages, f"{importer}: unresolved local import {name}"
+        while name:
+            if name in modules:
+                pending.add(modules[name])
+            name = name.rpartition(".")[0]
+
     while pending:
         path = pending.pop()
         if path in visited:
@@ -155,27 +201,37 @@ def _checkout_imports(root, tracked, entries):
         visited.add(path)
         module = path.removeprefix("src/").removesuffix(".py").replace("/", ".")
         package = module.removesuffix(".__init__") if path.endswith("/__init__.py") else module.rpartition(".")[0]
-        imports = set()
         for node in ast.walk(ast.parse((root / path).read_bytes(), filename=path)):
             if isinstance(node, ast.Import):
-                imports.update(alias.name for alias in node.names)
+                for alias in node.names:
+                    follow(alias.name, path)
             elif isinstance(node, ast.ImportFrom):
                 name = node.module or ""
                 if node.level:
                     name = resolve_name("." * node.level + name, package)
-                imports.add(name)
-                imports.update(f"{name}.{alias.name}" for alias in node.names)
+                follow(name, path)
+                if name not in packages or name.partition(".")[0] not in local_roots:
+                    continue
+                for alias in node.names:
+                    member = f"{name}.{alias.name}"
+                    if member in modules or member in packages:
+                        follow(member, path)
+                    elif alias.name == "*":
+                        for target in package_exports(name).values():
+                            if target is not None:
+                                follow(target, path)
+                    else:
+                        exports = package_exports(name)
+                        assert alias.name in exports, f"{path}: unresolved local import {member}"
+                        target = exports[alias.name]
+                        if target is not None:
+                            follow(target, path)
             elif isinstance(node, ast.Call) and node.args:
                 function = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
                 argument = node.args[0]
                 if function in {"__import__", "import_module"} and isinstance(argument, ast.Constant):
                     if isinstance(argument.value, str):
-                        imports.add(resolve_name(argument.value, package))
-        for name in imports:
-            while name:
-                if name in modules:
-                    pending.add(modules[name])
-                name = name.rpartition(".")[0]
+                        follow(resolve_name(argument.value, package), path)
     return visited
 
 
@@ -240,10 +296,40 @@ def test_nightly_source_inventory_works_without_git(tmp_path, monkeypatch, layou
     assert _projection_source_files(tmp_path) == {relative}
 
 
+@pytest.mark.parametrize("layout", ["archive", "verifier-image"])
+@pytest.mark.parametrize("statement", [
+    "from baloot_platform.video.encoded_audio_diagnostics import diagnostics",
+    "from baloot_platform.video import encoded_audio_diagnostics",
+])
+def test_nightly_source_inventory_rejects_missing_local_module(tmp_path, layout, statement):
+    paths = {
+        "scripts/nightly_candidates.py": statement,
+        "src/baloot_platform/__init__.py": "",
+        "src/baloot_platform/video/__init__.py": "",
+    }
+    for relative, text in paths.items():
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    if layout == "archive":
+        manifest = tmp_path / "release/source-manifest.json"
+        manifest.parent.mkdir()
+        manifest.write_text(json.dumps({"files": dict.fromkeys(paths, {})}), encoding="utf-8")
+    with pytest.raises(AssertionError, match=r"unresolved local import baloot_platform\.video\.encoded_audio_diagnostics"):
+        _checkout_imports(tmp_path, _projection_source_files(tmp_path), {"scripts/nightly_candidates.py"})
+
+
 def test_nightly_render_uses_verified_tsconfig(root):
     renderer = root / "src/baloot_platform/video/remotion/scripts/render-decision-clip.mjs"
     source = renderer.read_text(encoding="utf-8")
     assert "webpackOverride: runtimeRoot ? verifiedTypeScriptOverride(rendererRoot) : undefined," in source
+
+
+def test_windows_archive_keeps_portable_nightly_inventory_checks(root):
+    skips = (root / "ci/expected-archive-windows-pytest-skips.txt").read_text(encoding="utf-8")
+    assert "test_nightly_projection_rejects_portable_inventory_drift" not in skips
+    for case in ("missing", "extra"):
+        assert f"test_nightly_projection_rejects_inventory_drift[{case}]" not in skips
 
 
 def test_nightly_workflow_retains_executed_paths_and_projects_producers(root):
@@ -416,7 +502,28 @@ def test_nightly_first_post_cutoff_is_a_pickup_deadline(root: Path) -> None:
     assert "drop that first-post date and notify the Master that turn" in rule
 
 
-@pytest.mark.parametrize("case", ["missing", "extra", "symlink", "mode"])
+@pytest.mark.parametrize(("case", "error"), [
+    ("missing", "inventory is missing retained files"),
+    ("extra", "inventory has an unexpected path"),
+])
+def test_nightly_projection_rejects_portable_inventory_drift(tmp_path, case, error):
+    projected = tmp_path / "source"
+    projected.mkdir()
+    if case == "extra":
+        (projected / "extra.py").write_text("# unexpected input\n", encoding="utf-8")
+    head = "a" * 40
+    payload = json.dumps({
+        "sourceHead": head,
+        "sourceTree": "b" * 40,
+        "files": {"producer.py": ["100644", "c" * 40]},
+    }).encode("utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_bytes(payload)
+    with pytest.raises(ValueError, match=error):
+        render_kickoff.verify_projected_source(projected, head, manifest, sha256(payload).hexdigest())
+
+
+@pytest.mark.parametrize("case", ["symlink", "mode"])
 @pytest.mark.skipif(os.name == "nt", reason="the nightly export requires full POSIX file modes")
 def test_nightly_projection_rejects_inventory_drift(tmp_path, case):
     checkout = tmp_path / "checkout"
@@ -426,13 +533,9 @@ def test_nightly_projection_rejects_inventory_drift(tmp_path, case):
     manifest = tmp_path / "manifest.json"
     digest = render_kickoff.project_nightly_checkout(head, manifest, checkout, projected)
     source_file = projected / "producer.py"
-    if case == "missing":
-        source_file.unlink()
-    elif case == "extra":
-        (projected / "extra.py").write_text("# unexpected input\n", encoding="utf-8")
-    elif case == "symlink":
+    if case == "symlink":
         (projected / "link.py").symlink_to(source_file)
-    elif case == "mode":
+    else:
         source_file.chmod(0o654)
     with pytest.raises(ValueError, match="projected source (inventory|mode)"):
         render_kickoff.verify_projected_source(projected, head, manifest, digest)
