@@ -38,10 +38,10 @@ def cases():
     return json.loads(payload)["cases"]
 
 
-@lru_cache(maxsize=1)
-def gate_schema():
+@lru_cache(maxsize=2)
+def gate_schema(*, validate_stamp=True):
     path = os.environ.get("BALOOT_TEST_CUSTODY_WIRE_SCHEMA")
-    if path:
+    if path and validate_stamp:
         return GateReplySchema(Path(path).read_bytes(), os.environ["BALOOT_TEST_CUSTODY_WIRE_SCHEMA_SHA256"])
 
     def closed(properties, required=None):
@@ -54,11 +54,30 @@ def gate_schema():
         return {"anyOf": [schema, {"type": "null"}]}
 
     text = {"type": "string"}
-    utc = {"type": "string", "pattern": r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$"}
+    utc_seconds = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    utc = {"type": "string", "pattern": utc_seconds + r"\.[0-9]{6}Z$"}
+    audit_utc = {"type": "string", "pattern": utc_seconds + r"\.(?:[0-9]{3}|[0-9]{6})Z$"}
     count = {"type": "integer", "minimum": 0}
+    digest = {"type": "string", "pattern": r"^[0-9a-f]{64}$"}
+    post_id = {"type": "string", "pattern": r"^[0-9]{19}$"}
+    gate_decision = {"enum": ["RELEASED", "NEVER_POST", "AUDIT_STATE_UNCERTAIN"]}
+    reasons = {"type": "array", "items": text}
+    release_row = closed({
+        **dict.fromkeys((
+            "canonicalLedgerSha256", "captionSha256", "evidenceExpectedSha256", "gateScriptSha256",
+            "ledgerReadbackSha256", "mp4Sha256", "policySha256",
+        ), digest),
+        "schemaVersion": {"type": "integer"}, "dryRun": {"type": "boolean"}, "decision": gate_decision,
+        "reasons": reasons, "evidenceScope": text, "auditAttemptId": {"type": "string", "pattern": r"^[0-9a-f]{32}$"},
+        "inputSha256": {"type": "object", "additionalProperties": digest},
+        "packetId": {"type": "string", "pattern": r"^[0-9]{4}-[0-9]{9}-[0-9]{2}$"},
+        "slotUtc": {"type": "string", "pattern": utc_seconds + "Z$"},
+        "stampUtc": audit_utc if validate_stamp else text,
+        "studioObservedAtUtc": utc, "studioPostId": post_id, "predecessorId": post_id,
+    })
     decision = closed({
-        "decision": {"enum": ["RELEASED", "NEVER_POST", "AUDIT_STATE_UNCERTAIN"]},
-        "reasons": {"type": "array", "items": text}, "auditRow": {"type": "object"},
+        "decision": gate_decision, "reasons": reasons,
+        "auditRow": {"anyOf": [release_row, {"const": {}}]},
     })
     audit = closed({
         "attempt_id": nullable(text), "record_name": nullable(text), "sha256": nullable(text),
@@ -130,6 +149,9 @@ def test_gate_writer_golden_replies(name, expected):
         assert result.invocation_conflict and result.invocation_sha256 == original().invocation_sha256
     if name == "gate_finalized_refusal_readback":
         assert result.custody_refusal_readback and not result.settled_readback
+    if name in ("gate_hold", "gate_held_readback"):
+        assert result.child_timing is not None
+        assert result.known_nonrelease is (name == "gate_held_readback")
 
 
 def test_completed_conflict_retains_original_key_when_observation_changes():
@@ -176,6 +198,24 @@ def test_only_bound_finalized_prechild_refusal_is_terminal_evidence(field, value
     result = gate.gate_readback(key["intent_id"], key["invocation_sha256"])
     assert result.invocation_sha256 == key["invocation_sha256"]
     assert result.known_nonrelease and result.settled_readback and result.admission is None
+
+
+@pytest.mark.parametrize("field", ["tower_launch_utc", "tower_child_exit_utc", "tower_audit_read_utc"])
+@pytest.mark.parametrize("readback", [False, True], ids=["invoke", "readback"])
+def test_child_refusal_requires_execution_timing(field, readback):
+    case = cases()["gate_held_readback" if readback else "gate_hold"]
+    response = json.loads(case["stdout"])
+    response["timing"][field] = None
+    gate = CommandStandingGate(
+        use_case(case, response=wire(response)), gate_schema(),
+        lambda request: GateClockWitness(sample(request, 0), 0, 0, 0),
+    )
+    with pytest.raises(GateUncertain):
+        if readback:
+            key = json.loads(case["stdin"])
+            gate.gate_readback(key["intent_id"], key["invocation_sha256"])
+        else:
+            invoke(gate, original("gate_hold"))
 
 
 @pytest.mark.parametrize("change", [
@@ -246,6 +286,10 @@ def test_matching_audit_bytes_cannot_prove_a_contradictory_release(field, value,
 
 @pytest.mark.parametrize(("field", "value", "accepted"), [
     (None, None, True),
+    pytest.param("tower_launch_utc", "2099-01-01T09:00:01.900000Z", False, id="launch-before-arrival"),
+    ("tower_arrived_utc", "2099-01-01T09:00:01.940000Z", False),
+    ("tower_reserved_utc", "2099-01-01T09:00:01.960000Z", False),
+    ("tower_reserved_utc", None, False),
     ("tower_launch_utc", "2099-01-01T09:00:02.000999Z", True),
     ("tower_launch_utc", "2099-01-01T09:00:02.001000Z", False),
     ("tower_launch_utc", "2099-01-01T09:00:02.150000Z", False),
@@ -259,6 +303,8 @@ def test_release_requires_causal_tower_timing(field, value, accepted):
     case = cases()["gate_released"]
     response = json.loads(case["stdout"])
     response["timing"].update(
+        tower_arrived_utc="2099-01-01T09:00:01.920000Z",
+        tower_reserved_utc="2099-01-01T09:00:01.930000Z",
         tower_launch_utc="2099-01-01T09:00:01.950000Z",
         tower_child_exit_utc="2099-01-01T09:00:02.100000Z",
         tower_audit_read_utc="2099-01-01T09:00:02.200000Z",
@@ -276,6 +322,40 @@ def test_release_requires_causal_tower_timing(field, value, accepted):
     else:
         with pytest.raises(GateUncertain):
             invoke(gate, original())
+
+
+@pytest.mark.parametrize("stamp", [
+    "2099-01-01T09:00:02Z", "2099-01-01T09:00:02.0Z", "2099-01-01T09:00:02.0000Z",
+    pytest.param("2099-01-01T09:00:02.0000009Z", id="over-precise"), "2099-01-01T09:00:02.000+00:00",
+])
+def test_audit_stamp_is_validated_before_time_conversion(stamp):
+    case = cases()["gate_released"]
+    response = json.loads(case["stdout"])
+    bind_audit_row(response, stampUtc=stamp)
+    # Relax the fixture's format check so this test reaches the production clock parser.
+    gate = CommandStandingGate(
+        use_case(case, response=wire(response)), gate_schema(validate_stamp=False),
+        lambda request: GateClockWitness(sample(request, 0), 0, 0, 0),
+    )
+    with pytest.raises(GateUncertain):
+        invoke(gate, original())
+
+
+def test_microsecond_audit_stamp_cannot_use_millisecond_truncation():
+    case = cases()["gate_released"]
+    response = json.loads(case["stdout"])
+    response["timing"].update(
+        tower_launch_utc="2099-01-01T09:00:02.000001Z",
+        tower_child_exit_utc="2099-01-01T09:00:02.000002Z",
+        tower_audit_read_utc="2099-01-01T09:00:02.000003Z",
+        tower_response_utc="2099-01-01T09:00:02.000004Z",
+    )
+    gate = CommandStandingGate(
+        use_case(case, response=wire(response)), gate_schema(),
+        lambda request: GateClockWitness(sample(request, 0), 0, 0, 0),
+    )
+    with pytest.raises(GateUncertain):
+        invoke(gate, original())
 
 
 @pytest.mark.parametrize(("wall", "mono", "basis", "offset", "accepted"), [
