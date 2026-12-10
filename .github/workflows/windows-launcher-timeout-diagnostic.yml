@@ -255,6 +255,7 @@ jobs:
         shell: powershell
         run: >-
           python -m scripts.run_required_pytest
+          'tests/windows_launcher_timeout_diagnostic.py::test_parent_checkpoint_survives_failed_write'
           'tests/windows_launcher_timeout_diagnostic.py::test_snapshot_members_reject_partial_resolution'
           'tests/windows_launcher_timeout_diagnostic.py::test_trace_launcher_distinguishes_timeout_states[launcher-running]'
           'tests/windows_launcher_timeout_diagnostic.py::test_trace_launcher_distinguishes_timeout_states[descendant-holds-stdout]'

@@ -218,6 +218,8 @@ exit 0
 
 
 def _trace_launcher(args, env, trace_dir, *, fixture=None):
+    from baloot_platform.filesystem import atomic_write_text
+
     class TraceProcess(subprocess.Popen):
         def __init__(self):
             self.pipe_eof = {"stdout": None, "stderr": None}
@@ -308,7 +310,7 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
 
         def write_parent():
             try:
-                (trace_dir / "parent.json").write_text(json.dumps(observed) + "\n", encoding="utf-8")
+                atomic_write_text(trace_dir / "parent.json", json.dumps(observed) + "\n", fsync=True)
             except (OSError, ValueError) as error:
                 detail = f"Diagnostic parent receipt unavailable: {type(error).__name__}"
                 if failure is not None:

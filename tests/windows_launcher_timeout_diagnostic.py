@@ -8,6 +8,7 @@ import sys
 
 import pytest
 
+from baloot_platform.filesystem import atomic_write_text
 from test_local_cpu_launcher import (
     _FIXTURE_CLEANUP_SECONDS,
     _MISSING_TEMP_DEADLINE_SECONDS,
@@ -15,6 +16,21 @@ from test_local_cpu_launcher import (
 )
 
 _SNAPSHOT_CLEANUP_MARGIN_SECONDS = 0.1
+
+
+def test_parent_checkpoint_survives_failed_write(tmp_path, monkeypatch):
+    receipt = tmp_path / "parent.json"
+    atomic_write_text(receipt, '{"launcherPid": 100}\n', fsync=True)
+
+    def fail_sync(_fd):
+        raise OSError("checkpoint sync failed")
+
+    monkeypatch.setattr(os, "fsync", fail_sync)
+    with pytest.raises(OSError, match="checkpoint sync failed"):
+        atomic_write_text(receipt, '{"launcherPid": 100, "cleanup": {}}\n', fsync=True)
+
+    assert json.loads(receipt.read_bytes()) == {"launcherPid": 100}
+    assert list(tmp_path.iterdir()) == [receipt]
 
 
 def _assert_snapshot_members(snapshot, roles):
