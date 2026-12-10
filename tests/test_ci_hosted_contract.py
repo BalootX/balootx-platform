@@ -176,11 +176,14 @@ def test_observer_safety_inventory_covers_the_protected_files(root):
     ("[case]", "[case]: tests/test_example.py"),
     ("[`test_example`]", "[`test_example`]: tests/test_example.py"),
     ("[`test_example`][]", "[`test_example`]: tests/test_example.py"),
+    (r"[call \| check]", "[call | check]: tests/test_example.py"),
+    (r"[call \| check](tests/test_example.py)", ""),
     ("[case](https://github.com/BalootX/balootx-platform/blob/main/tests/test_example.py)", ""),
     ("<https://github.com/BalootX/balootx-platform/blob/main/tests/test_example.py>", ""),
     ("[case][unresolved]", None),
     ("[case]", None),
     ("[`test_example`]", None),
+    (r"[call \| check]", None),
     ("[case](tests/test_missing.py)", None),
 ])
 def test_project_limit_link_forms_veto_an_explicitly_eligible_test(tmp_path, quarantine_config, link, definition):
@@ -216,14 +219,28 @@ def test_critical_coverage_follows_imports_and_protects_unclassified_targets(roo
             flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
 
 
-@pytest.mark.parametrize("implicit", ["autouse", "aliased_call", "aliased_import"])
+@pytest.mark.parametrize("implicit", [
+    "autouse", "pytest_runtest_call", "pytest_pyfunc_call", "pytest_runtest_protocol",
+    "aliased_hook", "imported_hook", "aliased_call", "aliased_import",
+])
 def test_quarantine_refuses_implicit_or_aliased_coverage(tmp_path, quarantine_config, implicit):
     quarantine_config([quarantine_row()])
-    if implicit == "autouse":
-        (tmp_path / "tests/conftest.py").write_text(
-            "import pytest\nfrom baloot_platform.service.grpc_service import guard\n"
-            "@pytest.fixture(autouse=True)\ndef ordinary(): guard()\n", encoding="utf-8",
-        )
+    if implicit in {"autouse", "aliased_hook", "imported_hook"} or implicit.startswith("pytest_"):
+        guard = tmp_path / "src/baloot_platform/service/grpc_service.py"
+        guard.parent.mkdir(parents=True)
+        guard.write_text("def guard(): pass\n", encoding="utf-8")
+        imports = "import pytest\nfrom baloot_platform.service.grpc_service import guard\n"
+        if implicit == "autouse":
+            injection = "@pytest.fixture(autouse=True)\ndef ordinary(): guard()\n"
+        elif implicit == "aliased_hook":
+            injection = "@pytest.hookimpl(specname='pytest_runtest_call')\ndef pytest_ordinary(): guard()\n"
+        elif implicit == "imported_hook":
+            (tmp_path / "tests/dependency.py").write_text(imports + "def hook(): guard()\n", encoding="utf-8")
+            imports = "from dependency import hook as pytest_runtest_call\n"
+            injection = ""
+        else:
+            injection = f"def {implicit}(): guard()\n"
+        (tmp_path / "tests/conftest.py").write_text(imports + injection, encoding="utf-8")
     else:
         statement = ("loader = __import__" if implicit == "aliased_call"
                      else "from importlib import import_module as loader")
@@ -782,7 +799,7 @@ def test_codeowners_covers_hosted_ci_and_release_controls(root, codeowners_rules
     }
     required = {
         "/.github/", "/ci/", "/scripts/__init__.py", "/scripts/*/", "/scripts/ci_known_failures.py",
-        "/scripts/run_required_pytest.py", "/scripts/run_local_capped.ps1",
+        "/scripts/pytest_history.py", "/scripts/run_required_pytest.py", "/scripts/run_local_capped.ps1",
         "/tests/conftest.py", "/tests/test_ci_hosted_contract.py",
         "/scripts/remotion_image_parity.py", "/tests/test_remotion_image_parity.py", "/tests/test_remotion_image_parity/",
         "/*.py", "/src/*.py", "/*/__init__.py", "/src/*/__init__.py",
@@ -1520,6 +1537,7 @@ REVIEW_REQUIRED_CI_SCRIPTS = (
     "scripts/remotion_image_parity.py",
     "scripts/render_release.py",
     "scripts/run_local_capped.ps1",
+    "scripts/run_test_lanes_v20.py",
     "scripts/verify_professional_decision_clip.py",
     "scripts/verify_professional_flagship.py",
     "scripts/verify_professional_video_prototypes.py",

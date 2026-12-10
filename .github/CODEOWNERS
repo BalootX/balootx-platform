@@ -8,6 +8,7 @@
 /scripts/*.pyc @BalootX/maintainers
 /scripts/ci_scope.py @BalootX/maintainers
 /scripts/ci_known_failures.py @BalootX/maintainers
+/scripts/pytest_history.py @BalootX/maintainers
 /scripts/run_isolated_pytest.py @BalootX/maintainers
 /scripts/run_heavy_pytest.py @BalootX/maintainers
 /scripts/run_required_pytest.py @BalootX/maintainers

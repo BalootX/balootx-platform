@@ -21,10 +21,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 try:
-    from scripts.pytest_history import historical_holds
+    from scripts.pytest_history import SOURCE_ONLY_FILES, SOURCE_ONLY_NODES, historical_holds
     from scripts.run_isolated_pytest import expected_skip_phases, validate_execution
 except ModuleNotFoundError:
-    from pytest_history import historical_holds
+    from pytest_history import SOURCE_ONLY_FILES, SOURCE_ONLY_NODES, historical_holds
     from run_isolated_pytest import expected_skip_phases, validate_execution
 
 
@@ -33,11 +33,6 @@ ARCHIVE_PYTHON_FILE_TIMEOUT_SECONDS = 1200
 ARCHIVE_LONG_PYTHON_FILE_TIMEOUT_SECONDS = 3600
 ARCHIVE_NODE_TIMEOUT_SECONDS = 600
 ARCHIVE_NATIVE_TIMEOUT_SECONDS = 600
-SOURCE_ONLY_FILES = {"tests/test_performance_evidence.py", "tests/test_security_report.py"}
-SOURCE_ONLY_NODES = {
-    "tests/test_repository_structure.py::test_runtime_and_build_directories_are_not_tracked",
-    "tests/test_repository_structure.py::test_workspace_root_is_the_repository_root",
-}
 TEST_INVENTORY = "release/test-inventory.json"
 PYTEST_CONFIG = "pyproject.toml"
 ARCHIVE_LONG_PYTHON_FILES = {

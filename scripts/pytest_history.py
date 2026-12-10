@@ -9,6 +9,13 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 QUARANTINE_FLAG = "BALOOT_CI_FLAKY_QUARANTINE"
+ARCHIVE_VERIFICATION_FLAG = "BALOOT_VERIFY_ARCHIVE"
+SOURCE_ONLY_FILES = {"tests/test_performance_evidence.py", "tests/test_security_report.py"}
+SOURCE_ONLY_NODES = {
+    "tests/test_repository_structure.py::test_localization_history_receipt_copies_are_marked_generated",
+    "tests/test_repository_structure.py::test_runtime_and_build_directories_are_not_tracked",
+    "tests/test_repository_structure.py::test_workspace_root_is_the_repository_root",
+}
 
 
 def history_hold(variable: str, *, host_inputs: bool) -> str | None:
@@ -49,8 +56,6 @@ if __name__ == "__main__":
     argv = sys.argv[1:]
     source_only = []
     if argv and argv[0] == "--no-git":
-        from scripts.verify_archive import SOURCE_ONLY_FILES, SOURCE_ONLY_NODES
-
         argv = argv[1:]
         source_only = [*(f"--ignore={file}" for file in sorted(SOURCE_ONLY_FILES)),
                        *(f"--deselect={node}" for node in sorted(SOURCE_ONLY_NODES))]

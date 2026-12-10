@@ -18,21 +18,16 @@ from baloot_platform.config import build_bundle
 from baloot_platform.service.container import build_container
 from baloot_platform.version import __version__
 try:
-    from scripts.pytest_history import blocking_test_environment, historical_holds
+    from scripts.pytest_history import SOURCE_ONLY_FILES, SOURCE_ONLY_NODES, blocking_test_environment, historical_holds
 except ModuleNotFoundError:
-    from pytest_history import blocking_test_environment, historical_holds
+    from pytest_history import SOURCE_ONLY_FILES, SOURCE_ONLY_NODES, blocking_test_environment, historical_holds
 
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "release/verifier-preflight.json"
 REMOTION = ROOT / "src/baloot_platform/video/remotion"
 FOUNDRY = ROOT / "src/baloot_platform/service/foundry_dashboard"
-SOURCE_ONLY_TESTS = (
-    "tests/test_performance_evidence.py",
-    "tests/test_security_report.py",
-    "tests/test_repository_structure.py::test_runtime_and_build_directories_are_not_tracked",
-    "tests/test_repository_structure.py::test_workspace_root_is_the_repository_root",
-)
+SOURCE_ONLY_TESTS = tuple(sorted(SOURCE_ONLY_FILES | SOURCE_ONLY_NODES))
 ISOLATED_CONTAINER_TESTS = (
     "tests/test_exact_holdout_labels.py::test_exact_holdout_labels_replay_and_preserve_all_optimal_ties",
     "tests/test_search_performance.py::test_v21_search_benchmark_is_reproducible_and_state_safe",

@@ -13,9 +13,9 @@ import time
 from pathlib import Path
 
 try:
-    from scripts.pytest_history import blocking_test_environment, historical_holds
+    from scripts.pytest_history import ARCHIVE_VERIFICATION_FLAG, blocking_test_environment, historical_holds
 except ModuleNotFoundError:
-    from pytest_history import blocking_test_environment, historical_holds
+    from pytest_history import ARCHIVE_VERIFICATION_FLAG, blocking_test_environment, historical_holds
 
 ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / "release/pytest-lanes-v20.json"
@@ -63,7 +63,9 @@ def run_file(test_file: Path) -> dict:
         "TERM": "dumb",
     })
     file = test_file.relative_to(ROOT).as_posix()
-    holds = historical_holds(ROOT, {file}, host_inputs=True)
+    holds = historical_holds(ROOT, {file}, host_inputs=env.get(ARCHIVE_VERIFICATION_FLAG) != "1")
+    for node, reason in holds.items():
+        print(f"HOLD {node}: {reason}", flush=True)
     command = [sys.executable, "-m", "pytest", "-vv", "--color=no", "--override-ini=addopts=",
                *(f"--deselect={node}" for node in holds), str(test_file)]
     started = time.perf_counter()

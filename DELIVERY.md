@@ -1,4 +1,4 @@
-Follows engineering standard r54.
+Follows engineering standard r53.
 
 # BalootX delivery
 
@@ -88,11 +88,11 @@ Fix failed checks at the source and link the reproduction, log, trace or measure
 
 [ci/flaky-quarantine.json](ci/flaky-quarantine.json) is the project’s quarantine file under the [engineering standard’s CI/CD rule](AGENTS.md#links). `ci-gate` requires the file to be empty until trusted receipt verification is in place. Every change to the file requires an independent `VERDICT: GO` naming the current head. The reviewer verifies the flake evidence and a High Bug with an Owner and a Due. Delivery’s daily check rechecks Bug fields and removes or escalates expired entries.
 
-The validator protects the test suites and source paths in the [critical-path policy](ci/critical-paths.json), test files reached by [Project limits](AGENTS.md#project-limits) enforcement links, and files selected by fixed workflow commands. It traces repository imports, source references and implicit fixture coverage. The existing solver file selection scopes its deterministic-clock fixture to the tests that use it. Unclassified fixture and loader dependencies block eligibility. A test must also declare `@pytest.mark.quarantine_eligible` to qualify. Eligible nodes still run and report.
+The validator protects the test suites and source paths in the [critical-path policy](ci/critical-paths.json), test files reached by [Project limits](AGENTS.md#project-limits) enforcement links, and files selected by fixed workflow commands. It traces repository imports, source references and coverage supplied by implicit fixtures and pytest execution hooks. The existing solver file selection scopes its deterministic-clock fixture to the tests that use it. Unclassified dependencies block eligibility. A test must also declare `@pytest.mark.quarantine_eligible` to qualify. Eligible nodes still run and report.
 
 Only the matching call failure can become non-blocking during the 14-day window. A match includes the clean Git source tree, excluding the quarantine record itself so the evidence survives a record-only update. A changed or unverifiable source tree keeps the failure blocking. The main fast guard, archive and release verifiers require blocking results.
 
-The source release verifiers run historical comparisons with approved inputs on the host. An unset optional input produces a hold. A configured input that cannot be read fails its comparison. The Docker test target, verifier container and archive verifier hold those host-only comparisons. Changes to the selector and release verification entry points require independent review under the critical-path policy.
+The source release verifiers run historical comparisons with approved inputs on the host. An unset optional input produces a hold. A configured input that cannot be read fails its comparison. The Docker test target, verifier container and archive verifiers, including v20, hold those host-only comparisons even when the host has configured inputs. Changes to the selector and release verification entry points require independent review under the critical-path policy.
 
 ### Main fast guard
 

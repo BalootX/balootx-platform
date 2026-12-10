@@ -202,6 +202,7 @@ def test_release_history_is_host_only_and_requested_inputs_still_run(root, tmp_p
     monkeypatch.setattr(verifier_preflight, "ROOT", tmp_path)
     monkeypatch.setattr(run_test_lanes_v20, "ROOT", tmp_path)
     monkeypatch.setenv(pytest_history.QUARANTINE_FLAG, "1")
+    monkeypatch.delenv(pytest_history.ARCHIVE_VERIFICATION_FLAG, raising=False)
     monkeypatch.delenv("BALOOT_SYNTHETIC_HISTORY", raising=False)
     if input_state != "unset":
         configured = {"present": str(tmp_path), "missing": str(tmp_path / "missing"), "empty": ""}
@@ -240,6 +241,91 @@ def test_docker_collection_builds_the_test_target_with_shared_verifier_inputs(ro
     assert "python -m scripts.pytest_history --no-git -q --collect-only" in test
     workflow = (root / ".github/workflows/docker-test-target.yml").read_text(encoding="utf-8")
     assert "docker build --progress=plain --target test --build-arg DOCKER_TEST_MODE=collect ." in workflow
+
+
+@pytest.mark.parametrize("no_git", [False, True])
+def test_docker_python_selection_holds_git_attributes_check(root, monkeypatch, no_git):
+    import runpy
+
+    from scripts import verifier_preflight
+
+    node = "tests/test_repository_structure.py::test_localization_history_receipt_copies_are_marked_generated"
+    file = node.split("::", 1)[0]
+    deselect = f"--deselect={node}"
+    launcher = root / "scripts/pytest_history.py"
+    monkeypatch.setattr(sys, "argv", [str(launcher), *(["--no-git"] if no_git else []), file])
+    calls = []
+
+    def capture(command, **_kwargs):
+        calls.append(command)
+        return 0
+
+    monkeypatch.setattr(subprocess, "call", capture)
+    with pytest.raises(SystemExit) as exit_status:
+        runpy.run_path(str(launcher), run_name="__main__")
+
+    assert exit_status.value.code == 0
+    command, = calls
+    assert file in command
+    assert (deselect in command) is no_git
+    container = next(command for command in verifier_preflight.container_suite_commands() if file in command)
+    assert deselect in container
+
+
+def test_v20_archive_holds_configured_history_and_runs_a_fresh_lane(tmp_path, monkeypatch):
+    from scripts import run_test_lanes_v20, verify_archive_v20, verify_release_v20
+
+    relative = "tests/test_history_example.py"
+    test_file = tmp_path / relative
+    test_file.parent.mkdir()
+    historical = f"{relative}::test_historical"
+    hold = "optional history runs only in the host verifier with approved inputs"
+    approved = tmp_path / "approved.json"
+    approved.write_text("{}", encoding="utf-8")
+    test_file.write_text(
+        "import pytest\n"
+        "@pytest.mark.requires_private_inputs('BALOOT_SYNTHETIC_HISTORY')\n"
+        "def test_historical(): pass\n"
+        "def test_ordinary(): pass\n", encoding="utf-8",
+    )
+    release = tmp_path / "release"
+    release.mkdir()
+    report = release / "pytest-lanes-v20.json"
+    report.write_text('{"status":"passed","testFiles":1,"testsPassed":2}', encoding="utf-8")
+    monkeypatch.setenv("BALOOT_SYNTHETIC_HISTORY", str(approved))
+    monkeypatch.setenv("BALOOT_REUSE_TESTS", "1")
+    monkeypatch.setattr(verify_release_v20, "ROOT", tmp_path)
+    monkeypatch.setattr(run_test_lanes_v20, "ROOT", tmp_path)
+    monkeypatch.setattr(run_test_lanes_v20, "LOGS", release / "logs")
+    monkeypatch.setattr(run_test_lanes_v20, "TESTS", [test_file])
+    commands = []
+
+    def run(command, *, env, **kwargs):
+        commands.append(command[1])
+        assert env["BALOOT_SYNTHETIC_HISTORY"] == str(approved)
+        with monkeypatch.context() as child:
+            child.setattr(os, "environ", env)
+            if command[1] == "scripts/verify_release_v20.py":
+                passed, check = verify_release_v20.pytest_lane_check(release)
+                assert passed == 1 and check["status"] == "passed"
+            elif command[1] == "scripts/run_test_lanes_v20.py":
+                child.setattr(sys, "argv", [command[1], "--report", str(report)])
+                assert run_test_lanes_v20.main() == 0
+            else:
+                assert command[1:3] == ["-m", "pytest"]
+                assert f"--deselect={historical}" in command
+                assert f"--deselect={relative}::test_ordinary" not in command
+                kwargs["stdout"].write("1 passed, 1 deselected in 0.1s\n")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = verify_archive_v20.run(
+        "cleanroom-verification", [sys.executable, "scripts/verify_release_v20.py"], cwd=tmp_path,
+    )
+
+    assert result["status"] == "passed"
+    assert commands == ["scripts/verify_release_v20.py", "scripts/run_test_lanes_v20.py", "-m"]
+    assert json.loads(report.read_text(encoding="utf-8"))["results"][0]["prerequisiteHolds"] == {historical: hold}
 
 
 def test_source_release_child_cannot_inherit_quarantine(root, tmp_path, monkeypatch):
@@ -363,6 +449,7 @@ def test_archive_verifier_selects_the_complete_python_scope_once(root: Path):
     }
     repository_test_file = "tests/test_repository_structure.py"
     source_only_nodes = {
+        f"{repository_test_file}::test_localization_history_receipt_copies_are_marked_generated",
         f"{repository_test_file}::test_runtime_and_build_directories_are_not_tracked",
         f"{repository_test_file}::test_workspace_root_is_the_repository_root",
     }
@@ -774,6 +861,7 @@ def test_archive_file_requires_fresh_expected_node_phases(
     (clean_root / relative).write_text(
         "import pytest\n"
         "def test_pass(): pass\n"
+        "def test_localization_history_receipt_copies_are_marked_generated(): assert False\n"
         "def test_runtime_and_build_directories_are_not_tracked(): assert False\n"
         "def test_workspace_root_is_the_repository_root(): assert False\n"
         f"{marker}def test_other(): pass\n",

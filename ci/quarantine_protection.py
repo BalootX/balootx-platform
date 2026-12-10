@@ -17,6 +17,12 @@ _LINK = re.compile(
     rf"(?<!\\)\[([^\]\n]+)\](?:\((?:{_DESTINATION})(?:[ \t]+[^\n)]*)?\)|[ \t]*\[([^\]\n]*)\])?"
     r"|<(https?://[^>]+)>|(`+[^`\n]*`+)"
 )
+# Consume escapes before looking for a cell boundary to preserve escaped link labels.
+_TABLE_SEPARATOR = re.compile(r"\\.|(\|)")
+_EXECUTION_HOOKS = {
+    "pytest_fixture_setup", "pytest_runtest_protocol", "pytest_runtest_setup",
+    "pytest_runtest_call", "pytest_pyfunc_call", "pytest_runtest_teardown",
+}
 _DYNAMIC = {
     "eval", "exec", "compile", "__import__", "getattr", "import_module", "importorskip", "run_path",
     "open", "read_text", "read_bytes", "getfixturevalue", "usefixtures", "globals", "locals", "vars",
@@ -48,6 +54,7 @@ def _section(markdown: str, anchor: str) -> str:
 
 def _links(text: str, document: str) -> list[str]:
     def key(label):
+        label = re.sub(r"\\([\\|])", r"\1", label)
         return " ".join(label.split()).casefold()
 
     targets = {}
@@ -73,10 +80,22 @@ def _links(text: str, document: str) -> list[str]:
 
 def enforcement_tests(authority: Path, checkout: Path) -> set[str]:
     agents = (authority / "AGENTS.md").read_text(encoding="utf-8")
-    table = _section(agents, "project-limits")
-    if "| Limit | Reason and what to do | Enforcement |" not in table:
+    rows = [line.strip() for line in _section(agents, "project-limits").splitlines()]
+    header = "| Limit | Reason and what to do | Enforcement |"
+    if header not in rows:
         raise ValueError("cannot locate the AGENTS.md Project limits enforcement table")
-    cells = [line.split("|")[-2] for line in table.splitlines() if line.startswith("|") and line.endswith("|")]
+    cells = []
+    for line in rows[rows.index(header) + 1:]:
+        if not line:
+            break
+        separators = [match.start() for match in _TABLE_SEPARATOR.finditer(line) if match[1]]
+        if not separators or separators[0] != 0:
+            separators.insert(0, -1)
+        if separators[-1] != len(line) - 1:
+            separators.append(len(line))
+        if len(separators) != 4:
+            raise ValueError("cannot resolve a row of the AGENTS.md Project limits enforcement table")
+        cells.append(line[separators[-2] + 1:separators[-1]])
     pending = deque(("AGENTS.md", link) for link in _links("\n".join(cells), agents))
     visited = set()
     tests = set()
@@ -204,11 +223,18 @@ class CriticalCoverage:
                 tree = ast.parse(conftest.read_bytes(), filename=conftest.name)
             except (OSError, SyntaxError, ValueError):
                 return None
-            if any(isinstance(node, ast.keyword) and node.arg == "autouse"
-                   and not (isinstance(node.value, ast.Constant) and node.value.value is False)
-                   or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                   and node.name in {"pytest_fixture_setup", "pytest_runtest_setup"}
-                   for node in ast.walk(tree)):
+            if any(
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _EXECUTION_HOOKS
+                or isinstance(node, ast.alias) and (node.asname or node.name) in _EXECUTION_HOOKS
+                or isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in _EXECUTION_HOOKS
+                or isinstance(node, ast.keyword) and (
+                    node.arg == "autouse" and not (isinstance(node.value, ast.Constant) and node.value.value is False)
+                    or node.arg == "specname" and (
+                        not isinstance(node.value, ast.Constant) or node.value.value in _EXECUTION_HOOKS
+                    )
+                )
+                for node in ast.walk(tree)
+            ):
                 contexts.append(conftest)
         return contexts
 
