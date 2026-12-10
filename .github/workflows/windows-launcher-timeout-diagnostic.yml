@@ -111,9 +111,10 @@ jobs:
           $patterns = @(Get-FallbackTracePatterns 101)
           $complete = @('shell-entry attach=True target=101 pid=102 created=203',
               'cpu-cim-start', 'cpu-cim-return', 'temp-create-start', 'temp-create-return',
-              'add-type-start', 'add-type-return', 'fallback-attach-start', 'fallback-attach-return', 'launcher-return')
+              'add-type-start', 'add-type-return', 'fallback-attach-start', 'fallback-attach-return',
+              'job-close-start', 'job-close-return', 'launcher-return')
           $interrupted = $complete[0..7]
-          $outOfOrder = $complete[0..6] + $complete[8,7,9]
+          $outOfOrder = $complete[0..6] + $complete[8,7] + $complete[9..11]
           if (-not (Test-TracePhases $complete $patterns) -or
               -not (Test-TracePhases $interrupted $patterns -AllowPrefix) -or
               (Test-TracePhases $interrupted $patterns) -or
@@ -218,8 +219,11 @@ jobs:
           $childStartPatterns = @(Get-LauncherChildStartPatterns)
           $launcherPattern = @($rootEntry, 'cpu-cim-start', 'cpu-cim-return',
               'temp-create-start', 'temp-create-return', 'add-type-start', 'add-type-return') + $childStartPatterns + @(
-              'child-exit-wait', 'child-exit-return', 'child-exit code=0',
-              'stdout-drain-start', 'stdout-drain-return', 'stderr-drain-start', 'stderr-drain-return', 'launcher-return')
+              'stdout-reader-start', 'stdout-stream-start', 'stdout-console-start', 'stdout-copy-start',
+              'stderr-reader-start', 'stderr-stream-start', 'stderr-console-start', 'stderr-copy-start',
+              'child-exit-wait', 'child-exit-return', 'stdout-drain-start', 'stdout-drain-wait', 'stdout-drain-return',
+              'stderr-drain-start', 'stderr-drain-wait', 'stderr-drain-return', 'child-exit code=0',
+              'process-dispose-start', 'process-dispose-return', 'job-close-start', 'job-close-return', 'launcher-return')
           if (-not (Test-TracePhases $launcherStages $launcherPattern)) {
             throw 'Passing test did not retain exact launcher phases and zero child exit.'
           }

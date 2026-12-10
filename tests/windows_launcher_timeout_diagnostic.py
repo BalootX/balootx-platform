@@ -6,8 +6,9 @@ Known instrumentation limits
 - scripts/run_local_capped.ps1:13-26,38. With no `shell-entry` record for the
   launcher or fallback, `GetCurrentProcess()`, `StartTime` or the initial trace
   append may still be pending.
-- scripts/run_local_capped.ps1:24,274-279. A last record of `child-start` can
+- scripts/run_local_capped.ps1 (`Write-LauncherPhase`). A last record of `child-start` can
   mean `Process.Start()` is pending or the `child-start-return` append stalled.
+- Stream setup, drain, exit-code and handle checkpoints can likewise stall in the trace append adjacent to the real call.
 - scripts/windows_launcher_timeout_fixture.py:203-259. `snapshotStatus=timed-out`
   with empty `snapshotErrors` can reflect a pending accounting, member-list or
   identity query, or the worker's final handle close.

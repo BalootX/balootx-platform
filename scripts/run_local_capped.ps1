@@ -279,22 +279,66 @@ try {
             Write-LauncherPhase 'child-started' -ObservedProcess $command
         }
         try {
-            $stdoutTask = $command.StandardOutput.BaseStream.CopyToAsync([Console]::OpenStandardOutput())
-            $stderrTask = $command.StandardError.BaseStream.CopyToAsync([Console]::OpenStandardError())
+            if ($env:BALOOT_LAUNCHER_TRACE_DIR) {
+                Write-LauncherPhase 'stdout-reader-start'
+                $stdoutReader = $command.StandardOutput
+                Write-LauncherPhase 'stdout-stream-start'
+                $stdoutStream = $stdoutReader.BaseStream
+                Write-LauncherPhase 'stdout-console-start'
+                $stdoutConsole = [Console]::OpenStandardOutput()
+                Write-LauncherPhase 'stdout-copy-start'
+                $stdoutTask = $stdoutStream.CopyToAsync($stdoutConsole)
+                Write-LauncherPhase 'stderr-reader-start'
+                $stderrReader = $command.StandardError
+                Write-LauncherPhase 'stderr-stream-start'
+                $stderrStream = $stderrReader.BaseStream
+                Write-LauncherPhase 'stderr-console-start'
+                $stderrConsole = [Console]::OpenStandardError()
+                Write-LauncherPhase 'stderr-copy-start'
+                $stderrTask = $stderrStream.CopyToAsync($stderrConsole)
+            } else {
+                $stdoutTask = $command.StandardOutput.BaseStream.CopyToAsync([Console]::OpenStandardOutput())
+                $stderrTask = $command.StandardError.BaseStream.CopyToAsync([Console]::OpenStandardError())
+            }
             Write-LauncherPhase 'child-exit-wait'
             $command.WaitForExit()
             if ($env:BALOOT_LAUNCHER_TRACE_DIR) {
                 Write-LauncherPhase 'child-exit-return'
-                Write-LauncherPhase "child-exit code=$($command.ExitCode)"
             }
             Write-LauncherPhase 'stdout-drain-start'
-            [void]$stdoutTask.GetAwaiter().GetResult()
+            if ($env:BALOOT_LAUNCHER_TRACE_DIR) {
+                $stdoutAwaiter = $stdoutTask.GetAwaiter()
+                Write-LauncherPhase 'stdout-drain-wait'
+                [void]$stdoutAwaiter.GetResult()
+            } else {
+                [void]$stdoutTask.GetAwaiter().GetResult()
+            }
             Write-LauncherPhase 'stdout-drain-return'
             Write-LauncherPhase 'stderr-drain-start'
-            [void]$stderrTask.GetAwaiter().GetResult()
+            if ($env:BALOOT_LAUNCHER_TRACE_DIR) {
+                $stderrAwaiter = $stderrTask.GetAwaiter()
+                Write-LauncherPhase 'stderr-drain-wait'
+                [void]$stderrAwaiter.GetResult()
+            } else {
+                [void]$stderrTask.GetAwaiter().GetResult()
+            }
             Write-LauncherPhase 'stderr-drain-return'
-            if ($command.ExitCode -ne 0) { throw "Capped command exited with code $($command.ExitCode)." }
-        } finally { $command.Dispose() }
+            if ($env:BALOOT_LAUNCHER_TRACE_DIR) {
+                $exitCode = $command.ExitCode
+                Write-LauncherPhase "child-exit code=$exitCode"
+                if ($exitCode -ne 0) { throw "Capped command exited with code $exitCode." }
+            } else {
+                if ($command.ExitCode -ne 0) { throw "Capped command exited with code $($command.ExitCode)." }
+            }
+        } finally {
+            if ($env:BALOOT_LAUNCHER_TRACE_DIR) { Write-LauncherPhase 'process-dispose-start' }
+            $command.Dispose()
+            if ($env:BALOOT_LAUNCHER_TRACE_DIR) { Write-LauncherPhase 'process-dispose-return' }
+        }
     }
-} finally { [void][BalootCpuJob]::CloseHandle($job) }
+} finally {
+    if ($env:BALOOT_LAUNCHER_TRACE_DIR) { Write-LauncherPhase 'job-close-start' }
+    [void][BalootCpuJob]::CloseHandle($job)
+    if ($env:BALOOT_LAUNCHER_TRACE_DIR) { Write-LauncherPhase 'job-close-return' }
+}
 Write-LauncherPhase 'launcher-return'

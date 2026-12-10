@@ -36,7 +36,8 @@ function Get-LauncherChildStartPatterns {
 function Get-FallbackTracePatterns([int]$TargetId) {
     "shell-entry attach=True target=$TargetId pid=([1-9]\d{0,9}) created=([1-9]\d{0,17})"
     'cpu-cim-start', 'cpu-cim-return', 'temp-create-start', 'temp-create-return', 'add-type-start',
-        'add-type-return', 'fallback-attach-start', 'fallback-attach-return', 'launcher-return'
+        'add-type-return', 'fallback-attach-start', 'fallback-attach-return', 'job-close-start', 'job-close-return',
+        'launcher-return'
 }
 
 function Assert-StoppedLauncherTrace(
