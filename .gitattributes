@@ -17,3 +17,12 @@
 
 generated/localization-history/54c66cf722210dbbc72ff2c552597c4f2c039419be7165f0be41c099ab23a582.json linguist-generated
 src/baloot_platform/resources/generated/localization-history/54c66cf722210dbbc72ff2c552597c4f2c039419be7165f0be41c099ab23a582.json linguist-generated
+
+src/baloot_platform/service/foundry_dashboard/src/api/generated/** linguist-generated
+src/baloot_platform/service/static/foundry/assets/** linguist-generated
+src/baloot_platform/service/static/foundry/index.html linguist-generated
+src/baloot_platform/service/static/foundry/THIRD-PARTY-NOTICES.txt linguist-generated
+api/openapi.json linguist-generated
+src/baloot_platform/service/foundry_dashboard/package-lock.json linguist-generated
+src/baloot_platform/video/remotion/package-lock.json linguist-generated
+ci/vendor/babel-parser-8.1.3.mjs.gz.b64 linguist-generated
