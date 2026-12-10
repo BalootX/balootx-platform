@@ -2226,3 +2226,74 @@ def test_ashkal_exact_view_and_video_remain_supported(root: Path, rules) -> None
     )
     assert '"contract":"ashkal"' in encoded
     assert normalized.exact_state_id not in encoded
+
+
+@pytest.fixture
+def observer_paired_worlds(root, rules):
+    fixture = json.loads(
+        (root / "examples/research-scenario-v4-ace-sacrifice-seven.json").read_bytes()
+    )
+    first = fixture["exactTracePrefix"]
+    second = copy.deepcopy(first)
+    deck = second["deckOrder"]
+    # The unplayed hearts belong to different concealed hands at the pause.
+    left, right = (deck.index(Card.parse(code).id) for code in ("H7", "H9"))
+    deck[left], deck[right] = deck[right], deck[left]
+    normalizer = ExactStateNormalizerV1(rules)
+    return [(prefix, normalizer.normalize(prefix)) for prefix in (first, second)]
+
+
+def test_legal_paired_worlds_project_only_the_shared_decision(observer_paired_worlds, rules):
+    engine = BalootEngine(rules)
+    continuations = []
+    projected = []
+    projection_hashes = []
+    first, second = (exact for _, exact in observer_paired_worlds)
+    assert first.exact_state_id != second.exact_state_id
+    assert first.round_state.hand(Seat.NORTH) != second.round_state.hand(Seat.NORTH)
+    assert first.round_state.hand(Seat.EAST) != second.round_state.hand(Seat.EAST)
+
+    for world, (prefix, exact) in enumerate(observer_paired_worlds, 1):
+        document = exact.to_dict()
+        view = build_observer_safe_exact_state_v1(
+            exact_state=document,
+            scenario_projection=_exact_projection(document),
+            observer_seat="west",
+            decision_reference={"resultCode": f"LAF-WORLD{world:05d}", "decisionOrdinal": 1},
+        )
+        public = view["publicState"]
+        for seat, cards in document["state"]["hands"].items():
+            assert public["hands"][seat] == (cards if seat == "west" else {"count": len(cards)})
+
+        expected = [
+            (row["actor"], row["card"], index // 4, index % 4)
+            for index, row in enumerate(prefix["playActions"])
+        ]
+        tricks = [*public["completedTricks"], public["currentTrick"]]
+        assert [
+            (play["seat"], play["card"]["code"], play["trickIndex"], play["position"])
+            for trick in tricks for play in trick["plays"]
+        ] == expected
+        assert [
+            (event["seat"], event["card"]["code"], event["trickIndex"], event["position"])
+            for event in public["events"] if event["type"] == "card_played"
+        ] == expected
+        assert public["roundScore"] is None
+        assert public["matchScore"] == prefix["matchScore"]
+
+        state = copy.deepcopy(exact.round_state)
+        while state.current_player is not None and state.phase == GamePhase.PLAYING:
+            action = engine.legal_play_actions(state)[0]
+            engine.play_card(state, action.card, ekka=action.ekka)
+        assert state.phase == GamePhase.SCORED
+        assert len(state.played_cards) == len(FULL_DECK)
+        continuations.append(state.played_cards[len(expected):])
+
+        assert "exactStateId" not in view and "stateHash" not in view
+        projection_hashes.append(view.pop("publicProjectionHash"))
+        view["decisionReference"].pop("resultCode")
+        projected.append(canonical_json_bytes(view))
+
+    assert continuations[0] != continuations[1]
+    assert projection_hashes[0] == projection_hashes[1]
+    assert projected[0] == projected[1]
