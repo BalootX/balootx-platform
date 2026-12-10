@@ -102,6 +102,7 @@ class FakeTransport:
         self.before_press = before_press
         self.before_release = before_release
         self.before_enqueue = before_enqueue
+        self.before_commit = None
         self.target = TARGET
         self.approval = APPROVAL
         self.handshake = None
@@ -159,8 +160,12 @@ class FakeTransport:
         def enqueue(check_enqueue):
             if self.before_enqueue:
                 self.before_enqueue(event)
-            not_after = check_enqueue(self.target, self.approval, self.serialize_handshake())
-            if not_after is None or self.clock.monotonic >= not_after:
+            fence = check_enqueue(self.target, self.approval, self.serialize_handshake())
+            if fence is None:
+                return False
+            if self.before_commit:
+                self.before_commit(event, observe)
+            if not fence.claim_at_commit(self.clock()):
                 return False
             self.events.append(event if name is None else name)
             observe(NativeEventEvidence(
@@ -376,10 +381,10 @@ def test_queue_enforces_absolute_boundary_even_after_enqueue_check(handoff, tmp_
     class PausingQueue(FakeTransport):
         def dispatch(self, handoff, target, authorize, observe):
             def enqueue(check_enqueue):
-                not_after = check_enqueue(target, self.approval, self.serialize_handshake())
-                assert not_after is not None
+                fence = check_enqueue(target, self.approval, self.serialize_handshake())
+                assert fence is not None
                 clock.advance_to(ADMIT_UNTIL)
-                if clock.monotonic >= not_after:
+                if not fence.claim_at_commit(clock()):
                     return False
                 self.events.append("press")
                 return True
@@ -403,10 +408,11 @@ def test_fresh_utc_lead_tightens_enqueue_fence_after_check(handoff, tmp_path, ev
 
             def enqueue(check_enqueue):
                 clock.utc += timedelta(milliseconds=500)
-                not_after = check_enqueue(self.target, self.approval, self.serialize_handshake())
-                assert not_after == clock.monotonic + timedelta(milliseconds=1)
+                fence = check_enqueue(self.target, self.approval, self.serialize_handshake())
+                assert fence is not None
+                assert fence.not_after == clock.monotonic + timedelta(milliseconds=1)
                 clock.advance_to(clock.utc + timedelta(milliseconds=150))
-                if clock.monotonic >= not_after:
+                if not fence.claim_at_commit(clock()):
                     return False
                 self.events.append(edge)
                 return True
@@ -416,6 +422,51 @@ def test_fresh_utc_lead_tightens_enqueue_fence_after_check(handoff, tmp_path, ev
     transport = DelayedQueue()
     assert invoke(handoff, SyntheticIntentStore(tmp_path), clock, transport) == "UNKNOWN"
     assert transport.events == ([] if event == "press" else ["press"])
+
+
+@pytest.mark.parametrize("edge", ["press", "release"])
+@pytest.mark.parametrize("fault", ["late", "evidence-write", "clock-epoch", "clock-step"])
+def test_queue_commit_rechecks_authority_after_preparation(handoff, tmp_path, edge, fault):
+    clock = FakeClock()
+
+    class PausedCommit(FakeTransport):
+        def record_evidence(self, intent_id, evidence):
+            if fault == "evidence-write" and evidence.state == "POST_HANDLER":
+                raise OSError("synthetic lost receipt")
+            super().record_evidence(intent_id, evidence)
+
+    def at_commit(event, observe):
+        if event != edge:
+            return
+        if fault == "clock-epoch":
+            clock.epoch = "resynchronized"
+            return
+        if fault == "clock-step":
+            clock.utc -= TICK
+            return
+        state = "LATE_POSSIBLE" if fault == "late" else "POST_HANDLER"
+        evidence = NativeEventEvidence(
+            event, state, clock.utc, clock.monotonic, POST_FRAME, "synthetic-guard-log",
+        )
+        if fault == "evidence-write":
+            with pytest.raises(ValueError, match="native event evidence readback uncertain"):
+                observe(evidence)
+        else:
+            observe(evidence)
+
+    transport = PausedCommit()
+    transport.before_commit = at_commit
+    transport.clock = clock
+    outcome = dispatch_attempt(
+        handoff, target=TARGET, claim_intent=SyntheticIntentStore(tmp_path),
+        clock=clock, transport=transport, read_admit_margin_ms=lambda: MARGIN_MS,
+    )
+    assert outcome.state == "UNKNOWN"
+    assert transport.events == ([] if edge == "press" else ["press"])
+    assert outcome.events[-1].state == "QUEUE_REFUSED"
+    assert outcome.hold_day is (fault == "late")
+    if fault in {"clock-epoch", "clock-step"}:
+        assert outcome.events[-2].state == "CLOCK_REFUSED"
 
 
 @pytest.mark.parametrize("event", ["press", "release"])
@@ -955,7 +1006,8 @@ def test_disconnect_drains_active_release_and_late_studio_observation(
                 assert self.send("press", authorize, observe)
 
                 def enqueue_release(check_enqueue):
-                    assert check_enqueue(target, self.approval, self.serialize_handshake()) is not None
+                    fence = check_enqueue(target, self.approval, self.serialize_handshake())
+                    assert fence is not None and fence.claim_at_commit(self.clock())
                     self.events.append("release")
                     observe(NativeEventEvidence(
                         "release", "ENQUEUED", self.clock.utc, self.clock.monotonic,
@@ -1022,6 +1074,67 @@ def test_disconnect_revokes_deferred_release_before_uncertainty_journal(handoff,
     assert transport.events == ["press"]
 
 
+@pytest.mark.parametrize("port", ["enqueue", "evidence", "late-hold", "failure-journal"])
+def test_disconnect_returns_while_a_shutdown_port_is_stalled(handoff, tmp_path, monkeypatch, port):
+    monkeypatch.setattr(native_submit, "_SHUTDOWN_TIMEOUT_SECONDS", 0.1, raising=False)
+    port_entered = Event()
+    port_resume = Event()
+    clock = FakeClock()
+
+    def stall():
+        port_entered.set()
+        assert port_resume.wait(timeout=5)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        class StalledTransport(FakeTransport):
+            pending = None
+
+            def record_evidence(self, intent_id, evidence):
+                if (port, evidence.state) in {
+                    ("evidence", "POST_HANDLER"), ("failure-journal", "DISPATCH_UNCERTAIN"),
+                }:
+                    stall()
+                super().record_evidence(intent_id, evidence)
+
+            def hold_day_for_late(self, day, intent_id, evidence):
+                stall()
+                super().hold_day_for_late(day, intent_id, evidence)
+
+            def dispatch(self, handoff, target, authorize, observe):
+                if port == "enqueue":
+                    self.before_commit = lambda event, observe: stall()
+                    self.pending = executor.submit(self.send, "press", authorize, observe)
+                elif port in {"evidence", "late-hold"}:
+                    state = "LATE_POSSIBLE" if port == "late-hold" else "POST_HANDLER"
+                    self.pending = executor.submit(observe, NativeEventEvidence(
+                        "press", state, clock.utc, clock.monotonic, POST_FRAME, "synthetic-guard-log",
+                    ))
+                if self.pending is not None:
+                    assert port_entered.wait(timeout=2)
+                raise ConnectionError("synthetic dispatch acknowledgement loss")
+
+        transport = StalledTransport()
+        transport.clock = clock
+        attempt = executor.submit(
+            dispatch_attempt, handoff, target=TARGET, claim_intent=SyntheticIntentStore(tmp_path),
+            clock=clock, transport=transport, read_admit_margin_ms=lambda: MARGIN_MS,
+        )
+        try:
+            assert port_entered.wait(timeout=2)
+            result = attempt.result(timeout=2)
+            assert result.state == "UNKNOWN" and result.replay is False
+            assert result.reason == (
+                "LATE_POSSIBLE" if port == "late-hold" else "DISPATCH_DRAIN_TIMEOUT"
+            )
+            assert result.hold_day is (port in {"evidence", "late-hold"})
+            assert result.notify_master is result.hold_day
+        finally:
+            port_resume.set()
+        if transport.pending is not None:
+            transport.pending.result(timeout=2)
+    assert transport.events == []
+
+
 def test_late_observation_during_enqueue_clock_read_refuses_release(handoff, tmp_path):
     clock = FakeClock()
     after_clock_sample = None
@@ -1069,6 +1182,28 @@ def test_unverifiable_receipt_cannot_prove_zero(handoff, tmp_path):
     transport = UnverifiedTransport()
     assert invoke(handoff, SyntheticIntentStore(tmp_path), FakeClock(), transport) == "UNKNOWN"
     assert transport.events == ["press", "release"]
+
+
+@pytest.mark.parametrize("state", ["POST_HANDLER", "NETWORK_SUBMIT", "STUDIO_OBSERVED"])
+def test_on_time_completion_contradicts_no_press_even_without_host_edges(handoff, tmp_path, state):
+    class ConflictingTransport(FakeTransport):
+        def dispatch(self, handoff, target, authorize, observe):
+            observe(NativeEventEvidence(
+                "press", state, self.clock.utc, self.clock.monotonic, POST_FRAME, "synthetic-guard-log",
+            ))
+            return NativeEventState.NO_PRESS
+
+    clock = FakeClock()
+    transport = ConflictingTransport()
+    transport.clock = clock
+    result = dispatch_attempt(
+        handoff, target=TARGET, claim_intent=SyntheticIntentStore(tmp_path),
+        clock=clock, transport=transport, read_admit_margin_ms=lambda: MARGIN_MS,
+    )
+    assert result.state == "UNKNOWN" and result.reason == "COMPLETION_WITH_NO_PRESS"
+    assert result.hold_day is False and result.notify_master is False
+    assert [evidence.state for evidence in result.events] == [state]
+    assert transport.events == []
 
 
 def test_closed_authorization_cannot_be_replayed(handoff, tmp_path):

@@ -8,7 +8,8 @@ from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 from hashlib import sha256
 import json
-from threading import Condition, Event, Lock
+from threading import Condition, Event, Lock, Thread
+from time import monotonic
 from typing import Literal, Protocol
 
 from .contracts import SlotHandoff, _unique_members, parse_utc
@@ -19,6 +20,7 @@ DispatchResult = Literal[0, "UNKNOWN"]
 GUARD_VERSION = 1
 HandshakePayload = bytes | str
 _MAX_CLOCK_DRIFT = timedelta(seconds=1)
+_SHUTDOWN_TIMEOUT_SECONDS = 1.0
 _HANDSHAKE_FIELDS = frozenset({
     "status", "reason", "version", "deadline_sha256", "deadline_ms", "target",
     "expected_frames", "armed_frames", "expected_targets", "armed_targets",
@@ -130,20 +132,32 @@ class IntentClaim(Protocol):
         ...
 
 
-CheckEnqueue = Callable[[NativeTarget, str | None, HandshakePayload | None], timedelta | None]
+@dataclass(frozen=True, slots=True)
+class EnqueueFence:
+    """One revocable claim for the queue's conditional commit."""
+
+    not_after: timedelta
+    claim_at_commit: Callable[[ClockReading], bool]
+
+
+CheckEnqueue = Callable[[NativeTarget, str | None, HandshakePayload | None], EnqueueFence | None]
 
 
 class EnqueueEdge(Protocol):
     def __call__(
         self, check_enqueue: CheckEnqueue, /
     ) -> bool:
-        """Enqueue once, strictly before the fresh deadline returned by check_enqueue.
+        """Conditionally commit one prepared input to the queue.
 
         Supply an independently resolved live Post control, frame and loader,
         approval and census after all preparation, including journal writes.
-        The queue must enforce the resulting monotonic fence and identical
-        target identity at commit, even if the check was preempted. A None
-        fence, changed identity or unavailable guarantee refuses enqueue.
+        Reserve the queue entry before claiming the fence. The successful claim
+        is the commit point. In that same queue operation, enforce the fence's
+        monotonic deadline, identical bindings and open-day state, and call
+        claim_at_commit with a fresh qualified reading from the queue's clock.
+        The clock domain must serialize continuity changes with that operation.
+        A refused claim must leave no entry. The claim cannot authorize a later
+        enqueue. Refuse when any of these guarantees is unavailable.
         """
         ...
 
@@ -206,7 +220,8 @@ class NativeTransport(Protocol):
         deadline-aware enqueue primitive to authorize. This call owns the send
         and is ordered with withdrawal. Classify keyboard down/up as
         press/release. Report observations through observe as they become known,
-        before returning or awaiting a separate acknowledgement.
+        before returning or awaiting a separate acknowledgement. Bound the
+        transport call even when acknowledgement is lost.
         The installed page guard enforces the cutoff again at page delivery.
         Report page handler, network and Studio observations independently,
         even after an earlier completion was observed. Read-only observation
@@ -314,14 +329,16 @@ def _read_clock(clock: Callable[[], ClockReading]) -> ClockReading | None:
         reading = clock()
         if (
             type(reading) is ClockReading
-            and isinstance(reading.utc, datetime)
+            and type(reading.utc) is datetime
             and reading.utc.utcoffset() == timedelta(0)
-            and isinstance(reading.monotonic, timedelta)
+            and type(reading.monotonic) is timedelta
             and reading.monotonic >= timedelta(0)
             and type(reading.continuity_id) is str
             and reading.continuity_id
         ):
-            return reading
+            return reading if reading.utc.tzinfo is UTC else replace(
+                reading, utc=reading.utc.replace(tzinfo=UTC),
+            )
     except Exception:
         return None
     return None
@@ -381,32 +398,38 @@ def dispatch_attempt(
     if not all(callable(port) for port in (record, day_is_open, hold_day)):
         return NativeDispatchOutcome(0, "MISSING_TRANSPORT_PORT")
 
+    observation_gate = Condition()
     events: list[NativeEventEvidence] = []
     evidence_failed = False
     near_cutoff = False
     late_possible = False
     frame_id: str | None = None
 
-    def finish(state: DispatchResult, reason: str | None = None) -> NativeDispatchOutcome:
-        if late_possible:
+    def finish(
+        state: DispatchResult, reason: str | None = None, *, hold: bool = False
+    ) -> NativeDispatchOutcome:
+        with observation_gate:
+            if late_possible or reason == "LATE_POSSIBLE":
+                state, reason, hold = "UNKNOWN", "LATE_POSSIBLE", True
+            elif reason != "DISPATCH_DRAIN_TIMEOUT":
+                if evidence_failed:
+                    reason = "RECEIPT_UNCERTAIN"
+                elif near_cutoff:
+                    reason = "NEAR_CUTOFF"
             return NativeDispatchOutcome(
-                "UNKNOWN", "LATE_POSSIBLE", hold_day=True, notify_master=True, events=tuple(events)
+                state, reason or ("RECONCILE" if state == "UNKNOWN" else None),
+                hold_day=hold, notify_master=hold, events=tuple(events),
             )
-        if evidence_failed:
-            reason = "RECEIPT_UNCERTAIN"
-        elif near_cutoff:
-            reason = "NEAR_CUTOFF"
-        return NativeDispatchOutcome(
-            state, reason or ("RECONCILE" if state == "UNKNOWN" else None), events=tuple(events)
-        )
 
     def write_evidence(observation: NativeEventEvidence) -> bool:
         nonlocal evidence_failed
-        events.append(observation)
+        with observation_gate:
+            events.append(observation)
         try:
             record(handoff.intent_id, observation)
         except Exception:
-            evidence_failed = True
+            with observation_gate:
+                evidence_failed = True
             return False
         return True
 
@@ -451,39 +474,46 @@ def dispatch_attempt(
     not_after = initial.monotonic + (cutoff - initial.utc)
     last = initial
 
-    def clock_status() -> tuple[ClockReading | None, str | None]:
-        nonlocal last
-        reading = _read_clock(clock)
+    def clock_refusal(reading: ClockReading | None, previous: ClockReading) -> str | None:
         if (
             reading is None
             or reading.continuity_id != initial.continuity_id
-            or reading.utc < last.utc
-            or reading.monotonic < last.monotonic
+            or reading.utc < previous.utc
+            or reading.monotonic < previous.monotonic
             or abs((reading.utc - initial.utc) - (reading.monotonic - initial.monotonic))
             > _MAX_CLOCK_DRIFT
         ):
-            return reading, "CLOCK_REFUSED"
-        last = reading
+            return "CLOCK_REFUSED"
         if reading.monotonic >= not_after or not slot <= reading.utc < cutoff:
-            return reading, "ADMISSION_CUTOFF"
-        return reading, None
+            return "ADMISSION_CUTOFF"
+        return None
+
+    def clock_status() -> tuple[ClockReading | None, str | None]:
+        nonlocal last
+        reading = _read_clock(clock)
+        refusal = clock_refusal(reading, last)
+        if reading is not None and refusal is None:
+            last = reading
+        return reading, refusal
 
     reading, refusal = clock_status()
     if refusal is not None:
         return refuse_before_send(refusal, reading)
 
     edge_lock = Lock()
-    authorization_closed = Event()
+    authorization_closed = False
     press_receipt_verified = Event()
-    observation_gate = Condition()
     observations_closed = False
     active_observations = 0
     next_event: NativeEvent | None = "press"
     last_event: NativeEvent | None = None
     press_possible = False
+    press_committed = False
+    completion_seen = False
 
     def dispatch_blocked() -> bool:
-        return authorization_closed.is_set() or evidence_failed or late_possible
+        with observation_gate:
+            return authorization_closed or evidence_failed or late_possible
 
     def binding_refusal(
         observed_target: NativeTarget,
@@ -509,6 +539,8 @@ def dispatch_attempt(
         enqueue: EnqueueEdge,
     ) -> bool:
         nonlocal next_event, last_event, press_possible
+        if dispatch_blocked():
+            return False
         with edge_lock:
             if next_event is None or dispatch_blocked():
                 return False
@@ -526,51 +558,81 @@ def dispatch_attempt(
                 record_host(event, refusal, _read_clock(clock))
                 return False
             reading, refusal = clock_status()
-            if refusal is not None:
-                record_host(event, refusal, reading)
+            if refusal is not None or reading is None:
+                record_host(event, refusal or "CLOCK_REFUSED", reading)
                 return False
             # Write before offering the event to the queue. A crash before an
             # enqueue receipt leaves reconciliation with the affected edge.
             if not record_host(event, "ENQUEUE_PENDING", reading) or dispatch_blocked():
                 return False
 
-            checked = admitted = False
+            checked = committed = False
+            commit_attempted = False
+            commit_reading = None
+            commit_refusal = None
             active = True
 
             def check_enqueue(
                 live_target: NativeTarget,
                 live_approval: str | None,
                 live_handshake: HandshakePayload | None,
-            ) -> timedelta | None:
-                nonlocal checked, admitted, press_possible
-                if not active or checked or dispatch_blocked():
-                    return None
-                checked = True
+            ) -> EnqueueFence | None:
+                nonlocal checked, press_possible
+                with observation_gate:
+                    if not active or checked or dispatch_blocked():
+                        return None
+                    checked = True
                 binding_error = binding_refusal(live_target, live_approval, live_handshake)
                 if binding_error is not None or not day_open():
                     record_host(event, binding_error or "DAY_HELD", _read_clock(clock))
                     return None
-                enqueue_reading, enqueue_refusal = clock_status()
+                enqueue_reading = _read_clock(clock)
+                enqueue_refusal = clock_refusal(enqueue_reading, reading)
                 if enqueue_refusal is not None or enqueue_reading is None:
                     record_host(event, enqueue_refusal or "CLOCK_REFUSED", enqueue_reading)
                     return None
-                # A callback can discover late or uncertain evidence during a port read.
-                if dispatch_blocked():
-                    return None
-                admitted = True
-                if event == "press":
-                    press_possible = True
-                return min(not_after, enqueue_reading.monotonic + (cutoff - enqueue_reading.utc))
+                fence = min(not_after, enqueue_reading.monotonic + (cutoff - enqueue_reading.utc))
+
+                def claim_at_commit(reading: ClockReading) -> bool:
+                    nonlocal committed, commit_attempted, commit_reading, commit_refusal
+                    nonlocal last, press_committed
+                    sample = _read_clock(lambda: reading)
+                    with observation_gate:
+                        if not active or commit_attempted or dispatch_blocked():
+                            return False
+                        commit_attempted = True
+                        commit_reading = sample
+                        commit_refusal = clock_refusal(sample, enqueue_reading)
+                        if commit_refusal is not None or sample is None:
+                            return False
+                        if sample.monotonic >= fence:
+                            commit_refusal = "ADMISSION_CUTOFF"
+                            return False
+                        last = sample
+                        committed = True
+                        if event == "press":
+                            press_committed = True
+                        return True
+
+                with observation_gate:
+                    if not active or dispatch_blocked():
+                        return None
+                    if event == "press":
+                        press_possible = True
+                    return EnqueueFence(fence, claim_at_commit)
 
             try:
                 queued = enqueue(check_enqueue)
             finally:
-                active = False
+                with observation_gate:
+                    active = False
             if queued is not True:
+                if commit_refusal is not None:
+                    record_host(event, commit_refusal, commit_reading)
                 record_host(event, "QUEUE_REFUSED", _read_clock(clock))
                 return False
-            if not admitted:
-                raise ValueError("queue did not verify the enqueue deadline")
+            if not committed:
+                raise ValueError("queue did not claim authorization at commit")
             if event == "press" and not dispatch_blocked():
                 next_event = "release"
             return True
@@ -587,11 +649,12 @@ def dispatch_attempt(
             hold_day(day, handoff.intent_id, late)
         except Exception:
             held = False
-            evidence_failed = True
+            with observation_gate:
+                evidence_failed = True
         return write_evidence(late) and held
 
     def retain_observation(observation: NativeEventEvidence) -> None:
-        nonlocal press_possible, near_cutoff, evidence_failed
+        nonlocal completion_seen, near_cutoff
         if (
             type(observation) is not NativeEventEvidence
             or type(observation.event) is not str
@@ -610,16 +673,16 @@ def dispatch_attempt(
             )
             or (observation.state != "ENQUEUED" and not observation.guard_log_ref)
         ):
-            evidence_failed = True
             raise ValueError("invalid native event evidence")
         press_receipt = observation.event == "press" and observation.state == "ENQUEUED"
-        if press_receipt and (not press_possible or observation.frame_id != frame_id):
-            evidence_failed = True
-            raise ValueError("press receipt is not bound to the admitted edge")
-        if observation.state == "NEAR_CUTOFF":
-            near_cutoff = True
+        is_completion = observation.state in _COMPLETION_OBSERVATIONS
+        with observation_gate:
+            if press_receipt and (not press_committed or observation.frame_id != frame_id):
+                raise ValueError("press receipt is not bound to the committed edge")
+            completion_seen |= is_completion
+            near_cutoff |= observation.state == "NEAR_CUTOFF"
         observed_late = observation.state == "LATE_POSSIBLE" or (
-            observation.state in _COMPLETION_OBSERVATIONS and observation.utc >= deadline
+            is_completion and observation.utc >= deadline
         )
         saved = True
         if observed_late:
@@ -632,13 +695,17 @@ def dispatch_attempt(
             press_receipt_verified.set()
 
     def observe(observation: NativeEventEvidence) -> None:
-        nonlocal active_observations
+        nonlocal active_observations, evidence_failed
         with observation_gate:
             if observations_closed:
                 raise ValueError("dispatch observations are closed; reconcile read-only")
             active_observations += 1
         try:
             retain_observation(observation)
+        except Exception:
+            with observation_gate:
+                evidence_failed = True
+            raise
         finally:
             with observation_gate:
                 active_observations -= 1
@@ -646,33 +713,66 @@ def dispatch_attempt(
                     observation_gate.notify_all()
 
     dispatch_failed = False
+
+    def shutdown_time_left() -> float:
+        return max(0.0, shutdown_deadline - monotonic())
+
     try:
         observed = transport.dispatch(handoff, target, authorize, observe)
     except Exception:
-        authorization_closed.set()
         observed = NativeEventState.UNKNOWN
         dispatch_failed = True
     finally:
         # Revoke new edges first. An already admitted edge can still supply
         # evidence while it drains, including evidence after a lost ACK.
-        authorization_closed.set()
-        with edge_lock:
-            next_event = None
+        shutdown_deadline = monotonic() + _SHUTDOWN_TIMEOUT_SECONDS
+        with observation_gate:
+            authorization_closed = True
+        edge_drained = edge_lock.acquire(timeout=shutdown_time_left())
+        if edge_drained:
+            edge_lock.release()
         with observation_gate:
             observations_closed = True
-            observation_gate.wait_for(lambda: active_observations == 0)
+            observations_drained = observation_gate.wait_for(
+                lambda: active_observations == 0, timeout=shutdown_time_left(),
+            )
+    if not edge_drained or not observations_drained:
+        # An unfinished observation can still establish that this day needs a hold.
+        reason = "LATE_POSSIBLE" if observed is NativeEventState.LATE_POSSIBLE else "DISPATCH_DRAIN_TIMEOUT"
+        return finish("UNKNOWN", reason, hold=not observations_drained)
+
+    final_state = None
     if dispatch_failed:
-        record_host(last_event, "DISPATCH_UNCERTAIN", _read_clock(clock))
-        return finish("UNKNOWN", "DISPATCH_UNCERTAIN")
-    if observed is NativeEventState.NEAR_CUTOFF and not near_cutoff:
-        near_cutoff = True
-        record_host(last_event, "NEAR_CUTOFF_UNVERIFIED", _read_clock(clock))
-    if observed is NativeEventState.LATE_POSSIBLE and not late_possible:
-        reading = _read_clock(clock)
-        mark_late(NativeEventEvidence(
-            last_event, "LATE_POSSIBLE", reading.utc if reading else None,
-            reading.monotonic if reading else None, frame_id,
-        ))
+        final_state = "DISPATCH_UNCERTAIN"
+    elif observed is NativeEventState.NEAR_CUTOFF and not near_cutoff:
+        final_state = "NEAR_CUTOFF_UNVERIFIED"
+    elif observed is NativeEventState.LATE_POSSIBLE and not late_possible:
+        final_state = "LATE_POSSIBLE"
+
+    if final_state is not None:
+        def retain_final_evidence() -> None:
+            reading = _read_clock(clock)
+            evidence = NativeEventEvidence(
+                last_event, final_state, reading.utc if reading else None,
+                reading.monotonic if reading else None, frame_id,
+            )
+            if final_state == "LATE_POSSIBLE":
+                mark_late(evidence)
+            else:
+                write_evidence(evidence)
+
+        # A stalled final journal or hold write must also respect the drain budget.
+        journal = Thread(target=retain_final_evidence, daemon=True)
+        journal.start()
+        journal.join(timeout=shutdown_time_left())
+        if journal.is_alive():
+            reason = "LATE_POSSIBLE" if final_state == "LATE_POSSIBLE" else "DISPATCH_DRAIN_TIMEOUT"
+            return finish("UNKNOWN", reason)
+        reason = "NEAR_CUTOFF" if final_state == "NEAR_CUTOFF_UNVERIFIED" else final_state
+        return finish("UNKNOWN", reason)
+
+    if observed is NativeEventState.NO_PRESS and completion_seen:
+        return finish("UNKNOWN", "COMPLETION_WITH_NO_PRESS")
     if (
         observed is NativeEventState.NO_PRESS
         and not press_possible
