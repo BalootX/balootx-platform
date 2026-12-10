@@ -148,13 +148,16 @@ export and manifest read-only and verifies the exact inventory, bytes and modes.
 The jobs discard the original checkout and object store before building.
 Dependencies, caches, builds and artifacts live outside the verified source.
 Hosted Remotion reads TypeScript settings from the verified export and passes
-them directly to its compiler while keeping the bundle cache writable.
+them directly to its compiler while keeping the bundle cache writable. It
+requires an esbuild rule for both TypeScript and TSX.
 Generation, sealing and viewer-seat proof verify the same mount and manifest.
 The original commit and tree bind the seal.
 
 Hosted preflight checks that producer entry points, their imports and literal
-workflow test targets remain available. Manual render and manual pool source
-verification use the separate `excludedPaths` policy.
+workflow test targets remain available. The import check rejects unresolved
+repository-local modules in checkouts and source-only distributions. Manual
+render and manual pool source verification use the separate `excludedPaths`
+policy.
 [Projection policy](../scripts/render-kickoff.json)
 
 For a successful scheduled run or an approved dispatch, pickup still requires

@@ -12,16 +12,22 @@ test("hosted bundling uses the verified config with a separate runtime root", t 
   const tsconfigPath = join(root, "tsconfig.json");
   const tsconfigRaw = '{"compilerOptions":{"jsx":"react-jsx"}}';
   writeFileSync(tsconfigPath, tsconfigRaw);
-  const loader = {
+  const makeLoader = () => ({
     loader: join("dependencies", "esbuild-loader", "index.js"),
     options: {remotionRoot: join(root, "runtime"), target: "chrome85"},
-  };
-  const config = {module: {rules: [{use: [loader]}]}};
+  });
+  const typescript = {test: /\.tsx?$/, use: [makeLoader()]};
+  const javascript = {test: /\.jsx?$/, use: [makeLoader()]};
+  const config = {module: {rules: [typescript, javascript]}};
   const override = verifiedTypeScriptOverride(root);
   assert.equal(override(config), config);
-  assert.equal(loader.options.tsconfigRaw, tsconfigRaw);
-  assert.equal(loader.options.target, "chrome85");
-  assert.throws(() => override({module: {rules: []}}), /esbuild loader is missing/);
+  for (const rule of [typescript, javascript]) {
+    assert.equal(rule.use[0].options.tsconfigRaw, tsconfigRaw);
+    assert.equal(rule.use[0].options.target, "chrome85");
+  }
+  assert.throws(() => override({module: {rules: [javascript]}}), /TS\/TSX esbuild loader is missing/);
+  const replacement = {...typescript, use: [{loader: "another-loader"}]};
+  assert.throws(() => override({module: {rules: [replacement, javascript]}}), /TS\/TSX esbuild loader is missing/);
   rmSync(tsconfigPath);
   assert.throws(() => verifiedTypeScriptOverride(root), {code: "ENOENT"});
 });
