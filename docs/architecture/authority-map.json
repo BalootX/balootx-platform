@@ -1,7 +1,12 @@
 {
   "schemaVersion": 3,
-  "version": "21.1.0",
+  "version": "21.2.0",
   "authorities": {
+    "publicCommitPathScreening": {
+      "owner": "ci/commit-screen-paths.json",
+      "consumer": "ci/commit_screen.py",
+      "duplicateAuthorityAllowed": false
+    },
     "runtimeConfiguration": {
       "owner": "baloot_platform.configuration.VersionedConfigurationService",
       "store": "baloot_platform.configuration.SQLiteConfigurationStore or PostgresConfigurationStore",

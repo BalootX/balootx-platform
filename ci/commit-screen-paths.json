@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "rules": [
+    {
+      "directory": "tests/fixtures",
+      "suffix": ".schema.json"
+    }
+  ]
+}

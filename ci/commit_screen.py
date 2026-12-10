@@ -5,6 +5,7 @@ from itertools import batched
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import subprocess
 import sys
@@ -15,8 +16,10 @@ from jsonschema.exceptions import SchemaError, ValidationError
 
 POLICY_PATH = "ci/commit-identities.json"
 SCHEMA_PATH = "schemas/contracts/commit-identities-v1.schema.json"
+PATH_POLICY_PATH = "ci/commit-screen-paths.json"
 SHA = re.compile(r"[0-9a-f]{40}")
 ZERO = "0" * 40
+RAW_DIFF_HEADER = re.compile(rb":[0-7]{6} (100644|100755|120000|160000) [0-9a-f]{40} ([0-9a-f]{40}) [AMT]")
 EMAIL = re.compile(r"[\w.!#$%&'*+/=?^_{|}~\[\]-]+@[\w-]+(?:\.[\w-]+)+")
 IDENTITY_TRAILERS = {"co-authored-by": "Co-authored-by", "signed-off-by": "Signed-off-by"}
 IDENTITY_KEYS = {"author", "co-author", "committer", "reviewer", "signer", "cc", "bcc", "to"}
@@ -32,7 +35,8 @@ class ScreenError(ValueError):
 
 def git(*args):
     return subprocess.run(
-        ["git", "--no-replace-objects", *args], check=True, capture_output=True, timeout=30
+        ["git", "--no-replace-objects", *args], check=True, capture_output=True, timeout=30,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
     ).stdout
 
 
@@ -141,6 +145,14 @@ def push_scope(event, candidate):
 def event_scope(event_name, event, candidate):
     """Return the policy commit and the git-log selection for this event."""
     candidate = commit_sha(candidate)
+    if event_name in ("pull_request", "merge_group"):
+        diagnostic = "Commit screening requires complete Git history."
+        try:
+            if git("rev-parse", "--is-shallow-repository").strip() != b"false":
+                raise ScreenError(diagnostic)
+            git("rev-list", "--quiet", candidate, "--")
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ScreenError(diagnostic) from exc
     parents = git("rev-list", "--parents", "-n", "1", "HEAD").decode("ascii").split()
     if not parents or parents[0] != candidate:
         raise ScreenError("The checkout must match the event commit.")
@@ -183,17 +195,79 @@ def load_policy(base):
     return identities, set(openers)
 
 
-def reject_protected_contract_paths(revisions):
-    # Inspect each commit, including merge changes and rename destinations.
-    paths = git(
-        "log", "--format=", "--name-only", "-z", "--root", "--diff-merges=first-parent",
-        "--no-relative", "--no-renames", "--ignore-submodules=none", "--diff-filter=AMT",
-        *revisions, "--",
-    )
-    for path in paths.split(b"\0"):
-        normalized = path.lower().replace(b"\\", b"/")
-        if normalized.startswith(b"tests/fixtures/") and normalized.endswith(b".schema.json"):
-            raise ScreenError("A commit changes a protected contract path. Keep schemas at their owning paths.")
+def canonical_git_path(path, *, parent=""):
+    diagnostic = "Commit screening found an ambiguous Git path."
+    if isinstance(path, bytes):
+        try:
+            path = path.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ScreenError(diagnostic) from exc
+    normalized = path.replace("\\", "/")
+    if not normalized or normalized.startswith("/") or "\0" in normalized or re.match(r"[A-Za-z]:", normalized):
+        raise ScreenError(diagnostic)
+    canonical = posixpath.normpath(posixpath.join(parent, normalized))
+    if canonical in (".", "..") or canonical.startswith("../") or re.match(r"[A-Za-z]:", canonical):
+        raise ScreenError(diagnostic)
+    return canonical.casefold()
+
+
+def unique_json_members(pairs):
+    members = dict(pairs)
+    if len(members) != len(pairs):
+        raise ValueError("Duplicate JSON member.")
+    return members
+
+
+def load_path_policy(base):
+    try:
+        policy = json.loads(git("show", f"{base}:{PATH_POLICY_PATH}"), object_pairs_hook=unique_json_members)
+        if (type(policy) is not dict or set(policy) != {"schemaVersion", "rules"}
+                or type(policy["schemaVersion"]) is not int or policy["schemaVersion"] != 1
+                or type(policy["rules"]) is not list or not policy["rules"]):
+            raise ValueError
+        rules = set()
+        for row in policy["rules"]:
+            if (type(row) is not dict or set(row) != {"directory", "suffix"}
+                    or not all(isinstance(value, str) for value in row.values())):
+                raise ValueError
+            directory, suffix = row["directory"], row["suffix"]
+            if canonical_git_path(directory) != directory or not re.fullmatch(r"\.[a-z0-9][a-z0-9._-]*", suffix):
+                raise ValueError
+            rules.add((directory + "/", suffix))
+        if len(rules) != len(policy["rules"]):
+            raise ValueError
+    except (ValueError, RecursionError, OSError, subprocess.SubprocessError) as exc:
+        raise ScreenError("Commit screening needs a valid base commit path policy.") from exc
+    return rules
+
+
+def changed_commit_paths(revisions):
+    # Disabling rename detection makes every rename and copy destination an addition.
+    diagnostic = "Commit screening could not read the complete Git diff."
+    try:
+        raw = git(
+            "log", "--format=", "--raw", "-z", "--root", "--diff-merges=first-parent",
+            "--no-relative", "--no-renames", "--no-abbrev", "--ignore-submodules=none",
+            "--diff-filter=AMT", *revisions, "--",
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ScreenError(diagnostic) from exc
+    records = raw.split(b"\0")
+    if records.pop() or len(records) % 2:
+        raise ScreenError(diagnostic)
+    for header, raw_path in batched(records, 2):
+        entry = RAW_DIFF_HEADER.fullmatch(header)
+        if not entry:
+            raise ScreenError(diagnostic)
+        path = canonical_git_path(raw_path)
+        yield path
+        mode, oid = entry.groups()
+        if mode == b"120000":
+            try:
+                target = git("cat-file", "blob", oid.decode("ascii"))
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise ScreenError(diagnostic) from exc
+            yield canonical_git_path(target, parent=path.rpartition("/")[0])
 
 
 def screen(event_name, event, candidate):
@@ -202,6 +276,7 @@ def screen(event_name, event, candidate):
         print("Screened 0 commits. The branch was deleted.")
         return
     identities, approved_openers = load_policy(base)
+    protected_paths = load_path_policy(base)
     if event_name == "pull_request":
         opener = event["pull_request"].get("user")
         if (not isinstance(opener, dict) or opener.get("type") != "Bot"
@@ -211,7 +286,9 @@ def screen(event_name, event, candidate):
     trailer_identities = {f"{name} <{email}>": (email, use) for (name, email), use in identities.items()}
     fields = []
     if revisions:
-        reject_protected_contract_paths(revisions)
+        for path in changed_commit_paths(revisions):
+            if any(path.startswith(directory) and path.endswith(suffix) for directory, suffix in protected_paths):
+                raise ScreenError("A commit changes a protected contract path. Keep schemas at their owning paths.")
         raw = git("log", "-z", "--encoding=UTF-8", f"--format=tformat:{COMMIT_FORMAT}", *revisions, "--")
         if raw:
             if not raw.endswith(b"\0"):
