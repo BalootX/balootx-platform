@@ -1281,8 +1281,11 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/media-stage-logs"
           exec >"$RUNNER_TEMP/media-stage-logs/transition-layout.log" 2>&1
-          bundle="$RUNNER_TEMP/transition-layout-bundle.json"
-          PYTHONPATH="$PWD:$PWD/src" python -P - "$bundle" <<'PY'
+          work="$(mktemp -d "$RUNNER_TEMP/transition-layout.XXXXXX")"
+          bundle="$work/bundle.json"
+          echo 'Building the synthetic transition fixture.'
+          # Build and renderer errors can include fixture data.
+          PYTHONPATH="$PWD:$PWD/src" python -P - "$bundle" <<'PY' >"$work/bundle-build.log" 2>&1
           import json
           from pathlib import Path
           import sys
@@ -1299,7 +1302,9 @@ jobs:
           Path(sys.argv[1]).write_text(json.dumps(bundle.to_dict(), ensure_ascii=False), encoding="utf-8")
           PY
           cd src/baloot_platform/video/remotion
-          node tests/transition-layout.integration.mjs "$bundle" "$RUNNER_TEMP/media-stage-logs/transition-layout"
+          echo 'Checking synthetic transition layouts.'
+          node tests/transition-layout.integration.mjs "$bundle" "$work/evidence" >"$work/renderer.log" 2>&1
+          echo 'Synthetic transition layout checks passed.'
       - name: Record render stage status
         if: always()
         timeout-minutes: 1
@@ -1391,7 +1396,17 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: media-stage-logs-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/media-stage-logs/
+          path: |
+            ${{ runner.temp }}/media-stage-logs/status.json
+            ${{ runner.temp }}/media-stage-logs/hook-layout.log
+            ${{ runner.temp }}/media-stage-logs/render-shard.log
+            ${{ runner.temp }}/media-stage-logs/transition-layout.log
+            ${{ runner.temp }}/media-stage-logs/shard/*.stdout.log
+            ${{ runner.temp }}/media-stage-logs/shard/*.stderr.log
+            ${{ runner.temp }}/media-stage-logs/shard/*.receipt.json
+            ${{ runner.temp }}/media-stage-logs/shard/repeat/*.stdout.log
+            ${{ runner.temp }}/media-stage-logs/shard/repeat/*.stderr.log
+            ${{ runner.temp }}/media-stage-logs/shard/repeat/*.receipt.json
           if-no-files-found: error
           retention-days: 7
 

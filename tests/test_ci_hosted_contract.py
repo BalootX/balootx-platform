@@ -3231,6 +3231,25 @@ def test_foundry_archive_inventory_requires_exact_names_and_bytes(root, tmp_path
         assert "Playwright package cache inventory" in verified.stderr
 
 
+def test_media_render_uploads_only_stage_logs_and_reports(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    upload = jobs["media-render"]["steps"][-1]["with"]
+    allowed = [
+        "status.json",
+        "hook-layout.log",
+        "render-shard.log",
+        "transition-layout.log",
+        "shard/*.stdout.log",
+        "shard/*.stderr.log",
+        "shard/*.receipt.json",
+        "shard/repeat/*.stdout.log",
+        "shard/repeat/*.stderr.log",
+        "shard/repeat/*.receipt.json",
+    ]
+    prefix = "${{ runner.temp }}/media-stage-logs/"
+    assert upload["path"].splitlines() == [prefix + path for path in allowed]
+
+
 @pytest.mark.parametrize("case", [
     "success", "failure", "not_started", "cancelled", "stale", "missing", "invalid", "no_checkout",
 ])
