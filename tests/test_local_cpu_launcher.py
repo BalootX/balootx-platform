@@ -50,15 +50,15 @@ def _launcher_created_at(process):
     return times[0].value
 
 
-def _stop_traced_launcher(process):
+def _stop_traced_launcher(process, outcome, checkpoint):
     # Keep the launcher handle open even after exit so its PID cannot be reused.
-    outcome = {
+    outcome.update({
         "root": "unknown",
         "descendants": "unknown",
         "coverage": "One CIM snapshot with verified ancestry, writer exits and final phase receipts. "
                     "Exited, untraced intermediates can hide descendants.",
         "errors": [],
-    }
+    })
     errors = outcome["errors"]
     try:
         if process.poll() is None:
@@ -69,13 +69,14 @@ def _stop_traced_launcher(process):
                     raise
                 outcome["root"] = "exited_during_cleanup"
             else:
+                outcome["rootStopRequested"] = True
+                checkpoint()
                 process.wait(timeout=5)
                 outcome["root"] = "exited_after_stop_attempt"
         else:
             outcome["root"] = "already_exited"
     except (OSError, subprocess.TimeoutExpired) as error:
         errors.append(f"launcher_cleanup:{type(error).__name__}")
-    return outcome
 
 
 def _clean_traced_descendants(process, trace_dir, root_created, outcome, checkpoint):
@@ -257,6 +258,7 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
         def __init__(self):
             self.pipe_eof = {"stdout": None, "stderr": None}
             self.pipe_errors = {"stdout": None, "stderr": None}
+            self.pipe_output_chars = {"stdout": None, "stderr": None}
             self.exit_observation = None
             self.observation_lock = Lock()
             self.deadline = None
@@ -282,9 +284,12 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
         def _readerthread(self, pipe, buffer):
             name = "stdout" if pipe is self.stdout else "stderr"
             try:
-                buffer.append(pipe.read())
+                output = pipe.read()
+                buffer.append(output)
                 with self.observation_lock:
                     self.pipe_eof[name] = monotonic()
+                    # Record capture without publishing arbitrary subprocess output.
+                    self.pipe_output_chars[name] = len(output)
                 pipe.close()
             except (OSError, ValueError) as error:
                 with self.observation_lock:
@@ -365,8 +370,17 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
             with process.observation_lock:
                 observed["afterCleanupPipeEof"] = process.pipe_eof.copy()
                 observed["afterCleanupPipeErrors"] = process.pipe_errors.copy()
-            if any(ended is None for ended in observed["afterCleanupPipeEof"].values()):
-                cleanup["errors"].append("both_pipe_eofs_not_observed_after_cleanup")
+                observed["afterCleanupPipeOutputChars"] = process.pipe_output_chars.copy()
+
+        def checkpoint_cleanup_pipes():
+            capture_cleanup_pipes()
+            return write_parent()
+
+        def wait_for_cleanup_pipes(deadline):
+            for reader in (getattr(process, "stdout_thread", None), getattr(process, "stderr_thread", None)):
+                if reader is not None:
+                    reader.join(max(0, deadline - monotonic()))
+            capture_cleanup_pipes()
 
         try:
             write_parent()
@@ -382,18 +396,17 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
                     cleanup["startedAt"] = monotonic()
                     cleanup_deadline = cleanup["startedAt"] + _FIXTURE_CLEANUP_SECONDS
                     fixture.stop(process, cleanup_deadline, outcome=cleanup, checkpoint=write_parent)
-                    for reader in (getattr(process, "stdout_thread", None), getattr(process, "stderr_thread", None)):
-                        if reader is not None:
-                            reader.join(max(0, cleanup_deadline - monotonic()))
+                    wait_for_cleanup_pipes(cleanup_deadline)
                     cleanup["finishedAt"] = monotonic()
-                    capture_cleanup_pipes()
                     write_parent()
                     if cleanup.get("snapshotStatus") == "completed":
                         fixture.label_member_roles(cleanup, trace_dir)
                         write_parent()
                 elif failure is not None:
-                    cleanup = _stop_traced_launcher(process)
                     observed["cleanup"] = cleanup
+                    _stop_traced_launcher(process, cleanup, checkpoint_cleanup_pipes)
+                    checkpoint_cleanup_pipes()
+                    wait_for_cleanup_pipes(monotonic() + _FIXTURE_CLEANUP_SECONDS)
                     write_parent()
                 # The original process handle still carries its creation time after cleanup.
                 try:
@@ -406,6 +419,8 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
                         process, trace_dir, observed["launcherCreated"], cleanup, write_parent,
                     )
                     capture_cleanup_pipes()
+                if "afterCleanupPipeEof" in observed and None in observed["afterCleanupPipeEof"].values():
+                    cleanup["errors"].append("both_pipe_eofs_not_observed_after_cleanup")
                 if failure is not None and cleanup["errors"]:
                     failure.add_note("Diagnostic cleanup: " + ", ".join(cleanup["errors"]))
             finally:
