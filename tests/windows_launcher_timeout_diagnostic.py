@@ -160,33 +160,45 @@ def _assert_timeout_pipe_eofs(evidence, case):
     assert cleanup["startedAt"] <= after["stdout"] <= cleanup["finishedAt"]
 
     stderr = before["stderr"]
-    if stderr is None:
-        assert case == "launcher-running"
+    if case == "launcher-running":
+        assert stderr is None, "Unexpected stderr EOF before running launcher cleanup"
         stderr = after.get("stderr")
         assert stderr is not None, "Missing stderr EOF"
-        assert evidence["capturedAt"] <= stderr <= cleanup["finishedAt"]
+        assert cleanup["startedAt"] <= stderr <= cleanup["finishedAt"], "stderr EOF outside the cleanup window"
     else:
-        latest = evidence["deadline"] if case == "descendant-holds-stdout" else evidence["capturedAt"]
-        assert evidence["windowStarted"] <= stderr <= latest
+        assert stderr is not None, "Missing stderr EOF"
+        assert evidence["windowStarted"] <= stderr <= evidence["deadline"]
         assert after.get("stderr", stderr) == stderr, "Conflicting stderr EOF observations"
 
 
-def test_running_launcher_requires_stderr_eof():
-    evidence = {
+@pytest.fixture
+def running_launcher_eof_receipt():
+    return {
         "windowStarted": 100,
         "deadline": 145,
         "capturedAt": 145.1,
         "cleanup": {"startedAt": 146, "finishedAt": 147},
         "pipeEof": {"stdout": None, "stderr": None},
-        "afterCleanupPipeEof": {"stdout": 146.2},
+        "afterCleanupPipeEof": {"stdout": 146.2, "stderr": 146.1},
     }
+
+
+def test_running_launcher_requires_stderr_eof(running_launcher_eof_receipt):
+    _assert_timeout_pipe_eofs(running_launcher_eof_receipt, "launcher-running")
+    del running_launcher_eof_receipt["afterCleanupPipeEof"]["stderr"]
     with pytest.raises(AssertionError, match="Missing stderr EOF"):
-        _assert_timeout_pipe_eofs(evidence, "launcher-running")
-    evidence["pipeEof"]["stderr"] = 144
-    _assert_timeout_pipe_eofs(evidence, "launcher-running")
-    evidence["pipeEof"]["stderr"] = None
-    evidence["afterCleanupPipeEof"]["stderr"] = 146.1
-    _assert_timeout_pipe_eofs(evidence, "launcher-running")
+        _assert_timeout_pipe_eofs(running_launcher_eof_receipt, "launcher-running")
+
+
+@pytest.mark.parametrize(("before", "after", "message"), [
+    pytest.param(144, 144, "Unexpected stderr EOF before running launcher cleanup", id="before-sample"),
+    pytest.param(None, 145.5, "stderr EOF outside the cleanup window", id="after-sample"),
+])
+def test_running_launcher_rejects_early_stderr_eof(running_launcher_eof_receipt, before, after, message):
+    running_launcher_eof_receipt["pipeEof"]["stderr"] = before
+    running_launcher_eof_receipt["afterCleanupPipeEof"]["stderr"] = after
+    with pytest.raises(AssertionError, match=message):
+        _assert_timeout_pipe_eofs(running_launcher_eof_receipt, "launcher-running")
 
 
 @pytest.mark.skipif(
