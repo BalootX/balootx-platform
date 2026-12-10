@@ -4348,7 +4348,7 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
     ("same base", None),
     ("base contains main", None),
     ("stale base", "CI tested stale base"),
-    ("head moved", "head moved during preflight"),
+    ("head moved", "PR #13 head moved during preflight"),
     ("main moved", "main moved during preflight"),
     ("ci failed", "newest completed ci run"),
     ("gate failed", "ci-gate did not succeed"),
@@ -4356,8 +4356,8 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
     ("run missing", "no completed pull_request ci run"),
     ("auto-merge armed", "auto-merge is armed"),
     ("auto-merge armed after first read", "auto-merge is armed"),
-    ("checkout ambiguous", "checkout SHA could not be proved"),
-    ("wrong parent", "did not test a two-parent merge commit"),
+    ("checkout ambiguous", "ci-gate checkout SHA could not be proved"),
+    ("wrong parent", "ci-gate did not test a two-parent merge commit"),
 ])
 def test_merge_preflight_requires_current_ci_evidence(monkeypatch, capsys, case, refusal):
     from ci import merge_preflight
