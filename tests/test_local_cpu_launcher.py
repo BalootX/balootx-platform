@@ -185,6 +185,7 @@ try {
                     try {
                         if (-not $terminate.IsInvalid -and
                             [LauncherCleanupProcess]::TerminateProcess($terminate, [uint32]::MaxValue)) {
+                            [Console]::WriteLine((Write-Cleanup $id 'stop_request_accepted'))
                             $state = 'exited_after_stop_request'
                         } elseif ([LauncherCleanupProcess]::HasExited($child, 0)) {
                             $state = 'exited_during_cleanup'
