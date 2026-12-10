@@ -215,7 +215,7 @@ jobs:
           $childStart = 'child-started pid=([1-9]\d{0,9}) created=([1-9]\d{0,17})'
           $launcherPattern = @($rootEntry, 'cpu-cim-start', 'cpu-cim-return',
               'temp-create-start', 'temp-create-return', 'add-type-start', 'add-type-return',
-              'child-start', $childStart, 'child-exit-wait', 'child-exit code=0',
+              'child-start', $childStart, 'child-exit-wait', 'child-exit-return', 'child-exit code=0',
               'stdout-drain-start', 'stdout-drain-return', 'stderr-drain-start', 'stderr-drain-return', 'launcher-return')
           if (-not (Test-TracePhases $launcherStages $launcherPattern)) {
             throw 'Passing test did not retain exact launcher phases and zero child exit.'

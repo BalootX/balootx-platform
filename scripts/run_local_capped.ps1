@@ -280,7 +280,10 @@ try {
             $stderrTask = $command.StandardError.BaseStream.CopyToAsync([Console]::OpenStandardError())
             Write-LauncherPhase 'child-exit-wait'
             $command.WaitForExit()
-            Write-LauncherPhase "child-exit code=$($command.ExitCode)"
+            if ($env:BALOOT_LAUNCHER_TRACE_DIR) {
+                Write-LauncherPhase 'child-exit-return'
+                Write-LauncherPhase "child-exit code=$($command.ExitCode)"
+            }
             Write-LauncherPhase 'stdout-drain-start'
             [void]$stdoutTask.GetAwaiter().GetResult()
             Write-LauncherPhase 'stdout-drain-return'
