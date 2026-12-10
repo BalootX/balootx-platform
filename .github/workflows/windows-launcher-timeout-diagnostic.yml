@@ -14,16 +14,19 @@ jobs:
     concurrency:
       group: balootx-hosted-1
       queue: max
-    timeout-minutes: 10
+    # Allow up to 18 minutes for pre-upload steps, with time for scheduling and upload.
+    timeout-minutes: 22
     env:
       PYTHONPATH: src
       PIP_RETRIES: '2'
       PIP_TIMEOUT: '30'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
         with:
           persist-credentials: false
       - name: Record checkout and run
+        timeout-minutes: 1
         env: &trace-env
           BALOOT_LAUNCHER_TRACE_DIR: ${{ runner.temp }}/windows-launcher-trace
           BALOOT_LAUNCHER_TRACE_ERRORS: ${{ runner.temp }}/windows-launcher-trace-errors.txt
@@ -46,14 +49,18 @@ jobs:
             attempt = $env:GITHUB_RUN_ATTEMPT
           } | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath "$env:BALOOT_LAUNCHER_TRACE_DIR/source.json"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        timeout-minutes: 2
         with:
           python-version: '3.13'
       - run: python -m pip install '.[dev,grpc,security]'
+        timeout-minutes: 4
       - name: Configure CPU fixture for the hosted checkout
+        timeout-minutes: 1
         shell: powershell
         run: Copy-Item -LiteralPath ci/windows-ci-local-cpu.json -Destination configs/runtime/local_cpu.json
       - name: Verify launcher receipt validation with synthetic phases
         id: synthetic
+        timeout-minutes: 1
         shell: powershell
         run: |
           . ./scripts/windows_launcher_trace.ps1
@@ -141,10 +148,12 @@ jobs:
           Assert-RejectedCleanup 'Trace writer evidence is incomplete.'
       - name: Run the instrumented missing-temp test once
         id: test
+        timeout-minutes: 2
         env: *trace-env
         shell: powershell
         run: python -m scripts.run_required_pytest tests/test_local_cpu_launcher.py::test_launcher_restores_missing_add_type_temp_directory
       - name: Record runner and volume facts
+        timeout-minutes: 1
         env: *trace-env
         if: always()
         shell: powershell
@@ -181,6 +190,7 @@ jobs:
           } | ConvertTo-Json -Depth 3 | Set-Content -Encoding UTF8 -LiteralPath "$env:BALOOT_LAUNCHER_TRACE_DIR/runner.json"
           if ($missing.Count) { throw "Missing runner facts: $($missing -join ', ')" }
       - name: Verify trace evidence from a passing test
+        timeout-minutes: 1
         if: always() && steps.test.outcome == 'success'
         env: *trace-env
         shell: powershell
@@ -239,6 +249,7 @@ jobs:
             }
           }
       - name: Distinguish controlled launcher timeout states
+        timeout-minutes: 3
         if: ${{ !cancelled() && steps.synthetic.outcome == 'success' }}
         env: *trace-env
         shell: powershell
