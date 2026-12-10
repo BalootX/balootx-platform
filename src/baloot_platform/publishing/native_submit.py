@@ -156,6 +156,8 @@ class EnqueueEdge(Protocol):
         monotonic deadline, identical bindings and open-day state, and call
         claim_at_commit with a fresh qualified reading from the queue's clock.
         The clock domain must serialize continuity changes with that operation.
+        Make the unresolved commit durable in the same admission operation so
+        later slots stay fenced until the day disposition has verified readback.
         A refused claim must leave no entry. The claim cannot authorize a later
         enqueue. Refuse when any of these guarantees is unavailable.
         """
@@ -190,8 +192,8 @@ class NativeTransport(Protocol):
     def day_is_open(self, day: date, /) -> bool:
         """Verify the UTC day can publish under the queue's admission ordering.
 
-        Missing or uncertain day state, including an interrupted hold write,
-        cannot authorize any remaining slot.
+        Missing or uncertain day state, including an unresolved commit from a
+        different slot or an interrupted hold write, cannot authorize admission.
         """
         ...
 
@@ -202,7 +204,9 @@ class NativeTransport(Protocol):
 
         Serialize with queue admission for every slot that day. Reconciliation
         after a hold is read-only and cannot clear the hold or retry input.
+        Evidence identifies a late observation or an unresolved native commit.
         Deliver the notice in this attempt and retain it if delivery is uncertain.
+        Keep later slots fenced if commit or readback is uncertain.
         """
         ...
 
@@ -373,8 +377,9 @@ def dispatch_attempt(
 
     Zero is proof of no native press for the freshly claimed intent. After a
     possible press, even an observed pair needs separate publication evidence.
-    UNKNOWN directs the caller to read-only reconciliation. A late outcome
-    carries hold and notification obligations even if their write is uncertain.
+    UNKNOWN directs the caller to read-only reconciliation. A late observation
+    or unresolved commit requires a day hold and notification even if readback
+    is uncertain.
     """
     if (
         type(handoff) is not SlotHandoff
@@ -403,6 +408,9 @@ def dispatch_attempt(
     evidence_failed = False
     near_cutoff = False
     late_possible = False
+    hold_attempted = False
+    hold_verified = False
+    hold_finished = Event()
     frame_id: str | None = None
 
     def finish(
@@ -508,8 +516,7 @@ def dispatch_attempt(
     next_event: NativeEvent | None = "press"
     last_event: NativeEvent | None = None
     press_possible = False
-    press_committed = False
-    completion_seen = False
+    committed_edge: tuple[NativeEvent, ClockReading] | None = None
 
     def dispatch_blocked() -> bool:
         with observation_gate:
@@ -595,7 +602,7 @@ def dispatch_attempt(
 
                 def claim_at_commit(reading: ClockReading) -> bool:
                     nonlocal committed, commit_attempted, commit_reading, commit_refusal
-                    nonlocal last, press_committed
+                    nonlocal last, committed_edge
                     sample = _read_clock(lambda: reading)
                     with observation_gate:
                         if not active or commit_attempted or dispatch_blocked():
@@ -610,8 +617,7 @@ def dispatch_attempt(
                             return False
                         last = sample
                         committed = True
-                        if event == "press":
-                            press_committed = True
+                        committed_edge = event, sample
                         return True
 
                 with observation_gate:
@@ -637,24 +643,37 @@ def dispatch_attempt(
                 next_event = "release"
             return True
 
-    def mark_late(observation: NativeEventEvidence) -> bool:
-        nonlocal late_possible, evidence_failed
+    def persist_day_hold(evidence: NativeEventEvidence) -> bool:
+        nonlocal hold_attempted, hold_verified, evidence_failed
         with observation_gate:
-            if late_possible:
-                return not evidence_failed
-            late_possible = True
-        late = replace(observation, state="LATE_POSSIBLE")
-        held = True
+            if hold_attempted:
+                return hold_verified
+            hold_attempted = True
         try:
-            hold_day(day, handoff.intent_id, late)
+            hold_day(day, handoff.intent_id, evidence)
         except Exception:
-            held = False
             with observation_gate:
                 evidence_failed = True
+            return False
+        else:
+            with observation_gate:
+                hold_verified = True
+            return True
+        finally:
+            hold_finished.set()
+
+    def mark_late(observation: NativeEventEvidence) -> bool:
+        nonlocal late_possible
+        with observation_gate:
+            if late_possible:
+                return hold_verified
+            late_possible = True
+        late = replace(observation, state="LATE_POSSIBLE")
+        held = persist_day_hold(late)
         return write_evidence(late) and held
 
     def retain_observation(observation: NativeEventEvidence) -> None:
-        nonlocal completion_seen, near_cutoff
+        nonlocal near_cutoff
         if (
             type(observation) is not NativeEventEvidence
             or type(observation.event) is not str
@@ -677,9 +696,8 @@ def dispatch_attempt(
         press_receipt = observation.event == "press" and observation.state == "ENQUEUED"
         is_completion = observation.state in _COMPLETION_OBSERVATIONS
         with observation_gate:
-            if press_receipt and (not press_committed or observation.frame_id != frame_id):
+            if press_receipt and (committed_edge is None or observation.frame_id != frame_id):
                 raise ValueError("press receipt is not bound to the committed edge")
-            completion_seen |= is_completion
             near_cutoff |= observation.state == "NEAR_CUTOFF"
         observed_late = observation.state == "LATE_POSSIBLE" or (
             is_completion and observation.utc >= deadline
@@ -697,7 +715,7 @@ def dispatch_attempt(
     def observe(observation: NativeEventEvidence) -> None:
         nonlocal active_observations, evidence_failed
         with observation_gate:
-            if observations_closed:
+            if observations_closed and committed_edge is None:
                 raise ValueError("dispatch observations are closed; reconcile read-only")
             active_observations += 1
         try:
@@ -716,6 +734,29 @@ def dispatch_attempt(
 
     def shutdown_time_left() -> float:
         return max(0.0, shutdown_deadline - monotonic())
+
+    def wait_for_write(write: Callable[[], object], timeout: float) -> bool:
+        worker = Thread(target=write, daemon=True)
+        worker.start()
+        worker.join(timeout=timeout)
+        return not worker.is_alive()
+
+    def finish_unknown(reason: str | None = None, *, hold: bool = False) -> NativeDispatchOutcome:
+        with observation_gate:
+            edge = committed_edge
+            needs_hold = edge is not None and not hold_attempted
+        if edge is not None:
+            hold = True
+            if needs_hold:
+                event, reading = edge
+                state = "LATE_POSSIBLE" if reason == "LATE_POSSIBLE" else "DISPATCH_UNCERTAIN"
+                evidence = NativeEventEvidence(event, state, reading.utc, reading.monotonic, frame_id)
+                Thread(target=persist_day_hold, args=(evidence,), daemon=True).start()
+            # Give the hold its own budget after the drain. An unresolved commit
+            # stays fenced if the readback port cannot confirm the hold in time.
+            if not hold_finished.wait(timeout=_SHUTDOWN_TIMEOUT_SECONDS) and reason != "LATE_POSSIBLE":
+                reason = "DISPATCH_DRAIN_TIMEOUT"
+        return finish("UNKNOWN", reason, hold=hold)
 
     try:
         observed = transport.dispatch(handoff, target, authorize, observe)
@@ -739,7 +780,7 @@ def dispatch_attempt(
     if not edge_drained or not observations_drained:
         # An unfinished observation can still establish that this day needs a hold.
         reason = "LATE_POSSIBLE" if observed is NativeEventState.LATE_POSSIBLE else "DISPATCH_DRAIN_TIMEOUT"
-        return finish("UNKNOWN", reason, hold=not observations_drained)
+        return finish_unknown(reason, hold=not observations_drained)
 
     final_state = None
     if dispatch_failed:
@@ -762,23 +803,19 @@ def dispatch_attempt(
                 write_evidence(evidence)
 
         # A stalled final journal or hold write must also respect the drain budget.
-        journal = Thread(target=retain_final_evidence, daemon=True)
-        journal.start()
-        journal.join(timeout=shutdown_time_left())
-        if journal.is_alive():
+        if not wait_for_write(retain_final_evidence, shutdown_time_left()):
             reason = "LATE_POSSIBLE" if final_state == "LATE_POSSIBLE" else "DISPATCH_DRAIN_TIMEOUT"
-            return finish("UNKNOWN", reason)
+            return finish_unknown(reason)
         reason = "NEAR_CUTOFF" if final_state == "NEAR_CUTOFF_UNVERIFIED" else final_state
-        return finish("UNKNOWN", reason)
+        return finish_unknown(reason)
 
-    if observed is NativeEventState.NO_PRESS and completion_seen:
-        return finish("UNKNOWN", "COMPLETION_WITH_NO_PRESS")
-    if (
-        observed is NativeEventState.NO_PRESS
-        and not press_possible
-        and not near_cutoff
-        and not late_possible
-        and not evidence_failed
-    ):
-        return finish(0)
-    return finish("UNKNOWN")
+    if observed is NativeEventState.NO_PRESS:
+        with observation_gate:
+            activity = {item.state for item in events} & _OBSERVATIONS
+        if activity & _COMPLETION_OBSERVATIONS:
+            return finish_unknown("COMPLETION_WITH_NO_PRESS")
+        if activity:
+            return finish_unknown("EDGE_OBSERVED_WITH_NO_PRESS")
+        if not press_possible and not near_cutoff and not late_possible and not evidence_failed:
+            return finish(0)
+    return finish_unknown()
