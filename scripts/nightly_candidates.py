@@ -216,8 +216,9 @@ def check_names(identity):
 
 
 def check_renderer_runtime(renderer_root):
+    runtime = Path(os.environ.get("BALOOTX_REMOTION_RUNTIME", renderer_root))
     if renderer_root != REMOTION or check_parity(
-        renderer_root / "node_modules", REMOTION / "package-lock.json"
+        runtime / "node_modules", REMOTION / "package-lock.json"
     ):
         raise Rejected("stale_render_runtime")
 
@@ -1292,7 +1293,7 @@ def main():
         manifest, manifest_sha256 = args.source_projection
         try:
             tree = render_kickoff.verify_projected_source(
-                notice.ROOT, source, Path(manifest), manifest_sha256,
+                notice.ROOT, source, Path(manifest), manifest_sha256, read_only=True,
             )
         except ValueError as error:
             parser.error(str(error))

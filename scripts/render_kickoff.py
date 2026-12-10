@@ -6,16 +6,19 @@ import argparse
 from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from functools import partial
-from hashlib import file_digest, sha256
+import hashlib
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
 import shutil
-from stat import S_IXUSR
+from stat import S_IMODE, S_ISDIR, S_ISREG
 import subprocess
 import sys
+import tarfile
 from tempfile import TemporaryDirectory
+import tomllib
 import traceback
 
 
@@ -115,79 +118,78 @@ def git(checkout: Path, *args: str, timeout: int, outside_repository: bool = Fal
         raise ValueError(f"cannot verify render source with git {args[0]}") from exc
 
 
-def _projected_file(checkout: Path, name: str) -> list[bool | str]:
-    path = checkout / name
-    try:
-        if not path.is_relative_to(checkout) or path.resolve(strict=True) != path or not path.is_file():
-            raise ValueError(f"projected source is not a regular file: {name}")
-        with path.open("rb") as stream:
-            executable = bool(os.fstat(stream.fileno()).st_mode & S_IXUSR)
-            return [executable, file_digest(stream, "sha256").hexdigest()]
-    except (OSError, RuntimeError) as error:
-        raise ValueError(f"projected source file is unavailable: {name}") from error
-
-
-def project_nightly_checkout(source_head: str, manifest: Path, checkout: Path = TRUSTED_ROOT) -> str:
-    """Project a verified checkout and return the digest of its retained-file manifest."""
-    checkout = checkout.resolve()
-    if manifest.resolve().is_relative_to(checkout):
-        raise ValueError("nightly projection manifest must be outside the checkout")
-    policy = read_object(POLICY, "render kickoff policy")
-    schema = read_object(POLICY_SCHEMA, "render kickoff policy schema")
+def project_nightly_checkout(source_head: str, manifest: Path, checkout: Path, destination: Path) -> str:
+    """Export the retained blobs and modes of a pinned commit, independent of the index and working tree."""
+    if not SOURCE_SHA.fullmatch(source_head):
+        raise ValueError("nightly projection requires a full source commit ID")
+    local_git = partial(git, checkout, timeout=10)
+    top, head, tree = local_git(
+        "rev-parse", "--show-toplevel", "HEAD", "HEAD^{tree}",
+    ).splitlines()
+    if Path(top).resolve() != checkout.resolve() or head != source_head:
+        raise ValueError("nightly projection checkout does not match the pinned commit")
+    policy = json.loads(local_git("show", f"{head}:scripts/render-kickoff.json"))
+    schema = json.loads(local_git("show", f"{head}:scripts/render-kickoff.schema.json"))
     path_pattern = schema["$defs"]["nightlyRepositoryPath"]["pattern"]
-    paths = policy["nightlyExcludedPaths"]
-    if not isinstance(paths, list) or not all(
-        isinstance(path, str) and re.fullmatch(path_pattern, path) for path in paths
+    exclusions = policy["nightlyExcludedPaths"]
+    if not isinstance(exclusions, list) or not all(
+        isinstance(path, str) and re.fullmatch(path_pattern, path) for path in exclusions
     ):
         raise ValueError("render kickoff policy has invalid nightly exclusions")
+    if manifest.resolve().is_relative_to(destination.resolve()):
+        raise ValueError("nightly projection manifest must be outside the source tree")
 
-    git_dir = checkout / ".git"
-    if not git_dir.is_dir() or git_dir.is_symlink():
-        raise ValueError("nightly projection requires a standalone checkout")
-    timeout = policy["gitTimeoutSeconds"]["local"]
-    source_tree = git(checkout, "rev-parse", "--verify", "HEAD^{tree}", timeout=timeout)
-    verify_checkout(checkout, source_head, source_tree, timeout=timeout)
-    entries = git(checkout, "ls-files", "--stage", "-z", timeout=timeout)
-    excluded = []
-    retained = {}
+    entries = local_git("ls-tree", "--full-tree", "-rz", tree)
+    files = {}
     for entry in entries.removesuffix("\0").split("\0"):
         metadata, name = entry.split("\t", 1)
-        mode, _, stage = metadata.split()
-        if mode not in {"100644", "100755"} or stage != "0":
-            raise ValueError("nightly projection requires regular tracked files")
-        target = checkout / name
-        if not target.is_file() or target.is_symlink():
-            raise ValueError("nightly projection requires a complete checkout")
-        if source_path_is_excluded(name, paths):
-            excluded.append(target)
-        else:
-            file_state = _projected_file(checkout, name)
-            if file_state[0] != (mode == "100755"):
-                raise ValueError(f"projected source executable bit differs from Git: {name}")
-            retained[name] = file_state
+        mode, kind, blob = metadata.split()
+        if kind != "blob" or mode not in {"100644", "100755"} or not SOURCE_SHA.fullmatch(blob):
+            raise ValueError(f"nightly projection requires regular Git blobs: {name}")
+        if not source_path_is_excluded(name, exclusions):
+            files[name] = [mode, blob]
 
-    payload = json.dumps(
-        {"sourceHead": source_head, "sourceTree": source_tree, "files": retained},
-        sort_keys=True, separators=(",", ":"),
-    ).encode("utf-8")
+    destination.mkdir()
+    with TemporaryDirectory() as temporary:
+        archive = Path(temporary) / "source.tar"
+        git(checkout, "archive", "--format=tar", "--output", str(archive), head,
+            timeout=policy["gitTimeoutSeconds"]["local"])
+        with tarfile.open(archive, mode="r:") as members:
+            for member in members:
+                if member.name not in files:
+                    continue
+                if not member.isfile():
+                    raise ValueError(f"projected source inventory has a nonregular file: {member.name}")
+                target = destination / member.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with members.extractfile(member) as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+                target.chmod(int(files[member.name][0][-3:], 8))
+
+    payload = json.dumps({"sourceHead": head, "sourceTree": tree, "files": files}, sort_keys=True).encode("utf-8")
     manifest_sha256 = sha256(payload).hexdigest()
     with manifest.open("xb") as stream:
         stream.write(payload)
-    for target in excluded:
-        target.unlink()
-    shutil.rmtree(git_dir)
-    verify_projected_source(checkout, source_head, manifest, manifest_sha256)
+    verify_projected_source(destination, source_head, manifest, manifest_sha256)
     return manifest_sha256
 
 
-def verify_projected_source(checkout: Path, source_head: str, manifest: Path, manifest_sha256: str) -> str:
+def verify_projected_source(
+    checkout: Path, source_head: str, manifest: Path, manifest_sha256: str, *, read_only: bool = False,
+) -> str:
+    if checkout.is_symlink() or manifest.is_symlink():
+        raise ValueError("projected source inventory cannot be rooted at a symlink")
     checkout = checkout.resolve()
     if any(os.path.lexists(path / ".git") for path in (checkout, *checkout.parents)):
         raise ValueError("nightly projection must not have an accessible Git checkout")
     try:
+        if read_only and not all(
+            os.statvfs(path).f_flag & os.ST_RDONLY for path in (checkout, manifest)
+        ):
+            raise ValueError("nightly projection and manifest must be mounted read-only")
         payload = manifest.read_bytes()
     except OSError as error:
-        raise ValueError("nightly projection manifest is unreadable") from error
+        raise ValueError("nightly projection source or manifest is unreadable") from error
     if sha256(payload).hexdigest() != manifest_sha256:
         raise ValueError("nightly projection manifest digest mismatch")
     record = json.loads(payload)
@@ -202,10 +204,60 @@ def verify_projected_source(checkout: Path, source_head: str, manifest: Path, ma
         or not record["files"]
     ):
         raise ValueError("nightly projection manifest does not bind the requested source")
-    for name, expected in record["files"].items():
-        if _projected_file(checkout, name) != expected:
-            raise ValueError(f"projected source changed: {name}")
+
+    files = record["files"]
+    directories = {parent.as_posix() for name in files for parent in Path(name).parents} - {"."}
+    actual = set()
+    algorithm = "sha1" if len(record["sourceTree"]) == 40 else "sha256"
+    for path in checkout.rglob("*"):
+        name = path.relative_to(checkout).as_posix()
+        info = path.lstat()
+        if S_ISDIR(info.st_mode) and name in directories:
+            continue
+        if not S_ISREG(info.st_mode) or name not in files:
+            raise ValueError(f"projected source inventory has an unexpected path: {name}")
+        mode, blob = files[name]
+        if S_IMODE(info.st_mode) != int(mode[-3:], 8):
+            raise ValueError(f"projected source mode changed: {name}")
+        digest = hashlib.new(algorithm, f"blob {info.st_size}\0".encode("ascii"))
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, lambda: digest).hexdigest() != blob:
+                raise ValueError(f"projected source changed: {name}")
+        actual.add(name)
+    if actual != files.keys():
+        raise ValueError("projected source inventory is missing retained files")
     return record["sourceTree"]
+
+
+def project_hosted_nightly_checkout(source_head: str, checkout: Path, output: Path) -> None:
+    """Prepare a read-only mount before any dependency or producer code is loaded."""
+    checkout = checkout.resolve()
+    if not (checkout / ".git").is_dir() or (checkout / ".git").is_symlink():
+        raise ValueError("nightly projection requires a standalone workflow checkout")
+
+    def sudo(*args):
+        return subprocess.run(
+            ["sudo", "-n", *args], capture_output=True, text=True, check=True, timeout=10,
+        ).stdout.strip()
+
+    root = Path(sudo("mktemp", "-d", "/opt/balootx-nightly.XXXXXXXX"))
+    sudo("chmod", "0755", str(root))
+    projection = root / "projection"
+    sudo("install", "-d", "-m", "0755", "-o", str(os.getuid()), str(projection))
+    source = projection / "source"
+    manifest = projection / "manifest.json"
+    digest = project_nightly_checkout(source_head, manifest, checkout, source)
+    sudo("mount", "--bind", str(projection), str(projection))
+    sudo("mount", "-o", "remount,bind,ro", str(projection))
+    verify_projected_source(source, source_head, manifest, digest, read_only=True)
+    # The original object store and excluded files must not remain accessible.
+    for path in checkout.iterdir():
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    with output.open("a", encoding="utf-8") as stream:
+        stream.write(f"root={root}\nsource={source}\nmanifest={manifest}\nsha256={digest}\n")
 
 
 def verify_checkout(checkout: Path, source_head: str, source_tree: str, *, timeout: int) -> None:
@@ -405,4 +457,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if sys.argv[1:2] == ["project-nightly"]:
+        _, _, commit, checkout, output = sys.argv
+        project_hosted_nightly_checkout(commit, Path(checkout), Path(output))
+    elif sys.argv[1:] == ["install-nightly-dependencies"]:
+        with (TRUSTED_ROOT / "pyproject.toml").open("rb") as stream:
+            dependencies = tomllib.load(stream)["project"]["dependencies"]
+        os.execv(sys.executable, [sys.executable, "-I", "-m", "pip", "install", *dependencies])
+    else:
+        raise SystemExit(main())
