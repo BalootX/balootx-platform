@@ -61,7 +61,13 @@ where = ["src"]
 addopts = "-q"
 testpaths = ["tests"]
 pythonpath = ["src"]
-markers = ["real_clock: test intentionally exercises wall-clock, timeout, CPU, or cancellation behavior"]
+markers = [
+  "real_clock: test intentionally exercises wall-clock, timeout, CPU, or cancellation behavior",
+  "quarantine_protected: test enforces a rule that must always block CI",
+  "quarantine_eligible: test has been classified as eligible for quarantine",
+  "requires_private_inputs: optional historical comparison with approved host inputs",
+  "requires_git_checkout: requires Git metadata for the project checkout",
+]
 
 [tool.setuptools.package-data]
 "baloot_platform.publishing" = ["cutoff_policy.json"]

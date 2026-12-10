@@ -1,4 +1,4 @@
-Follows engineering standard r51.
+Follows engineering standard r53.
 
 # BalootX delivery
 
@@ -43,6 +43,8 @@ The [FFmpeg runtime profile](src/baloot_platform/video/remotion/scripts/ffmpeg-r
 
 The `docker-constraints` job dry-runs pip with the Python base image, exact constraints and extras shared by the Docker test and verifier stages. It runs when its Docker, dependency or CI inputs change on a PR, when CI cannot resolve the diff, and on main and merge groups.
 
+The [Docker target diagnostic](.github/workflows/docker-test-target.yml) builds the actual `test` target with collection enabled for changes to its inputs. That target shares the installed dependencies and checkout with the verifier image. A regular build of `test` runs the Python and native tests. Mark tests that need the project's Git metadata with `@pytest.mark.requires_git_checkout`, or use `pytestmark` for a whole module. Docker and the archive verifiers hold these tests. Source CI still runs them.
+
 The full profile includes `postgres-configuration`. It applies the configuration schedule migration to populated synthetic data in a disposable PostgreSQL service and verifies the store's UTC and local-time round trip and immutability. It then runs the previous revision's PostgreSQL migrator and reads the new rows with both previous stores. The job starts after `identity-postgres`, and the backend shards start after both PostgreSQL checks to stay within shared runner capacity.
 
 The same job migrates two disposable databases and runs concurrent Research shard claims using identical keys. The receipt binds the isolated lease and result proof to the tested commit.
@@ -80,7 +82,17 @@ The main ruleset's CodeQL rule evaluates each PR at admission and blocks new hig
 
 The concurrency key uses the PR number to keep same-named branches from different forks in separate groups. A new run supersedes only the same PR's older run. Every other CI run has its own group.
 
-Fix failed checks at the source and link the reproduction, log, trace or measurement that identifies the cause in the issue or PR. Do not rerun failures, widen deadlines or skip tests to get CI green. Keep real defects out of quarantine lists and known-failure entries. Keep authorization, privacy, migration and concurrency tests. Removing a test that only detects change requires two weeks of evidence. Follow the [test data and service rules](AGENTS.md#data-safety). Pin actions by full commit SHA, keep workflow defaults read-only, and grant writes only to jobs that need them. Keep secrets off fork runs and untrusted code off privileged triggers. A new `tests/test_*.py` file needs both `seconds` and `shardSeconds` entries in [.github/python-test-durations.json](.github/python-test-durations.json).
+Fix failed checks at the source and link the reproduction, log, trace or measurement that identifies the cause in the issue or PR. Do not rerun failures, widen deadlines or skip tests to get CI green. Fix or revert real defects. Keep authorization, privacy, migration and concurrency tests. Removing a test that only detects change requires two weeks of evidence. Follow the [test data and service rules](AGENTS.md#data-safety). Pin actions by full commit SHA, keep workflow defaults read-only, and grant writes only to jobs that need them. Keep secrets off fork runs and untrusted code off privileged triggers. A new `tests/test_*.py` file needs both `seconds` and `shardSeconds` entries in [.github/python-test-durations.json](.github/python-test-durations.json).
+
+### Flaky-test quarantine
+
+[ci/flaky-quarantine.json](ci/flaky-quarantine.json) is the project’s quarantine file under the [engineering standard’s CI/CD rule](AGENTS.md#links). `ci-gate` requires the file to be empty until trusted receipt verification is in place. Every change to the file requires an independent `VERDICT: GO` naming the current head. The reviewer verifies the flake evidence and a High Bug with an Owner and a Due. Delivery’s daily check rechecks Bug fields and removes or escalates expired entries.
+
+The validator protects the test suites and source paths in the [critical-path policy](ci/critical-paths.json), test files reached by [Project limits](AGENTS.md#project-limits) enforcement links, and files selected by fixed workflow commands. It traces repository imports, source references and coverage supplied by implicit fixtures and pytest execution hooks. The runtime also checks which execution hooks registered plugins supply to each quarantined test. The existing solver file selection scopes its deterministic-clock fixture to the tests that use it. Unclassified dependencies block eligibility. A test must also declare `@pytest.mark.quarantine_eligible` to qualify. Eligible nodes still run and report.
+
+Only the matching call failure can become non-blocking during the 14-day window. A match includes the clean Git source tree, excluding the quarantine record itself so the evidence survives a record-only update. A changed or unverifiable source tree keeps the failure blocking. The main fast guard, archive and release verifiers require blocking results.
+
+The source release verifiers run historical comparisons with approved inputs on the host. An unset optional input produces a hold. A configured input that cannot be read fails its comparison. The Docker test target, verifier container and archive verifiers, including v20, hold those host-only comparisons even when the host has configured inputs. Changes to the selector and release verification entry points require independent review under the critical-path policy.
 
 ### Main fast guard
 

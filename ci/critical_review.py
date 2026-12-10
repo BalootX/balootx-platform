@@ -76,7 +76,8 @@ def policy(commit):
     if not any(".github/workflows/**" in globs for globs in classes.values()):
         raise ValueError(f"Missing critical workflow paths at {commit}")
     coverage = path_patterns(config["testCoveragePaths"], "testCoveragePaths", commit)
-    return set(reviewer_ids), critical, coverage
+    exact = path_patterns(config["exactHeadPaths"], "exactHeadPaths", commit) if "exactHeadPaths" in config else []
+    return set(reviewer_ids), critical + exact, coverage, exact
 
 
 def queue_pr_number(group, ref, candidate):
@@ -301,7 +302,7 @@ def evaluate(event_name, event, repo, ref, candidate, *, comments=None, expected
     if type(number) is not int or number <= 0:
         raise ValueError("Missing PR number")
 
-    reviewer_ids, patterns, coverage_patterns = policy(policy_base)
+    reviewer_ids, patterns, coverage_patterns, exact_head_patterns = policy(policy_base)
     expected_base = base if event_name == "pull_request" else None
     if event_name == "merge_group":
         head, expected_base = queued_pr_identity(repo, number, base, candidate)
@@ -323,6 +324,8 @@ def evaluate(event_name, event, repo, ref, candidate, *, comments=None, expected
         comments = [comment for page in pages for comment in page]
     # GitHub lists issue comments in ascending ID order across pages.
     reviewed = reviewed_sha(reversed(comments), reviewer_ids, number, coverage_changed)
+    if reviewed != head and matching_paths(critical_changes, exact_head_patterns):
+        raise ValueError(f"PR #{number} needs a VERDICT: GO naming the current head {head}")
     reviewed_entries = head_entries if reviewed == head else critical_entries(reviewed, critical_changes)
     if head_entries != reviewed_entries:
         raise ValueError(f"PR #{number} has changed or missing critical paths relative to the GO on {reviewed}")

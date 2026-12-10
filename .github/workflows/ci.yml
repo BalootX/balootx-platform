@@ -118,7 +118,7 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install 'pytest>=8.3' 'PyYAML>=6.0' 'ruff>=0.11' 'jsonschema>=4.23'
       - run: |
-          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py
+          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py ci/flaky_quarantine.py ci/pytest_quarantine.py ci/quarantine_protection.py
           python -m compileall -q src scripts sdk/python
           python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py \
             tests/test_package_resources.py::test_generated_package_resources_match_authoritative_files
@@ -1587,6 +1587,10 @@ jobs:
           test "$base_files" = $'ci/critical-paths.json\nci/critical_review.py'
           git show "$REVIEW_BASE:ci/critical_review.py" > "$RUNNER_TEMP/critical-review.py"
           python3 -I "$RUNNER_TEMP/critical-review.py"
+      - name: Keep quarantine empty pending trusted receipt verification
+        if: '!cancelled()'
+        run: |
+          printf '{\n  "schemaVersion": 1,\n  "tests": []\n}\n' | cmp - ci/flaky-quarantine.json
       - id: validate-results
         env:
           CI_RESULTS: ${{ toJSON(needs) }}

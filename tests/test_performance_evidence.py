@@ -12,6 +12,9 @@ from scripts import benchmark_ortools_research_v4 as ortools_benchmark
 from scripts import generate_performance_evidence as evidence
 
 
+pytestmark = pytest.mark.requires_git_checkout
+
+
 _build_bundle = functools.lru_cache(maxsize=None)(evidence.build_bundle)
 
 

@@ -18,6 +18,11 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+try:
+    from scripts.pytest_history import ARCHIVE_VERIFICATION_FLAG
+except ModuleNotFoundError:
+    from pytest_history import ARCHIVE_VERIFICATION_FLAG
+
 OUTPUT_PREFIX = "baloot-platform-v20-premium-outcome-flip"
 MANIFEST = Path("release/source-manifest-v20.json")
 WORKSPACE_ENV = "BALOOT_VERIFY_WORKSPACE"
@@ -155,6 +160,7 @@ def run(
     environment = os.environ.copy()
     environment.update(
         {
+            ARCHIVE_VERIFICATION_FLAG: "1",
             "PYTHONPATH": str(cwd / "src"),
             "BALOOT_ROOT": str(cwd),
             "SOURCE_DATE_EPOCH": "315532800",

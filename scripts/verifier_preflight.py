@@ -17,18 +17,20 @@ from typing import Any
 from baloot_platform.config import build_bundle
 from baloot_platform.service.container import build_container
 from baloot_platform.version import __version__
+try:
+    from scripts.pytest_history import (
+        WITHOUT_GIT_CHECKOUT, blocking_test_environment, git_checkout_tests, historical_holds, repository_test_files,
+    )
+except ModuleNotFoundError:
+    from pytest_history import (
+        WITHOUT_GIT_CHECKOUT, blocking_test_environment, git_checkout_tests, historical_holds, repository_test_files,
+    )
 
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "release/verifier-preflight.json"
 REMOTION = ROOT / "src/baloot_platform/video/remotion"
 FOUNDRY = ROOT / "src/baloot_platform/service/foundry_dashboard"
-SOURCE_ONLY_TESTS = (
-    "tests/test_performance_evidence.py",
-    "tests/test_security_report.py",
-    "tests/test_repository_structure.py::test_runtime_and_build_directories_are_not_tracked",
-    "tests/test_repository_structure.py::test_workspace_root_is_the_repository_root",
-)
 ISOLATED_CONTAINER_TESTS = (
     "tests/test_exact_holdout_labels.py::test_exact_holdout_labels_replay_and_preserve_all_optimal_ties",
     "tests/test_search_performance.py::test_v21_search_benchmark_is_reproducible_and_state_safe",
@@ -62,7 +64,7 @@ def run(
         command,
         cwd=cwd,
         env={
-            **os.environ,
+            **blocking_test_environment(),
             "PYTHONPATH": str(ROOT / "src"),
             "BALOOT_ROOT": str(ROOT),
         },
@@ -161,15 +163,13 @@ def authority_check() -> dict[str, Any]:
     }
 
 
-def container_suite_commands() -> tuple[list[str], ...]:
-    excluded_files = {
-        selection for selection in SOURCE_ONLY_TESTS if "::" not in selection
-    }
-    test_files = tuple(
-        str(path.relative_to(ROOT)).replace("\\", "/")
-        for path in sorted((ROOT / "tests").glob("test_*.py"))
-        if str(path.relative_to(ROOT)).replace("\\", "/") not in excluded_files
-    )
+def container_suite_commands(holds: dict[str, str] | None = None) -> tuple[list[str], ...]:
+    files = repository_test_files(ROOT)
+    checkout_files, _ = git_checkout_tests(ROOT, files)
+    test_files = sorted(files - checkout_files)
+    if holds is None:
+        holds = {}
+    holds.update(historical_holds(ROOT, set(test_files)))
     shards = tuple(
         test_files[index::CONTAINER_SUITE_SHARD_COUNT]
         for index in range(CONTAINER_SUITE_SHARD_COUNT)
@@ -177,7 +177,7 @@ def container_suite_commands() -> tuple[list[str], ...]:
     commands: list[list[str]] = []
     deselections = tuple(
         selection
-        for selection in (*SOURCE_ONLY_TESTS, *ISOLATED_CONTAINER_TESTS)
+        for selection in (*ISOLATED_CONTAINER_TESTS, *holds)
         if "::" in selection
     )
     for files in shards:
@@ -188,6 +188,8 @@ def container_suite_commands() -> tuple[list[str], ...]:
             "-vv",
             "--override-ini=addopts=",
             "--durations=25",
+            "-m",
+            WITHOUT_GIT_CHECKOUT,
             *files,
         ]
         selected_files = set(files)
@@ -274,11 +276,12 @@ def main() -> None:
                 timeout=120,
             )
         )
+        checkout_files, checkout_nodes = git_checkout_tests(ROOT, repository_test_files(ROOT))
         checks.append(
             {
                 "name": "source-only-test-boundary",
                 "status": "passed",
-                "excluded": list(SOURCE_ONLY_TESTS),
+                "excluded": sorted(checkout_files | checkout_nodes),
                 "reason": "These checks require Git history and already pass in the source-tree release gate.",
             }
         )
@@ -303,7 +306,15 @@ def main() -> None:
                 | {"selection": selection}
             )
         shard_failures: list[dict[str, Any]] = []
-        suite_commands = container_suite_commands()
+        holds: dict[str, str] = {}
+        suite_commands = container_suite_commands(holds)
+        for node, reason in holds.items():
+            print(f"[verify] HOLD {node}: {reason}", flush=True)
+        checks.append({
+            "name": "container-test-prerequisites",
+            "status": "passed",
+            "prerequisiteHolds": holds,
+        })
         for index, command in enumerate(suite_commands, start=1):
             try:
                 checks.append(

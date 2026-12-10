@@ -10,6 +10,7 @@ ROOT=Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from scripts.release_html import script_blocks
+from scripts.pytest_history import ARCHIVE_VERIFICATION_FLAG
 VERSION=str(tomllib.loads((ROOT/'pyproject.toml').read_text(encoding='utf-8'))['project']['version'])
 BASENAME='baloot-platform-v20-premium-outcome-flip'
 REPORT=ROOT/'release/verification-report-v20.json'
@@ -344,6 +345,22 @@ def build_reproducible_wheel_pair()->tuple[Path,dict[str,Any],list[dict[str,Any]
     )
     return published,report,checks
 
+def pytest_lane_check(release: Path) -> tuple[int, dict[str, Any]]:
+    report_path = release / "pytest-lanes-v20.json"
+    archive = os.environ.get(ARCHIVE_VERIFICATION_FLAG) == "1"
+    if not archive and os.environ.get("BALOOT_REUSE_TESTS") == "1" and report_path.exists():
+        report = json.loads(report_path.read_text())
+        assert report.get("status") == "passed" and int(report.get("testFiles", 0)) == len(list((ROOT / "tests").glob("test_*.py")))
+        tests_passed = int(report["testsPassed"])
+        return tests_passed, {
+            "name": "pytest-lanes", "status": "passed", "reused": True,
+            "testsPassed": tests_passed, "durationSeconds": 0.0,
+        }
+    check = run("pytest-lanes", [sys.executable, "scripts/run_test_lanes_v20.py"], cwd=ROOT, timeout=3600)
+    report = json.loads(report_path.read_text())
+    return int(report["testsPassed"]), check
+
+
 def main()->None:
     checks=[]; release=ROOT/'release'; release.mkdir(exist_ok=True)
     checks.append(run('verifier-preflight-v20',[sys.executable,'scripts/verifier_preflight_v20.py','--output',str(release/'verifier-preflight-v20.json')],timeout=PREFLIGHT_TIMEOUT_SECONDS))
@@ -401,12 +418,8 @@ def main()->None:
             ))
         else:
             checks.append(run('native-release-test',['ctest','--test-dir',str(directory),'--output-on-failure','--timeout','150']))
-    pytest_path=release/'pytest-lanes-v20.json'
-    if os.environ.get('BALOOT_REUSE_TESTS')=='1' and pytest_path.exists():
-        pytest_report=json.loads(pytest_path.read_text()); assert pytest_report.get('status')=='passed' and int(pytest_report.get('testFiles',0))==len(list((ROOT/'tests').glob('test_*.py')))
-        tests_passed=int(pytest_report['testsPassed']); checks.append({'name':'pytest-lanes','status':'passed','reused':True,'testsPassed':tests_passed,'durationSeconds':0.0})
-    else:
-        checks.append(run('pytest-lanes',[sys.executable,'scripts/run_test_lanes_v20.py'],timeout=3600)); pytest_report=json.loads(pytest_path.read_text()); tests_passed=int(pytest_report['testsPassed'])
+    tests_passed, pytest_check = pytest_lane_check(release)
+    checks.append(pytest_check)
     checks.append(run('property-300',[sys.executable,'scripts/property_check.py','--rounds','300','--native-library',str(ROOT/'build/native-release/libbaloot_native.so'),'--output',str(PROPERTY)],timeout=1200)); shutil.copy2(PROPERTY,release/'property-check.json')
     checks.extend(studio_js_checks()); checks.append(run('typescript-sdk',['tsc','-p','sdk/typescript/tsconfig.json','--noEmit'])); checks.append(run('go-sdk',['go','test','./...'],cwd=ROOT/'sdk/go')); checks.append(grpc_probe()); checks.append(mcp_probe()); checks.append(docker_static())
     wheel,wheel_repro,wheel_checks=build_reproducible_wheel_pair(); checks.extend(wheel_checks); checks.append(clean_wheel(wheel))

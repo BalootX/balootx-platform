@@ -1021,7 +1021,7 @@ def build_final_audit_handoff(
             if len(python_checks) != 1:
                 raise ValueError("expected one archive Python phase check")
             validate_archive_python_check(
-                python_checks[0], archive_python_plan(source_manifest, inventory),
+                python_checks[0], archive_python_plan(source_manifest, inventory, root),
                 archive_python_binding(source_manifest, manifest_hash, archive_artifact["sha256"]),
                 root, report.get("cleanRoot"),
             )

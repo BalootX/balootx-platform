@@ -218,7 +218,6 @@
     "tests/test_challenge_package_exports.py": 1.602,
     "tests/test_challenge_stability.py": 21.533,
     "tests/test_ci_hosted_contract.py": 2.936,
-    "tests/test_ci_known_failures.py": 0.642,
     "tests/test_combined_finalist_policy_pilot.py": 126.671,
     "tests/test_config_plugins_ml_native.py": 11.097,
     "tests/test_configuration_draft_governance.py": 39.03,

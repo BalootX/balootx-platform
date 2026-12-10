@@ -56,6 +56,8 @@ def test_timing_sensitive_exact_oracle_is_run_once_in_isolation() -> None:
 
 
 def test_container_suite_shards_cover_every_file_once_with_verbose_diagnostics() -> None:
+    from scripts import pytest_history
+
     suites = verifier_preflight.container_suite_commands()
     selected = [
         argument
@@ -63,16 +65,9 @@ def test_container_suite_shards_cover_every_file_once_with_verbose_diagnostics()
         for argument in suite
         if argument.startswith("tests/test_") and "::" not in argument
     ]
-    excluded = {
-        selection
-        for selection in verifier_preflight.SOURCE_ONLY_TESTS
-        if "::" not in selection
-    }
-    expected = {
-        str(path.relative_to(ROOT)).replace("\\", "/")
-        for path in (ROOT / "tests").glob("test_*.py")
-        if str(path.relative_to(ROOT)).replace("\\", "/") not in excluded
-    }
+    files = pytest_history.repository_test_files(ROOT)
+    excluded, _ = pytest_history.git_checkout_tests(ROOT, files)
+    expected = files - excluded
 
     assert len(selected) == len(set(selected))
     assert set(selected) == expected
@@ -80,6 +75,7 @@ def test_container_suite_shards_cover_every_file_once_with_verbose_diagnostics()
         assert "-vv" in suite
         assert "--override-ini=addopts=" in suite
         assert "--durations=25" in suite
+        assert "not requires_git_checkout" in suite
 
 
 def test_verifier_timeout_preserves_progress_and_terminates_owned_tree(
@@ -141,7 +137,7 @@ def test_verifier_collects_the_complete_shard_failure_wave(
     monkeypatch.setattr(
         verifier_preflight,
         "container_suite_commands",
-        lambda: (["shard-1"], ["shard-2"], ["shard-3"]),
+        lambda _holds: (["shard-1"], ["shard-2"], ["shard-3"]),
     )
     seen_shards: list[str] = []
 
@@ -396,9 +392,10 @@ def test_verifier_delivery_uses_current_version_and_retries_apt() -> None:
     build_stage = dockerfile.split("FROM python-base AS build", 1)[1].split(
         "FROM python-base AS runtime", 1
     )[0]
-    verifier_stage = dockerfile.split("FROM python-base AS verifier", 1)[1]
-    test_stage = dockerfile.split("FROM build AS test", 1)[1].split("FROM python-base AS verifier", 1)[0]
-    assert all('"${wheel_path}[${VERIFIER_EXTRAS}]"' in stage for stage in (test_stage, verifier_stage))
+    verifier_stage = dockerfile.split("FROM python-base AS verifier-inputs", 1)[1].split("FROM verifier-inputs", 1)[0]
+    assert '"${wheel_path}[${VERIFIER_EXTRAS}]"' in verifier_stage
+    assert "FROM verifier-inputs AS test" in dockerfile
+    assert "FROM verifier-inputs AS verifier" in dockerfile
     assert " cmake ninja-build git ffmpeg " in build_stage
     assert (
         "apt-get install -y --no-install-recommends git ffmpeg "

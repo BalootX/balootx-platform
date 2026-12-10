@@ -14,6 +14,9 @@ from scripts import package_release
 from scripts import verify_archive
 
 
+pytestmark = pytest.mark.requires_git_checkout
+
+
 def test_v21_security_report_is_source_bound_and_bounded(security_root: Path, monkeypatch) -> None:
     source = report.git_identity(security_root)
     monkeypatch.setattr(
