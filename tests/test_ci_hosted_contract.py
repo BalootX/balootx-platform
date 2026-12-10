@@ -901,14 +901,17 @@ def test_commit_screen_checks_moved_fixture_schema_path_in_merge_group(screen_hi
     rb"\\elsewhere\example.json",
     rb"C:\..\example.json",
     rb".\\",
-], ids=["dot", "repeated", "parent", "trailing", "escapes-root", "absolute", "drive", "empty"])
+    b"tests. /fixtures /synthetic/example.schema.json. ",
+    b"tests/.. /fixtures/example.schema.json",
+], ids=["dot", "repeated", "parent", "trailing", "escapes-root", "absolute", "drive", "empty",
+        "win32-components", "ambiguous-win32-parent"])
 def test_commit_screen_checks_path_aliases(screen_history, monkeypatch, path):
     history = screen_history
     head = history.commit("Check a synthetic path")
 
     def git(*args):
         if "--raw" in args:
-            return b":000000 100644 " + b"0" * 40 + b" " + b"1" * 40 + b" A\0" + path + b"\0"
+            return head.encode() + b"\0\n:000000 100644 " + b"0" * 40 + b" " + b"1" * 40 + b" A\0" + path + b"\0"
         if "--name-only" in args:
             return path + b"\0"
         return history.git(*args)
@@ -936,6 +939,13 @@ def test_commit_screen_checks_copy_destinations(screen_history, tmp_path):
         commit_screen.screen("push", screen_push(before, head), head)
 
 
+def stage_screen_symlink(history, tmp_path, path, target):
+    blob = tmp_path / "link-target"
+    blob.write_bytes(target)
+    oid = history.git("hash-object", "-w", "--", blob.name).decode().strip()
+    history.git("update-index", "--add", "--cacheinfo", f"120000,{oid},{path}")
+
+
 @pytest.mark.parametrize(("path", "target", "diagnostic"), [
     ("links/example", b"../tests/fixtures/synthetic/example.schema.json", "protected contract path"),
     ("tests/fixtures/synthetic/example.schema.json", b"../ordinary.json", "protected contract path"),
@@ -943,12 +953,15 @@ def test_commit_screen_checks_copy_destinations(screen_history, tmp_path):
     ("links/example", b"../ordinary\0.json", "ambiguous Git path"),
 ], ids=["target", "name", "ordinary", "nul"])
 def test_commit_screen_checks_symlink_paths(screen_history, tmp_path, path, target, diagnostic, capsys):
-    blob = tmp_path / "link-target"
-    blob.write_bytes(target)
-    oid = screen_history.git("hash-object", "-w", "--", blob.name).decode().strip()
-    screen_history.git("update-index", "--add", "--cacheinfo", f"120000,{oid},{path}")
+    (tmp_path / "ordinary.json").write_text("{}\n", encoding="utf-8")
+    protected = tmp_path / "tests/fixtures/synthetic/example.schema.json"
+    protected.parent.mkdir(parents=True)
+    protected.write_text("{}\n", encoding="utf-8")
+    screen_history.git("add", "--", "ordinary.json", "tests")
+    before = screen_history.commit("Seed synthetic link targets")
+    stage_screen_symlink(screen_history, tmp_path, path, target)
     head = screen_history.commit("Add a synthetic link")
-    event = screen_push(screen_history.base, head)
+    event = screen_push(before, head)
 
     if diagnostic:
         with pytest.raises(commit_screen.ScreenError, match=diagnostic):
@@ -956,6 +969,58 @@ def test_commit_screen_checks_symlink_paths(screen_history, tmp_path, path, targ
     else:
         commit_screen.screen("push", event, head)
         assert "Screened 1 commits" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("bridge", "target", "diagnostic"), [
+    (b"tests/fixtures", b"bridge/example.schema.json", "protected contract path"),
+    (b"tests/fixtures/nested", b"bridge/../example.schema.json", "protected contract path"),
+    (b"bridge", b"bridge", "resolve a Git symlink"),
+    (None, b"absent/example.json", "resolve a Git symlink"),
+    (b".", b"bridge/ordinary.json", None),
+], ids=["indirect", "parent-after-link", "loop", "missing", "ordinary"])
+def test_commit_screen_resolves_links_in_the_commit_tree(screen_history, tmp_path, bridge, target, diagnostic, capsys):
+    history = screen_history
+    for path in ("tests/fixtures/example.schema.json", "tests/fixtures/nested/example.json",
+                 "ordinary.json", "ordinary/ordinary.json"):
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("{}\n", encoding="utf-8")
+        history.git("add", "--", path)
+    if bridge is not None:
+        stage_screen_symlink(history, tmp_path, "bridge", bridge)
+    before = history.commit("Seed synthetic targets")
+    stage_screen_symlink(history, tmp_path, "entry", target)
+    head = history.commit("Add a synthetic symlink")
+    stage_screen_symlink(history, tmp_path, "bridge", b"ordinary")
+    tip = history.commit("Retarget the synthetic bridge")
+
+    event = screen_push(before, tip, commits=(head, tip))
+    if diagnostic:
+        with pytest.raises(commit_screen.ScreenError, match=diagnostic):
+            commit_screen.screen("push", event, tip)
+    else:
+        commit_screen.screen("push", event, tip)
+        assert "Screened 2 commits" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("mode", "status"), [("100755", b"M"), ("120000", b"T")])
+def test_commit_screen_checks_mode_only_protected_changes(screen_history, tmp_path, mode, status):
+    history = screen_history
+    path = "tests/fixtures./example.schema.json"
+    file = tmp_path / path
+    file.parent.mkdir(parents=True)
+    file.write_bytes(b"../ordinary.json")
+    (tmp_path / "tests/ordinary.json").write_text("{}\n", encoding="utf-8")
+    history.git("add", "--", path, "tests/ordinary.json")
+    before = history.commit("Seed a synthetic file")
+    oid = history.git("rev-parse", f"{before}:{path}").decode().strip()
+    history.git("update-index", "--cacheinfo", f"{mode},{oid},{path}")
+    head = history.commit("Change only the synthetic file mode")
+    assert history.git("rev-parse", f"{head}:{path}").decode().strip() == oid
+    assert history.git("diff", "--name-status", "-z", before, head).split(b"\0")[0] == status
+
+    with pytest.raises(commit_screen.ScreenError, match="protected contract path"):
+        commit_screen.screen("push", screen_push(before, head), head)
 
 
 @pytest.mark.parametrize("event_name", ["pull_request", "merge_group"])
@@ -1017,24 +1082,33 @@ def test_commit_screen_checks_pr_addition_removed_in_later_commit(screen_history
         commit_screen.screen("pull_request", event, candidate)
 
 
-def test_commit_screen_uses_trusted_path_policy(screen_history, tmp_path):
+@pytest.mark.parametrize("event_name", ["push", "pull_request"])
+def test_commit_screen_uses_trusted_path_policy(screen_history, tmp_path, event_name):
     history = screen_history
+    directory = "alternate" if event_name == "push" else "caf\u00e9"
     history.path_policy.write_text(
-        '{"schemaVersion":1,"rules":[{"directory":"alternate","suffix":".schema.json"}]}',
+        json.dumps({"schemaVersion": 1, "rules": [{"directory": directory, "suffix": ".schema.json"}]}),
         encoding="utf-8",
     )
     history.git("add", "--", SCREEN_PATH_POLICY)
     base = history.commit("Change the trusted synthetic policy")
     history.git("update-ref", "refs/remotes/origin/main", base)
     history.path_policy.write_bytes(history.git("show", f"{history.base}:{SCREEN_PATH_POLICY}"))
-    file = tmp_path / "alternate/example.schema.json"
+    candidate_directory = directory if event_name == "push" else "cafe\u0301"
+    file = tmp_path / candidate_directory / "example.schema.json"
     file.parent.mkdir()
     file.write_text("{}\n", encoding="utf-8")
-    history.git("add", "--", SCREEN_PATH_POLICY, "alternate")
+    history.git("add", "--", SCREEN_PATH_POLICY, candidate_directory)
     head = history.commit("Change the candidate policy and add a synthetic schema")
 
+    if event_name == "pull_request":
+        history.git("branch", "-f", "main", base)
+        history.base = base
+        candidate, event = screen_pull_request(history, head, {"type": "Bot", "id": SCREEN_OPENER_ID})
+    else:
+        candidate, event = head, screen_push(base, head)
     with pytest.raises(commit_screen.ScreenError, match="protected contract path"):
-        commit_screen.screen("push", screen_push(base, head), head)
+        commit_screen.screen(event_name, event, candidate)
 
 
 @pytest.mark.parametrize("data", [
