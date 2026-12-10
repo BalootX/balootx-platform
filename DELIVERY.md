@@ -1,4 +1,4 @@
-Follows engineering standard r51.
+Follows engineering standard r52.
 
 # BalootX delivery
 
@@ -207,6 +207,36 @@ Then add `What:` for the change, `Why:` for the reason, `Test:` for the test or 
 
 - `public-switch-lock-tag` blocks creating, moving or deleting tags outside `v*`. `release-tags-create` lets only the project's App create `v*` tags. `release-tags-immutable` blocks everyone from moving or deleting them.
 - The App creates an annotated `vX.Y.Z` tag at the milestone's approved `main` commit, then publishes the GitHub Release on that tag with `gh release create --verify-tag`. Link the milestone in the release notes. Use the PR changelog lines and verify older entries against the landed changes. After cutting the release, limit its scope to safety, privacy or data-loss fixes. Create a release branch only for an urgent fix to an already released version and delete it after shipping the fix.
+
+### Historical V17 evidence
+
+The retired **baseline builder** deterministically initialized an untrained
+model from a seed (default `17001`). It wrote `numpy_multitask_linear_v17.npz`
+with float32 policy, belief, value, and intention weights. Its `manifest.json`
+identified the model as `numpy_multitask_linear_v17_baseline` version `17.0.0`,
+recorded the seed and the SHA-256 of the artifact bytes, and marked the model
+ineligible for promotion. The default output directory was
+`release/models/v17-baseline`.
+
+```sh
+git show 4536821a3b64e4a4e9207bc9115f4d26a4bcb0d0:scripts/build_baseline_model_v17.py
+```
+
+The retired **self-play league runner** ran each seeded Hokum board separately
+with the lowest-legal and highest-legal action baselines. It ran at least two
+boards and used 16 by default, with consecutive seeds starting at `17000`.
+Its JSON report, written to `release/selfplay-league-v17.json` by default,
+recorded per-board seeds, North–South minus East–West match points, decision
+counts, and the league snapshot. Its strength claim was limited to baseline
+pipeline validation.
+
+```sh
+git show 4536821a3b64e4a4e9207bc9115f4d26a4bcb0d0:scripts/run_selfplay_league_v17.py
+```
+
+Use the matching historical verifier for archive evidence from
+[V17](scripts/verify_archive_v17.py), [V18](scripts/verify_archive_v18.py) or
+[V19](scripts/verify_archive_v19.py).
 
 ## Development and staging
 
