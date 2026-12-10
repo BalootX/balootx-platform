@@ -1,3 +1,4 @@
+from base64 import b64encode
 from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import lru_cache
@@ -16,6 +17,18 @@ from baloot_platform.publishing.gate import GateUncertain
 
 def wire(value):
     return json.dumps(value, separators=(",", ":"), sort_keys=True).encode("ascii") + b"\n"
+
+
+def bind_audit_row(response, **changes):
+    row = response["decision"]["auditRow"]
+    row.update(changes)
+    raw = wire(row)
+    digest = sha256(raw).hexdigest()
+    response["audit"].update(
+        bytes_b64=b64encode(raw).decode("ascii"),
+        sha256=digest,
+        record_name=f"{digest}-{row['auditAttemptId']}.json",
+    )
 
 
 @lru_cache(maxsize=1)
@@ -136,12 +149,30 @@ def test_completed_conflict_retains_original_key_when_observation_changes():
     assert result.admission is None and not result.settled_readback
 
 
-def test_bound_prechild_finalized_refusal_is_terminal_evidence_only():
+@pytest.mark.parametrize(("field", "value"), [
+    (None, None),
+    ("hold_reason", "GATE_INVOCATION_PENDING"),
+    ("tower_launch_utc", "2099-01-01T09:00:02.000000Z"),
+    ("tower_child_exit_utc", "2099-01-01T09:00:02.000000Z"),
+    ("tower_audit_read_utc", "2099-01-01T09:00:02.000000Z"),
+    ("tower_reserved_utc", None),
+    ("tower_response_utc", "2099-01-01T09:00:01.999999Z"),
+])
+def test_only_bound_finalized_prechild_refusal_is_terminal_evidence(field, value):
     case = cases()["gate_held_readback"]
     response = json.loads(case["stdout"])
     response.update(gate_exit_status=None, decision=None, audit=None, hold_reason="CUSTODY_GRANT_REFUSED")
+    response["timing"].update(tower_launch_utc=None, tower_child_exit_utc=None, tower_audit_read_utc=None)
+    if field == "hold_reason":
+        response[field] = value
+    elif field is not None:
+        response["timing"][field] = value
     key = json.loads(case["stdin"])
     gate = CommandStandingGate(use_case(case, response=wire(response)), gate_schema(), lambda _: None)
+    if field is not None:
+        with pytest.raises(GateUncertain):
+            gate.gate_readback(key["intent_id"], key["invocation_sha256"])
+        return
     result = gate.gate_readback(key["intent_id"], key["invocation_sha256"])
     assert result.invocation_sha256 == key["invocation_sha256"]
     assert result.known_nonrelease and result.settled_readback and result.admission is None
@@ -190,6 +221,61 @@ def test_gate_refuses_modified_admission_or_unbound_refusal(change):
     )
     with pytest.raises(GateUncertain):
         invoke(gate, original())
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("dryRun", True), ("dryRun", 0), ("decision", "NEVER_POST"), ("evidenceScope", "OFFLINE"),
+    ("reasons", ["FIXTURE_HELD"]), ("schemaVersion", True),
+])
+@pytest.mark.parametrize("readback", [False, True])
+def test_matching_audit_bytes_cannot_prove_a_contradictory_release(field, value, readback):
+    case = cases()["gate_completed_readback" if readback else "gate_released"]
+    response = json.loads(case["stdout"])
+    bind_audit_row(response, **{field: value})
+    gate = CommandStandingGate(
+        use_case(case, response=wire(response)), gate_schema(),
+        lambda request: GateClockWitness(sample(request, 0), 0, 0, 0),
+    )
+    with pytest.raises(GateUncertain):
+        if readback:
+            key = json.loads(case["stdin"])
+            gate.gate_readback(key["intent_id"], key["invocation_sha256"])
+        else:
+            invoke(gate, original())
+
+
+@pytest.mark.parametrize(("field", "value", "accepted"), [
+    (None, None, True),
+    ("tower_launch_utc", "2099-01-01T09:00:02.000999Z", True),
+    ("tower_launch_utc", "2099-01-01T09:00:02.001000Z", False),
+    ("tower_launch_utc", "2099-01-01T09:00:02.150000Z", False),
+    ("tower_child_exit_utc", "2099-01-01T09:00:02.300000Z", False),
+    ("tower_audit_read_utc", "2099-01-01T09:00:02.050000Z", False),
+    ("tower_audit_read_utc", "2099-01-01T09:00:02.300000Z", False),
+    ("tower_child_exit_utc", None, False),
+    ("stampUtc", "2099-01-01T09:00:02.150Z", False),
+])
+def test_release_requires_causal_tower_timing(field, value, accepted):
+    case = cases()["gate_released"]
+    response = json.loads(case["stdout"])
+    response["timing"].update(
+        tower_launch_utc="2099-01-01T09:00:01.950000Z",
+        tower_child_exit_utc="2099-01-01T09:00:02.100000Z",
+        tower_audit_read_utc="2099-01-01T09:00:02.200000Z",
+        tower_response_utc="2099-01-01T09:00:02.250000Z",
+    )
+    bind_audit_row(response, stampUtc=value if field == "stampUtc" else "2099-01-01T09:00:02.000Z")
+    if field is not None and field != "stampUtc":
+        response["timing"][field] = value
+    gate = CommandStandingGate(
+        use_case(case, response=wire(response)), gate_schema(),
+        lambda request: GateClockWitness(sample(request, 0), 0, 0, 0),
+    )
+    if accepted:
+        assert invoke(gate, original()).admission is not None
+    else:
+        with pytest.raises(GateUncertain):
+            invoke(gate, original())
 
 
 @pytest.mark.parametrize(("wall", "mono", "basis", "offset", "accepted"), [

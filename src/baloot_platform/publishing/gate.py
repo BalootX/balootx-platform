@@ -19,6 +19,8 @@ from .contracts import _PACKET_ID, _SHA256, _SLOT_WINDOW, _unique_members, deriv
 
 _GATE_OBSERVATION_LIMIT = timedelta(seconds=20)
 _GATE_CONFLICT = "GATE_INVOCATION_CONFLICT"
+_GATE_PENDING = "GATE_INVOCATION_PENDING"
+_AUDIT_STAMP_PRECISION = timedelta(microseconds=999)
 
 
 class GateUncertain(ValueError):
@@ -57,6 +59,55 @@ def _decode_command_line(raw: bytes) -> dict:
     if type(value) is not dict or raw != _encode(value) + b"\n":
         raise ValueError("invalid canonical command response")
     return value
+
+
+def _matches_release(decision: dict | None, committed_audit: bytes | None) -> bool:
+    if (
+        committed_audit is None or decision is None or decision.keys() != {"decision", "reasons", "auditRow"}
+        or decision["decision"] != "RELEASED" or decision["reasons"] != []
+    ):
+        return False
+    row = decision["auditRow"]
+    return (
+        type(row) is dict and type(row.get("schemaVersion")) is int and row["schemaVersion"] == 1
+        and row.get("dryRun") is False and row.get("decision") == "RELEASED"
+        and row.get("reasons") == [] and row.get("evidenceScope") == "STANDING_TIKTOK"
+        and _encode(row) + b"\n" == committed_audit
+    )
+
+
+def _verify_release_sequence(timing: dict, stamp: str) -> None:
+    launch, child_exit, audit_read, response = (
+        observed_time(timing[key]) for key in (
+            "tower_launch_utc", "tower_child_exit_utc", "tower_audit_read_utc", "tower_response_utc",
+        )
+    )
+    # The child stamps the row inside its execution. Tower reads it after the child returns.
+    stamped = observed_time(stamp)
+    if (
+        not launch <= child_exit <= audit_read <= response
+        or not launch - _AUDIT_STAMP_PRECISION <= stamped <= child_exit
+    ):
+        raise ValueError("standing gate release timing is out of order")
+
+
+def _prechild_refusal_reason(reason: str | None) -> bool:
+    return reason is not None and (
+        reason.startswith("CUSTODY_GRANT_") or reason in ("GATE_OBSERVATION_OUTSIDE_WINDOW", "GATE_LEDGER_NOT_READY")
+    )
+
+
+def _prechild_refusal_timing(timing: dict, *, require_reservation: bool) -> bool:
+    if any(timing.get(key) is not None for key in (
+        "tower_launch_utc", "tower_child_exit_utc", "tower_audit_read_utc",
+    )):
+        return False
+    arrival = observed_time(timing["tower_arrived_utc"])
+    response = observed_time(timing["tower_response_utc"])
+    reserved = timing.get("tower_reserved_utc")
+    if reserved is None:
+        return not require_reservation and arrival <= response
+    return arrival <= observed_time(reserved) <= response
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,7 +199,7 @@ class GateClockWitness:
             sampled - upper < self.observation.utc
             or response < sampled
             or response - lower > min(received.utc, self.observation.utc + _GATE_OBSERVATION_LIMIT)
-            or sampled - lower + timedelta(microseconds=999) > self.observation.utc + _GATE_OBSERVATION_LIMIT
+            or sampled - lower + _AUDIT_STAMP_PRECISION > self.observation.utc + _GATE_OBSERVATION_LIMIT
         ):
             raise ValueError("standing gate Tower timestamp outside qualified observation window")
 
@@ -175,10 +226,7 @@ class GateCommandResult:
             or self.invocation_sha256 is None or self.audit_bytes is None or self.verified_at_pc_utc is None
         ):
             return None
-        if (
-            self.decision.keys() != {"decision", "reasons", "auditRow"} or self.decision["decision"] != "RELEASED"
-            or self.decision["reasons"] != [] or _encode(self.decision["auditRow"]) + b"\n" != self.audit_bytes
-        ):
+        if not _matches_release(self.decision, self.audit_bytes):
             return None
         return GateAdmission(
             self.invocation_sha256, self.gate_exit_status, _encode(self.decision), self.audit_bytes,
@@ -188,10 +236,11 @@ class GateCommandResult:
     @property
     def known_nonrelease(self) -> bool:
         return (
-            self.status == "EVIDENCE_ONLY" and self.hold_reason is not None and not self.invocation_conflict
-            and (
-                (self.gate_exit_status is None and self.decision is None and self.audit_bytes is None)
-                or (self.gate_exit_status == 1 and self.decision is not None and self.decision["decision"] == "NEVER_POST")
+            self.status == "EVIDENCE_ONLY" and self.tower_response_utc is not None and (
+                (_prechild_refusal_reason(self.hold_reason) and self.gate_exit_status is None
+                 and self.decision is None and self.audit_bytes is None)
+                or (self.hold_reason == "GATE_HELD" and self.gate_exit_status == 1
+                    and self.decision is not None and self.decision["decision"] == "NEVER_POST")
             )
         )
 
@@ -211,8 +260,8 @@ class GateCommandResult:
         if self.status != "EVIDENCE_ONLY" or self.decision is None:
             return False
         return (
-            self.hold_reason is None and self.gate_exit_status == 0 and self.decision["decision"] == "RELEASED"
-            and self.audit_bytes is not None
+            self.hold_reason is None and self.gate_exit_status == 0
+            and _matches_release(self.decision, self.audit_bytes)
         )
 
 
@@ -357,7 +406,7 @@ class CommandStandingGate:
                 raise ValueError("gate command exit status mismatches operation")
             value = _decode_command_line(reply.stdout)
             self.schema.validate(operation, value)
-            if type(value["schema_version"]) is not int:
+            if type(value["schema_version"]) is not int or value["operation"] != operation:
                 raise ValueError("invalid gate command response shape")
             invocation, exit_status = value["invocation_sha256"], value["gate_exit_status"]
             decision, hold_reason = value["decision"], value["hold_reason"]
@@ -373,6 +422,8 @@ class CommandStandingGate:
                 raise ValueError("invalid standing gate reply scalar")
             if hold_reason == "GATE_VERIFIED_ABSENT" and status != "ABSENT":
                 raise ValueError("unexpected verified absence")
+            if hold_reason == _GATE_PENDING and status != "UNCERTAIN":
+                raise ValueError("pending gate reply cannot be terminal")
             if hold_reason == _GATE_CONFLICT:
                 if (
                     readback or status not in ("EVIDENCE_ONLY", "UNCERTAIN")
@@ -392,21 +443,23 @@ class CommandStandingGate:
                 raise ValueError("invalid gate command response binding")
             if status in ("ADMITTED", "EVIDENCE_ONLY") and response_utc is None:
                 raise ValueError("gate terminal timing missing")
-            if status == "ADMITTED" and (
-                exit_status != 0 or raw is None or hold_reason is not None
-                or decision is None or decision["decision"] != "RELEASED" or decision["reasons"] != []
-            ):
+            released = exit_status == 0 and hold_reason is None and _matches_release(decision, raw)
+            if status == "ADMITTED" and not released:
                 raise ValueError("gate command did not prove original admission")
-            if raw is not None and (decision is None or _encode(decision["auditRow"]) + b"\n" != raw):
-                raise ValueError("gate decision does not match the committed row")
+            if raw is not None:
+                if not released:
+                    raise ValueError("committed audit does not prove a standing release")
+                _verify_release_sequence(timing, decision["auditRow"]["stampUtc"])
             prechild_refusal = (
-                exit_status is None and decision is None and audit_receipt is None and hold_reason is not None
+                exit_status is None and decision is None and audit_receipt is None and response_utc is not None
+                and _prechild_refusal_reason(hold_reason)
+                and _prechild_refusal_timing(timing, require_reservation=status == "EVIDENCE_ONLY")
             )
             child_refusal = (
                 exit_status == 1 and decision is not None and decision["decision"] == "NEVER_POST"
                 and audit_receipt is not None and audit_receipt["pending_count"] == audit_receipt["record_count"] == 0
                 and raw is None and decision["auditRow"] == {}
-                and hold_reason is not None and response_utc is not None
+                and hold_reason == "GATE_HELD" and response_utc is not None
             )
             custody_refusal = (
                 exit_status == 0 and decision is None and hold_reason is not None and response_utc is not None
@@ -417,13 +470,7 @@ class CommandStandingGate:
                 return GateCommandResult("UNCERTAIN", invocation, exit_status, hold_reason=hold_reason)
             if status == "REFUSED" and not (child_refusal or prechild_refusal):
                 raise ValueError("gate refusal does not prove non-release")
-            if status == "EVIDENCE_ONLY" and not (
-                exit_status == 0 and decision is not None and decision["decision"] == "RELEASED"
-                and decision["reasons"] == [] and raw is not None and hold_reason is None
-                or child_refusal
-                or custody_refusal
-                or prechild_refusal
-            ):
+            if status == "EVIDENCE_ONLY" and not (released or child_refusal or custody_refusal or prechild_refusal):
                 raise ValueError("gate readback has no verified terminal evidence")
             if status == "ABSENT" and (
                 audit_receipt is not None or decision is not None or exit_status is not None
