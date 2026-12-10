@@ -90,11 +90,12 @@ class SyntheticDayState:
     def __init__(self):
         self.holds = {}
         self.notifications = []
+        self.uncertain_days = set()
 
     def hold(self, day, intent_id, evidence):
         if day not in self.holds:
             self.holds[day] = (intent_id, evidence)
-            self.notifications.append((day, intent_id, "LATE_POSSIBLE"))
+            self.notifications.append((day, intent_id, evidence.state))
 
 
 class FakeTransport:
@@ -147,7 +148,7 @@ class FakeTransport:
         self.evidence.append((intent_id, evidence))
 
     def day_is_open(self, day):
-        return day not in self.day_state.holds
+        return day not in self.day_state.holds and day not in self.day_state.uncertain_days
 
     def hold_day_for_late(self, day, intent_id, evidence):
         self.day_state.hold(day, intent_id, evidence)
@@ -464,7 +465,7 @@ def test_queue_commit_rechecks_authority_after_preparation(handoff, tmp_path, ed
     assert outcome.state == "UNKNOWN"
     assert transport.events == ([] if edge == "press" else ["press"])
     assert outcome.events[-1].state == "QUEUE_REFUSED"
-    assert outcome.hold_day is (fault == "late")
+    assert outcome.hold_day is (fault == "late" or edge == "release")
     if fault in {"clock-epoch", "clock-step"}:
         assert outcome.events[-2].state == "CLOCK_REFUSED"
 
@@ -807,6 +808,7 @@ def test_late_day_hold_readback_loss_keeps_disposition(
 
     class LostHoldReceipt(FakeTransport):
         def hold_day_for_late(self, day, intent_id, evidence):
+            self.day_state.uncertain_days.add(day)
             if persisted_before_failure:
                 super().hold_day_for_late(day, intent_id, evidence)
             raise ConnectionError("synthetic day HOLD acknowledgement loss")
@@ -836,7 +838,8 @@ def test_late_day_hold_readback_loss_keeps_disposition(
     assert result.notify_master is True
     assert {receipt.state for receipt in result.events} >= {"LATE_POSSIBLE", late_event}
     restarted = FakeTransport(day_state=day_state)
-    assert restarted.day_is_open(SLOT.date()) is not persisted_before_failure
+    assert not restarted.day_is_open(SLOT.date())
+    assert (SLOT.date() in day_state.holds) is persisted_before_failure
     expected_notices = [(SLOT.date(), handoff.intent_id, "LATE_POSSIBLE")] if persisted_before_failure else []
     assert day_state.notifications == expected_notices
     assert any(row.state == "LATE_POSSIBLE" for _, row in transport.evidence)
@@ -1135,6 +1138,74 @@ def test_disconnect_returns_while_a_shutdown_port_is_stalled(handoff, tmp_path, 
     assert transport.events == []
 
 
+@pytest.mark.parametrize("edge", ["press", "release"])
+def test_committed_edge_timeout_holds_day_before_delayed_observation(handoff, tmp_path, monkeypatch, edge):
+    monkeypatch.setattr(native_submit, "_SHUTDOWN_TIMEOUT_SECONDS", 0.1)
+    committed = Event()
+    resume = Event()
+    clock = FakeClock(CLOSE - timedelta(seconds=1))
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        class StalledCommittedTransport(FakeTransport):
+            def dispatch(self, handoff, target, authorize, observe):
+                if edge == "release":
+                    assert self.send("press", authorize, observe)
+
+                def enqueue(check_enqueue):
+                    fence = check_enqueue(target, self.approval, self.serialize_handshake())
+                    assert fence is not None and fence.claim_at_commit(clock())
+                    self.events.append(edge)
+                    committed.set()
+                    assert resume.wait(timeout=3)
+                    clock.advance_to(CLOSE)
+                    observe(NativeEventEvidence(
+                        edge, "NETWORK_SUBMIT", clock.utc, clock.monotonic,
+                        POST_FRAME, "synthetic-network-log",
+                    ))
+                    return True
+
+                self.pending = executor.submit(
+                    authorize, edge, target, self.approval, self.serialize_handshake(), enqueue,
+                )
+                assert committed.wait(timeout=2)
+                raise ConnectionError("synthetic acknowledgement loss")
+
+        transport = StalledCommittedTransport()
+        transport.clock = clock
+        try:
+            outcome = dispatch_attempt(
+                handoff, target=TARGET, claim_intent=SyntheticIntentStore(tmp_path),
+                clock=clock, transport=transport, read_admit_margin_ms=lambda: MARGIN_MS,
+            )
+            assert (outcome.state, outcome.reason) == ("UNKNOWN", "DISPATCH_DRAIN_TIMEOUT")
+            assert outcome.hold_day is True and outcome.notify_master is True
+            assert not FakeTransport(day_state=transport.day_state).day_is_open(SLOT.date())
+            assert transport.day_state.notifications == [
+                (SLOT.date(), handoff.intent_id, "DISPATCH_UNCERTAIN"),
+            ]
+        finally:
+            resume.set()
+        assert transport.pending.result(timeout=2)
+
+    assert [item.state for _, item in transport.evidence][-2:] == ["LATE_POSSIBLE", "NETWORK_SUBMIT"]
+    assert len(transport.day_state.notifications) == 1
+
+
+def test_committed_pair_without_completion_holds_day(handoff, tmp_path):
+    transport = FakeTransport()
+    transport.clock = FakeClock()
+    outcome = dispatch_attempt(
+        handoff, target=TARGET, claim_intent=SyntheticIntentStore(tmp_path),
+        clock=transport.clock, transport=transport, read_admit_margin_ms=lambda: MARGIN_MS,
+    )
+
+    assert transport.events == ["press", "release"]
+    assert outcome.state == "UNKNOWN" and outcome.replay is False
+    assert outcome.hold_day is True and outcome.notify_master is True
+    assert transport.day_state.holds[SLOT.date()][1].event == "release"
+    assert transport.day_state.notifications == [(SLOT.date(), handoff.intent_id, "DISPATCH_UNCERTAIN")]
+
+
 def test_late_observation_during_enqueue_clock_read_refuses_release(handoff, tmp_path):
     clock = FakeClock()
     after_clock_sample = None
@@ -1203,6 +1274,28 @@ def test_on_time_completion_contradicts_no_press_even_without_host_edges(handoff
     assert result.state == "UNKNOWN" and result.reason == "COMPLETION_WITH_NO_PRESS"
     assert result.hold_day is False and result.notify_master is False
     assert [evidence.state for evidence in result.events] == [state]
+    assert transport.events == []
+
+
+@pytest.mark.parametrize(("edge", "state"), [("release", "ENQUEUED"), ("press", "GUARD_BLOCKED")])
+def test_durable_edge_observation_contradicts_no_press(handoff, tmp_path, edge, state):
+    class ConflictingTransport(FakeTransport):
+        def dispatch(self, handoff, target, authorize, observe):
+            observe(NativeEventEvidence(
+                edge, state, self.clock.utc, self.clock.monotonic, POST_FRAME, "synthetic-guard-log",
+            ))
+            return NativeEventState.NO_PRESS
+
+    clock = FakeClock()
+    transport = ConflictingTransport()
+    transport.clock = clock
+    result = dispatch_attempt(
+        handoff, target=TARGET, claim_intent=SyntheticIntentStore(tmp_path),
+        clock=clock, transport=transport, read_admit_margin_ms=lambda: MARGIN_MS,
+    )
+    assert (result.state, result.reason) == ("UNKNOWN", "EDGE_OBSERVED_WITH_NO_PRESS")
+    assert [evidence.state for evidence in result.events] == [state]
+    assert transport.evidence == [(handoff.intent_id, result.events[0])]
     assert transport.events == []
 
 
