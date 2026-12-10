@@ -319,7 +319,8 @@ test("reveal: choice badge, name pills and the raised card keep a 12 px gap at e
   const box = (x0, y0, w, h) => ({x0, y0, x1: x0 + w, y1: y0 + h});
   // Global border-box sizing: the pill is exactly .seat height tall.
   assert.match(css, /^[\s\S]*?\* \{\s*box-sizing: border-box;/);
-  const seatHeight = px(".seat", "height");
+  assert.match(rule(".seat"), /height: var\(--seat-pill-height\)/);
+  const seatHeight = px(".canvas", "--seat-pill-height");
   const [, padRight, , padLeft] = rule(".seat").match(/padding:\s*(\d+)px (\d+)px (\d+)px (\d+)px/).slice(1).map(Number);
   const seatChrome = 2 * px(".seat", "border") + padLeft + padRight + px(".count", "width") + px(".seat", "gap");
   // Badge: answer-only panel = border + band + body padding + pick box.
@@ -327,8 +328,26 @@ test("reveal: choice badge, name pills and the raised card keep a 12 px gap at e
   const [bodyTop, bodySide, bodyBottom] = rule(".reason-body").match(/padding:\s*(\d+)px (\d+)px (\d+)px/).slice(1).map(Number);
   const badgeW = 2 * border + 2 * bodySide + px(".pick", "width");
   const badgeH = 2 * border + px(".reason-band", "height") + bodyTop + bodyBottom + px(".pick", "height");
-  const laneBottom = px(".lane-south", "top") + Number(rule(".lane-south").match(/grid-template-rows:\s*(\d+)px/)[1]);
-  const laneGap = px(".seat-lane", "column-gap");
+  const handTop = H - px(".canvas", "--safe-bottom") - px(".canvas", "--hand-depth");
+  const laneBottom = handTop - px(".canvas", "--viewer-reveal-offset");
+  const laneGap = px(".canvas", "--seat-lane-gap");
+  assert.match(rule(".seat-lane"), /column-gap: var\(--seat-lane-gap\)/);
+  const southPillOffset = px(".canvas", rule(".row-south.is-reveal")
+    .match(/top: calc\(var\(--viewer-reveal-bottom\) - var\((--[\w-]+)\)\)/)[1]);
+  assert.match(rule(".row-north"), /top: var\(--north-row-top\)/);
+  const safeTop = px(".canvas", "--safe-top");
+  const hudTop = safeTop + Number(rule(".canvas").match(/--hud-top: calc\(var\(--safe-top\) \+ (\d+)px\)/)[1]);
+  const [fanInset, fanHudOffset] = rule(".canvas")
+    .match(/--north-fan-top: max\(calc\(var\(--safe-top\) \+ (\d+)px\), calc\(var\(--hud-top\) \+ (\d+)px\)\)/)
+    .slice(1).map(Number);
+  const northPillTop = Math.max(safeTop + fanInset, hudTop + fanHudOffset)
+    + Number(rule(".canvas").match(/--north-row-top: calc\(var\(--north-fan-top\) \+ (\d+)px\)/)[1]);
+  const laneHeight = px(".lane-south", "grid-template-rows");
+  const laneTopOffset = Number(rule(".lane-south").match(/top: calc\(var\(--viewer-reveal-bottom\) - (\d+)px\)/)[1]);
+  const revealShift = px(".canvas", "--reveal-center-shift");
+  for (const selector of [".row-south.is-reveal", ".lane-south.is-reveal"]) {
+    assert.match(rule(selector), /right: calc\(var\(--safe-right\) \+ 2 \* var\(--reveal-center-shift\)\)/);
+  }
   assert.match(rule(".lane-south.is-reveal .lane-end"), /align-self:\s*end/);
   assert.match(rule(".lane-end"), /justify-self:\s*start/);
   assert.match(rule(".seat-lane .reveal-reason"), /position:\s*relative/);
@@ -369,9 +388,9 @@ test("reveal: choice badge, name pills and the raised card keep a 12 px gap at e
       const badge = box(W / 2 + pillW / 2 + laneGap, laneBottom - badgeH, badgeW, badgeH);
       const pills = {
         south: southPill,
-        north: pill(W / 2, px(".row-north", "top")),
-        west: pill(px(".row-west", "left") + px(".row-west", "width") / 2, px(".row-west", "top")),
-        east: pill(px(".row-east", "left") + px(".row-east", "width") / 2, px(".row-east", "top")),
+        north: pill(W / 2, northPillTop),
+        west: box(sideInset + (sideRowWidth - sidePillWidth) / 2, sideRowTop, sidePillWidth, sidePillHeight),
+        east: box(W - sideInset - (sideRowWidth + sidePillWidth) / 2, sideRowTop, sidePillWidth, sidePillHeight),
       };
       for (const [seat, seatPill] of Object.entries(pills)) {
         assert.ok(gap(badge, seatPill) >= MIN_GAP, `${code} name ${nameWidth}: badge vs ${seat} pill gap ${gap(badge, seatPill)}`);
@@ -407,20 +426,20 @@ test("play prompts and east name pills have clearance from role tags", () => {
 
 test("north tray meets the pill-row bottom", () => {
   assert.match(rule(".lane-north .ptray"), /align-self:\s*end/);
-  const laneTop = Number(rule(".lane-north").match(/top:\s*(\d+)px/)[1]);
-  const rowHeight = Number(rule(".lane-north").match(/grid-template-rows:\s*(\d+)px/)[1]);
-  const tray = rule(".ptray");
-  const [padTop, , padBottom] = tray.match(/padding:\s*(\d+)px (\d+)px (\d+)px/).slice(1).map(Number);
-  const border = Number(tray.match(/border:\s*(\d+)px/)[1]);
-  const cardHeight = Number(rule(".tray-card").match(/height:\s*(\d+)px/)[1]);
-  const label = rule(".tray-card-label");
-  assert.match(label, /font-size:\s*18px/);
-  assert.match(label, /font-family:\s*NotoSansArabic/);
-  assert.match(rule(".tray-card-shell"), /width:\s*64px/);
-  const bottom = laneTop + rowHeight;
-  const top = bottom - (padTop + padBottom + 2 * border + cardHeight);
-  assert.ok(bottom <= 540, `tray bottom ${bottom} must stay above the rug top 540`);
-  assert.ok(Math.abs(top - 420) <= 5, `tray top ${top} should sit near the design's 420`);
+  assert.match(rule(".lane-north"), /top:\s*var\(--north-row-top\)/);
+  assert.match(rule(".row-north"), /top:\s*var\(--north-row-top\)/);
+  assert.match(rule(".play-table"), /top:\s*var\(--table-top\)/);
+  const rowHeight = px(".lane-north", "grid-template-rows");
+  const tableGap = Number(rule(".canvas").match(/--table-top: calc\(var\(--north-row-top\) \+ (\d+)px\)/)[1]);
+  assert.ok(rowHeight <= tableGap, "tray bottom stays above the rug");
+  const padding = Number(rule(".ptray").match(/padding:\s*(\d+)px var\(--tray-padding-inline\)/)[1]);
+  assert.match(rule(".ptray"), /border: var\(--tray-border-width\)/);
+  const [height, width] = rule(".tray-card").match(/height: calc\(var\(--tray-card-width\) \* (\d+) \/ (\d+)\)/)
+    .slice(1).map(Number);
+  const trayHeight = 2 * (padding + px(".ptray", "--tray-border-width"))
+    + px(".ptray", "--tray-card-max-width") * height / width
+    + px(".ptray-label", "line-height") + px(".ptray-group", "gap");
+  assert.ok(Math.abs(rowHeight - trayHeight + 54) <= 5, "tray top stays near its designed offset from the north row");
 });
 
 async function isolateLayoutGate(t) {

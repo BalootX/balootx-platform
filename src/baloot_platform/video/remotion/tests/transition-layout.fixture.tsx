@@ -7,6 +7,39 @@ type FixtureProps = React.ComponentProps<typeof ProfessionalDecisionClip> & {
   overlapFrame?: number;
 };
 
+function clippedRoleBounds(root: Element, elements: Element[]) {
+  const members = elements.map(element => [element, ...element.querySelectorAll("*")]
+    .filter(node => visibleBounds(node, root, false).visible));
+  const targets = new Set(members.flat());
+  return new Promise<Map<Element, {left: number; top: number; right: number; bottom: number}>>(resolve => {
+    const visible = new Map<Element, DOMRectReadOnly>();
+    const pending = new Set(targets);
+    // Chromium applies the overflow, clip-path and SVG viewport clips along each
+    // descendant's ancestor chain before we take the union of what remains.
+    const observer = new IntersectionObserver(entries => {
+      for (const {target, intersectionRect} of entries) {
+        if (intersectionRect.width > 0 && intersectionRect.height > 0) visible.set(target, intersectionRect);
+        pending.delete(target);
+      }
+      if (pending.size) return;
+      observer.disconnect();
+      resolve(new Map(elements.flatMap((element, index) => {
+        const rects = members[index].flatMap(node => visible.has(node) ? [visible.get(node)!] : []);
+        if (!rects.length) return [];
+        return [[element, {
+          left: Math.min(...rects.map(rect => rect.left)), top: Math.min(...rects.map(rect => rect.top)),
+          right: Math.max(...rects.map(rect => rect.right)), bottom: Math.max(...rects.map(rect => rect.bottom)),
+        }]];
+      })));
+    }, {root});
+    if (!targets.size) {
+      observer.disconnect();
+      resolve(new Map());
+    }
+    targets.forEach(target => observer.observe(target));
+  });
+}
+
 const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
   const frame = useCurrentFrame();
   const {width, height, fps} = props.bundle.render;
@@ -40,6 +73,9 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
         eastPill: ".row-east .seat",
         viewerPill: ".viewer-identity.is-reveal .seat",
       };
+      const normalize = ({left, top, right, bottom}: Pick<DOMRectReadOnly, "left" | "top" | "right" | "bottom">) =>
+        ({left: (left - canvas.left) * scaleX, top: (top - canvas.top) * scaleY,
+          right: (right - canvas.left) * scaleX, bottom: (bottom - canvas.top) * scaleY});
       const measure = (selector: string, includeDescendants = false) =>
         Array.from(root.querySelectorAll(selector), element => {
           const {visible, left, top, right, bottom} = visibleBounds(element, root, includeDescendants);
@@ -94,21 +130,36 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
         playedCard: [selectors.played, ".trick-zone"],
         setupCard: [".setup-deck .deck, .setup-deck .purchase-card", ".setup-deck"],
         social: [".social"],
+        outcomeLedger: [".outcome-card.ledger"],
       } as const;
-      const pairedRoles = Object.entries(pairSelectors).flatMap(([role, [selector, stackSelector]]) => {
+      const pairs = Object.entries(pairSelectors).map(([role, [selector, stackSelector]]) =>
+        ({role, elements: Array.from(root.querySelectorAll(selector)), stackSelector}));
+      const clipped = await clippedRoleBounds(root, pairs.flatMap(({elements}) => elements));
+      const pairedRoles = pairs.flatMap(({role, elements, stackSelector}) => {
         const stacks = stackSelector ? Array.from(root.querySelectorAll(stackSelector)) : [];
-        const elements = Array.from(root.querySelectorAll(selector));
-        return measure(selector, true).flatMap((box, index) => {
-          if (!box.visible) return [];
-          const element = elements[index];
+        return elements.flatMap((element, index) => {
+          const rect = clipped.get(element);
+          if (!rect) return [];
           const placement = (role === "roleBadge" ? element.parentElement : element)?.getAttribute("class")
             ?.match(/(?:call-at|tray-at|tags)-(north|west|south|east)/);
+          const seat = element.closest(".row-south") ? "south" : element.closest(".backs-north") ? "north" : placement?.[1];
           const stack = stackSelector ? stacks.indexOf(element.closest(stackSelector)!) : -1;
-          return [{...box, id: `${role}:${index}`, role, seat: placement?.[1],
+          return [{...normalize(rect), visible: true, id: `${role}:${index}`, role, seat,
             projectAnnouncement: element.classList.contains("call-proj"),
             stack: stack < 0 ? null : `${role}:${stack}`}];
         });
       });
+      const projectTrays = Array.from(root.querySelectorAll(".ptray"), tray => ({
+        ...normalize(tray.getBoundingClientRect()),
+        seat: tray.getAttribute("class")?.match(/tray-at-(north|west|south|east)/)?.[1],
+        visible: clipped.has(tray),
+        groups: Array.from(tray.querySelectorAll(".ptray-group"), group => ({
+          ...normalize(group.getBoundingClientRect()),
+          label: group.querySelector(".ptray-label")?.textContent,
+          cards: Array.from(group.querySelectorAll(".tray-card"), card =>
+            ({...normalize(card.getBoundingClientRect()), code: card.getAttribute("data-card-code")})),
+        })),
+      }));
       const table = root.querySelector(".play-table");
       const trick = table?.querySelector<HTMLElement>(".trick-zone");
       if (!table || !trick) throw new Error("synthetic clip table or trick zone is missing");
@@ -135,7 +186,7 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
         fontPx: parseFloat(textStyle.fontSize),
         whiteSpace: textStyle.whiteSpace,
       }));
-      setSafeAreaGeometry(JSON.stringify({bounds, essential, trickState, seatElements, sideNameLines, pairedRoles}));
+      setSafeAreaGeometry(JSON.stringify({bounds, essential, trickState, seatElements, sideNameLines, pairedRoles, projectTrays}));
     };
     void capture().catch(cancelRender);
   }, [frame, width, height]);
