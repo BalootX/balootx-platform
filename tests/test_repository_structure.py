@@ -220,7 +220,7 @@ def test_nightly_workflow_retains_executed_paths_and_projects_producers(root):
             steps = job["steps"]
             projection = next(
                 index for index, step in enumerate(steps)
-                if "project_nightly_checkout(" in step.get("run", "")
+                if " project-nightly " in step.get("run", "")
             )
             checkout, = [
                 index for index, step in enumerate(steps)
@@ -228,8 +228,8 @@ def test_nightly_workflow_retains_executed_paths_and_projects_producers(root):
             ]
             assert checkout < projection
             projector = steps[projection]["run"]
-            assert 'os.environ["GITHUB_SHA"]' in projector
-            assert '"$GITHUB_OUTPUT"' in projector
+            assert 'git --no-replace-objects show "$GITHUB_SHA:scripts/render_kickoff.py"' in projector
+            assert 'project-nightly "$GITHUB_SHA" "$GITHUB_WORKSPACE" "$GITHUB_OUTPUT"' in projector
             source_outputs = steps[projection]["id"]
             for index, step in enumerate(steps):
                 run = step.get("run", "")
@@ -239,12 +239,17 @@ def test_nightly_workflow_retains_executed_paths_and_projects_producers(root):
                 paths.extend(module.replace(".", "/") + ".py" for module in modules)
                 if re.search(r"\b(?:pytest|unittest|tox)\b", run):
                     assert paths, f"Declare test targets literally in {workflow}:{name}"
-                if paths or any(command in run for command in ("pip install .", "npm ci", "cmake ", "scripts/")):
+                if paths or any(command in run for command in ("install-nightly-dependencies", "npm ci", "cmake ", "scripts/")):
                     assert index >= projection, f"Project the checkout before {workflow}:{name} consumes it"
                 if "scripts/nightly_candidates.py" in run:
                     assert '--source "$GITHUB_SHA"' in run
                 if "scripts/viewer_seat_proof.py" in run:
                     assert '--projected-source "$GITHUB_SHA"' in run
+                if any(command in run for command in (
+                    "install-nightly-dependencies", "cmake ", "scripts/nightly_candidates.py", "scripts/viewer_seat_proof.py",
+                )):
+                    assert 'cd "$SOURCE_ROOT"' in run
+                    assert step["env"]["SOURCE_ROOT"] == f"${{{{ steps.{source_outputs}.outputs.source }}}}"
                 if "scripts/nightly_candidates.py" in run or "scripts/viewer_seat_proof.py" in run:
                     assert '--source-projection "$SOURCE_MANIFEST" "$SOURCE_MANIFEST_SHA256"' in run
                     assert step["env"]["SOURCE_MANIFEST"] == f"${{{{ steps.{source_outputs}.outputs.manifest }}}}"
@@ -275,8 +280,28 @@ def test_nightly_projection_exclusions_are_explicit(path, excluded):
     assert render_kickoff.source_path_is_excluded(path, paths) is excluded
 
 
+def _make_nightly_source_fixture(checkout, files):
+    for relative, contents in files.items():
+        target = checkout / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(contents, encoding="utf-8")
+    scripts = checkout / "scripts"
+    scripts.mkdir()
+    for path in (render_kickoff.POLICY, render_kickoff.POLICY_SCHEMA):
+        (scripts / path.name).write_bytes(path.read_bytes())
+
+    def git(*args):
+        return render_kickoff.git(checkout, *args, timeout=10)
+
+    git("init", "--quiet", "--template=")
+    git("add", "--", ".")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Synthetic checkout")
+    return git
+
+
 def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypatch):
     checkout = tmp_path / "checkout"
+    projected = tmp_path / "source"
     files = {
         "DESIGN.md": "design documentation",
         "docs/ENGINE_GUIDE_AR.md": "engine documentation",
@@ -288,31 +313,26 @@ def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypat
         "native/tests/example.cpp": "// configured by the native build",
         "src/baloot_platform/resources/assets/audio/example/README.md": "packaged documentation",
     }
-    for relative, contents in files.items():
-        target = checkout / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(contents, encoding="utf-8")
-
-    def git(*args):
-        return render_kickoff.git(checkout, *args, timeout=10)
-
-    git("init", "--quiet", "--template=")
-    git("add", "--", ".")
-    git("-c", "user.name=Test Bot", "-c", "user.email=test@example.invalid", "commit", "-qm", "Synthetic checkout")
+    git = _make_nightly_source_fixture(checkout, files)
     source, tree = git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
     assert git("show", "HEAD:docs/ENGINE_GUIDE_AR.md") == files["docs/ENGINE_GUIDE_AR.md"]
+    retained = "native/tests/example.cpp"
+    git("update-index", "--assume-unchanged", retained)
+    (checkout / retained).write_text("// worktree edit hidden from status", encoding="utf-8")
+    assert not git("status", "--porcelain")
     manifest = tmp_path / "nightly-source.json"
-    digest = render_kickoff.project_nightly_checkout(source, manifest, checkout)
-    assert render_kickoff.verify_projected_source(checkout, source, manifest, digest) == tree
+    digest = render_kickoff.project_nightly_checkout(source, manifest, checkout, projected)
+    assert render_kickoff.verify_projected_source(projected, source, manifest, digest) == tree
+    with pytest.raises(ValueError, match="must be mounted read-only"):
+        render_kickoff.verify_projected_source(projected, source, manifest, digest, read_only=True)
+    assert (projected / retained).read_text(encoding="utf-8") == files[retained]
     with pytest.raises(ValueError, match="cannot verify render source with git show"):
-        git("show", "HEAD:docs/ENGINE_GUIDE_AR.md")
-    assert not (checkout / ".git").exists()
-    with pytest.raises(ValueError, match="cannot verify render source with git"):
-        git("--git-dir", str(checkout / ".git"), "show", "HEAD:docs/ENGINE_GUIDE_AR.md")
+        render_kickoff.git(projected, "show", "HEAD:docs/ENGINE_GUIDE_AR.md", timeout=10)
+    assert not (projected / ".git").exists()
 
     # Exercise the actual read operations after applying the same projection
     # used by the producing workflow.
-    monkeypatch.chdir(checkout)
+    monkeypatch.chdir(projected)
     exclusions = render_kickoff.load_policy()["nightlyExcludedPaths"]
     for stem, extension, readable in (("nightly", "_defaults.json", True), ("ENGINE", "_GUIDE_AR.md", False)):
         targets = (
@@ -338,10 +358,10 @@ def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypat
     retained = Path("native/tests/example.cpp")
     retained.write_text(files[retained.as_posix()] + "\n// edited after projection\n", encoding="utf-8")
     with pytest.raises(ValueError, match="projected source changed"):
-        render_kickoff.verify_projected_source(checkout, source, manifest, digest)
+        render_kickoff.verify_projected_source(projected, source, manifest, digest)
     manifest.write_bytes(manifest.read_bytes() + b"\n")
     with pytest.raises(ValueError, match="manifest digest mismatch"):
-        render_kickoff.verify_projected_source(checkout, source, manifest, digest)
+        render_kickoff.verify_projected_source(projected, source, manifest, digest)
 
 
 def test_nightly_first_post_cutoff_is_a_pickup_deadline(root: Path) -> None:
@@ -350,6 +370,27 @@ def test_nightly_first_post_cutoff_is_a_pickup_deadline(root: Path) -> None:
     assert "on D-2 only" in rule
     assert "If no eligible pool has been picked up by 18:00 UTC on D-2" in rule
     assert "drop that first-post date and notify the Master that turn" in rule
+
+
+@pytest.mark.parametrize("case", ["missing", "extra", "symlink", "mode"])
+def test_nightly_projection_rejects_inventory_drift(tmp_path, case):
+    checkout = tmp_path / "checkout"
+    projected = tmp_path / "source"
+    git = _make_nightly_source_fixture(checkout, {"producer.py": "original = True\n"})
+    head = git("rev-parse", "HEAD")
+    manifest = tmp_path / "manifest.json"
+    digest = render_kickoff.project_nightly_checkout(head, manifest, checkout, projected)
+    source_file = projected / "producer.py"
+    if case == "missing":
+        source_file.unlink()
+    elif case == "extra":
+        (projected / "extra.py").write_text("# unexpected input\n", encoding="utf-8")
+    elif case == "symlink":
+        (projected / "link.py").symlink_to(source_file)
+    elif case == "mode":
+        source_file.chmod(0o654)
+    with pytest.raises(ValueError, match="projected source (inventory|mode)"):
+        render_kickoff.verify_projected_source(projected, head, manifest, digest)
 
 
 def test_workspace_root_is_the_repository_root(root: Path) -> None:

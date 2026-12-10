@@ -221,7 +221,7 @@ def main():
         source = args.projected_source
         manifest, manifest_sha256 = args.source_projection
         try:
-            render_kickoff.verify_projected_source(repo, source, Path(manifest), manifest_sha256)
+            render_kickoff.verify_projected_source(repo, source, Path(manifest), manifest_sha256, read_only=True)
         except ValueError as error:
             parser.error(str(error))
     else:

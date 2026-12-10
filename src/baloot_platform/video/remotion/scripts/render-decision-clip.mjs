@@ -10,6 +10,7 @@ import {checkLayoutGeometry, fileSha256, layoutFrames, layoutMeasurementMarker, 
 
 const rendererRoot = process.cwd();
 const repositoryRoot = path.resolve(rendererRoot, "../../../..");
+const runtimeRoot = process.env.BALOOTX_REMOTION_RUNTIME;
 const assetsRoot = process.env.BALOOTX_ASSETS_ROOT ?? path.join(repositoryRoot, "assets");
 const args = process.argv.slice(2);
 const measure = args[0] === "--measure-layout";
@@ -96,10 +97,18 @@ if (!hookOnly) {
 const serveUrl = await bundle({
   entryPoint: path.join(rendererRoot, "src/index.ts"),
   publicDir: assetsRoot,
+  rootDir: runtimeRoot,
   enableCaching: process.env.BALOOTX_DISABLE_BUNDLE_CACHE !== "1",
   onProgress: () => undefined,
 });
-const browser = await openBrowser("chrome", {chromiumOptions});
+const browser = await (async () => {
+  if (runtimeRoot) process.chdir(runtimeRoot);
+  try {
+    return await openBrowser("chrome", {chromiumOptions});
+  } finally {
+    process.chdir(rendererRoot);
+  }
+})();
 try {
 const composition = await selectComposition({serveUrl, id: "ProfessionalDecisionClip", inputProps, chromiumOptions, puppeteerInstance: browser});
 const middleFrame = stage => segment(stage).startFrame + Math.floor(segment(stage).durationFrames / 2);

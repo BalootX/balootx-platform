@@ -139,15 +139,16 @@ reserve check failed. Only recognized public mechanism labels appear by name.
 
 #### Hosted producer checkout
 
-The nightly jobs capture the verified commit and tree, then remove the reviewed
-`nightlyExcludedPaths` and the Git object store before running builds and
-producers. The exclusions match literal files, directory contents or a
-single-directory filename pattern. Checkout attributes stay available at every
-depth. Before removing Git, each job writes a manifest outside the checkout
-that binds each retained file's bytes and executable bit to the original commit
-and tree. Generation, sealing and viewer-seat proof check the manifest against
-the digest captured at projection and refuse any retained-file drift. The
-original commit and tree bind the seal.
+The nightly jobs export the retained files directly from the pinned Git commit.
+The reviewed `nightlyExcludedPaths` match literal files, directory contents or
+a single-directory filename pattern. Checkout attributes stay available at
+every depth. The manifest records each retained path, its Git blob ID and its
+full file mode. Before installing dependencies or building, each job mounts the
+export and manifest read-only and verifies the exact inventory, bytes and modes.
+The jobs discard the original checkout and object store before building.
+Dependencies, caches, builds and artifacts live outside the verified source.
+Generation, sealing and viewer-seat proof verify the same mount and manifest.
+The original commit and tree bind the seal.
 
 Hosted preflight checks that producer entry points, their imports and literal
 workflow test targets remain available. Manual render and manual pool source
