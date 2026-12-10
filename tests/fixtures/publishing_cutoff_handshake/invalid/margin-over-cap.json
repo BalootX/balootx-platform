@@ -1,0 +1,38 @@
+{
+  "status": "HOLD",
+  "reason": "ADMISSION_POLICY_MISMATCH",
+  "version": 1,
+  "deadline_sha256": "a44423568357b27c935280306e5bc2ee56f7d41e24eb8679da5d38ad8d4d9023",
+  "deadline_ms": 2208988810000,
+  "target": {
+    "tab_id": "top-target",
+    "document_id": "post-document",
+    "target_id": "post-control"
+  },
+  "expected_frames": [
+    "frame-1/loader",
+    "frame-2/loader",
+    "post-frame/loader"
+  ],
+  "armed_frames": [
+    "frame-1/loader",
+    "frame-2/loader",
+    "post-frame/loader"
+  ],
+  "expected_targets": [
+    "embedded-target",
+    "post-target",
+    "top-target"
+  ],
+  "armed_targets": [
+    "embedded-target",
+    "post-target",
+    "top-target"
+  ],
+  "post_frame_id": "post-frame",
+  "post_target_id": "post-target",
+  "post_control_id": "post-control",
+  "admit_margin_ms": 30001,
+  "max_touch_points": 0,
+  "touch_emulation": false
+}

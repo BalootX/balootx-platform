@@ -16,6 +16,26 @@ from scripts.run_isolated_pytest import fast_files, node_sharded_files, validate
 
 HISTORY = Path(".github/python-test-durations.json")
 VERSIONS = ("3.12", "3.13")
+MAX_MATRIX_JOBS = 256  # GitHub Actions limit per matrix.
+# BalootX PR CI row in TEMPORARY-BUDGETS.md. The workflow setting controls rollback to the standing budget.
+MAX_PR_HOSTED_SLOTS = 10
+# Preserve the previous assignments outside PRs. Order the heaviest independent PR jobs first.
+HOSTED_SINGLE_JOB_SLOTS = {
+    "foundry": 3,
+    "sdks": 3,
+    "native-build": 4,
+    "remotion-image-parity": 4,
+    "ffmpeg-packages": 3,
+    "remotion-checks": 4,
+    "media-inputs": 2,
+    "python-windows": 1,
+    "identity-postgres": 4,
+    "docker-constraints": 2,
+    "postgres-configuration": 4,
+    "python-version-smoke": 4,
+    "python-coverage": 3,
+    "media-release-smoke": 1,
+}
 FULL = {
     "ffmpeg-packages", "native-build", "native-sanitizers", "python-fast-run",
     "python-backend-run", "python-heavy", "python-windows", "python-coverage", "media-inputs",
@@ -240,6 +260,30 @@ def validate_coverage(receipts: Path, head: str, history: dict, event: str) -> d
     return coverage
 
 
+def hosted_job_slots(pr_slot_setting: str | None) -> dict[str, list[int] | dict[str, int]]:
+    """Assign heavy jobs and matrix legs to the event's hosted groups."""
+    if pr_slot_setting is None:
+        slots = [1, 2, 3, 4] * 2 + [4] * (MAX_MATRIX_JOBS - 8)
+        return {"single": HOSTED_SINGLE_JOB_SLOTS.copy(), "producer": slots, "media": slots}
+    budget_error = f"PR_HOSTED_SLOT_COUNT must be an integer from 1 to {MAX_PR_HOSTED_SLOTS}"
+    try:
+        pr_slot_count = int(pr_slot_setting)
+    except ValueError:
+        raise ValueError(budget_error) from None
+    if not 1 <= pr_slot_count <= MAX_PR_HOSTED_SLOTS:
+        raise ValueError(budget_error)
+
+    # Start heavy jobs after the four existing keys and media in the final four slots.
+    matrix_slots = {
+        family: [(start + index) % pr_slot_count + 1 for index in range(MAX_MATRIX_JOBS)]
+        for family, start in (("producer", 4), ("media", pr_slot_count - 4))
+    }
+    single_slots = {
+        job: slot for job, slot in zip(HOSTED_SINGLE_JOB_SLOTS, matrix_slots["producer"])
+    }
+    return {"single": single_slots, **matrix_slots}
+
+
 def main() -> None:
     mode = sys.argv[1]
     if mode == "plan":
@@ -255,7 +299,10 @@ def main() -> None:
                 raise ValueError("nightly CI requires protected main")
             if git("rev-parse", "HEAD").decode("ascii").strip() != os.environ["GITHUB_SHA"]:
                 raise ValueError("nightly checkout does not match the event head")
+        pr_slot_setting = os.getenv("PR_HOSTED_SLOT_COUNT", "") if event == "pull_request" else None
+        slots = hosted_job_slots(pr_slot_setting)
         outputs = current_plan(event, os.getenv("PR_BASE", ""), os.getenv("PR_HEAD", ""))
+        outputs["hosted-job-slots"] = slots
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
             for key, value in outputs.items():
                 print(f"{key}={json.dumps(value, ensure_ascii=True, separators=(',', ':'))}", file=stream)
