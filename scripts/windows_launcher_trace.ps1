@@ -33,34 +33,61 @@ function Get-LauncherChildStartPatterns {
     'child-start', 'child-start-return', 'child-started pid=([1-9]\d{0,9}) created=([1-9]\d{0,17})'
 }
 
+function Get-LauncherBootstrapPatterns {
+    'cpu-cim-start', 'cpu-cim-return', 'temp-create-start', 'temp-create-return', 'add-type-start', 'add-type-return'
+}
+
 function Get-FallbackTracePatterns([int]$TargetId) {
     "shell-entry attach=True target=$TargetId pid=([1-9]\d{0,9}) created=([1-9]\d{0,17})"
-    'cpu-cim-start', 'cpu-cim-return', 'temp-create-start', 'temp-create-return', 'add-type-start',
-        'add-type-return', 'fallback-attach-start', 'fallback-attach-return', 'job-close-start', 'job-close-return',
-        'launcher-return'
+    Get-LauncherBootstrapPatterns
+    'fallback-attach-start', 'fallback-attach-return', 'job-close-start', 'job-close-return', 'launcher-return'
+}
+
+function Read-LauncherRootTrace([string]$Path, [int]$RootId, [long]$RootCreated, [switch]$AllowPrefix) {
+    $stages = @(Read-TracePayloads $Path)
+    $childStart = @(Get-LauncherChildStartPatterns)
+    $exitCode = if ($AllowPrefix -and 'launcher-return' -cnotin $stages) { '(0|-?[1-9][0-9]{0,9})' } else { '0' }
+    $patterns = @((Get-LauncherRootPhase $RootId $RootCreated)) + @(Get-LauncherBootstrapPatterns) + $childStart + @(
+        'stdout-reader-start', 'stdout-stream-start', 'stdout-console-start', 'stdout-copy-start',
+        'stderr-reader-start', 'stderr-stream-start', 'stderr-console-start', 'stderr-copy-start',
+        'child-exit-wait', 'child-exit-return', 'stdout-drain-start', 'stdout-drain-wait', 'stdout-drain-return',
+        'stderr-drain-start', 'stderr-drain-wait', 'stderr-drain-return', "child-exit code=$exitCode",
+        'process-dispose-start', 'process-dispose-return', 'job-close-start', 'job-close-return', 'launcher-return')
+    if (-not (Test-TracePhases $stages $patterns -AllowPrefix:$AllowPrefix)) {
+        throw 'Launcher phases are missing, unknown or out of order.'
+    }
+    $exitStage = @($stages -clike 'child-exit code=*')
+    $childExitedSuccessfully = $exitStage.Count -eq 1 -and [int]::Parse($exitStage[0].Split('=')[1]) -eq 0
+
+    # A prefix can describe an early stall without proving which child the launcher started.
+    $childStage = @($stages -clike 'child-started *')
+    if ($childStage.Count -eq 0) { throw 'Child start identity is unavailable.' }
+    $entry = [regex]::Match($childStage[0], $childStart[2])
+    $childId = [int]$entry.Groups[1].Value
+    $childCreated = [long]$entry.Groups[2].Value
+    if ($childId -eq $RootId -or $childCreated -le $RootCreated) {
+        throw 'Launcher trace did not identify a distinct child created after the launcher.'
+    }
+    @{ Id = $childId; Created = $childCreated; ExitedSuccessfully = $childExitedSuccessfully }
+}
+
+function Get-ChildTraceBranch([string[]]$Phases, [switch]$AllowPendingFallback) {
+    if (Test-TracePhases $Phases @('inherited-cap-check-start', 'inherited-cap-verified')) { return 'inherited' }
+    $request = @('inherited-cap-check-start', 'fallback-attach-request')
+    if (Test-TracePhases $Phases ($request + 'fallback-attach-completed')) { return 'fallback-completed' }
+    if ($AllowPendingFallback -and (Test-TracePhases $Phases $request)) { return 'fallback-pending' }
+    throw 'Child phases are incomplete or out of order.'
 }
 
 function Assert-StoppedLauncherTrace(
     [string]$TraceDir, [string]$ErrorPath, [int]$RootId, [long]$RootCreated, [hashtable]$Stopped
 ) {
     $rootFile = "launcher-$RootId.txt"
-    $rootStages = @(Read-TracePayloads (Join-Path $TraceDir $rootFile))
-    if ($rootStages[0] -cne (Get-LauncherRootPhase $RootId $RootCreated) -or
-        @($rootStages -cmatch '^shell-entry(?: |$)').Count -ne 1) {
-        throw 'Recorded launcher entry does not match the retained handle.'
-    }
-    $childStartPatterns = @(Get-LauncherChildStartPatterns)
-    $starts = @($rootStages -cmatch '^child-start(?:-return|ed)?(?: |$)')
-    if (-not (Test-TracePhases $starts $childStartPatterns) -or
-        [Array]::IndexOf($rootStages, $starts[2]) -ne [Array]::IndexOf($rootStages, $starts[0]) + 2) {
-        throw 'Unique ordered child start phases are unavailable.'
-    }
-    $launch = [regex]::Match($starts[2], $childStartPatterns[2])
-    $childId = [int]$launch.Groups[1].Value
-    $childCreated = [long]$launch.Groups[2].Value
+    $launch = Read-LauncherRootTrace (Join-Path $TraceDir $rootFile) $RootId $RootCreated -AllowPrefix
+    $childId = $launch.Id
+    $childCreated = $launch.Created
     $child = $Stopped[$childId]
-    if ($childId -eq $RootId -or $childCreated -le $RootCreated -or $null -eq $child -or
-        $child.Parent -ne $RootId -or $child.Created -ne $childCreated) {
+    if ($null -eq $child -or $child.Parent -ne $RootId -or $child.Created -ne $childCreated) {
         throw 'Child trace identity or exit is unverified.'
     }
     $childFiles = @(Get-ChildItem -LiteralPath $TraceDir -Filter 'child-*.txt' -File)
@@ -68,14 +95,13 @@ function Assert-StoppedLauncherTrace(
         throw 'Child phase receipt is missing or ambiguous.'
     }
     $childStages = @(Read-TracePayloads $childFiles[0].FullName)
+    $branch = Get-ChildTraceBranch $childStages -AllowPendingFallback:(-not $launch.ExitedSuccessfully)
     $attachFiles = @(Get-ChildItem -LiteralPath $TraceDir -Filter 'launcher-*.txt' -File |
         Where-Object { $_.Name -cne $rootFile })
-    if (Test-TracePhases $childStages @('inherited-cap-check-start', 'inherited-cap-verified')) {
+    if ($branch -ceq 'inherited') {
         if ($attachFiles.Count -ne 0) { throw 'An inherited cap cannot have a fallback receipt.' }
     } else {
-        $request = @('inherited-cap-check-start', 'fallback-attach-request')
-        $completed = Test-TracePhases $childStages ($request + 'fallback-attach-completed')
-        if ($attachFiles.Count -ne 1 -or (-not $completed -and -not (Test-TracePhases $childStages $request))) {
+        if ($attachFiles.Count -ne 1) {
             throw 'Child fallback evidence is incomplete or contradictory.'
         }
         $attachId = [int]($attachFiles[0].BaseName -creplace '^launcher-', '')
@@ -86,7 +112,7 @@ function Assert-StoppedLauncherTrace(
         }
         $attachStages = @(Read-TracePayloads $attachFiles[0].FullName)
         $patterns = @(Get-FallbackTracePatterns $childId)
-        if (-not (Test-TracePhases $attachStages $patterns -AllowPrefix:(-not $completed))) {
+        if (-not (Test-TracePhases $attachStages $patterns -AllowPrefix:($branch -ceq 'fallback-pending'))) {
             throw 'Fallback launcher phases are incomplete or out of order.'
         }
         $entry = [regex]::Match($attachStages[0], $patterns[0])

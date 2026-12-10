@@ -130,8 +130,11 @@ jobs:
           $errorsPath = Join-Path $fixture 'trace-errors.txt'
           $at = '2026-01-01T00:00:00.0000000Z'
           $launcherPath = Join-Path $fixture 'launcher-100.txt'
-          $startPhases = @("$at $root", "$at child-start", "$at child-start-return", "$at child-started pid=101 created=202")
-          Set-Content -Encoding Ascii -LiteralPath $launcherPath -Value $startPhases[0,1,3]
+          $bootstrap = @($root, 'cpu-cim-start', 'cpu-cim-return', 'temp-create-start', 'temp-create-return',
+              'add-type-start', 'add-type-return')
+          $rootPrefix = $bootstrap + @('child-start', 'child-start-return', 'child-started pid=101 created=202')
+          $missingStartReturn = $bootstrap + @('child-start', 'child-started pid=101 created=202')
+          Set-Content -Encoding Ascii -LiteralPath $launcherPath -Value @($missingStartReturn | ForEach-Object { "$at $_" })
           Set-Content -Encoding Ascii -LiteralPath (Join-Path $fixture 'child-101.txt') -Value @(
               "$at inherited-cap-check-start", "$at fallback-attach-request")
           $prefixLines = @($interrupted | ForEach-Object { "$at $_" })
@@ -147,11 +150,33 @@ jobs:
             }
             throw "Expected cleanup rejection: $ExpectedError"
           }
-          Assert-RejectedCleanup 'Unique ordered child start phases are unavailable.'
-          Set-Content -Encoding Ascii -LiteralPath $launcherPath -Value $startPhases
+          Assert-RejectedCleanup 'Launcher phases are missing, unknown or out of order.'
+          $rootLines = @($rootPrefix | ForEach-Object { "$at $_" })
+          Set-Content -Encoding Ascii -LiteralPath $launcherPath -Value $rootLines
           Assert-RejectedCleanup 'Fallback trace identity or exit is unverified.'
           $stopped[102] = @{ Parent = 101; Created = 203 }
           Assert-StoppedLauncherTrace $fixture $errorsPath 100 200 $stopped
+          Set-Content -Encoding Ascii -LiteralPath $launcherPath -Value ($rootLines + "$at stdout-reader-start")
+          Assert-StoppedLauncherTrace $fixture $errorsPath 100 200 $stopped
+          $successfulSuffix = @('stdout-reader-start', 'stdout-stream-start', 'stdout-console-start', 'stdout-copy-start',
+              'stderr-reader-start', 'stderr-stream-start', 'stderr-console-start', 'stderr-copy-start',
+              'child-exit-wait', 'child-exit-return', 'stdout-drain-start', 'stdout-drain-wait', 'stdout-drain-return',
+              'stderr-drain-start', 'stderr-drain-wait', 'stderr-drain-return', 'child-exit code=0',
+              'process-dispose-start', 'process-dispose-return', 'job-close-start', 'job-close-return', 'launcher-return')
+          $fullRoot = $rootLines + @($successfulSuffix | ForEach-Object { "$at $_" })
+          Set-Content -Encoding Ascii -LiteralPath $launcherPath -Value $fullRoot
+          [void](Read-LauncherRootTrace $launcherPath 100 200)
+          Assert-RejectedCleanup 'Child phases are incomplete or out of order.'
+          Set-Content -Encoding Ascii -LiteralPath $launcherPath -Value ($fullRoot -creplace 'child-exit code=0$', 'child-exit code=1')
+          Assert-RejectedCleanup 'Launcher phases are missing, unknown or out of order.'
+          $contradictory = $rootLines + @("$at launcher-return", "$at child-exit-wait")
+          Set-Content -Encoding Ascii -LiteralPath $launcherPath -Value $contradictory
+          Assert-RejectedCleanup 'Launcher phases are missing, unknown or out of order.'
+          foreach ($badPhase in @('child-started pid=101 created=202', 'unknown-phase')) {
+            Set-Content -Encoding Ascii -LiteralPath $launcherPath -Value ($rootLines + "$at $badPhase")
+            Assert-RejectedCleanup 'Launcher phases are missing, unknown or out of order.'
+          }
+          Set-Content -Encoding Ascii -LiteralPath $launcherPath -Value $rootLines
           Add-Content -Encoding Ascii -LiteralPath $fallbackPath -Value "$at launcher-return"
           Assert-RejectedCleanup 'Fallback launcher phases are incomplete or out of order.'
           Set-Content -Encoding Ascii -LiteralPath $fallbackPath -Value $prefixLines
@@ -214,35 +239,18 @@ jobs:
 
           $launcherFile = "launcher-$($parent.launcherPid).txt"
           $launcherPath = Join-Path $trace $launcherFile
-          $launcherStages = @(Read-TracePayloads $launcherPath)
-          $rootEntry = Get-LauncherRootPhase $parent.launcherPid $parent.launcherCreated
-          $childStartPatterns = @(Get-LauncherChildStartPatterns)
-          $launcherPattern = @($rootEntry, 'cpu-cim-start', 'cpu-cim-return',
-              'temp-create-start', 'temp-create-return', 'add-type-start', 'add-type-return') + $childStartPatterns + @(
-              'stdout-reader-start', 'stdout-stream-start', 'stdout-console-start', 'stdout-copy-start',
-              'stderr-reader-start', 'stderr-stream-start', 'stderr-console-start', 'stderr-copy-start',
-              'child-exit-wait', 'child-exit-return', 'stdout-drain-start', 'stdout-drain-wait', 'stdout-drain-return',
-              'stderr-drain-start', 'stderr-drain-wait', 'stderr-drain-return', 'child-exit code=0',
-              'process-dispose-start', 'process-dispose-return', 'job-close-start', 'job-close-return', 'launcher-return')
-          if (-not (Test-TracePhases $launcherStages $launcherPattern)) {
-            throw 'Passing test did not retain exact launcher phases and zero child exit.'
-          }
-          $childStage = @($launcherStages -cmatch '^child-started ')[0]
-          $childEntry = [regex]::Match($childStage, $childStartPatterns[2])
-          $childPid = $childEntry.Groups[1].Value
-          $childCreated = [long]$childEntry.Groups[2].Value
-          if ($childPid -eq [string]$parent.launcherPid -or $childCreated -le $parent.launcherCreated) {
-            throw 'Launcher evidence did not identify its process and child.'
-          }
+          $launch = Read-LauncherRootTrace $launcherPath $parent.launcherPid $parent.launcherCreated
+          $childPid = [string]$launch.Id
+          $childCreated = $launch.Created
           $children = @(Get-ChildItem -LiteralPath $trace -Filter 'child-*.txt' -File)
           if ($children.Count -ne 1 -or $children[0].Name -cne "child-$childPid.txt") {
             throw 'Expected the phase receipt for the launcher child PID.'
           }
           $childStages = @(Read-TracePayloads $children[0].FullName)
+          $branch = Get-ChildTraceBranch $childStages
           $attach = @(Get-ChildItem -LiteralPath $trace -Filter 'launcher-*.txt' -File |
               Where-Object { $_.Name -cne $launcherFile })
-          $fallbackPattern = @('inherited-cap-check-start', 'fallback-attach-request', 'fallback-attach-completed')
-          if (Test-TracePhases $childStages $fallbackPattern) {
+          if ($branch -ceq 'fallback-completed') {
             $attachPattern = @(Get-FallbackTracePatterns $childPid)
             if ($attach.Count -ne 1) { throw 'Expected one fallback attachment receipt.' }
             $attachStages = @(Read-TracePayloads $attach[0].FullName)
@@ -256,11 +264,8 @@ jobs:
                 [long]$fallback.Groups[2].Value -le $childCreated) {
               throw 'Fallback receipt did not bind to the launcher child.'
             }
-          } else {
-            $inheritedPattern = @('inherited-cap-check-start', 'inherited-cap-verified')
-            if ($attach.Count -ne 0 -or -not (Test-TracePhases $childStages $inheritedPattern)) {
-              throw 'Passing test did not retain the exact inherited-cap phases.'
-            }
+          } elseif ($attach.Count -ne 0) {
+            throw 'An inherited cap cannot have a fallback receipt.'
           }
       - name: Distinguish controlled launcher timeout states
         timeout-minutes: 3
