@@ -64,10 +64,15 @@ def npm_notices_checkout(root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     packages = {"": {}}
     archives = {}
-    for name, files in {
-        "@hey-api/openapi-ts": {"LICENSE.md": b"Synthetic template licence.\n"},
-        "vite": {"LICENSE.md": b"# Vite core license\nSynthetic Vite licence.\n"},
-        "rolldown": {
+    for (name, version), files in {
+        ("@hey-api/openapi-ts", "1.0.0"): {"LICENSE.md": b"Synthetic template licence.\n"},
+        ("vite", "1.0.0"): {"LICENSE.md": b"# Vite core license\nSynthetic Vite licence.\n"},
+        ("notice-only", "2.0.0"): {
+            "LICENSE": b"Synthetic top-level licence.\n",
+            "THIRD-PARTY-LICENSES.md.gz": gzip.compress(b"Synthetic compressed notice.\n", mtime=0),
+        },
+        ("vite/node_modules/notice-only", "1.0.0"): {"LICENSE": b"Synthetic nested licence.\n"},
+        ("rolldown", "1.0.0"): {
             "LICENSE": b"Synthetic Rolldown licence.\n",
             "THIRD-PARTY-LICENSE": b"Synthetic esbuild attribution.\n",
             "legal/LICENCE.txt": b"Synthetic nested licence.\n",
@@ -80,15 +85,16 @@ def npm_notices_checkout(root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyP
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w") as archive:
             for filename, payload in files.items():
-                member = tarfile.TarInfo(f"package/{filename}")
+                archive_root = "notice-only" if name == "vite/node_modules/notice-only" else "package"
+                member = tarfile.TarInfo(f"{archive_root}/{filename}")
                 member.size = len(payload)
                 archive.addfile(member, io.BytesIO(payload))
         data = gzip.compress(buffer.getvalue(), mtime=0)
-        url = f"https://registry.example/{name}.tgz"
+        url = f"https://registry.example/{name}-{version}.tgz"
         archives[url] = data
         integrity = base64.b64encode(hashlib.sha512(data).digest()).decode("ascii")
         packages[f"node_modules/{name}"] = {
-            "version": "1.0.0",
+            "version": version,
             "license": "MIT",
             "resolved": url,
             "integrity": f"sha512-{integrity}",
@@ -150,7 +156,27 @@ def test_npm_notices_match_lockfiles(npm_notices_checkout: Path, monkeypatch: py
         assert b"Upstream COPYING.RUNTIME:\nSynthetic runtime terms.\n" in notice
         assert b"Upstream notice-bundled:\nSynthetic bundled notice.\n" in notice
         assert b"Upstream LICENSE.md:\nSynthetic template licence.\n" in notice
+        assert b"notice-only 2.0.0" in notice
+        assert b"notice-only 1.0.0" in notice
+        assert b"Upstream notice-only/LICENSE:\nSynthetic nested licence.\n" in notice
+        assert b"Upstream THIRD-PARTY-LICENSES.md.gz (decompressed):\nSynthetic compressed notice.\n" in notice
         assert b"Non-licence file." not in notice
+
+
+def test_npm_notices_rejects_omitting_an_unaudited_locked_version(
+    npm_notices_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert "notice-only" not in json.loads(supply_chain.FRONTEND_NOTICE_MANIFEST.read_bytes())
+    separator = supply_chain.FRONTEND_SECTION.encode()
+    for relative in npm_notice_paths():
+        path = npm_notices_checkout / relative
+        sections = path.read_bytes().split(separator)
+        path.write_bytes(separator.join(
+            section for section in sections if not section.startswith(b"notice-only 1.0.0 ")
+        ))
+
+    with pytest.raises(SystemExit, match=r"Missing Foundry frontend notice sections for: notice-only@1\.0\.0\."):
+        run_npm_notices(monkeypatch, "--check")
 
 
 def test_npm_notices_rejects_an_unresolved_attribution(

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import hashlib
 import io
 import json
@@ -19,6 +20,7 @@ import tarfile
 import tomllib
 import uuid
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path, PurePosixPath
@@ -39,7 +41,7 @@ ATTRIBUTION_REPORT = FOUNDRY_LOCK.parent / "frontend-attribution.json"
 FRONTEND_HEADING = "FRONTEND THIRD-PARTY NOTICES\n"
 FRONTEND_INTRODUCTION = (
     FRONTEND_HEADING
-    + "\nUpstream licences for the dependencies listed in the Foundry notice manifest.\n"
+    + "\nUpstream licences for every package in the Foundry npm lock and supplemental attributions.\n"
     "The dashboard serves this notice with its compiled assets.\n"
 )
 FRONTEND_SECTION = "\n" + "=" * 72 + "\n"
@@ -191,17 +193,30 @@ def npm_components(*, one_per_lock_entry: bool = False) -> list[tuple[dict[str, 
     return values
 
 
-def locked_frontend_packages(names: Iterable[str]) -> dict[str, dict[str, str]]:
+def locked_frontend_packages() -> dict[tuple[str, str], dict]:
     packages = json.loads(FOUNDRY_LOCK.read_bytes())["packages"]
     locked = {}
-    for name in names:
-        suffix = f"node_modules/{name}"
-        entries = [row for path, row in packages.items() if path == suffix or path.endswith(f"/{suffix}")]
-        identities = {(row["version"], row["license"], row["integrity"]) for row in entries}
-        if len(identities) != 1:
-            raise ValueError(f"Foundry frontend notice for {name} needs one locked version, licence and integrity.")
-        locked[name] = entries[0]
+    for path, row in packages.items():
+        if not path:
+            continue
+        _, separator, name = path.rpartition("node_modules/")
+        if not separator or not name or not all(row.get(field) for field in ("version", "license", "integrity", "resolved")):
+            raise ValueError(f"Foundry lock entry {path} needs a package, version, licence and verifiable archive.")
+        key = (name, row["version"])
+        previous = locked.setdefault(key, row)
+        if (previous["integrity"], previous["license"]) != (row["integrity"], row["license"]):
+            raise ValueError(f"Foundry lock entry {path} has conflicting archives or licences for {name}@{key[1]}.")
     return locked
+
+
+def audited_frontend_packages(locked: dict[tuple[str, str], dict], names: Iterable[str]) -> dict[str, dict]:
+    audited = {}
+    for name in names:
+        versions = [row for (package, _), row in locked.items() if package == name]
+        if len(versions) != 1:
+            raise ValueError(f"Foundry source attribution for {name} needs one locked version.")
+        audited[name] = versions[0]
+    return audited
 
 
 def verified_archive(name: str, package: dict[str, str]) -> bytes:
@@ -224,33 +239,41 @@ def frontend_section_digest(section: str, package: dict[str, str]) -> str:
 
 
 def check_frontend_notices(
-    sections: list[str], digests: dict[str, str], packages: dict[str, dict[str, str]],
+    sections: list[str], digests: dict[tuple[str, str], str], packages: dict[tuple[str, str], dict],
 ) -> None:
+    versions: dict[str, list[str]] = {}
+    for name, version in packages:
+        versions.setdefault(name, []).append(version)
     seen = set()
     for section in sections:
         heading = section.split("\n", 1)[0]
         package_heading, _, licence = heading.partition(" — ")
         name, _, version = package_heading.rpartition(" ")
-        if name not in packages or name in seen:
+        key = (name, version)
+        if name not in versions or key in seen:
             raise ValueError(f"Unexpected or duplicate Foundry frontend notice section: {heading}.")
-        seen.add(name)
-        package = packages[name]
+        seen.add(key)
+        expected_versions = versions[name]
+        if version not in expected_versions and len(expected_versions) > 1:
+            raise ValueError(f"Foundry frontend notice for {name} has unlocked version {version}.")
+        package = packages.get(key) or packages[(name, expected_versions[0])]
         if (version, licence) != (package["version"], package["license"]):
             raise ValueError(
                 f"Foundry frontend notice for {name} has {version} ({licence}) "
                 f"but the lock has {package['version']} ({package['license']})."
             )
-        if frontend_section_digest(section, package) != digests[name]:
+        if frontend_section_digest(section, package) != digests[key]:
             raise ValueError(f"Foundry frontend notice for {name} differs from the locked tarball.")
     if missing := packages.keys() - seen:
-        raise ValueError(f"Missing Foundry frontend notice sections for: {', '.join(sorted(missing))}.")
+        labels = [name if len(versions[name]) == 1 else f"{name}@{version}" for name, version in sorted(missing)]
+        raise ValueError(f"Missing Foundry frontend notice sections for: {', '.join(labels)}.")
 
 
 def inspect_archive(upstream: tarfile.TarFile, *, scan: bool) -> tuple[dict[str, str], dict[str, list[str]]]:
     licences: dict[str, str] = {}
     hits: dict[str, list[str]] = {}
     for member in sorted(upstream, key=lambda entry: entry.name):
-        if not member.isfile() or not member.name.startswith("package/"):
+        if not member.isfile():
             continue
         path = member.name.removeprefix("package/")
         basename = PurePosixPath(path).name
@@ -259,9 +282,17 @@ def inspect_archive(upstream: tarfile.TarFile, *, scan: bool) -> tuple[dict[str,
         if not is_licence and (not scan or suffix not in SOURCE_SUFFIXES | {".map"}):
             continue
         with upstream.extractfile(member) as stream:
-            source = stream.read().decode("utf-8")
+            payload = stream.read()
+        compressed = is_licence and suffix == ".gz"
+        if compressed:
+            payload = gzip.decompress(payload)
+        try:
+            source = payload.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"Foundry archive entry {member.name} is not UTF-8 text.") from error
         if is_licence:
-            licences[path] = source
+            label = f"{path} (decompressed)" if compressed else path
+            licences[label] = source
         elif suffix == ".map":
             scan_source_map(path, json.loads(source), hits)
         else:
@@ -323,9 +354,78 @@ def resolve_hits(
         raise ValueError("Unresolved frontend attributions:\n" + "\n".join(unresolved))
     return report
 
+
+def licence_section(name: str, package: dict, licences: dict[str, str]) -> str:
+    if not licences:
+        raise ValueError(f"Foundry package {name}@{package['version']} has no licence file.")
+    body = "\n".join(f"Upstream {path}:\n{text}" for path, text in licences.items())
+    return f"{name} {package['version']} — {package['license']}\n\n{body}"
+
+
+def archive_package(upstream: tarfile.TarFile) -> dict:
+    with upstream.extractfile("package/package.json") as stream:
+        return json.load(stream)
+
+
+def unscanned_notice_sections(
+    locked: dict[tuple[str, str], dict],
+    audited: dict[str, dict],
+    licences: dict[str, dict[str, str]],
+    archives: dict[str, bytes],
+    licence_sources: dict,
+) -> dict[tuple[str, str], str]:
+    sources = {}
+    for source, rule in licence_sources.items():
+        if source not in audited or not isinstance(rule, dict) or not rule.get("reason"):
+            raise ValueError(f"Invalid Foundry shared licence source: {source}.")
+        releases = rule.get("packages", {})
+        optional = rule.get("optionalDependencies", False)
+        if not isinstance(releases, dict) or not isinstance(optional, bool) or not (releases or optional):
+            raise ValueError(f"Foundry shared licence source {source} needs package releases or optional dependencies.")
+        if optional:
+            with tarfile.open(fileobj=io.BytesIO(archives[source]), mode="r:gz") as upstream:
+                publisher = archive_package(upstream)
+            for name, version in publisher["optionalDependencies"].items():
+                sources[name, version] = (source, publisher["repository"])
+        for name, version in releases.items():
+            if not isinstance(version, str):
+                raise ValueError(f"Foundry shared licence source for {name} needs an exact version.")
+            sources[name, version] = (source, None)
+
+    def render(key: tuple[str, str]) -> tuple[tuple[str, str], str]:
+        name, version = key
+        package = locked[key]
+        archive = verified_archive(f"{name}@{version}", package)
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as upstream:
+            files, _ = inspect_archive(upstream, scan=False)
+            if not files and key in sources:
+                source, repository = sources[key]
+                publisher = archive_package(upstream)
+                if (publisher.get("name"), publisher.get("version"), publisher.get("license")) != (
+                    name, version, audited[source]["license"],
+                ) or package["license"] != audited[source]["license"] or (
+                    repository is not None and publisher.get("repository") != repository
+                ):
+                    raise ValueError(f"Foundry shared licence source {source} does not match {name}@{version}.")
+                files = {
+                    f"{source}@{audited[source]['version']}/{path}": content
+                    for path, content in licences[source].items()
+                }
+        return key, licence_section(name, package, files)
+
+    audited_releases = {(name, row["version"]) for name, row in audited.items()}
+    keys = sorted(locked.keys() - audited_releases)
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        return dict(workers.map(render, keys))
+
+
 def rendered_frontend_notices(
-    packages: dict[str, dict[str, str]], supplemental: dict[str, dict[str, Any]], rules: dict,
-) -> tuple[dict[str, str], dict]:
+    locked: dict[tuple[str, str], dict],
+    packages: dict[str, dict],
+    supplemental: dict[str, dict[str, Any]],
+    rules: dict,
+    licence_sources: dict,
+) -> tuple[dict[tuple[str, str], str], dict]:
     licences = {}
     hits = {}
     sections = {}
@@ -351,10 +451,8 @@ def rendered_frontend_notices(
             if name in packages:
                 archives[name] = archive
                 hits[name] = markers
-        if not licences[name]:
-            raise ValueError(f"Foundry package {name} has no licence file.")
-        body = "\n".join(f"Upstream {path}:\n{text}" for path, text in licences[name].items())
-        sections[name] = f"{name} {package['version']} — {package['license']}\n\n{body}"
+        sections[name, package["version"]] = licence_section(name, package, licences[name])
+    sections.update(unscanned_notice_sections(locked, packages, licences, archives, licence_sources))
     findings = resolve_hits(hits, licences, rules)
     report = {
         "schemaVersion": 1,
@@ -390,13 +488,18 @@ def frontend_notices(*, refresh: bool) -> tuple[str, dict[str, str], str]:
     ):
         raise ValueError("Foundry attribution rules need schema version 1, supplemental archives and dispositions.")
     supplemental = attribution["supplemental"]
-    packages = locked_frontend_packages(dict.fromkeys([*manifest, generator_package]))
-    if packages.keys() & supplemental.keys():
-        raise ValueError("Foundry attribution sources overlap with packages in the bundle.")
-    rendered, report = rendered_frontend_notices(packages, supplemental, attribution["rules"])
-    all_packages = packages | supplemental
-    digests = {name: frontend_section_digest(section, all_packages[name]) for name, section in rendered.items()}
-    packaged_digests = {name: digests[name] for name in packages}
+    licence_sources = attribution.get("licenceSources", {})
+    if not isinstance(licence_sources, dict):
+        raise ValueError("Foundry shared licence sources must be an object.")
+    locked = locked_frontend_packages()
+    packages = audited_frontend_packages(locked, dict.fromkeys([*manifest, generator_package]))
+    supplemental_releases = {(name, row["version"]): row for name, row in supplemental.items()}
+    if locked.keys() & supplemental_releases.keys() or packages.keys() & supplemental.keys():
+        raise ValueError("Foundry supplemental attributions overlap with locked or audited packages.")
+    rendered, report = rendered_frontend_notices(locked, packages, supplemental, attribution["rules"], licence_sources)
+    all_packages = locked | supplemental_releases
+    digests = {key: frontend_section_digest(section, all_packages[key]) for key, section in rendered.items()}
+    packaged_digests = {name: digests[name, row["version"]] for name, row in packages.items()}
     expected = FRONTEND_SECTION.join([FRONTEND_INTRODUCTION, *rendered.values()])
     audit = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     if not refresh:

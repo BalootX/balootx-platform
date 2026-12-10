@@ -48,8 +48,9 @@ jobs:
   plan:
     if: ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
+    # Keep planning outside the numbered producer queues.
     concurrency:
-      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}1
+      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}plan
       queue: max
     timeout-minutes: 5
     outputs:
@@ -79,8 +80,8 @@ jobs:
   preflight:
     if: ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
-    concurrency: &hosted-slot-2
-      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}2
+    concurrency: &hosted-gate
+      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}gate
       queue: max
     timeout-minutes: 8
     outputs:
@@ -556,6 +557,17 @@ jobs:
       - name: Verify OR-Tools in the installed runtime
         run: |
           "$RUNNER_TEMP/ci-venv/bin/python" -I -c 'from ortools.sat.python import cp_model; cp_model.CpModel()'
+      - name: Qualify a synthetic shadow day with the installed wheel
+        run: |
+          export BALOOT_WHEEL_PYTHON="$RUNNER_TEMP/ci-venv/bin/python"
+          "$BALOOT_WHEEL_PYTHON" - <<'PY'
+          import subprocess
+          from scripts.build_nightly_shadow_day import HISTORICAL_RENDERER_PINS
+
+          commits = sorted({pin.source_commit for pin in HISTORICAL_RENDERER_PINS.values()})
+          subprocess.run(["git", "fetch", "--no-tags", "--depth=1", "origin", *commits], check=True, timeout=60)
+          PY
+          "$BALOOT_WHEEL_PYTHON" -m pytest -s tests/wheel_shadow_integration.py
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: *pip-cache
@@ -1559,7 +1571,7 @@ jobs:
     needs: [plan, preflight, commit-screen, dependency-review, python-version-smoke, docker-constraints, identity-postgres, postgres-configuration, foundry, sdks, python-affected, python-wheelhouse, ffmpeg-packages, native-build, native-sanitizers, python-windows, python-fast-run, python-backend-run, python-heavy, python-coverage, media-inputs, remotion-checks, remotion-image-parity, media-render, media-release-smoke]
     if: ${{ always() && !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-2
+    concurrency: *hosted-gate
     timeout-minutes: 5
     permissions:
       contents: read

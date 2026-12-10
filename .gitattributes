@@ -1,5 +1,10 @@
 * text=auto eol=lf
 
+# Preserve upstream line endings in generated npm notices.
+/THIRD-PARTY-NOTICES -text !eol
+/src/baloot_platform/service/foundry_dashboard/public/THIRD-PARTY-NOTICES.txt -text !eol
+/src/baloot_platform/service/static/foundry/THIRD-PARTY-NOTICES.txt -text !eol
+
 *.bat text eol=crlf
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
@@ -17,3 +22,5 @@
 
 generated/localization-history/54c66cf722210dbbc72ff2c552597c4f2c039419be7165f0be41c099ab23a582.json linguist-generated
 src/baloot_platform/resources/generated/localization-history/54c66cf722210dbbc72ff2c552597c4f2c039419be7165f0be41c099ab23a582.json linguist-generated
+src/baloot_platform/video/renderer-fingerprints/*.json linguist-generated
+tests/fixtures/shadow-render-bundle-*.json.gz.b64 linguist-generated

@@ -1,5 +1,15 @@
 {
   "schemaVersion": 1,
+  "licenceSources": {
+    "react": {
+      "packages": {"babel-plugin-react-compiler": "1.0.0"},
+      "reason": "The compiler archive's source header identifies the React monorepo's MIT licence and copyright."
+    },
+    "rolldown": {
+      "optionalDependencies": true,
+      "reason": "Rolldown publishes the native bindings from the same source release. Its archive lists their exact versions, and the binding archives identify the same upstream repository."
+    }
+  },
   "supplemental": {
     "alien-signals": {
       "version": "3.2.1",
