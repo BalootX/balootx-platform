@@ -1665,12 +1665,21 @@ function App() {
       description: t("workflow.renders_description"),
     },
   } as const;
+  const workspaceLinks = [
+    {section: 'overview', label: t("workflow.nav_overview"), description: t("workflow.nav_overview_help")},
+    {section: 'research', label: t("workflow.nav_research"), description: t("workflow.nav_research_help")},
+    {section: 'generation', label: t("workflow.nav_generation"), description: t("workflow.nav_generation_help")},
+    {section: 'laffat', label: t("workflow.nav_laffat"), description: t("workflow.nav_laffat_help")},
+    {section: 'sakkas', label: t("workflow.nav_sakkas"), description: t("workflow.nav_sakkas_help")},
+    {section: 'renders', label: t("workflow.nav_renders"), description: t("workflow.nav_renders_help")},
+    {section: 'settings', label: t("workflow.nav_settings"), description: t("workflow.nav_settings_help")},
+  ] as const;
   const selectView = (next: FoundrySection) => {
     setMessage('');
     setView(next);
     const url = next === 'overview' ? '/foundry' : `/foundry?section=${next}`;
     window.history.replaceState(null, '', url);
-    window.scrollTo({top: 0, behavior: 'smooth'});
+    window.scrollTo({top: 0});
   };
 
   const ensureGuest = async () => {
@@ -2269,13 +2278,12 @@ function App() {
       <aside className="foundry-sidebar">
         <div className="sidebar-heading"><span>{t("workflow.workspace_nav_kicker")}</span><b>{t("workflow.workspace_nav_title")}</b><small>{t("workflow.workspace_nav_help")}</small></div>
         <nav className="workspace-nav" aria-label={t("workflow.workspace_nav_title")}>
-          <button className={view === 'overview' ? 'active' : ''} onClick={() => selectView('overview')}><i>01</i><span><b>{t("workflow.nav_overview")}</b><small>{t("workflow.nav_overview_help")}</small></span></button>
-          <button className={view === 'research' ? 'active' : ''} onClick={() => selectView('research')}><i>02</i><span><b>{t("workflow.nav_research")}</b><small>{t("workflow.nav_research_help")}</small></span></button>
-          <button className={view === 'generation' ? 'active' : ''} onClick={() => selectView('generation')}><i>03</i><span><b>{t("workflow.nav_generation")}</b><small>{t("workflow.nav_generation_help")}</small></span></button>
-          <button className={view === 'laffat' ? 'active' : ''} onClick={() => selectView('laffat')}><i>04</i><span><b>{t("workflow.nav_laffat")}</b><small>{t("workflow.nav_laffat_help")}</small></span></button>
-          <button className={view === 'sakkas' ? 'active' : ''} onClick={() => selectView('sakkas')}><i>05</i><span><b>{t("workflow.nav_sakkas")}</b><small>{t("workflow.nav_sakkas_help")}</small></span></button>
-          <button className={view === 'renders' ? 'active' : ''} onClick={() => selectView('renders')}><i>06</i><span><b>{t("workflow.nav_renders")}</b><small>{t("workflow.nav_renders_help")}</small></span></button>
-          <button className={view === 'settings' ? 'active' : ''} onClick={() => selectView('settings')}><i>07</i><span><b>{t("workflow.nav_settings")}</b><small>{t("workflow.nav_settings_help")}</small></span></button>
+          {workspaceLinks.map(({section, label, description}, index) => (
+            <button key={section} type="button" aria-current={view === section ? 'page' : undefined} onClick={() => selectView(section)}>
+              <i aria-hidden="true">{String(index + 1).padStart(2, '0')}</i>
+              <span><b>{label}</b><small>{description}</small></span>
+            </button>
+          ))}
         </nav>
         <div className="sidebar-library-status"><span>{t("workflow.sidebar_library_status")}</span><b>{number.format(qualifiedLaffat.length)} / {number.format(effectiveVideoBatchTarget)}</b><small>{t("workflow.sidebar_library_status_help")}</small></div>
       </aside>
