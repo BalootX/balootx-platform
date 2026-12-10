@@ -2537,6 +2537,31 @@ def test_scheduled_slot_rejects_response_after_custody_close_crosses_deadlines(s
     assert "expiry" not in result
 
 
+def test_scheduled_slot_receiver_checks_cutoffs_after_history_teardown(slot_commit_job, monkeypatch):
+    job = slot_commit_job
+    code, prepared = job.execute()
+    assert (code, prepared["outcome"]) == (0, "PREPARED")
+    open_canonical = slot_sequencer.open_canonical
+    expired = False
+
+    @contextmanager
+    def expire_on_ledger_close(path, **kwargs):
+        nonlocal expired
+        with open_canonical(path, **kwargs) as stream:
+            yield stream
+        if path == job.ledger:
+            job.expire()
+            expired = True
+
+    monkeypatch.setattr(slot_sequencer, "open_canonical", expire_on_ledger_close)
+    code, rejected = job.execute("accept", received=prepared)
+    assert expired
+    assert (code, rejected["outcome"], rejected.get("reason"), rejected["submissionAttempts"]) == (
+        1, "UNKNOWN", "SLOT_PREPARATION_DEADLINE_EXCEEDED", 0,
+    )
+    assert "expiry" not in rejected
+
+
 @pytest.mark.parametrize("cutoff", ["boot", "utc", "both"])
 def test_scheduled_slot_receiver_refuses_delayed_prepared_response(slot_commit_job, cutoff):
     job = slot_commit_job
@@ -2594,17 +2619,22 @@ def test_scheduled_slot_receiver_checks_pinned_inputs_with_unchanged_ledger(slot
     assert not job.recovery.exists()
 
 
-@pytest.mark.parametrize("boundary", ["custody-close", "final-clock"])
-def test_scheduled_slot_receiver_rejects_ledger_change_at_return(slot_commit_job, monkeypatch, boundary):
+@pytest.mark.parametrize(("mode", "boundary"), [
+    ("new", "custody-close"), ("reuse", "custody-close"),
+    ("accept", "custody-close"), ("accept", "final-clock"),
+])
+def test_scheduled_slot_rejects_ledger_change_at_return(slot_commit_job, monkeypatch, mode, boundary):
     job = slot_commit_job
-    code, prepared = job.execute()
-    assert (code, prepared["outcome"]) == (0, "PREPARED")
+    prepared = None
+    if mode != "new":
+        code, prepared = job.execute()
+        assert (code, prepared["outcome"]) == (0, "PREPARED")
     advanced = False
 
     def advance_history():
         nonlocal advanced
         advanced = True
-        job.ledger.write_text(json.dumps({"records": [{"slotUtc": prepared["slotUtc"]}]}), encoding="utf-8")
+        job.ledger.write_text(json.dumps({"records": [{"slotUtc": shadow.utc_text(job.start)}]}), encoding="utf-8")
 
     if boundary == "custody-close":
         authority = job.authority.stat()
@@ -2631,9 +2661,9 @@ def test_scheduled_slot_receiver_rejects_ledger_change_at_return(slot_commit_job
 
         monkeypatch.setattr(shadow, "clock_sample", advance_after_final_sample)
 
-    code, rejected = job.execute("accept", received=prepared)
+    code, rejected = job.execute("accept" if mode == "accept" else "prepare", received=prepared)
     assert advanced
-    assert (code, rejected["outcome"], rejected["reason"], rejected["submissionAttempts"]) == (
+    assert (code, rejected["outcome"], rejected.get("reason"), rejected["submissionAttempts"]) == (
         1, "UNKNOWN", "CANONICAL_LEDGER_CHANGED_DURING_PLANNING", 0,
     )
     assert not job.recovery.exists()
@@ -2862,6 +2892,25 @@ def test_private_handoff_links_validated_inode_after_staging_name_changes(tmp_pa
     assert (published.st_dev, published.st_ino) == linked_inode
     assert sha256(target.read_bytes()).hexdigest() == digest
     assert json.loads(target.read_bytes()) == handoff
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="seal members are opened through Linux directory descriptors")
+@pytest.mark.parametrize("member_kind", ["fifo", "oversized"])
+def test_nightly_seal_rejects_unsafe_members_before_read(tmp_path, monkeypatch, member_kind):
+    member = tmp_path / "synthetic.bin"
+    if member_kind == "fifo":
+        os.mkfifo(member)
+    else:
+        monkeypatch.setattr(picker, "MAX_SEALED_MEMBER_BYTES", 16, raising=False)
+        member.write_bytes(b"x" * 17)
+    seal = f"{'a' * 64}  {member.name}\n".encode("ascii")
+
+    def reject_unchecked_hash(_path):
+        pytest.fail("seal attempted an unchecked member read")
+
+    monkeypatch.setattr(picker.notice, "_sha256", reject_unchecked_hash)
+    with pytest.raises(picker.PlanError, match="POOL_HASH_MISMATCH"):
+        picker.verified_seal(tmp_path, seal)
 
 
 @pytest.mark.parametrize("relationship", ["same", "nested-records", "nested-authority"])

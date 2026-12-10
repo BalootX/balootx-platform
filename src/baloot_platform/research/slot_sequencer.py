@@ -244,14 +244,15 @@ class PlanningFiles:
                 verify_snapshot()
 
 
-def open_canonical(path):
+def open_canonical(path, *, require_nofollow=False, buffering=-1):
     """Open a resolved file without following canonical-path symlinks where supported."""
     if (
         os.open not in os.supports_dir_fd
         or not hasattr(os, "O_NOFOLLOW")
         or not hasattr(os, "O_DIRECTORY")
     ):
-        return path.open("rb")
+        require(not require_nofollow, "SAFE_FILE_OPEN_UNAVAILABLE")
+        return path.open("rb", buffering=buffering)
 
     def open_relative(filename, flags):
         parts = Path(filename).parts
@@ -268,7 +269,7 @@ def open_canonical(path):
         finally:
             os.close(directory)
 
-    return open(path, "rb", opener=open_relative)
+    return open(path, "rb", buffering=buffering, opener=open_relative)
 
 
 def file_stamp(metadata):

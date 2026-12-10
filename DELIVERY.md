@@ -240,7 +240,7 @@ The [viewer-seat workflow](.github/workflows/viewer-seat-proof.yml) can run the 
 
 ### Scheduled shadow slot preparation
 
-The [UTC schedule](scripts/nightly-shadow-schedule.json) in the deployed Git revision owns each start and deadline. Use the dated sealed pick, its pool, the matching `PASS` shadow day and the SHA-256 digests from their trusted handoffs. Keep the inputs read-only.
+The [UTC schedule](scripts/nightly-shadow-schedule.json) in the deployed Git revision owns each start and deadline. Use the dated sealed pick, its pool, the matching `PASS` shadow day and the SHA-256 digests from their trusted handoffs. Keep the inputs read-only. Seal verification requires regular files opened without following symlinks. It reads at most the opened file size plus one byte, subject to the [member and manifest size limits](scripts/pick_nightly_candidates.py).
 
 ```sh
 python -B -m scripts.build_nightly_shadow_day \
@@ -260,7 +260,7 @@ A clip must pass at least one sealed combination for the exact slot and pass the
 
 The first invocation for a slot syncs its admission with the deployed schedule digest, the boot ID and the deadline projected onto Linux `CLOCK_BOOTTIME`, which counts suspend time. Live preparation and reuse require both that deadline and a fresh bounded UTC sample to be before the cutoff. Every possible elapsed time within the clock brackets must agree within the schedule's bound. An uncertain clock comparison or a changed boot holds live preparation. Each live check verifies fresh canonical history under the sealed pick's locations identity and resolved locator.
 
-The command syncs the receipt, binding and completion frame before recording a verified result in `SLOT_AUTHORITY`. It links the synced custody file from its open descriptor. Preparation, reuse and acceptance recheck the cutoff after closing their directories. A `PREPARED` response includes the complete committed receipt and gives the boot identity, boot deadline and UTC cutoff in `expiry`. Pass the original JSON response to the acceptance command on standard input with the same canonical ledger and pinned gate inputs. Acceptance matches the response to the protected receipt and admission, binds the active gate, policy and caption pool digests to the receipt, and rechecks the ledger and both cutoffs after closing the custody directories.
+The command syncs the receipt, binding and completion frame before recording a verified result in `SLOT_AUTHORITY`. It links the synced custody file from its open descriptor. Preparation, reuse and acceptance rehash the pinned ledger after closing the custody directories, then check both cutoffs after releasing the input snapshot. A `PREPARED` response includes the complete committed receipt and gives the boot identity, boot deadline and UTC cutoff in `expiry`. Pass the original JSON response to the acceptance command on standard input with the same canonical ledger and pinned gate inputs. Acceptance matches the response to the protected receipt and admission and binds the active gate, policy and caption pool digests to the receipt.
 
 ```sh
 python -B -m scripts.build_nightly_shadow_day --accept-prepared \

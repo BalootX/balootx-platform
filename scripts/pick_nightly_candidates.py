@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from errno import EEXIST, ENOTEMPTY
 from hashlib import sha256
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+from stat import S_ISREG
 import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -19,8 +21,10 @@ from baloot_platform.research.lesson_tags import PublicPlayMechanism
 from baloot_platform.research.slot_sequencer import (
     PlanError,
     SLOT_COUNT,
+    file_stamp,
     load_gate,
     load_portable_gate,
+    open_canonical,
     pinned_bytes,
     require,
     simulated_post,
@@ -43,6 +47,8 @@ PUBLIC_HOST = "github.com"
 PUBLIC_REPO = "BalootX/balootx-platform"
 SEAL = "SHA256SUMS.txt"
 INDEX = "candidate-index.json"
+MAX_SEALED_MEMBER_BYTES = 256 * 1024 * 1024
+MAX_SEALED_MANIFEST_BYTES = 16 * 1024 * 1024
 PUBLIC_SOURCE = "public-source.json"
 PICKS = 2 * SLOT_COUNT
 MAXIMUM_POOL_AGE = timedelta(hours=36)
@@ -229,7 +235,29 @@ def verify_public_source(path, index, seal, now):
     )
 
 
+@contextmanager
+def open_sealed_member(path, reason, maximum_bytes):
+    try:
+        with open_canonical(path, require_nofollow=True, buffering=0) as source:
+            info = os.fstat(source.fileno())
+            require(S_ISREG(info.st_mode) and 0 <= info.st_size <= maximum_bytes, reason)
+            yield source, info.st_size
+            require(file_stamp(os.fstat(source.fileno())) == file_stamp(info)
+                    == file_stamp(path.stat(follow_symlinks=False)), reason)
+    except OSError as error:
+        raise PlanError(reason) from error
+
+
+def read_sealed_manifest(directory, name, reason, expected=None):
+    with open_sealed_member(directory.resolve(strict=True) / name, reason, MAX_SEALED_MANIFEST_BYTES) as (source, size):
+        raw = source.read(size + 1)
+        require(len(raw) == size and (expected is None or sha256(raw).hexdigest() == expected), reason)
+    return raw
+
+
 def verified_seal(directory, seal):
+    directory = directory.resolve(strict=True)
+    require(len(seal) <= MAX_SEALED_MANIFEST_BYTES, "INVALID_POOL_SEAL")
     paths = {}
     for line in seal.decode("ascii").splitlines():
         digest, path = line.split("  ", 1)
@@ -245,14 +273,15 @@ def verified_seal(directory, seal):
             and path != SEAL,
             "INVALID_POOL_SEAL",
         )
-        member = directory / path
-        require(
-            member.resolve().is_relative_to(directory.resolve()), "INVALID_POOL_PATH"
-        )
-        require(
-            not member.is_symlink() and notice._sha256(member) == digest,
-            "POOL_HASH_MISMATCH",
-        )
+        reason = "POOL_HASH_MISMATCH"
+        hashed = sha256()
+        with open_sealed_member(directory / path, reason, MAX_SEALED_MEMBER_BYTES) as (source, remaining):
+            while remaining:
+                block = source.read(min(remaining, 1024 * 1024))
+                require(block, reason)
+                hashed.update(block)
+                remaining -= len(block)
+            require(not source.read(1) and hashed.hexdigest() == digest, reason)
         paths[path] = digest
     require(
         paths.keys()
@@ -267,9 +296,10 @@ def verified_seal(directory, seal):
 
 
 def verified_pool(directory, run=None):
-    seal = (directory / SEAL).read_bytes()
-    require(INDEX in verified_seal(directory, seal), "POOL_SEAL_COVERAGE_MISMATCH")
-    index = json.loads((directory / INDEX).read_bytes())
+    seal = read_sealed_manifest(directory, SEAL, "INVALID_POOL_SEAL")
+    paths = verified_seal(directory, seal)
+    require(INDEX in paths, "POOL_SEAL_COVERAGE_MISMATCH")
+    index = json.loads(read_sealed_manifest(directory, INDEX, "POOL_HASH_MISMATCH", paths[INDEX]))
     require(
         index["schemaVersion"] == 1
         and index["status"] == "NEVER_POST"
