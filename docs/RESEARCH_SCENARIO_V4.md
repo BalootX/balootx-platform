@@ -137,26 +137,18 @@ When the private picker cannot alternate mechanisms or keep distinct reserves,
 counts. Its one-based stop slot is null when all picks completed and the
 reserve check failed. Only recognized public mechanism labels appear by name.
 
-#### Public pool pickup
-
-For a successful scheduled run or an approved dispatch, the pool's producing
-commit must equal the live protected `main` head observed after download.
-A different SHA holds with `PUBLIC_POOL_NOT_CURRENT_MAIN`. Pickup reports a
-source history diagnostic by checking each parent-to-child change in the local
-checkout. Missing, shallow, nonlinear or divergent history cannot establish
-which inputs changed. The diagnostic treats changed paths as producing inputs
-by default. The reviewed `nightlyExcludedPaths` match literal files, directory
-contents or a single-directory filename pattern. Additions, renames and
-`.gitattributes` at any depth stay in scope.
+#### Hosted producer checkout
 
 The nightly jobs capture the verified commit and tree, then remove the reviewed
-exclusions and the Git object store before running builds and producers. The
-original commit and tree bind the seal. Hosted preflight checks that producer
-entry points, their imports and literal workflow test targets remain available.
-Manual render and manual pool source verification use the separate
-`excludedPaths` policy.
-[Pickup policy](../scripts/render-kickoff.json)
+`nightlyExcludedPaths` and the Git object store before running builds and
+producers. The exclusions match literal files, directory contents or a
+single-directory filename pattern. Checkout attributes stay available at every
+depth. The original commit and tree bind the seal.
 
-`public-source.json` records the run, observed main commit and tree, and pool
-seal digest. The offline picker checks the sealed pool against that commit and
-tree and applies the 36-hour pool limit.
+Hosted preflight checks that producer entry points, their imports and literal
+workflow test targets remain available. Manual render and manual pool source
+verification use the separate `excludedPaths` policy.
+[Projection policy](../scripts/render-kickoff.json)
+
+For a successful scheduled run or an approved dispatch, pickup still requires
+the producing commit to equal the observed protected `main` head.

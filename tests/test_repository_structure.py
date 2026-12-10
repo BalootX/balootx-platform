@@ -222,6 +222,12 @@ def test_nightly_workflow_retains_executed_paths_and_projects_producers(root):
                 index for index, step in enumerate(steps)
                 if "project_nightly_checkout(" in step.get("run", "")
             )
+            checkout, = [
+                index for index, step in enumerate(steps)
+                if step.get("uses", "").startswith("actions/checkout@")
+            ]
+            assert checkout < projection
+            assert 'os.environ["GITHUB_SHA"]' in steps[projection]["run"]
             for index, step in enumerate(steps):
                 run = step.get("run", "")
                 working_directory = step.get("working-directory", ".").removeprefix("./")
@@ -232,32 +238,34 @@ def test_nightly_workflow_retains_executed_paths_and_projects_producers(root):
                     assert paths, f"Declare test targets literally in {workflow}:{name}"
                 if paths or any(command in run for command in ("pip install .", "npm ci", "cmake ", "scripts/")):
                     assert index >= projection, f"Project the checkout before {workflow}:{name} consumes it"
+                if "scripts/nightly_candidates.py" in run:
+                    assert '--source "$GITHUB_SHA" --source-tree "$' in run
+                if "scripts/viewer_seat_proof.py" in run:
+                    assert '--projected-source "$GITHUB_SHA"' in run
                 assert not [
                     path for path in (working_directory, *(path.removeprefix("./") for path in paths))
                     if render_kickoff.source_path_is_excluded(path, exclusions)
                 ], (workflow, name)
 
 
-@pytest.mark.parametrize(("change", "path", "excluded"), [
-    ("M", "DESIGN.md", True),
-    ("M", "src/baloot_platform/service/foundry_dashboard/e2e/foundry_ortools_operator.spec.ts", True),
-    ("M", "tests/test_research_scenario_v4.py", True),
-    ("M", "src/baloot_platform/service/foundry_dashboard/.gitattributes", False),
-    ("M", ".gitattributes", False),
-    ("M", "src/.gitattributes", False),
-    ("M", "tests/.gitattributes", False),
-    ("D", "native/tests/native_tests.cpp", False),
-    ("M", "assets/audio/voice_packs/ar_sa_baloot_v2_smooth/manifest.json", False),
-    ("M", "docs/nightly_defaults.json", False),
-    ("M", "tests/fixtures/nightly-input.json", False),
-    ("M", "scripts/render-kickoff.json", False),
-    ("T", "DESIGN.md", False),
-    ("A", "tests/test_new_input.py", False),
-    ("A", "new-producer-input.json", False),
+@pytest.mark.parametrize(("path", "excluded"), [
+    ("DESIGN.md", True),
+    ("src/baloot_platform/service/foundry_dashboard/e2e/foundry_ortools_operator.spec.ts", True),
+    ("tests/test_research_scenario_v4.py", True),
+    ("src/baloot_platform/service/foundry_dashboard/.gitattributes", False),
+    (".gitattributes", False),
+    ("src/.gitattributes", False),
+    ("tests/.gitattributes", False),
+    ("native/tests/native_tests.cpp", False),
+    ("assets/audio/voice_packs/ar_sa_baloot_v2_smooth/manifest.json", False),
+    ("docs/nightly_defaults.json", False),
+    ("tests/fixtures/nightly-input.json", False),
+    ("scripts/render-kickoff.json", False),
+    ("new-producer-input.json", False),
 ])
-def test_nightly_pickup_exclusions_are_explicit(change, path, excluded):
+def test_nightly_projection_exclusions_are_explicit(path, excluded):
     paths = render_kickoff.load_policy()["nightlyExcludedPaths"]
-    assert render_kickoff.nightly_change_is_excluded(change, [path], paths) is excluded
+    assert render_kickoff.source_path_is_excluded(path, paths) is excluded
 
 
 def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypatch):
@@ -305,7 +313,7 @@ def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypat
         for target in targets:
             if readable:
                 assert target.read_text(encoding="utf-8") == "{}"
-                assert not render_kickoff.nightly_change_is_excluded("M", [target.as_posix()], exclusions)
+                assert not render_kickoff.source_path_is_excluded(target.as_posix(), exclusions)
             else:
                 with pytest.raises(FileNotFoundError):
                     target.read_text(encoding="utf-8")

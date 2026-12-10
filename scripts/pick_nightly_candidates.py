@@ -10,7 +10,6 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from urllib.parse import urlsplit, urlunsplit
@@ -109,7 +108,7 @@ def download_run_artifact(repo, output, run_id):
     )
 
 
-def require_approved_dispatch(run, *, run_id, actor_id):
+def require_approved_dispatch(run, *, run_id, actor_id, main):
     require(
         isinstance(run, dict) and type(run.get("id")) is int and run["id"] == run_id,
         "PUBLIC_POOL_DISPATCH_SOURCE_INVALID",
@@ -127,10 +126,10 @@ def require_approved_dispatch(run, *, run_id, actor_id):
     require(
         run.get("event") == "workflow_dispatch"
         and run.get("path") == f".github/workflows/{WORKFLOW}"
-        and run.get("head_branch") == "main"
-        and valid_source_sha(run.get("head_sha")),
+        and run.get("head_branch") == "main",
         "PUBLIC_POOL_DISPATCH_SOURCE_INVALID",
     )
+    require(run.get("head_sha") == main, "PUBLIC_POOL_NOT_CURRENT_MAIN")
     require(
         run.get("status") == "completed" and run.get("conclusion") == "success",
         "PUBLIC_POOL_DISPATCH_UNSUCCESSFUL",
@@ -140,9 +139,10 @@ def require_approved_dispatch(run, *, run_id, actor_id):
 def download_dispatch_pool(repo, output, run_id, policy, now):
     endpoint = f"repos/{PUBLIC_REPO}/actions/runs/{run_id}"
     run = json.loads(gh("api", "--hostname", PUBLIC_HOST, endpoint))
+    main = render_kickoff.public_main_head(policy)
     actor_id = policy.get("nightlyDispatchActorId")
     require(type(actor_id) is int and actor_id > 0, "PUBLIC_POOL_DISPATCH_ACTOR_UNCONFIGURED")
-    require_approved_dispatch(run, run_id=run_id, actor_id=actor_id)
+    require_approved_dispatch(run, run_id=run_id, actor_id=actor_id, main=main)
     created = run["created_at"]
     require(
         timedelta() <= now - datetime.fromisoformat(created) <= MAXIMUM_POOL_AGE,
@@ -150,60 +150,12 @@ def download_dispatch_pool(repo, output, run_id, policy, now):
     )
     download_run_artifact(repo, output, run_id)
     current = json.loads(gh("api", "--hostname", PUBLIC_HOST, endpoint))
-    require_approved_dispatch(current, run_id=run_id, actor_id=actor_id)
+    require_approved_dispatch(current, run_id=run_id, actor_id=actor_id, main=main)
     require(
-        (current["run_attempt"], current["created_at"], current["head_sha"])
-        == (run["run_attempt"], created, run["head_sha"]),
+        (current["run_attempt"], current["created_at"]) == (run["run_attempt"], created),
         "PUBLIC_POOL_DISPATCH_CHANGED",
     )
     return {"databaseId": run_id, "headSha": run["head_sha"], "createdAt": created}
-
-
-def valid_source_sha(value):
-    return isinstance(value, str) and render_kickoff.SOURCE_SHA.fullmatch(value) is not None
-
-
-def public_pool_history(checkout, source, main, policy):
-    """Classify a stale run using each parent-to-child change in protected main."""
-    if not valid_source_sha(source) or not valid_source_sha(main):
-        return "UNAVAILABLE"
-
-    def git(*args):
-        return render_kickoff.git(checkout, *args, timeout=policy["gitTimeoutSeconds"]["local"])
-
-    try:
-        if git("rev-parse", "--is-shallow-repository") != "false":
-            return "UNAVAILABLE"
-        history = git("rev-list", "--reverse", "--parents", f"{source}..{main}").splitlines()
-        parent = source
-        for row in history:
-            commits = row.split()
-            if len(commits) != 2 or commits[1] != parent or not valid_source_sha(commits[0]):
-                return "NONLINEAR_OR_NOT_ANCESTOR"
-            parent = commits[0]
-        if parent != main:
-            return "NONLINEAR_OR_NOT_ANCESTOR"
-
-        producing_paths_changed = False
-        for row in history:
-            child, parent = row.split()
-            changes = git(
-                "diff-tree", "-r", "--no-commit-id", "--name-status", "-z", "--no-renames",
-                "--no-relative", "--ignore-submodules=none", parent, child, "--",
-            )
-            if not changes:
-                continue
-            fields = changes.removesuffix("\0").split("\0")
-            if not changes.endswith("\0") or len(fields) % 2:
-                return "UNAVAILABLE"
-            for change, name in zip(fields[::2], fields[1::2], strict=True):
-                if not all(part not in {"", ".", ".."} for part in name.split("/")):
-                    return "UNAVAILABLE"
-                if not render_kickoff.nightly_change_is_excluded(change, [name], policy["nightlyExcludedPaths"]):
-                    producing_paths_changed = True
-    except ValueError:
-        return "UNAVAILABLE"
-    return "PRODUCING_PATH_CHANGED" if producing_paths_changed else "REVIEWED_EXCLUSIONS_ONLY"
 
 
 def fetch_public_pool(output, *, dispatch_run_id=None):
@@ -229,12 +181,7 @@ def fetch_public_pool(output, *, dispatch_run_id=None):
             run = download_dispatch_pool(repo, pool, dispatch_run_id, policy, now)
         main = render_kickoff.public_main_head(policy)
         checked_at = datetime.now(UTC)
-        source = run.get("headSha")
-        if source != main:
-            raise PlanError(
-                "PUBLIC_POOL_NOT_CURRENT_MAIN",
-                public_source_history=public_pool_history(checkout, source, main, policy),
-            )
+        require(run["headSha"] == main, "PUBLIC_POOL_NOT_CURRENT_MAIN")
         timeout = policy["gitTimeoutSeconds"]["local"]
         try:
             tree = render_kickoff.git(checkout, "rev-parse", "--verify", f"{main}^{{tree}}", timeout=timeout)
@@ -244,28 +191,27 @@ def fetch_public_pool(output, *, dispatch_run_id=None):
             render_kickoff.verify_public_authority(checkout, main, Path(__file__).resolve(), timeout=timeout)
         except ValueError as exc:
             raise PlanError("PUBLIC_POOL_PICKUP_AUTHORITY_STALE") from exc
-        record = {
+        write_handoff(bundle / PUBLIC_SOURCE, {
             "runId": run["databaseId"],
             "runCreatedAt": run["createdAt"],
             "mainHead": main,
             "mainTree": tree,
             "checkedAt": checked_at.isoformat(timespec="seconds"),
             "poolSealSha256": sha256((pool / SEAL).read_bytes()).hexdigest(),
-        }
-        write_handoff(bundle / PUBLIC_SOURCE, record)
+        })
         bundle.rename(output)
 
 
 def verify_public_source(path, index, seal, now):
     record = render_kickoff.read_object(path, "public pool source record")
     require(
-        record.keys() == {"runId", "runCreatedAt", "mainHead", "mainTree", "checkedAt", "poolSealSha256"},
-        "PUBLIC_POOL_SOURCE_RECORD_INVALID",
-    )
-    require(
-        type(record["runId"]) is int
+        record.keys() == {"runId", "runCreatedAt", "mainHead", "mainTree", "checkedAt", "poolSealSha256"}
+        and type(record["runId"]) is int
         and type(index["runId"]) is int
-        and all(valid_source_sha(record[key]) for key in ("mainHead", "mainTree")),
+        and all(
+            isinstance(record[key], str) and render_kickoff.SOURCE_SHA.fullmatch(record[key])
+            for key in ("mainHead", "mainTree")
+        ),
         "PUBLIC_POOL_SOURCE_RECORD_INVALID",
     )
     require(
@@ -961,8 +907,6 @@ def main():
             gate, bound_inputs = load_nightly_gate(args)
             prepare(args, gate, bound_inputs=bound_inputs)
     except PlanError as error:
-        if history := error.details.get("public_source_history"):
-            print(f"PUBLIC_POOL_SOURCE_HISTORY {history}", file=sys.stderr)
         if counts := error.details.get("selection_counts"):
             receipt = json.dumps(counts, sort_keys=True, separators=(",", ":"))
             print(f"NIGHTLY_PICK_HOLD_COUNTS {receipt}")

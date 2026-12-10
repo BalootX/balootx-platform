@@ -62,12 +62,6 @@ def source_path_is_excluded(name: str, paths: list[str]) -> bool:
     )
 
 
-def nightly_change_is_excluded(change: str, names: list[str], paths: list[str]) -> bool:
-    return bool(names) and change in ("M", "D") and all(
-        source_path_is_excluded(name, paths) for name in names
-    )
-
-
 def verify_worker_build(
     receipt_path: Path, source_head: str, source_tree: str, image_id: str
 ) -> str:
