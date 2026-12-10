@@ -852,7 +852,8 @@ def test_commit_screen_workflow_contract(root):
     assert set(shared["jobs"]) == {"screen"}
     job = shared["jobs"]["screen"]
     assert job["concurrency"] == {
-        "group": "balootx-commit-screen-${{ github.event_name == 'push' && "
+        "group": "balootx-commit-screen-${{ github.event_name == 'pull_request' && "
+        "format('pr-{0}-{1}', github.run_id, github.run_attempt) || github.event_name == 'push' && "
         "github.ref == 'refs/heads/main' && 'main' || github.event_name }}",
         "queue": "max",
     }
@@ -972,10 +973,12 @@ def test_hosted_ci_contract(root):
         if job in ci_scope.TEST_SETUP:
             predicate += " || needs.plan.outputs.tests != '[]'"
         assert jobs[job]["if"] == predicate
-    gate_step, nightly_receipt = jobs["ci-gate"]["steps"][-2:]
+    gate_step, cancellation_step, nightly_receipt = jobs["ci-gate"]["steps"][-3:]
     assert gate_step["id"] == "validate-results"
     assert gate_step["env"] == {"CI_RESULTS": "${{ toJSON(needs) }}"}
     assert gate_step["run"] == "python3 -P scripts/ci_scope.py gate"
+    assert cancellation_step["if"] == "${{ github.event_name == 'pull_request' && cancelled() }}"
+    assert cancellation_step["run"].strip().endswith("\nexit 1")
     assert nightly_receipt["if"] == (
         "${{ !cancelled() && github.event_name == 'schedule' && steps.validate-results.outcome != 'skipped' }}"
     )
@@ -3956,7 +3959,10 @@ def test_file_receipts_reject_unexpected_skip_xfail_and_xpass(phase):
         isolated.validate_execution(receipt, allowed)
 
 
-PROTECTED_HOSTED_PREFIX = (
+PR_ATTEMPT_PREFIX = (
+    "${{ github.event_name == 'pull_request' && format('pr-{0}-{1}-', github.run_id, github.run_attempt) || '' }}"
+)
+HOSTED_GROUP_PREFIX = (
     "balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || "
     "github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}"
 )
@@ -3971,12 +3977,13 @@ FIXED_HOSTED_GROUPS = {
 def planned_hosted_slot(job_id, job):
     group = job["concurrency"]["group"]
     if job_id in FIXED_HOSTED_GROUPS:
-        assert group == f"{PROTECTED_HOSTED_PREFIX}{FIXED_HOSTED_GROUPS[job_id]}", job_id
+        attempt = "" if job_id == "dev-runtime" else PR_ATTEMPT_PREFIX
+        assert group == f"{attempt}{HOSTED_GROUP_PREFIX}{FIXED_HOSTED_GROUPS[job_id]}", job_id
         return "fixed"
 
     needs = job["needs"]
     assert needs == "plan" or isinstance(needs, list) and "plan" in needs, job_id
-    prefix = PLANNED_HOSTED_PREFIX + PLANNED_HOSTED_SLOT
+    prefix = PR_ATTEMPT_PREFIX + PLANNED_HOSTED_PREFIX + PLANNED_HOSTED_SLOT
     if "matrix" not in job.get("strategy", {}):
         assert group == prefix + f".single['{job_id}'] }}}}", (job_id, group)
         return "single"
@@ -4000,7 +4007,7 @@ def test_hosted_workflows_give_main_and_merge_groups_four_separate_heavy_slots(r
             continue
         jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
         if workflow.name == "ci.yml":
-            assert jobs["plan"]["outputs"]["hosted-group-prefix"] == PROTECTED_HOSTED_PREFIX
+            assert jobs["plan"]["outputs"]["hosted-group-prefix"] == HOSTED_GROUP_PREFIX
         for job_id, job in jobs.items():
             if "uses" in job:
                 assert job["uses"] in local_workflows
@@ -4039,8 +4046,12 @@ def test_ci_gating_jobs_have_disjoint_hosted_groups(root):
 
     for event in workflow[True]:  # PyYAML loads `on` as True.
         family = {"push": "main-", "merge_group": "merge-"}.get(event, "")
-        prefix = f"balootx-hosted-{family}"
-        groups = {job_id: group.replace(PROTECTED_HOSTED_PREFIX, prefix) for job_id, group in gates.items()}
+        attempt = "pr-123-1-" if event == "pull_request" else ""
+        prefix = f"{attempt}balootx-hosted-{family}"
+        groups = {
+            job_id: group.replace(PR_ATTEMPT_PREFIX + HOSTED_GROUP_PREFIX, prefix)
+            for job_id, group in gates.items()
+        }
         for job_id, group in groups.items():
             assert "${{" not in group, f"{job_id} has an unrecognized concurrency expression: {group}"
 
@@ -4055,6 +4066,19 @@ def test_ci_gating_jobs_have_disjoint_hosted_groups(root):
             ]}
             collisions = {job_id: group for job_id, group in groups.items() if group in heavy_groups}
             assert not collisions, f"{event}, PR slot count {setting}: gating jobs share heavy groups {collisions}"
+
+
+def test_pr_hosted_groups_use_the_current_attempt_even_when_plan_is_reused(root):
+    workflow_dir = root / ".github/workflows"
+    jobs = yaml.safe_load((workflow_dir / "ci.yml").read_bytes())["jobs"]
+    # A failed-jobs rerun can reuse plan outputs from the old attempt.
+    assert "github.run_attempt" not in jobs["plan"]["outputs"]["hosted-group-prefix"]
+    for job_id, job in jobs.items():
+        if job_id != "dev-runtime" and "uses" not in job:
+            assert job["concurrency"]["group"].startswith(PR_ATTEMPT_PREFIX), job_id
+
+    screen = yaml.safe_load((workflow_dir / "commit-screen.yml").read_bytes())["jobs"]["screen"]
+    assert "format('pr-{0}-{1}', github.run_id, github.run_attempt)" in screen["concurrency"]["group"]
 
 
 @pytest.mark.parametrize("count", [1, 5, 10])
