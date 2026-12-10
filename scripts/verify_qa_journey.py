@@ -2,10 +2,14 @@
 
 from collections import defaultdict
 from glob import glob
+from io import SEEK_CUR, SEEK_END
 import json
 from pathlib import Path
+from struct import error as StructError, unpack_from
 import sys
+from typing import BinaryIO
 from xml.etree import ElementTree
+from zlib import crc32
 
 
 GO_PACKAGE = "github.com/example/baloot-platform-sdk-go"
@@ -23,10 +27,15 @@ FOUNDRY_TEST = (
     "ACC-19 exact request and disclosed alternative › "
     "the disclosed target-wins-trick-6 alternative diagnoses its first result"
 )
-FOUNDRY_SCREENSHOTS = {
-    f"alternate-first-result-{view}.png" for view in ("estimate", "terminal-run", "terminal-result")
+FOUNDRY_SCREENSHOT_PAIRS = {
+    f"alternate-first-result-{view}.png": f"alternate-first-result-{view}-state.png"
+    for view in ("estimate", "terminal-run", "terminal-result")
 }
+FOUNDRY_SCREENSHOTS = set(FOUNDRY_SCREENSHOT_PAIRS) | set(FOUNDRY_SCREENSHOT_PAIRS.values())
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# The largest observed full-page capture is about 35 megapixels.
+MAX_SCREENSHOT_PIXELS = 48_000_000
+MAX_SCREENSHOT_BYTES = 64 * 1024 * 1024
 
 
 def verify_go(receipt: Path) -> None:
@@ -53,6 +62,72 @@ def _passed_count(group: ElementTree.Element, count: int) -> bool:
     return group.get("tests") == str(count) and all(group.get(field) == "0" for field in ("skipped", "errors", "failures"))
 
 
+def _verify_png_structure(image: BinaryIO, filename: str) -> None:
+    size = image.seek(0, SEEK_END)
+    image.seek(0)
+    if size > MAX_SCREENSHOT_BYTES:
+        raise ValueError(f"Foundry screenshot exceeds the {MAX_SCREENSHOT_BYTES}-byte PNG limit: {filename}")
+    if image.read(len(PNG_SIGNATURE)) != PNG_SIGNATURE:
+        raise ValueError(f"Foundry screenshot is not a PNG: {filename}")
+    # IHDR is the first chunk: 8 bytes of framing, 13 bytes of data and 4 bytes of CRC.
+    header = image.read(25)
+    if len(header) != 25:
+        raise ValueError(f"Foundry screenshot is missing a complete PNG IHDR: {filename}")
+    length, chunk, width, height = unpack_from(">I4sII", header)
+    if length != 13 or chunk != b"IHDR":
+        raise ValueError(f"Foundry screenshot has an invalid PNG IHDR: {filename}")
+    if width == 0 or height == 0:
+        raise ValueError(f"Foundry screenshot must have non-zero PNG dimensions: {filename}")
+    if width * height > MAX_SCREENSHOT_PIXELS:
+        raise ValueError(f"Foundry screenshot exceeds the {MAX_SCREENSHOT_PIXELS}-pixel PNG limit: {filename}")
+
+    has_image_data = False
+    while True:
+        header = image.read(8)
+        if not header:
+            raise ValueError(f"Foundry screenshot is missing PNG IEND: {filename}")
+        if len(header) != 8:
+            raise ValueError(f"Foundry screenshot has a truncated PNG chunk header: {filename}")
+        length, chunk = unpack_from(">I4s", header)
+        if not chunk.isalpha():
+            raise ValueError(f"Foundry screenshot has an invalid PNG chunk type: {filename}")
+        if chunk == b"IHDR":
+            raise ValueError(f"Foundry screenshot has a repeated PNG IHDR: {filename}")
+        if chunk == b"acTL":
+            raise ValueError(f"Foundry screenshot must be a static PNG: {filename}")
+        if chunk == b"IEND":
+            # Pillow's verification stops at the IEND header.
+            if length != 0 or image.read(4) != crc32(chunk).to_bytes(4, "big") or image.tell() != size:
+                raise ValueError(f"Foundry screenshot has an invalid PNG IEND: {filename}")
+            if not has_image_data:
+                raise ValueError(f"Foundry screenshot is missing PNG IDAT data: {filename}")
+            return
+        if image.seek(length + 4, SEEK_CUR) > size:
+            raise ValueError(f"Foundry screenshot has a truncated PNG chunk: {filename}")
+        if chunk == b"IDAT" and length > 0:
+            has_image_data = True
+
+
+def _png_height(path: Path) -> int:
+    # The standalone Go SDK check imports this module without package dependencies.
+    from PIL import Image, ImageFile
+
+    if ImageFile.LOAD_TRUNCATED_IMAGES:
+        raise ValueError("Foundry PNG verification requires strict Pillow decoding")
+    with path.open("rb") as image:
+        _verify_png_structure(image, path.name)
+        try:
+            image.seek(0)
+            with Image.open(image, formats=("PNG",)) as png:
+                png.verify()
+            image.seek(0)
+            with Image.open(image, formats=("PNG",)) as png:
+                png.load()
+                return png.height
+        except (OSError, SyntaxError, ValueError, StructError, Image.DecompressionBombError) as error:
+            raise ValueError(f"Foundry cannot decode PNG screenshot: {path.name}") from error
+
+
 def verify_foundry(receipt: Path, screenshot_glob: str) -> None:
     report = ElementTree.parse(receipt).getroot()
     suites = report.findall("testsuite")
@@ -71,17 +146,21 @@ def verify_foundry(receipt: Path, screenshot_glob: str) -> None:
             raise ValueError("Foundry receipt requires the named journey in each browser project")
 
     screenshots = [Path(path) for path in glob(screenshot_glob)]
-    if len(screenshots) != len(FOUNDRY_PROJECTS) * len(FOUNDRY_SCREENSHOTS):
-        raise ValueError("Foundry requires three screenshots per browser project")
+    expected_count = len(FOUNDRY_PROJECTS) * len(FOUNDRY_SCREENSHOTS)
+    if len(screenshots) != expected_count:
+        raise ValueError(f"Foundry requires {expected_count} screenshots across its browser projects, found {len(screenshots)}")
     for project in sorted(FOUNDRY_PROJECTS):
         views = [path for path in screenshots if path.parent.name.endswith(f"-{project}")]
         if ({path.name for path in views} != FOUNDRY_SCREENSHOTS
                 or len({path.parent for path in views}) != 1):
             raise ValueError(f"Foundry screenshot set differs for {project}")
-    for path in screenshots:
-        with path.open("rb") as image:
-            if image.read(len(PNG_SIGNATURE)) != PNG_SIGNATURE or not image.read(1):
-                raise ValueError(f"Foundry screenshot is not a PNG: {path.name}")
+        heights = {path.name: _png_height(path) for path in views}
+        for full_page, state in FOUNDRY_SCREENSHOT_PAIRS.items():
+            if heights[state] >= heights[full_page]:
+                raise ValueError(
+                    f"Foundry {project} state screenshot {state} ({heights[state]}px) must be shorter "
+                    f"than {full_page} ({heights[full_page]}px)"
+                )
 
 
 if __name__ == "__main__":
