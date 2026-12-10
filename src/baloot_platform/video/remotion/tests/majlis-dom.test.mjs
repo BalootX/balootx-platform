@@ -334,6 +334,8 @@ test("reveal: choice badge, name pills and the raised card keep a 12 px gap at e
     .slice(1).map(Number);
   const northPillTop = Math.max(safeTop + fanInset, hudTop + fanHudOffset)
     + Number(rule(".canvas").match(/--north-row-top: calc\(var\(--north-fan-top\) \+ (\d+)px\)/)[1]);
+  const sideRowTop = px(".canvas", "--side-fan-top")
+    + Number(rule(".row-west,\n.row-east").match(/top: calc\(var\(--side-fan-top\) \+ (\d+)px\)/)[1]);
   const laneHeight = px(".lane-south", "grid-template-rows");
   const laneTopOffset = Number(rule(".lane-south").match(/top: calc\(var\(--viewer-reveal-bottom\) - (\d+)px\)/)[1]);
   const revealShift = px(".canvas", "--reveal-center-shift");
@@ -384,7 +386,6 @@ test("reveal: choice badge, name pills and the raised card keep a 12 px gap at e
       const revealPillWidth = Math.min(pillW, 2 * (W - sideInset - sideRowWidth - revealCenter - laneGap - badgeW - MIN_GAP));
       const southPill = box(revealCenter - revealPillWidth / 2, laneBottom - southPillOffset, revealPillWidth, seatHeight);
       const badge = box(southPill.x1 + laneGap, laneBottom - laneTopOffset + laneHeight - badgeH, badgeW, badgeH);
-      const sideRowTop = px(".row-west,\n.row-east", "top");
       const sidePillWidth = Math.min(sideRowWidth, pillW);
       const sidePillHeight = Math.max(seatHeight, Math.ceil(nameWidth / (sideRowWidth - seatChrome)) * 36 + 16);
       const pills = {
