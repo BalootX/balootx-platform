@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -31,6 +32,29 @@ def test_parent_checkpoint_survives_failed_write(tmp_path, monkeypatch):
 
     assert json.loads(receipt.read_bytes()) == {"launcherPid": 100}
     assert list(tmp_path.iterdir()) == [receipt]
+
+
+def test_fixture_skips_accounting_after_checkpoint_failure():
+    from scripts.windows_launcher_timeout_fixture import LauncherFixtureJob
+
+    job = LauncherFixtureJob.__new__(LauncherFixtureJob)
+    job._assigned = True
+    job._handle = object()
+    job._terminate = Mock()
+    job._counts = Mock()
+    process = Mock()
+    process.wait.return_value = 1
+    outcome = {}
+
+    def checkpoint():
+        return "terminationSucceeded" not in outcome
+
+    job.stop(process, deadline=0, outcome=outcome, checkpoint=checkpoint)
+
+    assert outcome["terminationSucceeded"] is True
+    assert outcome["rootExitCode"] == 1
+    process.stdin.close.assert_called_once()
+    job._counts.assert_not_called()
 
 
 def _assert_snapshot_members(snapshot, roles):
@@ -86,6 +110,7 @@ def test_trace_launcher_distinguishes_timeout_states(case):
         _trace_launcher(command, os.environ, trace_dir, fixture=job)
 
     evidence = json.loads((trace_dir / "parent.json").read_bytes())
+    assert "checkpointError" not in evidence, evidence
     start, deadline = evidence["windowStarted"], evidence["deadline"]
     assert deadline - start == pytest.approx(_MISSING_TEMP_DEADLINE_SECONDS, abs=0.000001, rel=0)
     assert evidence["fixture"] == case and evidence["timedOut"]

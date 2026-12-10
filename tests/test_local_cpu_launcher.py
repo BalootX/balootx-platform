@@ -194,8 +194,10 @@ exit 0
     try:
         receipt = (trace_dir / "cleanup.jsonl").open("wb")
     except (OSError, ValueError) as error:
+        outcome["descendants"] = "helper_failed"
         errors.append(f"cleanup_receipt:{type(error).__name__}")
         checkpoint()
+        return
     try:
         trace_helper = Path(__file__).resolve().parents[1] / "scripts/windows_launcher_trace.ps1"
         current = _winapi.GetCurrentProcess()
@@ -209,8 +211,7 @@ exit 0
                  "BALOOT_DIAGNOSTIC_LAUNCHER_CREATED": str(root_created),
                  "BALOOT_DIAGNOSTIC_LAUNCHER_STOPPED": str(outcome["root"] != "unknown"),
                  "BALOOT_DIAGNOSTIC_TRACE_HELPER": str(trace_helper)},
-            stdin=subprocess.DEVNULL, stdout=receipt if receipt is not None else subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, stdout=receipt, stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW, startupinfo=startup,
         )
         try:
@@ -322,11 +323,14 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
             try:
                 atomic_write_text(trace_dir / "parent.json", json.dumps(observed) + "\n", fsync=True)
             except (OSError, ValueError) as error:
-                detail = f"Diagnostic parent receipt unavailable: {type(error).__name__}"
-                if failure is not None:
-                    failure.add_note(detail)
-                else:
-                    print(detail, file=sys.stderr)
+                if "checkpointError" not in observed:
+                    observed["checkpointError"] = type(error).__name__
+                    detail = f"Diagnostic parent receipt unavailable: {type(error).__name__}"
+                    if failure is not None:
+                        failure.add_note(detail)
+                    else:
+                        print(detail, file=sys.stderr)
+            return "checkpointError" not in observed
 
         def capture_parent_observations():
             with process.observation_lock:
@@ -340,13 +344,13 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
             observed["fixture"] = trace_dir.name
             observed["cleanup"] = cleanup
         capture_parent_observations()
-        write_parent()
-        try:
-            observed["sampleStarted"] = monotonic()
-            observed["sampleExitCode"] = process.poll()
-            observed["sampleFinished"] = monotonic()
-        except OSError as error:
-            observed["sampleError"] = type(error).__name__
+        if write_parent():
+            try:
+                observed["sampleStarted"] = monotonic()
+                observed["sampleExitCode"] = process.poll()
+                observed["sampleFinished"] = monotonic()
+            except OSError as error:
+                observed["sampleError"] = type(error).__name__
         capture_parent_observations()
         deadline = observed["deadline"]
         exit_observation = observed["exitObservation"] or {}
@@ -383,8 +387,7 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
             capture_cleanup_pipes()
 
         try:
-            write_parent()
-            if fixture and observed["timedOut"]:
+            if write_parent() and fixture and observed["timedOut"]:
                 cleanup.update(fixture.snapshot())
         except BaseException as error:
             cleanup["snapshotStatus"] = "error"
@@ -395,11 +398,10 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
                 if fixture:
                     cleanup["startedAt"] = monotonic()
                     cleanup_deadline = cleanup["startedAt"] + _FIXTURE_CLEANUP_SECONDS
-                    fixture.stop(process, cleanup_deadline, outcome=cleanup, checkpoint=write_parent)
+                    fixture.stop(process, cleanup_deadline, outcome=cleanup, checkpoint=checkpoint_cleanup_pipes)
                     wait_for_cleanup_pipes(cleanup_deadline)
                     cleanup["finishedAt"] = monotonic()
-                    write_parent()
-                    if cleanup.get("snapshotStatus") == "completed":
+                    if write_parent() and cleanup.get("snapshotStatus") == "completed":
                         fixture.label_member_roles(cleanup, trace_dir)
                         write_parent()
                 elif failure is not None:
@@ -408,16 +410,17 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
                     checkpoint_cleanup_pipes()
                     wait_for_cleanup_pipes(monotonic() + _FIXTURE_CLEANUP_SECONDS)
                     write_parent()
-                # The original process handle still carries its creation time after cleanup.
-                try:
-                    observed["launcherCreated"] = _launcher_created_at(process)
-                except OSError as error:
-                    observed["launcherIdentityError"] = type(error).__name__
-                if failure is not None and not fixture:
-                    write_parent()
+                if "checkpointError" not in observed:
+                    # The original process handle still carries its creation time after cleanup.
+                    try:
+                        observed["launcherCreated"] = _launcher_created_at(process)
+                    except OSError as error:
+                        observed["launcherIdentityError"] = type(error).__name__
+                if failure is not None and not fixture and write_parent():
                     _clean_traced_descendants(
                         process, trace_dir, observed["launcherCreated"], cleanup, write_parent,
                     )
+                if failure is not None and not fixture:
                     capture_cleanup_pipes()
                 if "afterCleanupPipeEof" in observed and None in observed["afterCleanupPipeEof"].values():
                     cleanup["errors"].append("both_pipe_eofs_not_observed_after_cleanup")
@@ -425,6 +428,8 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
                     failure.add_note("Diagnostic cleanup: " + ", ".join(cleanup["errors"]))
             finally:
                 write_parent()
+    if "checkpointError" in observed:
+        pytest.fail(f"Diagnostic parent receipt unavailable: {observed['checkpointError']}")
     return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
 
 

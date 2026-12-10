@@ -297,11 +297,11 @@ class LauncherFixtureJob:
                 # An assignment failure leaves only the launcher at the unopened stdin gate.
                 process.kill()
             outcome["rootExitCode"] = process.wait(timeout=max(0, deadline - monotonic()))
-            checkpoint()
-            if self._assigned:
+            if checkpoint() and self._assigned:
                 while True:
                     outcome["after"] = self._counts(self._handle)
-                    checkpoint()
+                    if not checkpoint():
+                        break
                     remaining = deadline - monotonic()
                     if not outcome["after"]["active"] or remaining <= 0:
                         break
