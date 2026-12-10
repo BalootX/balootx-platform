@@ -2141,13 +2141,14 @@ def slot_commit_job(tmp_path, monkeypatch, capsys):
         if mode == "accept":
             argv.append("--accept-prepared")
             monkeypatch.setattr(sys, "stdin", StringIO(json.dumps(received)))
+            flags = {key: inputs[key] for key in ("ledger", "caption-pool", "gate", "policy", "locations")}
+            flags["locations-sha"] = location_digest
         else:
             argv.extend(("--prepare-slot", slot))
-        if mode == "prepare":
             flags = {**inputs, **dict.fromkeys(("reference-sha", "shadow-seal-sha", "locations-sha"), location_digest)}
-            flags.update({key.replace("_", "-"): value for key, value in overrides.items()})
-            for key, path in flags.items():
-                argv.extend((f"--{key}", str(path)))
+        flags.update({key.replace("_", "-"): value for key, value in overrides.items()})
+        for key, path in flags.items():
+            argv.extend((f"--{key}", str(path)))
         monkeypatch.setattr(sys, "argv", argv)
         code = shadow.main()
         return code, json.loads(capsys.readouterr().out)
@@ -2231,22 +2232,20 @@ def test_scheduled_slot_commit_boundary(slot_commit_job, monkeypatch, artifact, 
         with temporary_file(*args, **kwargs) as staged:
             yield instrument_write(staged)
 
-    open_path = Path.open
+    open_slot_file = shadow.open_slot_file
 
     @contextmanager
-    def tracked_completion(*args, **kwargs):
+    def tracked_slot_file(*args, append=False):
         nonlocal active
-        active = "completion"
-        try:
-            with open_path(*args, **kwargs) as target:
+        with open_slot_file(*args, append=append) as target:
+            if not append:
+                yield target
+                return
+            active = "completion"
+            try:
                 yield instrument_write(target)
-        finally:
-            active = None
-
-    def tracked_open(path, mode="r", *args, **kwargs):
-        if mode == "a+b" and path.resolve() == job.commit:
-            return tracked_completion(path, mode, *args, **kwargs)
-        return open_path(path, mode, *args, **kwargs)
+            finally:
+                active = None
 
     fsync = os.fsync
     link = os.link
@@ -2264,7 +2263,7 @@ def test_scheduled_slot_commit_boundary(slot_commit_job, monkeypatch, artifact, 
 
     monkeypatch.setattr(shadow, "write_handoff", track)
     monkeypatch.setattr(slot_sequencer, "NamedTemporaryFile", tracked_file)
-    monkeypatch.setattr(Path, "open", tracked_open)
+    monkeypatch.setattr(shadow, "open_slot_file", tracked_slot_file)
     monkeypatch.setattr(os, "fsync", tracked_sync)
     monkeypatch.setattr(os, "link", tracked_link)
 
@@ -2402,10 +2401,12 @@ def test_scheduled_slot_retry_rechecks_canonical_history(slot_commit_job, monkey
     assert job.execute()[1]["reused"] is True
 
 
+@pytest.mark.parametrize("mode", ["prepare", "accept"])
 @pytest.mark.parametrize("same_manifest_bytes", [False, True])
-def test_scheduled_slot_retry_rejects_alternate_locations_with_old_ledger(slot_commit_job, tmp_path, same_manifest_bytes):
+def test_scheduled_slot_rejects_alternate_locations_with_old_ledger(slot_commit_job, tmp_path, same_manifest_bytes, mode):
     job = slot_commit_job
-    assert job.execute()[0] == 0
+    code, received = job.execute()
+    assert code == 0
     receipt = job.receipt.read_bytes()
     commit = job.commit.read_bytes()
     alternate = tmp_path / "alternate-custody"
@@ -2418,7 +2419,8 @@ def test_scheduled_slot_retry_rejects_alternate_locations_with_old_ledger(slot_c
     job.ledger.write_text(json.dumps({"records": [{
         "status": "CONFIRMED", "platform": "TikTok", "slotUtc": json.loads(receipt)["slotUtc"],
     }]}), encoding="utf-8")
-    code, outcome = job.execute(ledger=snapshot, locations=locations, locations_sha=sha256(manifest).hexdigest())
+    code, outcome = job.execute(mode, received=received, ledger=snapshot, locations=locations,
+                                locations_sha=sha256(manifest).hexdigest())
     assert (code, outcome["outcome"], outcome["reason"], outcome["submissionAttempts"]) == (
         1, "UNKNOWN", "SLOT_LOCATIONS_BINDING_MISMATCH", 0,
     )
@@ -2544,6 +2546,34 @@ def test_scheduled_slot_receiver_refuses_delayed_prepared_response(slot_commit_j
     )
 
 
+def test_scheduled_slot_receiver_rechecks_canonical_history(slot_commit_job):
+    job = slot_commit_job
+    code, prepared = job.execute()
+    assert (code, prepared["outcome"]) == (0, "PREPARED")
+    assert job.execute("accept", received=prepared) == (0, prepared)
+    directories = (job.receipt.parent, job.authority)
+    original = {path: path.read_bytes() for directory in directories for path in directory.iterdir()}
+    job.ledger.write_text(json.dumps({"records": [{
+        "status": "CONFIRMED", "platform": "TikTok", "slotUtc": prepared["slotUtc"],
+    }]}), encoding="utf-8")
+
+    code, rejected = job.execute("accept", received=prepared)
+    assert (code, rejected["outcome"], rejected["reason"], rejected["submissionAttempts"]) == (
+        1, "UNKNOWN", "CANONICAL_LEDGER_CHANGED_SINCE_PREPARATION", 0,
+    )
+    assert {path: path.read_bytes() for directory in directories for path in directory.iterdir()} == original
+
+
+def test_scheduled_slot_receiver_requires_ledger_inputs(slot_commit_job):
+    job = slot_commit_job
+    code, prepared = job.execute()
+    assert code == 0
+    code, rejected = job.execute("accept", received=prepared, ledger="")
+    assert (code, rejected["outcome"], rejected["reason"], rejected["submissionAttempts"]) == (
+        1, "UNKNOWN", "MISSING_OR_INVALID_SLOT_EVIDENCE_ARGUMENTS", 0,
+    )
+
+
 def test_scheduled_slot_receiver_binds_every_prepared_field_to_the_receipt(slot_commit_job):
     job = slot_commit_job
     code, prepared = job.execute()
@@ -2613,35 +2643,114 @@ def test_scheduled_slot_holds_unsafe_record_directory(slot_commit_job, monkeypat
     ("output", "PRIVATE_SLOT_RECORD_DIRECTORY_REQUIRED"),
     ("slot-authority", "PRIVATE_SLOT_AUTHORITY_DIRECTORY_REQUIRED"),
 ])
+@pytest.mark.parametrize("mode", ["prepare", "accept"])
 @pytest.mark.parametrize("component", ["parent", "leaf"])
 def test_scheduled_slot_holds_when_directory_component_becomes_symlink(
-    slot_commit_job, tmp_path, monkeypatch, option, reason, component,
+    slot_commit_job, tmp_path, monkeypatch, option, reason, component, mode,
 ):
     job = slot_commit_job
     parent = tmp_path / "slot-boundary"
     path = parent / "private-directory"
     parent.mkdir()
     path.mkdir(mode=0o700)
+    received = None
+    if mode == "accept":
+        code, received = job.execute(**{option: path})
+        assert code == 0
+    directories = (path, job.receipt.parent, job.authority)
+    original = [{entry.name: entry.read_bytes() for entry in directory.iterdir()} for directory in directories]
     replaced = parent if component == "parent" else path
     moved = replaced.with_name("moved-directory")
     real_open = os.open
     swapped = False
 
-    def open_after_directory_swap(name, flags, mode=0o777, *, dir_fd=None):
-        if dir_fd is not None and name == replaced.name:
+    def open_after_directory_swap(name, flags, permissions=0o777, *, dir_fd=None):
+        nonlocal swapped
+        if not swapped and dir_fd is not None and name == replaced.name:
             replaced.rename(moved)
             replaced.symlink_to(moved, target_is_directory=True)
             swapped = True
-        return real_open(name, flags, mode, dir_fd=dir_fd)
+        return real_open(name, flags, permissions, dir_fd=dir_fd)
 
     monkeypatch.setattr(os, "open", open_after_directory_swap)
-    code, result = job.execute(**{option: path})
+    code, result = job.execute(mode, received=received, **{option: path})
     assert swapped
     assert (code, result["outcome"], result["reason"], result["submissionAttempts"]) == (
         1, "UNKNOWN", reason, 0,
     )
-    original = moved / path.name if component == "parent" else moved
-    assert all(not list(directory.iterdir()) for directory in (original, job.receipt.parent, job.authority))
+    preserved = moved / path.name if component == "parent" else moved
+    assert [{entry.name: entry.read_bytes() for entry in directory.iterdir()}
+            for directory in (preserved, *directories[1:])] == original
+
+
+@pytest.mark.parametrize(("mode", "artifact", "reason"), [
+    *((mode, artifact, reason) for mode in ("prepare", "accept") for artifact, reason in (
+        ("admission", "SLOT_ADMISSION_UNVERIFIED"),
+        ("receipt", "INVALID_EXISTING_SLOT_RECORD"),
+        ("commit", "SLOT_COMMIT_UNVERIFIED"),
+        ("verification", "SLOT_VERIFICATION_EVIDENCE_UNVERIFIED"),
+    )),
+    ("append", "commit", "SLOT_COMMIT_UNVERIFIED"),
+])
+def test_scheduled_slot_holds_when_custody_file_becomes_symlink(slot_commit_job, monkeypatch, mode, artifact, reason):
+    job = slot_commit_job
+    received = None
+    if mode != "append":
+        code, received = job.execute()
+        assert code == 0
+    target = getattr(job, artifact)
+    moved = target.with_name("moved-record")
+    real_open = os.open
+    original = None
+
+    def open_after_file_swap(name, flags, permissions=0o777, *, dir_fd=None):
+        nonlocal original
+        if original is None and dir_fd is not None and name == target.name:
+            assert flags & os.O_CLOEXEC
+            if mode == "append":
+                assert flags & os.O_APPEND
+            original = target.read_bytes()
+            target.rename(moved)
+            target.symlink_to(moved)
+        return real_open(name, flags, permissions, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", open_after_file_swap)
+    code, rejected = job.execute("accept" if mode == "accept" else "prepare", received=received)
+    assert original is not None
+    assert (code, rejected["outcome"], rejected["reason"], rejected["submissionAttempts"]) == (
+        1, "UNKNOWN", reason, 0,
+    )
+    assert moved.read_bytes() == original
+
+
+@pytest.mark.parametrize("mode", ["prepare", "accept"])
+@pytest.mark.parametrize("violation", ["mode", "owner", "fifo"])
+def test_scheduled_slot_refuses_unsafe_custody_file(slot_commit_job, monkeypatch, mode, violation):
+    job = slot_commit_job
+    code, received = job.execute()
+    assert code == 0
+    target = job.receipt
+    if violation == "mode":
+        target.chmod(0o640)
+    elif violation == "owner":
+        checked = target.stat()
+        real_fstat = os.fstat
+
+        def foreign_owner(fd):
+            info = real_fstat(fd)
+            if (info.st_dev, info.st_ino) == (checked.st_dev, checked.st_ino):
+                return SimpleNamespace(st_mode=info.st_mode, st_uid=os.geteuid() + 1)
+            return info
+
+        monkeypatch.setattr(os, "fstat", foreign_owner)
+    else:
+        target.unlink()
+        os.mkfifo(target, mode=0o600)
+
+    code, rejected = job.execute(mode, received=received)
+    assert (code, rejected["outcome"], rejected["reason"], rejected["submissionAttempts"]) == (
+        1, "UNKNOWN", "INVALID_EXISTING_SLOT_RECORD", 0,
+    )
 
 
 @pytest.mark.parametrize("relationship", ["same", "nested-records", "nested-authority"])

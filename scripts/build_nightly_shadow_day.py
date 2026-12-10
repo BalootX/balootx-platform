@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-from stat import S_IMODE
+from stat import S_IMODE, S_ISREG
 import sys
 from tempfile import TemporaryDirectory
 import time as clock
@@ -20,6 +20,7 @@ from uuid import uuid4
 from baloot_platform.research.slot_sequencer import (
     PlanError,
     PlanningFiles,
+    PRIVATE_HANDOFF_MODE,
     SLOT_COUNT,
     pinned_bytes,
     require,
@@ -56,6 +57,7 @@ COMBINATIONS = "SLOT-COMBINATION-CHECKS.json"
 SHADOW_DAY = "shadow-day.json"
 DAY_INPUTS = ("pick", "ledger", "reference", "reference_sha", "gate", "policy", "caption_pool")
 SLOT_INPUTS = (*DAY_INPUTS, "shadow_day", "shadow_seal_sha", "locations", "locations_sha")
+SLOT_LEDGER_INPUTS = ("ledger", "caption_pool", "gate", "policy", "locations", "locations_sha")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 TIMER_SCHEDULE = Path(__file__).with_name("nightly-shadow-schedule.json")
 UTC_TICK = timedelta(microseconds=1)
@@ -663,8 +665,8 @@ def load_slot_admission(path, directory, stamp, *, create=True):
     windows, digest, bound_ns = scheduled_windows(stamp, TIMER_SCHEDULE.read_bytes())
     slot = utc_text(stamp)
     require(slot in windows, "SLOT_NOT_IN_TIMER_SCHEDULE")
-    if path.exists() or path.is_symlink():
-        stored = read_slot_object(path, reason)
+    if slot_entry_exists(path, directory):
+        stored = read_slot_object(path, directory, reason)
         require(matches(SHA256, stored.get("boot")), reason)
         anchor = decoded_clock_sample(stored.get("admissionSample"), bound_ns)
         admission = SlotAdmission(stamp, windows[slot], digest, bound_ns, stored["boot"], anchor)
@@ -686,10 +688,37 @@ def unique_fields(pairs):
     return value
 
 
-def read_slot_object(path, reason):
-    require(path.is_file() and not path.is_symlink(), reason)
+def slot_entry_exists(path, directory):
+    # Presence governs recovery. Validation always happens on the opened descriptor.
     try:
-        with path.open("rb") as source:
+        os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+@contextmanager
+def open_slot_file(path, directory, reason, *, append=False):
+    access = os.O_RDWR | os.O_APPEND if append else os.O_RDONLY
+    # Nonblocking open lets fstat reject a FIFO before any read or append.
+    flags = access | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    try:
+        descriptor = os.open(path.name, flags, dir_fd=directory)
+    except OSError as error:
+        raise PlanError(reason) from error
+    try:
+        info = os.fstat(descriptor)
+        require(S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and S_IMODE(info.st_mode) == PRIVATE_HANDOFF_MODE, reason)
+        with os.fdopen(descriptor, "a+b" if append else "rb", buffering=0, closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(descriptor)
+
+
+def read_slot_object(path, directory, reason):
+    try:
+        with open_slot_file(path, directory, reason) as source:
             raw = source.read()
             require(raw.endswith(b"\n"), reason)
             value = json.loads(raw, object_pairs_hook=unique_fields)
@@ -700,11 +729,11 @@ def read_slot_object(path, reason):
     return value
 
 
-def existing_slot_record(destination, common):
+def existing_slot_record(destination, directory, common):
     reason = "INVALID_EXISTING_SLOT_RECORD"
-    require(destination.is_file() and not destination.is_symlink(), reason)
     try:
-        raw = destination.read_bytes()
+        with open_slot_file(destination, directory, reason) as source:
+            raw = source.read()
         record = json.loads(raw, object_pairs_hook=unique_fields)
         require(
             isinstance(record, dict)
@@ -771,8 +800,8 @@ class SlotCommit:
     frame_digest: str
 
 
-def committed_slot_record(destination, journal_source, common, admission):
-    record, receipt_digest = existing_slot_record(destination, common)
+def committed_slot_record(destination, directory, journal_source, common, admission):
+    record, receipt_digest = existing_slot_record(destination, directory, common)
     reason = "SLOT_COMMIT_UNVERIFIED"
     try:
         header, completion = journal_source.read().splitlines(keepends=True)
@@ -807,10 +836,10 @@ def verification_result(commit, admission, sample):
     }
 
 
-def verified_slot_sample(path, commit, admission):
+def verified_slot_sample(path, directory, commit, admission):
     reason = "SLOT_VERIFICATION_EVIDENCE_UNVERIFIED"
     try:
-        evidence = read_slot_object(path, reason)
+        evidence = read_slot_object(path, directory, reason)
         sample = decoded_clock_sample(evidence["verifiedSample"], admission.bound_ns)
         expected = verification_result(commit, admission, sample)
         require(evidence.keys() == expected.keys()
@@ -821,8 +850,8 @@ def verified_slot_sample(path, commit, admission):
     return sample
 
 
-def append_commit_completion(journal, binding_digest, confirm):
-    with journal.open("a+b", buffering=0) as target:
+def append_commit_completion(journal, directory, binding_digest, confirm):
+    with open_slot_file(journal, directory, "SLOT_COMMIT_UNVERIFIED", append=True) as target:
         target.seek(0)
         require(sha256(target.read()).hexdigest() == binding_digest, "SLOT_COMMIT_UNVERIFIED")
         sample = confirm()
@@ -846,6 +875,8 @@ def ledger_locator_sha(inputs):
 
 
 def read_reuse_ledger(args, trusted_locations, trusted_locator, expected_ledger):
+    require(not args.extra_arguments and all(getattr(args, key) for key in SLOT_LEDGER_INPUTS),
+            "MISSING_OR_INVALID_SLOT_EVIDENCE_ARGUMENTS")
     require(args.locations_sha == trusted_locations, "SLOT_LOCATIONS_BINDING_MISMATCH")
     files, gate, bound_inputs = bind_slot_ledger(args)
     inputs, _, binding = bound_inputs
@@ -875,6 +906,14 @@ def verify_prepared(record, admission, *, locations_identity, read_ledger, previ
     return admission.sample(recorded, before)
 
 
+def recheck_slot_history(args, commit, admission, verified):
+    return verify_prepared(
+        commit.record, admission, locations_identity=args.locations_sha,
+        read_ledger=lambda *pins: read_reuse_ledger(args, *pins),
+        previous_samples=(commit.sample, verified),
+    )
+
+
 def slot_record_fields(admission):
     slot = utc_text(admission.slot)
     return {
@@ -901,50 +940,41 @@ def write_slot_record(args, destination, directory, custody_path, custody, admis
     recovery = destination.with_suffix(".unknown.json")
 
     def recover():
-        prior, _ = existing_slot_record(recovery, record)
+        prior, _ = existing_slot_record(recovery, directory, record)
         require(prior["outcome"] == "UNKNOWN", "INVALID_EXISTING_SLOT_RECORD")
         os.fsync(directory)
         return prior, True, None
 
-    if recovery.exists() or recovery.is_symlink():
+    if slot_entry_exists(recovery, directory):
         return recover()
 
     def unknown(reason):
-        if recovery.exists() or recovery.is_symlink():
+        if slot_entry_exists(recovery, directory):
             return recover()
         handoff = {**record, "runId": run_id, "outcome": "UNKNOWN", "reason": reason,
                    "recordedAtUtc": utc_text(datetime.now(UTC))}
         write_handoff(recovery, handoff, directory_fd=directory)
         return handoff, False, None
 
-    if any(path.exists() or path.is_symlink() for path in (destination, journal, verification)):
+    if (slot_entry_exists(destination, directory) or slot_entry_exists(journal, directory)
+            or slot_entry_exists(verification, custody)):
         try:
-            require(journal.is_file() and not journal.is_symlink(), "SLOT_COMMIT_UNVERIFIED")
-            with journal.open("rb") as source:
-                commit = committed_slot_record(destination, source, record, admission)
-                verified = verified_slot_sample(verification, commit, admission)
-                prior = commit.record
+            with open_slot_file(journal, directory, "SLOT_COMMIT_UNVERIFIED") as source:
+                commit = committed_slot_record(destination, directory, source, record, admission)
+                verified = verified_slot_sample(verification, custody, commit, admission)
                 os.fsync(custody)
-                def verify_reuse():
-                    nonlocal verified
-                    verified = verify_prepared(
-                        prior, admission, locations_identity=args.locations_sha,
-                        read_ledger=lambda *pins: read_reuse_ledger(args, *pins),
-                        previous_samples=(commit.sample, verified),
-                    )
-
                 # Sync a surviving frame only after its checks pass, then verify again before reuse.
-                verify_reuse()
+                verified = recheck_slot_history(args, commit, admission, verified)
                 os.fsync(source.fileno())
                 os.fsync(directory)
-                verify_reuse()
+                verified = recheck_slot_history(args, commit, admission, verified)
         except PlanError as error:
             if error.reason == "SLOT_PREPARATION_DEADLINE_EXCEEDED":
                 raise
             return unknown(error.reason)
         except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):
             return unknown("SLOT_REUSE_HISTORY_UNVERIFIED")
-        return prior, True, verified
+        return commit.record, True, verified
 
     try:
         previous = admission.sample(admission.slot)
@@ -976,8 +1006,8 @@ def write_slot_record(args, destination, directory, custody_path, custody, admis
 
             def read_bound_ledger(_locations, locator, _digest):
                 require(ledger_locator_sha(inputs) == locator, "SLOT_LOCATIONS_BINDING_MISMATCH")
-                require(sha256(destination.read_bytes()).hexdigest() == receipt_digest,
-                        "HANDOFF_READBACK_MISMATCH")
+                with open_slot_file(destination, directory, "HANDOFF_READBACK_MISMATCH") as source:
+                    require(sha256(source.read()).hexdigest() == receipt_digest, "HANDOFF_READBACK_MISMATCH")
                 return verify_snapshot(rehash_ledger=True)
 
             def check_commit_boundary():
@@ -994,15 +1024,15 @@ def write_slot_record(args, destination, directory, custody_path, custody, admis
                 check_commit_boundary()
 
             binding_digest = write_handoff(journal, commit, validation=before_commit, directory_fd=directory)
-            sampled_commit = append_commit_completion(journal, binding_digest, check_commit_boundary)
-            with journal.open("rb") as source:
-                durable = committed_slot_record(destination, source, record, admission)
+            sampled_commit = append_commit_completion(journal, directory, binding_digest, check_commit_boundary)
+            with open_slot_file(journal, directory, "SLOT_COMMIT_UNVERIFIED") as source:
+                durable = committed_slot_record(destination, directory, source, record, admission)
             require((durable.record, durable.sample) == (handoff, sampled_commit),
                     "SLOT_COMMIT_UNVERIFIED")
             verified = check_commit_boundary()
             proof = verification_result(durable, admission, verified)
             write_handoff(verification, proof, directory_fd=custody)
-            readback = verified_slot_sample(verification, durable, admission)
+            readback = verified_slot_sample(verification, custody, durable, admission)
             require(readback == verified, "SLOT_VERIFICATION_EVIDENCE_UNVERIFIED")
             verified = check_commit_boundary()
     except PlanError as error:
@@ -1018,7 +1048,7 @@ def write_slot_record(args, destination, directory, custody_path, custody, admis
 def open_private_slot_directory(path, reason):
     """Pin the custody directory and its ancestry without resolving symlinks."""
     require(path is not None, reason)
-    directory_flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    directory_flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     with ExitStack() as opened:
         descriptor = None
         lineage = []
@@ -1056,25 +1086,28 @@ def received_preparation():
     return value
 
 
-def accept_slot_response(received, destination, custody_path, admission):
+def accept_slot_response(args, received, destination, directory, custody_path, custody, admission):
     expiry = received.get("expiry")
     expected = admission.expiry()
     require(isinstance(expiry, dict) and expiry.keys() == expected.keys()
             and all(type(expiry[key]) is type(value) and expiry[key] == value for key, value in expected.items()),
             "INVALID_PREPARED_EXPIRY")
     recovery = destination.with_suffix(".unknown.json")
-    require(not (recovery.exists() or recovery.is_symlink()), "SLOT_PREPARATION_HELD")
+    require(not slot_entry_exists(recovery, directory), "SLOT_PREPARATION_HELD")
     journal = destination.with_suffix(".commit")
-    require(journal.is_file() and not journal.is_symlink(), "SLOT_COMMIT_UNVERIFIED")
-    with journal.open("rb") as source:
-        commit = committed_slot_record(destination, source, slot_record_fields(admission), admission)
-        verification = custody_path / destination.with_suffix(".verified.json").name
-        sample = verified_slot_sample(verification, commit, admission)
+    with open_slot_file(journal, directory, "SLOT_COMMIT_UNVERIFIED") as source:
+        commit = committed_slot_record(destination, directory, source, slot_record_fields(admission), admission)
+    verification = custody_path / destination.with_suffix(".verified.json").name
+    sample = verified_slot_sample(verification, custody, commit, admission)
     require(commit.record["outcome"] == "PREPARED", "INVALID_PREPARED_RESPONSE")
     # JSON equality keeps types distinct, including booleans and integer fields.
     expected_response = prepared_slot_response(commit.record, admission)
     require(json.dumps(received, sort_keys=True) == json.dumps(expected_response, sort_keys=True),
             "INVALID_PREPARED_RESPONSE")
+    try:
+        sample = recheck_slot_history(args, commit, admission, sample)
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError) as error:
+        raise PlanError("SLOT_REUSE_HISTORY_UNVERIFIED") from error
     return commit.record, True, sample
 
 
@@ -1114,7 +1147,9 @@ def run_slot(args):
                     args, destination, directory, custody_path, custody, admission, run_id,
                 )
             else:
-                record, reused, verified = accept_slot_response(received, destination, custody_path, admission)
+                record, reused, verified = accept_slot_response(
+                    args, received, destination, directory, custody_path, custody, admission,
+                )
         if verified is not None:
             admission.sample(verified.utc, verified)
         if record["outcome"] == "PREPARED":
