@@ -22,6 +22,7 @@ GATE_SHA = "5af4fa770edea3f1fb18e8bc1f9f319cfbf7d1725a226ad34989449c6e300e22"
 POLICY_SHA = "d060b4615d9d45cb44670ba94e03bf30292ca0549cea2d76c332c9a44cb108bb"
 SLOT_COUNT = 4
 TIKTOK_ORIGIN = "https://www.tiktok.com"
+PRIVATE_HANDOFF_MODE = 0o600
 
 
 class PlanError(Exception):
@@ -777,11 +778,13 @@ def write_handoff(path, handoff, *, validation=None, directory_fd=None):
             scratch = Path(temporary.name)
             temporary.write(payload)
             if directory_fd is not None:
+                os.fchmod(temporary.fileno(), PRIVATE_HANDOFF_MODE)
                 temporary.flush()
                 os.fsync(temporary.fileno())
-        if validation is not None:
-            with validation():
-                require(scratch.read_bytes() == payload, "HANDOFF_READBACK_MISMATCH")
+            if validation is not None:
+                with validation():
+                    temporary.seek(0)
+                    require(temporary.read() == payload, "HANDOFF_READBACK_MISMATCH")
         # This is the only operation on the destination. A competing writer's
         # handoff makes the link fail without changing either file.
         os.link(scratch, path)
