@@ -1787,7 +1787,7 @@ def test_picker_checks_the_concurrent_winner(nightly_pick, monkeypatch, matches)
 def test_shadow_checks_approved_names_and_notice(monkeypatch):
     seed = "shadow-test"
     names = nightly.notice.seeded_player_names(nightly.synthetic_identity(), seed)
-    monkeypatch.setattr(shadow.RenderBundleV1, "verify", lambda self, *, historical_renderer_pins: True)
+    monkeypatch.setattr(shadow.RenderBundleV1, "verify", lambda self: True)
     bundle = {
         "identity": {"gameSerial": seed, "players": names},
         "localizations": {
