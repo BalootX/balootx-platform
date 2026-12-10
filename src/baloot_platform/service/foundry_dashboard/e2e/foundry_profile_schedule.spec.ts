@@ -1,4 +1,5 @@
-import {expect, test, type APIResponse, type Page} from '@playwright/test';
+import {expect, type APIResponse, type Page} from '@playwright/test';
+import {test} from './openapiFixtures';
 
 const registry = '/api/v1/configuration-registry';
 const createPath = '/api/v2/configuration/profiles';
