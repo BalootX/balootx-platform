@@ -212,6 +212,21 @@ function measureRoleClearance({pairedRoles, bounds, trickState, sideNameLines}, 
       `${seat} project announcement matches the sampled window`);
     assert.ok(pairedRoles.some(box => box.seat === seat && box.role === "projectTray"), `${seat} revealed its project cards`);
   }
+  let lane;
+  if (checkpoint.laneSample) {
+    const {seat, announcement, baloot, tray, phaseRole, badges, setup = false} = checkpoint.laneSample;
+    const seatRoles = pairedRoles.filter(box => box.seat === seat);
+    assert.equal(seatRoles.filter(box => box.projectAnnouncement).length, Number(announcement), `${seat} project call`);
+    assert.equal(seatRoles.filter(box => box.balootCall).length, Number(baloot), `${seat} Baloot call`);
+    assert.equal(seatRoles.filter(box => box.setupCall).length, Number(setup), `${seat} setup call`);
+    assert.equal(seatRoles.filter(box => box.role === "projectTray").length, Number(tray), `${seat} project tray`);
+    assert.equal(seatRoles.filter(box => box.role === "projectBadge").length, 0, "the governed presets disable persistent badges");
+    if (badges !== undefined) assert.equal(seatRoles.filter(box => box.role === "roleBadge").length, badges, `${seat} buyer and dealer badges`);
+    if (phaseRole) assert.equal(pairedRoles.filter(box => box.role === phaseRole).length, 1, `the ${phaseRole} is visible`);
+    const bottomOf = roles => roles.length ? Math.max(...roles.map(box => box.bottom)) : null;
+    lane = {seat, callsBottomPx: bottomOf(seatRoles.filter(box => box.role === "announcement")),
+      trayBottomPx: bottomOf(seatRoles.filter(box => box.role === "projectTray"))};
+  }
 
   const {width, height} = fixture.render;
   const {left_px, top_px, right_px, bottom_px} = fixture.presentation.safe_areas;
@@ -240,41 +255,64 @@ function measureRoleClearance({pairedRoles, bounds, trickState, sideNameLines}, 
     minima.cardFlight = pair;
     if (gapPx < 33) violations.push(pair);
   }
-  return {minima, violations};
+  return {minima, violations, lane};
 }
 
 function assertGroupedTray({projectTrays}, {seat, cardGroups}, fixture) {
   const trays = projectTrays.filter(tray => tray.seat === seat && tray.visible);
-  assert.equal(trays.length, 1, `${seat} reveals both projects in one tray`);
+  assert.equal(trays.length, 1, `${seat} reveals all projects in one tray`);
   const [tray] = trays;
   const bottomClearancePx = fixture.render.height - fixture.presentation.safe_areas.bottom_px - tray.bottom;
   assert.ok(bottomClearancePx >= 0, `${seat} tray bottom clears the safe-area boundary`);
   assert.deepEqual(tray.groups.map(group => group.cards.map(({code}) => code).sort()).sort(), cardGroups);
   const groups = [...tray.groups].sort((first, second) => first.top - second.top || first.left - second.left);
   const rows = [...new Set(groups.map(group => group.top))];
-  const singleRowWidth = groups.reduce((width, group) => width + group.right - group.left, minimumSeatClearancePx);
+  const {preferredCardWidth, preferredCardHeight, groupGap, cardGap, availableWidth} = tray;
+  const minimumStep = preferredCardWidth / 2;
+  const widthAtFloor = group => preferredCardWidth + (group.cards.length - 1) * minimumStep;
+  const singleRowWidth = groups.reduce((width, group) => width + widthAtFloor(group), (groups.length - 1) * groupGap);
   assert.equal(rows.length, singleRowWidth <= tray.availableWidth ? 1 : 2,
-    "wrap whole projects when both groups exceed the lane");
-  assert.ok(gap(...groups) >= minimumSeatClearancePx, "project groups clear one another by 12 px");
-  for (const group of groups) {
-    assert.ok(contains(tray, group), "the tray contains the entire project group");
-    assert.ok(group.label?.trim() && contains(group, group.labelBounds), "each project has a visible label");
-    for (const card of group.cards) {
-      const width = card.right - card.left;
-      const height = card.bottom - card.top;
-      assert.ok(contains(group, card) && width >= tray.preferredCardWidth && height >= tray.preferredCardHeight,
-        `${card.code} has at least the preferred size inside its group: ${width} × ${height}`);
-      assert.ok(contains(card.visibleBox, card.corner), `${card.code} has an unclipped corner index`);
-      for (const sibling of group.cards.filter(sibling => sibling.paintRank > card.paintRank)) {
-        assert.ok(gap(card.corner, sibling) >= 0, `${sibling.code} covers the corner of ${card.code}`);
-      }
-    }
-  }
+    "wrap whole projects when a row cannot expose half of every card");
+  if (groups.length > 1) assert.ok(gap(...groups) >= minimumSeatClearancePx, "project groups clear one another by 12 px");
+  const cardsByRow = rows.map(top => {
+    const row = groups.filter(group => group.top === top);
+    const intervals = row.reduce((count, group) => count + group.cards.length - 1, 0);
+    const step = Math.min(preferredCardWidth + cardGap,
+      (availableWidth - row.length * preferredCardWidth - (row.length - 1) * groupGap) / intervals);
+    return row.map(group => {
+      assert.ok(contains(tray, group), "the tray contains the entire project group");
+      assert.ok(group.label?.trim() && contains(group, group.labelBounds), "each project has a visible label");
+      return group.cards.map((card, index) => {
+        const width = card.right - card.left;
+        const height = card.bottom - card.top;
+        assert.ok(contains(group, card) && width >= preferredCardWidth && height >= preferredCardHeight,
+          `${card.code} has at least the preferred size inside its group: ${width} × ${height}`);
+        assert.ok(contains(card.visibleBox, card.corner), `${card.code} has an unclipped corner index`);
+        const covers = group.cards.filter(sibling => sibling.paintRank > card.paintRank);
+        for (const sibling of covers) {
+          assert.ok(gap(card.corner, sibling) >= 0, `${sibling.code} covers the corner of ${card.code}`);
+        }
+        const next = group.cards[index + 1];
+        const stepPx = next ? next.left - card.left : null;
+        // Chromium rounds flex positions to 1/64 px. Compare the step with the
+        // row's budget while holding the actual exposed width to the exact floor.
+        if (next) assert.ok(Math.abs(stepPx - step) <= 1 / 32, `${card.code} uses the largest step of its row`);
+        else {
+          assert.equal(covers.length, 0, `${card.code} is painted last`);
+          assert.ok(contains(card.visibleBox, card), `${card.code} is fully visible`);
+        }
+        const exposedPx = Math.min(width, ...covers
+          .filter(sibling => gap(card, sibling) < 0)
+          .map(sibling => sibling.left - card.left));
+        assert.ok(exposedPx >= minimumStep, `${card.code} exposes at least half its width: ${exposedPx} px`);
+        return {card: card.code, stepPx, exposedPx};
+      });
+    });
+  });
   const cards = groups.flatMap(group => group.cards);
-  return {seat, bottomPx: tray.bottom, bottomClearancePx, cardsByRow: rows.map(top =>
-    groups.filter(group => group.top === top).map(group => group.cards.length)),
-  minimumCardWidthPx: Math.min(...cards.map(card => card.right - card.left)),
-  minimumCardHeightPx: Math.min(...cards.map(card => card.bottom - card.top))};
+  return {seat, bottomPx: tray.bottom, bottomClearancePx, cardsByRow,
+    minimumCardWidthPx: Math.min(...cards.map(card => card.right - card.left)),
+    minimumCardHeightPx: Math.min(...cards.map(card => card.bottom - card.top))};
 }
 
 async function measure(name, frames, {motionFrame, fixture = bundleData, fixtureBytes = bytes} = {}) {
@@ -472,7 +510,7 @@ function projectTiming(fixture, owner) {
   return {revealed, interval, start, deadline};
 }
 
-function moveDecisionToProjectTurn(fixture, owner, {revealed, interval}) {
+function moveDecisionToProjectTurn(fixture, owner, {revealed, interval}, questionFrames = 12) {
   const {card} = playsFrom(fixture)[revealed];
   for (const stage of ["context", "continuation"]) {
     layer(fixture, stage, "public-lifecycle").pauseBeforePlayIndex = revealed;
@@ -483,7 +521,7 @@ function moveDecisionToProjectTurn(fixture, owner, {revealed, interval}) {
     recommendedAction: {card},
   });
   // A short synthetic pause shows the answer while both governed project windows are open.
-  const duration = {replay: revealed * interval, question: 12, continuation: (playsFrom(fixture).length - revealed) * interval};
+  const duration = {replay: revealed * interval, question: questionFrames, continuation: (playsFrom(fixture).length - revealed) * interval};
   let start = 0;
   for (const segment of fixture.timeline.segments) {
     segment.startFrame = segment.startTime.numerator = start;
@@ -580,32 +618,60 @@ function rewindAndOutcomeCheckpoints(fixture) {
   });
 }
 
-async function measureGroupedProjects(fixtures) {
-  assert.deepEqual(Object.keys(fixtures).sort(), ["eight-cards", "two-siri"]);
+async function measureGroupedProjects(profile, fixtures) {
+  const siri = [["C7", "C8", "C9"], ["H7", "H8", "H9"]];
+  const cardGroups = {
+    "dealer-buyer-baloot": siri,
+    "eight-cards": [["CA", "DA", "HA", "SA"], ["CK", "DK", "HK", "SK"]],
+    "five-card-sequence": [["H10", "H7", "H8", "H9", "HJ"], ["SA", "SK", "SQ"]],
+    "hokum-baloot": siri,
+    "hokum-five-card": [["C10", "C7", "C8", "C9", "CJ"]],
+    "two-siri": siri,
+  };
+  assert.deepEqual(Object.keys(fixtures).sort(), Object.keys(cardGroups));
   for (const [caseName, bundles] of Object.entries(fixtures)) {
     const combinations = new Set();
     for (const fixture of bundles) {
       const {observerSeat: observer, exportPreset} = fixture;
-      const name = `${caseName}-${exportPreset}-${observer}`;
+      const name = `${profile}-${caseName}-${exportPreset}-${observer}`;
       combinations.add(`${exportPreset}-${observer}`);
       const {buyer, dealer, projects} = layer(fixture, "context", "public-lifecycle");
-      assert.deepEqual([buyer, dealer], ["north", "east"]);
-      assert.deepEqual(playsFrom(fixture).slice(0, 4).map(({card}) => card.code), ["S7", "SA", "D7", "SJ"]);
-      assert.equal(playsFrom(fixture)[4].seat, "west", "West won the first trick and reveals on lead");
-      const expected = caseName === "two-siri" ? [["C7", "C8", "C9"], ["H7", "H8", "H9"]]
-        : [["CA", "DA", "HA", "SA"], ["CK", "DK", "HK", "SK"]];
+      const dealerBuys = caseName === "dealer-buyer-baloot";
+      assert.deepEqual([buyer, dealer], dealerBuys ? ["west", "west"] : ["north", "east"]);
+      const hokum = dealerBuys || caseName.startsWith("hokum-");
+      const plays = playsFrom(fixture);
+      const opening = dealerBuys ? ["S7", "SJ", "S9", "SK"] : ["S7", hokum ? "SK" : "SA", "D7", "SJ"];
+      const prefix = hokum ? [...opening, "S8", "SA", "SQ"] : opening;
+      assert.deepEqual(plays.slice(0, prefix.length).map(({card}) => card.code), prefix);
+      assert.equal(plays[hokum ? 6 : 4].seat, "west", "West reveals on their second turn");
+      if (hokum) assert.equal(plays[6].baloot, true, "the engine records the Baloot on SQ");
+      const expected = cardGroups[caseName];
       assert.deepEqual(projects.filter(({owner, revealed}) => owner === "west" && revealed)
         .map(({cards}) => cards.map(({code}) => code).sort()).sort(), expected, "the groups come from the legal replay");
-      const {start, interval} = projectTiming(fixture, "west");
-      const frame = Math.ceil(start + playbackMotionTiming(interval, fixture.presentation.motion).flightFrames);
+      const {start, interval, deadline, revealed} = projectTiming(fixture, "west");
+      const flightFrames = playbackMotionTiming(interval, fixture.presentation.motion).flightFrames;
+      // Sample the whole reported triple while both calls have positive opacity.
+      const frame = Math.ceil(hokum ? Math.min(start + flightFrames, deadline - 1) : start + flightFrames);
+      if (hokum) {
+        assert.ok(frame > start && frame < deadline, "the legal replay overlaps Baloot and the project call");
+        if (exportPreset === "decision_clip") assert.equal(frame, 423);
+      }
       const seat = seatRing[(seatRing.indexOf("west") - seatRing.indexOf(observer) + 6) % 4];
       const frames = [{phase: "replay", frame, buyerVisible: true, samples: ["grouped-project-turn"],
-        groupedProject: {seat, cardGroups: expected}, phoneCapture: caseName === "eight-cards" && seat === "south"}];
+        groupedProject: {seat, cardGroups: expected},
+        laneSample: {seat, announcement: frame < deadline, baloot: hokum, tray: true, badges: dealerBuys ? 2 : 0},
+        phoneCapture: ["eight-cards", "hokum-baloot"].includes(caseName) && seat === "south"}];
       if (caseName === "eight-cards") {
         const [openingBid, afterPurchase] = setupCheckpoints(fixture);
-        frames.push({...openingBid, viewerSetupCall: observer === buyer}, afterPurchase);
+        const buyerSeat = seatRing[(seatRing.indexOf(buyer) - seatRing.indexOf(observer) + 6) % 4];
+        const laneSample = {seat: buyerSeat, announcement: false, baloot: false, tray: false, setup: true};
+        frames.push({...openingBid, viewerSetupCall: observer === buyer, laneSample}, {...afterPurchase, laneSample});
         const replay = fixture.timeline.segments.find(({stage}) => stage === "replay");
         frames.push({phase: "replay", frame: replay.startFrame, buyerVisible: true, samples: ["replay-entry"]});
+      }
+      if (dealerBuys) {
+        const [, afterPurchase] = setupCheckpoints(fixture);
+        frames.push({...afterPurchase, laneSample: {seat, announcement: false, baloot: false, tray: false, setup: true, badges: 2}});
       }
       if (exportPreset === "hooked_flagship" && observer === "west" && caseName === "two-siri") {
         assert.deepEqual(fixture.timeline.segments.map(({stage}) => stage),
@@ -620,7 +686,32 @@ async function measureGroupedProjects(fixtures) {
       });
       assert.deepEqual(rows.filter(({validation}) => validation.status !== "passed")
         .map(({phase, frame, validation}) => ({phase, frame, validation})), [], `see ${name}-layout-evidence.json`);
+      console.log(`${name} lane clearance: ${JSON.stringify(rows[0].roleClearance.lane)}`);
       console.log(`${name} tray clearance: ${JSON.stringify(rows[0].groupedTray)}`);
+      if (dealerBuys) {
+        const {bundleSha256: _, ...pause} = structuredClone(fixture);
+        // Isolate the pause geometry with the same publicly replayed West turn.
+        // The slow early flagship pause has a tray but its announcement has expired.
+        const flagship = exportPreset === "hooked_flagship";
+        const replay = pause.timeline.segments.find(({stage}) => stage === "replay");
+        const pauseInterval = flagship ? replay.durationFrames / revealed : interval;
+        const questionFrames = pause.timeline.segments.find(({stage}) => stage === "question").durationFrames;
+        moveDecisionToProjectTurn(pause, "west", {revealed, interval: pauseInterval}, questionFrames);
+        const sample = [["question", "prompt"], ["reveal", "answer"]].map(([phase, phaseRole]) => {
+          const segment = pause.timeline.segments.find(({stage}) => stage === phase);
+          return {phase, frame: segment.startFrame + 1, samples: [`projects-during-${phase}`],
+            laneSample: {seat, announcement: !flagship, baloot: false, tray: true, phaseRole, badges: 2}};
+        });
+        const pauseName = `${name}-pause`;
+        const pauseBytes = JSON.stringify({...pause, bundleSha256: sha256(JSON.stringify(canonical(pause)))});
+        await writeRenderEvidence(path.join(output, `${pauseName}-bundle.json`), pauseBytes);
+        const pauseRows = await measure(pauseName, sample, {
+          fixture: parseValidatedRenderBundle(Buffer.from(pauseBytes)), fixtureBytes: pauseBytes,
+        });
+        assert.deepEqual(pauseRows.filter(({validation}) => validation.status !== "passed")
+          .map(({frame, validation}) => ({frame, validation})), [], `see ${pauseName}-layout-evidence.json`);
+        console.log(`${pauseName} lane clearance: ${JSON.stringify(pauseRows.map(({phase, roleClearance}) => [phase, roleClearance.lane]))}`);
+      }
     }
     assert.deepEqual([...combinations].sort(),
       ["decision_clip", "hooked_flagship"].flatMap(preset => seatRing.map(seat => `${preset}-${seat}`)).sort());
@@ -726,7 +817,9 @@ try {
   await measureProjectCases("r8-west-siri", r8, "west", presets);
   const decisionLifecycle = layer(bundleData, "continuation", "public-lifecycle");
   await measureProjectCases("buyer-project", bundleData, decisionLifecycle.buyer, presets, {reveal: true});
-  await measureGroupedProjects(JSON.parse(await readFile(projectBundlesPath, "utf8")));
+  const groupedProjects = JSON.parse(await readFile(projectBundlesPath, "utf8"));
+  assert.deepEqual(Object.keys(groupedProjects).sort(), ["saudi_common_v1", "saudi_federation_2023_v8"]);
+  for (const [profile, fixtures] of Object.entries(groupedProjects)) await measureGroupedProjects(profile, fixtures);
 } finally {
   await browser.close({silent: true});
 }

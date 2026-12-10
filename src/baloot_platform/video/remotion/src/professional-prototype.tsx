@@ -881,15 +881,16 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
     const visual = visualOfActual(seat);
     return {visual, node: <CallBubble key={`setup-${seat}`} seat={visual} kind={kind} placement="setup" opacity={fade(call.current ? currentActionAge : fadeInFrames, setupRemaining)}>{body}</CallBubble>};
   });
-  const playCallouts: Placed[] = seatRing.flatMap(owner => {
+  const playCalls: Placed[] = [];
+  const playProjects: Placed[] = [];
+  for (const owner of seatRing) {
     const visual = visualOfActual(owner);
     const owned = projects.filter(project => project.owner === owner);
     const announcements = owned.filter(showProjectAnnouncement);
     const reveals = owned.filter(showProjectReveal).map(project => ({project, cards: asCards(project.cards)}));
-    const placed: Placed[] = [];
     if (announcements.length) {
       const age = frame - projectTurnStart(announcements[0], projectAnnouncementTrick);
-      placed.push({visual, node: (
+      playCalls.push({visual, node: (
         <CallBubble key={`call-${owner}`} seat={visual} kind="proj" placement="play" opacity={fade(age, announcementFrames - age)}>
           <small>{localized("video.project.call_label")}</small>
           {announcements.length === 1 ? <b>{projectLabel(announcements[0])}</b> :
@@ -900,11 +901,12 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
     if (reveals.length) {
       const age = frame - projectTurnStart(reveals[0].project, projectRevealTrick);
       const cardCount = reveals.reduce((total, {cards}) => total + cards.length, 0);
-      placed.push({visual, node: (
+      playProjects.push({visual, node: (
         <div key={`tray-${owner}`} className={`ptray tray-at-${visual}`} aria-label={localized("video.project.call_label")}
           style={{opacity: fade(age, projectRevealFrames - age), "--tray-cards": cardCount, "--tray-groups": reveals.length} as React.CSSProperties}>
           {reveals.map(({project, cards}) => (
-            <div key={cards.map(card => card.id).join("-")} className="ptray-group">
+            <div key={cards.map(card => card.id).join("-")} className="ptray-group"
+              style={{"--tray-steps": cards.length - 1} as React.CSSProperties}>
               <span className="ptray-label"><b>{projectLabel(project)}</b></span>
               <span className="ptray-cards">{cards.map(card => <Card key={card.id} size="small" card={card} className="tray-card" />)}</span>
             </div>
@@ -915,25 +917,37 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
     for (const [index, project] of owned.entries()) {
       if (!showProjectBadge(project)) continue;
       const cards = asCards(project.cards);
-      placed.push({visual, node: (
+      playProjects.push({visual, node: (
         <div key={`badge-${owner}-${index}`} className={`project-badge tray-at-${visual}`}>
           <span>{projectLabel(project)}</span>
           <b className={cards[0] && redSuit(cards[0].suit) ? "red" : undefined}>{cards[0] ? suitSymbol[cards[0].suit] : ""}</b>
         </div>
       )});
     }
-    return placed;
-  });
+  }
   if (showBaloot && lastTablePlay) {
     const visual = visualOfActual(lastTablePlay.seat);
-    playCallouts.push({visual, node: (
+    playCalls.push({visual, node: (
       <CallBubble key="baloot" seat={visual} kind="baloot" placement="play" opacity={fade(lastPlayAge, balootFrames - lastPlayAge)}>
         <b>{localized("video.call.baloot")}</b>
         <span className="minis"><Card size="small" card={{rank: "king", suit: balootSuit}} className="pcard" /><Card size="small" card={{rank: "queen", suit: balootSuit}} className="pcard" /></span>
       </CallBubble>
     )});
   }
-  const southCallouts = playCallouts.filter(({visual}) => visual === "south");
+  const callsFor = (seat: Seat): React.ReactNode => {
+    const calls = playCalls.filter(({visual}) => visual === seat);
+    return calls.length > 0 && <div className={`replay-call-stack replay-calls-${seat}`} dir="rtl">
+      {calls.map(({node}) => node)}
+    </div>;
+  };
+  const projectsFor = (seat: Seat): React.ReactNode => {
+    const projects = playProjects.filter(({visual}) => visual === seat);
+    return projects.length > 0 && <div className="replay-project-stack" dir="rtl">
+      {projects.map(({node}) => node)}
+    </div>;
+  };
+  const southCalls = callsFor("south");
+  const southProjects = projectsFor("south");
   const tagsFor = (visualSeat: Seat): React.ReactNode => {
     const actualSeat = actualAtVisual(visualSeat);
     return <SeatTags seat={visualSeat} dealer={dealer === actualSeat} buyer={buyer === actualSeat} dealerLabel={localized("video.role.dealer")} buyerText={`${localized("video.role.buyer")} · ${bidType}`} purchaseLabel={purchaseLabel} purchaseCard={purchaseCard} />;
@@ -1036,7 +1050,7 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
         const actualSeat = actualAtVisual(visualSeat);
         return <SeatDock key={visualSeat} actualSeat={actualSeat} seat={visualSeat} count={counts[actualSeat]} active={!showOutcome && currentPlayer === actualSeat} name={playerNames[actualSeat]}>
           {visualSeat !== "north" ? tagsFor(visualSeat) : null}
-          {visualSeat !== "north" ? playCallouts.filter((item) => item.visual === visualSeat).map((item) => item.node) : null}
+          {visualSeat !== "north" ? projectsFor(visualSeat) : null}
         </SeatDock>;
       })}
 
@@ -1093,14 +1107,19 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
       {setupAction ? <section className="call-layer" data-setup-action-index={setupActionIndex} data-setup-action-kind={String(setupAction.kind)} data-setup-actor={String(setupAction.seat)}>
         {setupCalls.filter((item) => item.visual !== "north").map((item) => item.node)}
       </section> : null}
-      {southCallouts.length > 0 ? <div className="south-callouts" dir="ltr">
-        {southCallouts.map(({node}) => node)}
+      {(["north", "west", "east"] as const).map(seat => <React.Fragment key={seat}>{callsFor(seat)}</React.Fragment>)}
+      {southCalls || southProjects ? <div className="south-callouts" dir="ltr">
+        {southCalls}
+        {southProjects}
       </div> : null}
 
       <div className="seat-lane lane-north" dir="ltr">
         <div className="lane-side lane-start" dir="rtl">{tagsFor("north")}</div>
         <div className="lane-spacer" aria-hidden="true"><SeatPill count={counts[northActual]} name={playerNames[northActual]} active={false} /></div>
-        <div className="lane-side lane-end" dir="rtl">{[...setupCalls, ...playCallouts].filter((item) => item.visual === "north").map((item) => item.node)}</div>
+        <div className="lane-side lane-end" dir="rtl">
+          {setupCalls.filter((item) => item.visual === "north").map((item) => item.node)}
+          {projectsFor("north")}
+        </div>
       </div>
       <div className={`seat-lane lane-south${southLaneState}`} dir="ltr">
         <div className="lane-side lane-start" dir="rtl">{tagsFor("south")}</div>

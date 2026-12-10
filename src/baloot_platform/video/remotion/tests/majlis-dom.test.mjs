@@ -429,7 +429,7 @@ test("play prompts and east name pills have clearance from role tags", () => {
 });
 
 test("north tray meets the pill-row bottom", () => {
-  assert.match(rule(".lane-north .ptray"), /align-self:\s*end/);
+  assert.match(rule(".lane-north .lane-end:has(> .replay-project-stack)"), /align-self:\s*end/);
   assert.match(rule(".lane-north"), /top:\s*var\(--north-row-top\)/);
   assert.match(rule(".row-north"), /top:\s*var\(--north-row-top\)/);
   assert.match(rule(".play-table"), /top:\s*var\(--table-top\)/);
