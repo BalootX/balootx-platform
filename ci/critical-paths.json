@@ -95,8 +95,8 @@
     ],
     "repo-settings-branch-protection-and-release-gates": [
       "AGENTS.md",
+      "AGENTS.override.md",
       "DELIVERY.md",
-      "DESIGN.md",
       ".github/**",
       "ci/**",
       "ci/review_verdict_poster.py",
