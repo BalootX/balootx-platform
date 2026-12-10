@@ -12,7 +12,7 @@ requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.116",
   # FastAPI 0.165.1 uses the positional OpenTelemetry logs API removed in 1.46.
-  "opentelemetry-api<1.46",
+  "opentelemetry-api<1.47",
   "uvicorn>=0.35",
   "pydantic>=2.11",
   "PyYAML>=6.0",
@@ -29,9 +29,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.3", "pytest-cov>=6.0", "ruff>=0.11", "mypy>=1.15", "hypothesis==6.170.23"]
+dev = ["pytest>=8.3", "pytest-cov>=6.0", "ruff>=0.11", "mypy>=1.15", "hypothesis==6.170.29"]
 grpc = ["grpcio>=1.74", "protobuf>=5.29"]
-grpc-dev = ["grpcio>=1.74", "grpcio-tools==1.81.2", "protobuf>=5.29"]
+grpc-dev = ["grpcio>=1.74", "grpcio-tools==1.86.0", "protobuf>=5.29"]
 postgres = ["psycopg[binary,pool]>=3.2"]
 s3 = ["boto3>=1.37"]
 redis = ["redis>=5.2"]
