@@ -29,6 +29,10 @@ function Get-LauncherRootPhase([int]$LauncherId, [long]$Created) {
     "shell-entry attach=False target=0 pid=$LauncherId created=$Created"
 }
 
+function Get-LauncherChildStartPatterns {
+    'child-start', 'child-start-return', 'child-started pid=([1-9]\d{0,9}) created=([1-9]\d{0,17})'
+}
+
 function Get-FallbackTracePatterns([int]$TargetId) {
     "shell-entry attach=True target=$TargetId pid=([1-9]\d{0,9}) created=([1-9]\d{0,17})"
     'cpu-cim-start', 'cpu-cim-return', 'temp-create-start', 'temp-create-return', 'add-type-start',
@@ -44,14 +48,13 @@ function Assert-StoppedLauncherTrace(
         @($rootStages -cmatch '^shell-entry(?: |$)').Count -ne 1) {
         throw 'Recorded launcher entry does not match the retained handle.'
     }
-    $starts = @($rootStages | Where-Object { $_ -cmatch '^child-start(?:ed)?(?: |$)' })
-    $launch = if ($starts.Count -eq 2 -and $starts[0] -ceq 'child-start') {
-        [regex]::Match($starts[1], '^child-started pid=([1-9]\d{0,9}) created=([1-9]\d{0,17})$')
-    }
-    if ($null -eq $launch -or -not $launch.Success -or
-        [Array]::IndexOf($rootStages, $starts[1]) -ne [Array]::IndexOf($rootStages, $starts[0]) + 1) {
+    $childStartPatterns = @(Get-LauncherChildStartPatterns)
+    $starts = @($rootStages -cmatch '^child-start(?:-return|ed)?(?: |$)')
+    if (-not (Test-TracePhases $starts $childStartPatterns) -or
+        [Array]::IndexOf($rootStages, $starts[2]) -ne [Array]::IndexOf($rootStages, $starts[0]) + 2) {
         throw 'Unique ordered child start phases are unavailable.'
     }
+    $launch = [regex]::Match($starts[2], $childStartPatterns[2])
     $childId = [int]$launch.Groups[1].Value
     $childCreated = [long]$launch.Groups[2].Value
     $child = $Stopped[$childId]

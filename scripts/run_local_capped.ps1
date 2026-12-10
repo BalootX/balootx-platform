@@ -273,8 +273,11 @@ try {
         }
         Write-LauncherPhase 'child-start'
         $command = [Diagnostics.Process]::Start($start)
-        # A stalled StartTime query can leave child-start as the last recorded phase.
-        Write-LauncherPhase 'child-started' -ObservedProcess $command
+        if ($env:BALOOT_LAUNCHER_TRACE_DIR) {
+            # Record Start returning before the trace queries the child's creation time.
+            Write-LauncherPhase 'child-start-return'
+            Write-LauncherPhase 'child-started' -ObservedProcess $command
+        }
         try {
             $stdoutTask = $command.StandardOutput.BaseStream.CopyToAsync([Console]::OpenStandardOutput())
             $stderrTask = $command.StandardError.BaseStream.CopyToAsync([Console]::OpenStandardError())

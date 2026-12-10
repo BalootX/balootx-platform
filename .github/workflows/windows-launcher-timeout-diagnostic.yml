@@ -128,8 +128,9 @@ jobs:
           $fallbackPath = Join-Path $fixture 'launcher-102.txt'
           $errorsPath = Join-Path $fixture 'trace-errors.txt'
           $at = '2026-01-01T00:00:00.0000000Z'
-          Set-Content -Encoding Ascii -LiteralPath (Join-Path $fixture 'launcher-100.txt') -Value @(
-              "$at $root", "$at child-start", "$at child-started pid=101 created=202")
+          $launcherPath = Join-Path $fixture 'launcher-100.txt'
+          $startPhases = @("$at $root", "$at child-start", "$at child-start-return", "$at child-started pid=101 created=202")
+          Set-Content -Encoding Ascii -LiteralPath $launcherPath -Value $startPhases[0,1,3]
           Set-Content -Encoding Ascii -LiteralPath (Join-Path $fixture 'child-101.txt') -Value @(
               "$at inherited-cap-check-start", "$at fallback-attach-request")
           $prefixLines = @($interrupted | ForEach-Object { "$at $_" })
@@ -145,6 +146,8 @@ jobs:
             }
             throw "Expected cleanup rejection: $ExpectedError"
           }
+          Assert-RejectedCleanup 'Unique ordered child start phases are unavailable.'
+          Set-Content -Encoding Ascii -LiteralPath $launcherPath -Value $startPhases
           Assert-RejectedCleanup 'Fallback trace identity or exit is unverified.'
           $stopped[102] = @{ Parent = 101; Created = 203 }
           Assert-StoppedLauncherTrace $fixture $errorsPath 100 200 $stopped
@@ -212,16 +215,16 @@ jobs:
           $launcherPath = Join-Path $trace $launcherFile
           $launcherStages = @(Read-TracePayloads $launcherPath)
           $rootEntry = Get-LauncherRootPhase $parent.launcherPid $parent.launcherCreated
-          $childStart = 'child-started pid=([1-9]\d{0,9}) created=([1-9]\d{0,17})'
+          $childStartPatterns = @(Get-LauncherChildStartPatterns)
           $launcherPattern = @($rootEntry, 'cpu-cim-start', 'cpu-cim-return',
-              'temp-create-start', 'temp-create-return', 'add-type-start', 'add-type-return',
-              'child-start', $childStart, 'child-exit-wait', 'child-exit-return', 'child-exit code=0',
+              'temp-create-start', 'temp-create-return', 'add-type-start', 'add-type-return') + $childStartPatterns + @(
+              'child-exit-wait', 'child-exit-return', 'child-exit code=0',
               'stdout-drain-start', 'stdout-drain-return', 'stderr-drain-start', 'stderr-drain-return', 'launcher-return')
           if (-not (Test-TracePhases $launcherStages $launcherPattern)) {
             throw 'Passing test did not retain exact launcher phases and zero child exit.'
           }
           $childStage = @($launcherStages -cmatch '^child-started ')[0]
-          $childEntry = [regex]::Match($childStage, $childStart)
+          $childEntry = [regex]::Match($childStage, $childStartPatterns[2])
           $childPid = $childEntry.Groups[1].Value
           $childCreated = [long]$childEntry.Groups[2].Value
           if ($childPid -eq [string]$parent.launcherPid -or $childCreated -le $parent.launcherCreated) {
