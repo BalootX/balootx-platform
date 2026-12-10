@@ -2234,66 +2234,166 @@ def observer_paired_worlds(root, rules):
         (root / "examples/research-scenario-v4-ace-sacrifice-seven.json").read_bytes()
     )
     first = fixture["exactTracePrefix"]
+    # Pause with West void in the led suit and more than one legal play.
+    first["playActions"] = first["playActions"][:22]
     second = copy.deepcopy(first)
     deck = second["deckOrder"]
-    # The unplayed hearts belong to different concealed hands at the pause.
-    left, right = (deck.index(Card.parse(code).id) for code in ("H7", "H9"))
-    deck[left], deck[right] = deck[right], deck[left]
+    # Rotate an unplayed heart from each of East, South, and North.
+    positions = [deck.index(Card.parse(code).id) for code in ("H7", "H8", "H9")]
+    for position, next_position in zip(positions, positions[1:] + positions[:1]):
+        deck[position] = first["deckOrder"][next_position]
     normalizer = ExactStateNormalizerV1(rules)
     return [(prefix, normalizer.normalize(prefix)) for prefix in (first, second)]
 
 
-def test_legal_paired_worlds_project_only_the_shared_decision(observer_paired_worlds, rules):
+def _paired_world_public_state(state):
+    observer = BalootEngine.observer_view(state, Seat.WEST)
+    # Select only the observer-facing V1 fields for this pre-score play pause.
+    public = {
+        key: observer[key]
+        for key in (
+            "roundNumber",
+            "phase",
+            "dealer",
+            "buyer",
+            "declarer",
+            "contract",
+            "trumpSuit",
+            "purchaseCard",
+            "escalation",
+            "firstLeader",
+            "currentPlayer",
+            "matchScore",
+            "balootTeams",
+            "roundScore",
+            "matchWinner",
+            "biddingHistory",
+            "hands",
+            "projects",
+            "projectWinningTeam",
+            "currentTrick",
+            "completedTricks",
+        )
+    }
+    event_fields = {
+        "contract_purchased": (
+            "winningBidder",
+            "buyer",
+            "contractOwner",
+            "purchaseRecipient",
+            "declarer",
+            "contract",
+            "trumpSuit",
+            "purchaseCard",
+        ),
+        "project_declared": ("owner", "kind", "value", "highRank", "declarationOrder"),
+        "projects_compared": ("winningTeam", "declarations"),
+        "projects_revealed": ("owner", "projects"),
+        "card_played": ("seat", "card", "trickIndex", "position", "ekka", "baloot"),
+        "trick_completed": ("trickIndex", "winner", "rawPoints"),
+    }
+    public["events"] = [
+        {
+            "sequence": event["sequence"],
+            "type": event["type"],
+            **{field: event[field] for field in event_fields[event["type"]]},
+        }
+        for event in observer["events"]
+        if event["type"] in event_fields
+    ]
+    return public
+
+
+def _assert_paired_world_public_value(value, expected, concealed_card_tokens, path):
+    assert type(value) is type(expected), path
+    if isinstance(value, dict):
+        assert value.keys() == expected.keys(), path
+        for key, item in value.items():
+            _assert_paired_world_public_value(
+                item, expected[key], concealed_card_tokens, f"{path}.{key}"
+            )
+    elif isinstance(value, list):
+        assert len(value) == len(expected), path
+        for index, (item, expected_item) in enumerate(zip(value, expected, strict=True)):
+            _assert_paired_world_public_value(
+                item, expected_item, concealed_card_tokens, f"{path}[{index}]"
+            )
+    else:
+        if isinstance(value, str):
+            assert value.removesuffix("+ekka") not in concealed_card_tokens, path
+        assert value == expected, path
+
+
+def test_legal_paired_worlds_project_only_the_shared_decision(
+    observer_paired_worlds, rules
+):
+    from baloot_platform.service.api import ResearchScenarioExactStateViewV1Response
+
     engine = BalootEngine(rules)
-    continuations = []
+    first_plays = []
     projected = []
-    projection_hashes = []
     first, second = (exact for _, exact in observer_paired_worlds)
     assert first.exact_state_id != second.exact_state_id
-    assert first.round_state.hand(Seat.NORTH) != second.round_state.hand(Seat.NORTH)
-    assert first.round_state.hand(Seat.EAST) != second.round_state.hand(Seat.EAST)
+    for seat in (Seat.NORTH, Seat.SOUTH, Seat.EAST):
+        assert first.round_state.hand(seat) != second.round_state.hand(seat), seat.name
 
-    for world, (prefix, exact) in enumerate(observer_paired_worlds, 1):
+    for world, (prefix, exact) in enumerate(observer_paired_worlds):
+        paused = exact.round_state
+        assert paused.current_player == Seat.WEST
+        assert paused.phase == GamePhase.PLAYING
+        assert paused.round_score is None
+        assert paused.match_score == prefix["matchScore"]
+        assert [
+            (play.seat.name.lower(), play.card.code) for play in paused.played_cards
+        ] == [(row["actor"], row["card"]) for row in prefix["playActions"]]
+        legal_actions = engine.legal_play_actions(paused)
+        assert len({action.card for action in legal_actions}) > 1
+        reference = {"resultCode": f"LAF-WORLD{world + 1:05d}", "decisionOrdinal": 1}
         document = exact.to_dict()
         view = build_observer_safe_exact_state_v1(
             exact_state=document,
             scenario_projection=_exact_projection(document),
             observer_seat="west",
-            decision_reference={"resultCode": f"LAF-WORLD{world:05d}", "decisionOrdinal": 1},
+            decision_reference=dict(reference),
         )
-        public = view["publicState"]
-        for seat, cards in document["state"]["hands"].items():
-            assert public["hands"][seat] == (cards if seat == "west" else {"count": len(cards)})
+        ResearchScenarioExactStateViewV1Response.model_validate(view)
+        expected_core = {
+            "schemaVersion": 1,
+            "decisionKind": "play",
+            "observerSeat": "west",
+            "nextActor": "west",
+            "legalActions": [action.to_dict() for action in legal_actions],
+            "publicState": _paired_world_public_state(paused),
+        }
+        expected = {
+            **expected_core,
+            "phase": paused.phase.value,
+            "decisionReference": reference,
+            "publicProjectionHash": canonical_sha256(expected_core),
+        }
+        visible_cards = set(paused.hand(Seat.WEST)) | {
+            Card.parse(row["card"]) for row in prefix["playActions"]
+        }
+        concealed_card_tokens = {
+            token
+            for card in FULL_DECK
+            if card not in visible_cards
+            for token in (card.code, card.to_dict()["label"])
+        }
+        _assert_paired_world_public_value(view, expected, concealed_card_tokens, "view")
 
-        expected = [
-            (row["actor"], row["card"], index // 4, index % 4)
-            for index, row in enumerate(prefix["playActions"])
-        ]
-        tricks = [*public["completedTricks"], public["currentTrick"]]
-        assert [
-            (play["seat"], play["card"]["code"], play["trickIndex"], play["position"])
-            for trick in tricks for play in trick["plays"]
-        ] == expected
-        assert [
-            (event["seat"], event["card"]["code"], event["trickIndex"], event["position"])
-            for event in public["events"] if event["type"] == "card_played"
-        ] == expected
-        assert public["roundScore"] is None
-        assert public["matchScore"] == prefix["matchScore"]
-
-        state = copy.deepcopy(exact.round_state)
+        state = copy.deepcopy(paused)
+        first_action = legal_actions[0] if world == 0 else legal_actions[-1]
+        engine.play_card(state, first_action.card, ekka=first_action.ekka)
         while state.current_player is not None and state.phase == GamePhase.PLAYING:
             action = engine.legal_play_actions(state)[0]
             engine.play_card(state, action.card, ekka=action.ekka)
         assert state.phase == GamePhase.SCORED
         assert len(state.played_cards) == len(FULL_DECK)
-        continuations.append(state.played_cards[len(expected):])
+        first_plays.append(state.played_cards[len(paused.played_cards)])
 
-        assert "exactStateId" not in view and "stateHash" not in view
-        projection_hashes.append(view.pop("publicProjectionHash"))
         view["decisionReference"].pop("resultCode")
         projected.append(canonical_json_bytes(view))
 
-    assert continuations[0] != continuations[1]
-    assert projection_hashes[0] == projection_hashes[1]
+    assert first_plays[0].card != first_plays[1].card
     assert projected[0] == projected[1]
