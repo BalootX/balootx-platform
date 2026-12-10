@@ -953,7 +953,8 @@ def test_hosted_ci_contract(root):
     assert " ".join(jobs["plan"]["if"].split()) == (
         "${{ !inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}"
     )
-    assert jobs["plan"]["steps"][0]["with"]["fetch-depth"] == 2
+    plan_checkout = next(step for step in jobs["plan"]["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+    assert plan_checkout["with"]["fetch-depth"] == 2
     plan_env = jobs["plan"]["steps"][-1]["env"]
     assert set(plan_env) == {"PR_BASE", "PR_HEAD", "PR_HOSTED_SLOT_COUNT"}
     assert plan_env["PR_BASE"] == "${{ github.event.pull_request.base.sha }}"
@@ -965,7 +966,8 @@ def test_hosted_ci_contract(root):
         "github.event_name == 'pull_request' && "
         "(needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]')"
     )
-    assert smoke["steps"][1]["with"]["python-version"] == "3.12"
+    smoke_python = next(step for step in smoke["steps"] if step.get("uses", "").startswith("actions/setup-python@"))
+    assert smoke_python["with"]["python-version"] == "3.12"
     assert "python -m pytest" in smoke["steps"][-1]["run"]
     assert set(jobs["python-affected"]["needs"]) == {"plan", *ci_scope.TEST_SETUP}
     for job in ci_scope.FULL:
@@ -3915,7 +3917,8 @@ def test_plan_runs_selected_tests_on_all_python_versions(root):
     assert strategy.get("matrix", {}).get("python") == list(ci_scope.VERSIONS)
     assert strategy["fail-fast"] is False
     assert affected["if"] == "needs.plan.outputs.tests != '[]'"
-    assert affected["steps"][2]["with"]["python-version"] == "${{ matrix.python }}"
+    affected_python = next(step for step in affected["steps"] if step.get("uses", "").startswith("actions/setup-python@"))
+    assert affected_python["with"]["python-version"] == "${{ matrix.python }}"
     assert any(step.get("env", {}).get("AFFECTED_TESTS") == "${{ needs.plan.outputs.tests }}"
                for step in affected["steps"])
     assert "python-affected" in jobs["ci-gate"]["needs"]
@@ -3956,7 +3959,8 @@ PR_ATTEMPT_PREFIX = (
     "${{ github.event_name == 'pull_request' && format('pr-{0}-{1}-', github.run_id, github.run_attempt) || '' }}"
 )
 PR_PRODUCER_PREFIX = (
-    "${{ github.event_name == 'pull_request' && format('pr-{0}-', github.event.pull_request.number) || '' }}"
+    "${{ github.event_name == 'pull_request' && "
+    "format('pr-{0}-{1}-', github.event.pull_request.number, github.event.pull_request.head.sha) || '' }}"
 )
 HOSTED_GROUP_PREFIX = (
     "balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || "
@@ -4046,7 +4050,7 @@ def test_ci_gating_jobs_have_disjoint_hosted_groups(root):
         family = {"push": "main-", "merge_group": "merge-"}.get(event, "")
         attempt = "pr-123-1-" if event == "pull_request" else ""
         prefix = f"{attempt}balootx-hosted-{family}"
-        producer_prefix = "pr-42-balootx-hosted-" if event == "pull_request" else prefix
+        producer_prefix = f"pr-42-{'a' * 40}-balootx-hosted-" if event == "pull_request" else prefix
         groups = {
             job_id: group.replace(PR_ATTEMPT_PREFIX + HOSTED_GROUP_PREFIX, prefix)
             for job_id, group in gates.items()
@@ -4079,7 +4083,7 @@ def test_pr_hosted_groups_use_the_current_attempt_even_when_plan_is_reused(root)
     assert "format('pr-{0}-{1}', github.run_id, github.run_attempt)" in screen["concurrency"]["group"]
 
 
-def test_pr_producer_slots_are_shared_across_revisions_and_attempts(root):
+def test_pr_producer_slots_are_shared_across_attempts_of_the_same_head(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     prefix = jobs["plan"]["outputs"]["hosted-group-prefix"]
     assert prefix.startswith(PR_PRODUCER_PREFIX)
@@ -4093,6 +4097,68 @@ def test_pr_producer_slots_are_shared_across_revisions_and_attempts(root):
         assert group.startswith(expected_prefix), job_id
         assert "github.run_id" not in group and "github.run_attempt" not in group, job_id
         assert rule["queue"] == "max" and not rule.get("cancel-in-progress"), job_id
+
+
+def test_current_pr_producer_has_room_when_superseded_revision_queue_is_full(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    prefix = jobs["plan"]["outputs"]["hosted-group-prefix"].removesuffix(HOSTED_GROUP_PREFIX)
+    template = re.fullmatch(
+        r"\$\{\{ github.event_name == 'pull_request' && format\('([^']+)', (.+)\) \|\| '' \}\}", prefix,
+    )
+    assert template
+
+    def producer_slot(head):
+        context = {"github.event.pull_request.number": 42, "github.event.pull_request.head.sha": head}
+        key = template[1].format(*(context[arg] for arg in template[2].split(", ")))
+        return f"{key}balootx-hosted-1"
+
+    # GitHub cancels arrivals to a queue of 100 pending jobs with queue: max.
+    assert jobs["native-build"]["concurrency"]["queue"] == "max"
+    pending = {producer_slot("a" * 40): 100}
+    assert pending.get(producer_slot("b" * 40), 0) < 100
+
+
+@pytest.mark.parametrize(("case", "error"), [
+    ("current", None), ("superseded", "revision superseded this run"),
+    ("unavailable", "head could not be verified"),
+])
+def test_pr_producer_rechecks_live_head_when_a_rerun_reuses_the_plan(root, monkeypatch, case, error):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    gate = jobs["plan"]["steps"][0]
+    assert gate["name"] == "Require the current pull request head"
+    assert gate["if"] == "github.event_name == 'pull_request'"
+    assert gate["shell"] == "python -I {0}"
+    assert not gate.get("continue-on-error")
+    assert gate["env"]["PR_HEAD"] == "${{ github.event.pull_request.head.sha }}"
+    producers = ci_scope.FULL | ci_scope.SCOPED.keys() | {
+        "dependency-review", "python-version-smoke", "python-affected",
+    }
+    for job_id in producers:
+        steps = jobs[job_id]["steps"]
+        first_checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
+        assert steps[steps.index(first_checkout) - 1] is gate, job_id
+
+    live_head = "a" * 40
+    event_head = "b" * 40 if case == "superseded" else live_head
+    monkeypatch.setenv("PR_HEAD", event_head)
+    monkeypatch.setenv("PR_NUMBER", "42")
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/repo")
+
+    def ls_remote(command, *, check, capture_output, text, timeout):
+        assert command == ["git", "ls-remote", "--exit-code", "--refs",
+                           "https://github.com/example/repo.git", "refs/pull/42/head"]
+        assert check and capture_output and text and timeout == 10
+        if case == "unavailable":
+            raise subprocess.TimeoutExpired(command, timeout)
+        return SimpleNamespace(stdout=f"{live_head}\trefs/pull/42/head\n")
+
+    monkeypatch.setattr(subprocess, "run", ls_remote)
+    if error is None:
+        exec(gate["run"], {})
+    else:
+        with pytest.raises(SystemExit, match=error):
+            exec(gate["run"], {})
 
 
 @pytest.mark.parametrize("count", [1, 5, 10])

@@ -38,7 +38,7 @@ env:
   CMAKE_BUILD_PARALLEL_LEVEL: '4'
   PYTHONPATH: src
 
-# Keep gating queues specific to the current attempt and producer slots shared within each PR.
+# Keep gating queues specific to the current attempt and producer slots scoped to the PR revision.
 jobs:
   plan:
     if: ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
@@ -56,9 +56,35 @@ jobs:
       video_worker: ${{ steps.plan.outputs.video_worker }}
       docker_constraints: ${{ steps.plan.outputs.docker_constraints }}
       tests: ${{ steps.plan.outputs.tests }}
-      hosted-group-prefix: ${{ github.event_name == 'pull_request' && format('pr-{0}-', github.event.pull_request.number) || '' }}balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}
+      hosted-group-prefix: ${{ github.event_name == 'pull_request' && format('pr-{0}-{1}-', github.event.pull_request.number, github.event.pull_request.head.sha) || '' }}balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}
       hosted-job-slots: ${{ steps.plan.outputs.hosted-job-slots }}
     steps:
+      - &current-pr-head
+        name: Require the current pull request head
+        if: github.event_name == 'pull_request'
+        shell: python -I {0}
+        working-directory: .
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          import os
+          import re
+          import subprocess
+
+          number, head = os.environ['PR_NUMBER'], os.environ['PR_HEAD']
+          if not re.fullmatch(r'[1-9][0-9]*', number) or not re.fullmatch(r'[0-9a-f]{40}', head):
+              raise SystemExit('The pull request event identity is invalid.')
+          ref = f'refs/pull/{number}/head'
+          repository = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}.git"
+          try:
+              live = subprocess.run(['git', 'ls-remote', '--exit-code', '--refs', repository, ref],
+                                    check=True, capture_output=True, text=True, timeout=10).stdout
+          except (OSError, subprocess.SubprocessError):
+              raise SystemExit('The current pull request head could not be verified.') from None
+          if live != f'{head}\t{ref}\n':
+              raise SystemExit('A newer pull request revision superseded this run.')
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
@@ -67,7 +93,7 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          # Standing per-PR budget is 5. Restore it when pending PR jobs stay under 20 for 2 h or by 2026-12-11T10:00Z.
+          # Standing PR revision budget is 5. Restore it when pending PR jobs stay under 20 for 2 h or by 2026-12-11T10:00Z.
           # Restore it immediately if the release-cut CI queues.
           PR_HOSTED_SLOT_COUNT: '10'
         run: python3 -P scripts/ci_scope.py plan
@@ -130,10 +156,11 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     concurrency:
-      group: ${{ github.event_name == 'pull_request' && format('pr-{0}-', github.event.pull_request.number) || '' }}balootx-hosted-1
+      group: ${{ github.event_name == 'pull_request' && format('pr-{0}-{1}-', github.event.pull_request.number, github.event.pull_request.head.sha) || '' }}balootx-hosted-1
       queue: max
     timeout-minutes: 5
     steps:
+      - *current-pr-head
       - *checkout
       - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
@@ -151,6 +178,7 @@ jobs:
       queue: max
     timeout-minutes: 10
     steps:
+      - *current-pr-head
       - *checkout
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -170,6 +198,7 @@ jobs:
       queue: max
     timeout-minutes: 3
     steps:
+      - *current-pr-head
       - *checkout
       - run: docker build --progress=plain --target docker-constraints .
 
@@ -193,6 +222,7 @@ jobs:
           - 5432/tcp
         options: --health-cmd "pg_isready -U baloot_test -d baloot_test" --health-interval 2s --health-timeout 3s --health-retries 10
     steps:
+      - *current-pr-head
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
@@ -238,6 +268,7 @@ jobs:
       queue: max
     timeout-minutes: 5
     steps:
+      - *current-pr-head
       - *checkout
       - *py313
       - run: python -m pip install -c requirements-docker.txt '.[dev,postgres]'
@@ -274,6 +305,7 @@ jobs:
       run:
         working-directory: src/baloot_platform/service/foundry_dashboard
     steps:
+      - *current-pr-head
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
@@ -494,6 +526,7 @@ jobs:
       queue: max
     timeout-minutes: 8
     steps:
+      - *current-pr-head
       - *checkout
       - *node
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -529,6 +562,7 @@ jobs:
       matrix:
         python: &full-python ${{ fromJSON(github.event_name == 'pull_request' && '["3.13"]' || '["3.12","3.13"]') }}
     steps:
+      - *current-pr-head
       - *checkout
       - &matrix-python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -582,6 +616,7 @@ jobs:
       queue: max
     timeout-minutes: 6
     steps:
+      - *current-pr-head
       - *checkout
       - id: ffmpeg-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -627,6 +662,7 @@ jobs:
       queue: max
     timeout-minutes: 10
     steps:
+      - *current-pr-head
       - *checkout
       - name: Fingerprint the native toolchain
         id: toolchain
@@ -669,6 +705,7 @@ jobs:
           - sanitizer: undefined
             extra: -fno-sanitize-recover=all
     steps:
+      - *current-pr-head
       - *checkout
       - *py313
       - env:
@@ -702,6 +739,7 @@ jobs:
       queue: max
     timeout-minutes: 10
     steps:
+      - *current-pr-head
       - *checkout
       - *py313
       - run: python -m pip install '.[dev,grpc,security]'
@@ -769,6 +807,7 @@ jobs:
         run: |
           # Leave time for process termination and receipt upload.
           echo "BALOOT_PYTEST_DEADLINE=$(( $(date +%s) + BALOOT_PYTEST_JOB_MINUTES * 60 - 60 ))" >> "$GITHUB_ENV"
+      - *current-pr-head
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
@@ -916,6 +955,7 @@ jobs:
         python: ['3.12', '3.13']
     steps:
       - *pytest-job-deadline
+      - *current-pr-head
       - *checkout
       - *matrix-python
       - *node
@@ -990,6 +1030,7 @@ jobs:
       queue: max
     timeout-minutes: 8
     steps:
+      - *current-pr-head
       - *checkout
       - *merge-group-base
       - *py313
@@ -1009,6 +1050,7 @@ jobs:
       queue: max
     timeout-minutes: 10
     steps:
+      - *current-pr-head
       - *checkout
       - *py313
       - *ffmpeg-download
@@ -1047,6 +1089,7 @@ jobs:
       run:
         working-directory: src/baloot_platform/video/remotion
     steps:
+      - *current-pr-head
       - *checkout
       - *node
       - *remotion-restore
@@ -1065,6 +1108,7 @@ jobs:
       queue: max
     timeout-minutes: 20
     steps:
+      - *current-pr-head
       - *checkout
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: video-worker-build-cache
@@ -1215,6 +1259,7 @@ jobs:
       BALOOT_RENDER_TIMEOUT_SECONDS: '1200'
       OMP_NUM_THREADS: '4'
     steps:
+      - *current-pr-head
       - *checkout
       - *py313
       - *node
@@ -1401,6 +1446,7 @@ jobs:
     env:
       SOURCE_DATE_EPOCH: '315532800'
     steps:
+      - *current-pr-head
       - *checkout
       - *py313
       - *ffmpeg-download
