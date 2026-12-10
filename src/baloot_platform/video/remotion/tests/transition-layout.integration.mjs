@@ -529,15 +529,16 @@ function setupCheckpoints(fixture) {
   ];
 }
 
-function terminalPhaseCheckpoints(fixture) {
+function rewindAndOutcomeCheckpoints(fixture) {
   const flagship = fixture.exportPreset === "hooked_flagship";
   const openingSetup = flagship && fixture.timeline.segments.some(({stage}) => stage === "setup");
   return ["rewind", "outcome"].flatMap(phase => {
     const segment = fixture.timeline.segments.find(({stage}) => stage === phase);
     assert.ok(segment, `${fixture.exportPreset} includes ${phase}`);
     const {startFrame, durationFrames} = segment;
-    return [0, Math.floor(durationFrames / 2), durationFrames - 1].map((offset, index) => ({
-      phase, frame: startFrame + offset, samples: [["phase-entry", "steady", "phase-exit"][index]],
+    const samples = [[0, "phase-entry"], [Math.floor(durationFrames / 2), "steady"], [durationFrames - 1, "phase-exit"]];
+    return samples.map(([offset, sample]) => ({
+      phase, frame: startFrame + offset, samples: [sample],
       buyerVisible: phase === "outcome" || !openingSetup,
       openingPrompt: phase === "rewind" && !flagship,
     }));
@@ -574,7 +575,7 @@ async function measureGroupedProjects(fixtures) {
         assert.deepEqual(fixture.timeline.segments.map(({stage}) => stage),
           ["hook", "rewind", "setup", "replay", "question", "reveal", "continuation", "outcome"]);
         frames.push({phase: "hook", frame: layoutFrames(fixture)[0].frame, buyerVisible: false, samples: ["pre-purchase-hook"]});
-        frames.push(...terminalPhaseCheckpoints(fixture), ...setupCheckpoints(fixture));
+        frames.push(...rewindAndOutcomeCheckpoints(fixture), ...setupCheckpoints(fixture));
       }
       const serialized = JSON.stringify(fixture);
       await writeRenderEvidence(path.join(output, `${name}-bundle.json`), serialized);
@@ -621,7 +622,7 @@ async function measureFourthToPlay(name, template, longName) {
 try {
   const decisionFrames = [...checkpoints.values()].sort((first, second) => first.frame - second.frame);
   const decisionRows = await measure("decision-clip",
-    [...decisionFrames, ...terminalPhaseCheckpoints(bundleData), ...setupCheckpoints(bundleData), ...flightCheckpoints(bundleData)]);
+    [...decisionFrames, ...rewindAndOutcomeCheckpoints(bundleData), ...setupCheckpoints(bundleData), ...flightCheckpoints(bundleData)]);
   const oldFrames = steady.map(({frame}) => checkpoints.get(frame));
   const measured = await measure(
     "moving-overlap", [...oldFrames, checkpoints.get(overlapFrame)], {motionFrame: overlapFrame},
@@ -661,7 +662,7 @@ try {
   // The production-shaped input opens on the full deal after purchase.
   flagshipFrames.find(({phase}) => phase === "hook").buyerVisible = true;
   const flagshipRows = await measure("hooked-flagship",
-    [...flagshipFrames, ...terminalPhaseCheckpoints(flagship), ...flightCheckpoints(flagship)], {
+    [...flagshipFrames, ...rewindAndOutcomeCheckpoints(flagship), ...flightCheckpoints(flagship)], {
     fixture: parseValidatedRenderBundle(Buffer.from(serialized)), fixtureBytes: serialized,
   });
   assert.deepEqual(flagshipRows.filter(({validation}) => validation.status !== "passed"), [],

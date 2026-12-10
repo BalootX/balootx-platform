@@ -15,6 +15,7 @@ from baloot_platform.core.rules import RuleBook
 from baloot_platform.core.scenario import EpisodeSpec
 from baloot_platform.research.scenario_contracts import canonical_sha256
 from baloot_platform.video.render_bundle import build_export_timeline, build_render_bundle
+from baloot_platform.video.scene import SceneDocumentV1, content_hash
 from baloot_platform.video.scene_adapter import build_legacy_episode_scene_package
 from scripts.render_research_notice import ROOT, notice_profile
 
@@ -90,11 +91,22 @@ def build_project_bundles(rules, profile):
                 title_ar=profile["localizations"]["video.decision.choose_best_move"],
                 question_ar=profile["localizations"]["video.decision.choose_best_move"],
             )
-            scenes = build_legacy_episode_scene_package(episode, profile).scenes
-            question_id = next(scene.scene_id for scene in scenes if scene.value["stage"] == "question")
+            package = build_legacy_episode_scene_package(episode, profile)
+            continuation = package.scene("continuation").to_dict()
+            lifecycle = next(layer["content"] for layer in continuation["layers"] if layer["id"] == "public-lifecycle")
+            # The legacy adapter supplies complete public tricks. The full-round
+            # timeline builder also uses their ordered play list to size the phases.
+            lifecycle["plays"] = [play for trick in lifecycle["completedTricks"] for play in trick["plays"]]
+            continuation["sceneId"] = content_hash({
+                key: value for key, value in continuation.items() if key not in {"sceneId", "fieldDisclosures"}
+            })
+            scenes = tuple(
+                SceneDocumentV1(continuation) if scene.value["stage"] == "continuation" else scene
+                for scene in package.scenes
+            )
             identity = {
                 "gameSerial": "LAYOUT-01",
-                "sceneId": question_id,
+                "sceneId": package.scene("question").scene_id,
                 "enrollmentUri": "balootx://layout/fixture",
                 "players": {player.name.lower(): "A" for player in Seat},
             }
