@@ -427,8 +427,10 @@ def test_fresh_utc_lead_tightens_enqueue_fence_after_check(handoff, tmp_path, ev
 
 @pytest.mark.parametrize("edge", ["press", "release"])
 @pytest.mark.parametrize("fault", ["late", "evidence-write", "clock-epoch", "clock-step"])
-def test_queue_commit_rechecks_authority_after_preparation(handoff, tmp_path, edge, fault):
+def test_queue_commit_rechecks_authority_after_preparation(handoff, tmp_path, monkeypatch, edge, fault):
     clock = FakeClock()
+    # This test changes the queue clock. Hold deadline behavior has its own tests.
+    monkeypatch.setattr(native_submit, "monotonic", lambda: 0.0)
 
     class PausedCommit(FakeTransport):
         def record_evidence(self, intent_id, evidence):
