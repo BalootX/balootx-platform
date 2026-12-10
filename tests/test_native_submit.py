@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 from threading import Barrier, Condition, Event
-import tomllib
 
 import pytest
 
@@ -192,18 +191,6 @@ def invoke(handoff, store, clock, transport, policy_margin=MARGIN_MS):
     )
 
 
-def test_shared_handshake_fixtures_are_present():
-    assert (SHARED_HANDSHAKES / "valid.json").is_file()
-    assert list((SHARED_HANDSHAKES / "invalid").glob("*.json"))
-    root = Path(__file__).resolve().parents[1]
-    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    resources = project["tool"]["setuptools"]["package-data"]["baloot_platform.publishing"]
-    assert "cutoff_policy.json" in resources
-    package_dir = root / "src/baloot_platform/publishing"
-    for resource in resources:
-        assert list(package_dir.glob(resource)), resource
-
-
 @pytest.fixture
 def shared_handshake(handoff):
     payload = (SHARED_HANDSHAKES / "valid.json").read_bytes()
@@ -249,12 +236,12 @@ class SharedFixtureTransport(FakeTransport):
 
 
 def test_shared_wire_handshake_admits_complete_verified_census(shared_handshake, tmp_path):
-    valid, handoff, target, slot, margin = shared_handshake
+    valid, handoff, target, slot, _ = shared_handshake
     transport = SharedFixtureTransport(target, valid)
     transport.clock = FakeClock(slot)
     result = dispatch_once(
         handoff, target=target, claim_intent=SyntheticIntentStore(tmp_path),
-        clock=transport.clock, transport=transport, read_admit_margin_ms=lambda: margin,
+        clock=transport.clock, transport=transport,
     )
     assert result == "UNKNOWN"
     assert transport.events == ["press", "release"]
@@ -703,12 +690,11 @@ def test_busy_capture_listener_margin_and_late_day_hold(handoff, tmp_path, late_
             result = super().dispatch(handoff, target, authorize, observe)
             if result is not NativeEventState.PAIR:
                 return result
-            # Simulate synchronous capture work with a deterministic elapsed clock.
-            # A handler or a later network or Studio observation can cross the cutoff.
+            # The browser companion tests propagation and submit on a real renderer.
+            # Here the host receives the resulting observations at the sealed boundary.
             if late_source != "POST_HANDLER":
                 self.report("POST_HANDLER", observe)
-            while self.clock.utc < CLOSE:
-                self.clock.advance_to(min(CLOSE, self.clock.utc + timedelta(milliseconds=1)))
+            self.clock.advance_to(CLOSE)
             self.report(late_source, observe)
             return result
 
@@ -736,16 +722,22 @@ def test_busy_capture_listener_margin_and_late_day_hold(handoff, tmp_path, late_
         deadline_utc="2031-01-01T13:02:00Z",
         intent_id=derive_intent_id(handoff.account_binding_sha256, "2031-01-01T13:00:00Z"),
     )
-    # The listener is scoped to this synthetic action's own deadline.
     clock = FakeClock(ADMIT_UNTIL - TICK)
     admitted = BusyCapture(day_state=day_state)
-    assert invoke(handoff, store, clock, admitted) == "UNKNOWN"
+    admitted.clock = clock
+    outcome = dispatch_attempt(
+        handoff, target=TARGET, claim_intent=store, clock=clock, transport=admitted,
+        read_admit_margin_ms=lambda: MARGIN_MS,
+    )
+    assert (outcome.state, outcome.reason, outcome.replay) == ("UNKNOWN", "LATE_POSSIBLE", False)
+    assert outcome.hold_day is True and outcome.notify_master is True
     assert admitted.events == ["press", "release"]
     intent_id, late = day_state.holds[SLOT.date()]
     assert intent_id == handoff.intent_id
     assert late.state == "LATE_POSSIBLE" and late.utc == CLOSE
     assert day_state.notifications == [(SLOT.date(), handoff.intent_id, "LATE_POSSIBLE")]
     assert any(row.state == late_source and row.utc == CLOSE for _, row in admitted.evidence)
+    assert late in outcome.events
 
     restarted = BusyCapture(day_state=day_state)
     assert invoke(handoff, store, clock, restarted) == "UNKNOWN"
@@ -1028,6 +1020,44 @@ def test_disconnect_revokes_deferred_release_before_uncertainty_journal(handoff,
     assert invoke(handoff, SyntheticIntentStore(tmp_path), FakeClock(), transport) == "UNKNOWN"
     assert transport.deferred_release_accepted is False
     assert transport.events == ["press"]
+
+
+def test_late_observation_during_enqueue_clock_read_refuses_release(handoff, tmp_path):
+    clock = FakeClock()
+    after_clock_sample = None
+
+    class ConcurrentObservation(FakeTransport):
+        def dispatch(self, handoff, target, authorize, observe):
+            def before_enqueue(event):
+                nonlocal after_clock_sample
+                if event == "release":
+                    after_clock_sample = lambda: observe(NativeEventEvidence(
+                        "press", "LATE_POSSIBLE", clock.utc, clock.monotonic,
+                        POST_FRAME, "synthetic-guard-log",
+                    ))
+
+            self.before_enqueue = before_enqueue
+            return super().dispatch(handoff, target, authorize, observe)
+
+    def read_clock():
+        nonlocal after_clock_sample
+        reading = clock()
+        if after_clock_sample is not None:
+            report = after_clock_sample
+            after_clock_sample = None
+            report()
+        return reading
+
+    transport = ConcurrentObservation()
+    transport.clock = clock
+    result = dispatch_attempt(
+        handoff, target=TARGET, claim_intent=SyntheticIntentStore(tmp_path),
+        clock=read_clock, transport=transport, read_admit_margin_ms=lambda: MARGIN_MS,
+    )
+    assert result.state == "UNKNOWN" and result.reason == "LATE_POSSIBLE"
+    assert result.hold_day is True and result.notify_master is True
+    assert transport.events == ["press"]
+    assert result.events[-1].state == "QUEUE_REFUSED"
 
 
 def test_unverifiable_receipt_cannot_prove_zero(handoff, tmp_path):

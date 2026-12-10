@@ -482,6 +482,9 @@ def dispatch_attempt(
     last_event: NativeEvent | None = None
     press_possible = False
 
+    def dispatch_blocked() -> bool:
+        return authorization_closed.is_set() or evidence_failed or late_possible
+
     def binding_refusal(
         observed_target: NativeTarget,
         observed_approval: str | None,
@@ -507,7 +510,7 @@ def dispatch_attempt(
     ) -> bool:
         nonlocal next_event, last_event, press_possible
         with edge_lock:
-            if authorization_closed.is_set() or next_event is None or evidence_failed or late_possible:
+            if next_event is None or dispatch_blocked():
                 return False
             expected = next_event
             next_event = None
@@ -528,7 +531,7 @@ def dispatch_attempt(
                 return False
             # Write before offering the event to the queue. A crash before an
             # enqueue receipt leaves reconciliation with the affected edge.
-            if not record_host(event, "ENQUEUE_PENDING", reading):
+            if not record_host(event, "ENQUEUE_PENDING", reading) or dispatch_blocked():
                 return False
 
             checked = admitted = False
@@ -540,13 +543,7 @@ def dispatch_attempt(
                 live_handshake: HandshakePayload | None,
             ) -> timedelta | None:
                 nonlocal checked, admitted, press_possible
-                if (
-                    authorization_closed.is_set()
-                    or not active
-                    or checked
-                    or evidence_failed
-                    or late_possible
-                ):
+                if not active or checked or dispatch_blocked():
                     return None
                 checked = True
                 binding_error = binding_refusal(live_target, live_approval, live_handshake)
@@ -557,7 +554,8 @@ def dispatch_attempt(
                 if enqueue_refusal is not None or enqueue_reading is None:
                     record_host(event, enqueue_refusal or "CLOCK_REFUSED", enqueue_reading)
                     return None
-                if authorization_closed.is_set():
+                # A callback can discover late or uncertain evidence during a port read.
+                if dispatch_blocked():
                     return None
                 admitted = True
                 if event == "press":
@@ -573,7 +571,7 @@ def dispatch_attempt(
                 return False
             if not admitted:
                 raise ValueError("queue did not verify the enqueue deadline")
-            if event == "press" and not evidence_failed and not late_possible:
+            if event == "press" and not dispatch_blocked():
                 next_event = "release"
             return True
 
