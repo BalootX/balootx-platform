@@ -8,6 +8,7 @@ from collections import defaultdict
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
+from errno import EINVAL
 from fractions import Fraction
 from hashlib import file_digest, sha256
 from importlib.resources import files
@@ -216,13 +217,17 @@ class PlanningFiles:
                 require(file_stamp(os.fstat(source.fileno())) == before, reason)
                 checked[path] = source, before, reason
 
-            def verify_snapshot(*, rehash_ledger=False):
+            def verify_paths():
                 for locator in self.paths:
                     self.resolve(locator)
                 require(
                     gate.ledger_location(args, locations) == ledger,
                     "PLANNING_INPUT_PATH_CHANGED",
                 )
+                for path, (_, stamp, reason) in checked.items():
+                    require(file_stamp(path.stat(follow_symlinks=False)) == stamp, reason)
+
+            def verify_snapshot(*, rehash_ledger=False):
                 ledger_digest = None
                 if rehash_ledger:
                     ledger_source, _, reason = checked[ledger]
@@ -230,18 +235,16 @@ class PlanningFiles:
                     ledger_digest = file_digest(ledger_source, "sha256").hexdigest()
                     require(ledger_digest == self.digests[ledger], reason)
                 for path, (source, stamp, reason) in checked.items():
-                    require(
-                        file_stamp(os.fstat(source.fileno()))
-                        == file_stamp(path.stat(follow_symlinks=False))
-                        == stamp,
-                        reason,
-                    )
+                    require(file_stamp(os.fstat(source.fileno())) == stamp, reason)
+                verify_paths()
                 return ledger_digest
 
             verify_snapshot()
             yield verify_snapshot
             if check_on_exit:
                 verify_snapshot()
+        if check_on_exit:
+            verify_paths()
 
 
 def open_canonical(path, *, require_nofollow=False, buffering=-1):
@@ -263,6 +266,16 @@ def open_canonical(path, *, require_nofollow=False, buffering=-1):
                 child = os.open(component, directories, dir_fd=directory)
                 os.close(directory)
                 directory = child
+            if require_nofollow:
+                require(hasattr(os, "O_PATH"), "SAFE_FILE_OPEN_UNAVAILABLE")
+                candidate = os.open(parts[-1], os.O_PATH | os.O_NOFOLLOW, dir_fd=directory)
+                try:
+                    # Inspect the pinned inode before any device driver can be opened.
+                    if not S_ISREG(os.fstat(candidate).st_mode):
+                        raise OSError(EINVAL, "expected a regular file")
+                    return os.open(f"/proc/self/fd/{candidate}", flags | os.O_NONBLOCK)
+                finally:
+                    os.close(candidate)
             return os.open(
                 parts[-1], flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
             )
@@ -781,20 +794,20 @@ def write_handoff(path, handoff, *, validation=None, directory_fd=None):
             temporary.write(payload)
             if directory_fd is not None:
                 os.fchmod(temporary.fileno(), PRIVATE_HANDOFF_MODE)
-                temporary.flush()
-                os.fsync(temporary.fileno())
+            temporary.flush()
+            os.fsync(temporary.fileno())
             if validation is not None:
                 with validation():
                     temporary.seek(0)
                     require(temporary.read() == payload, "HANDOFF_READBACK_MISMATCH")
-            if directory_fd is None:
-                os.link(scratch, path)
-            else:
+            if directory_fd is not None:
                 # Link the synced inode even if its staging name changed. The
                 # destination is exclusive and relative to the held directory.
                 os.link(f"/proc/self/fd/{temporary.fileno()}", path.name,
                         dst_dir_fd=directory_fd, follow_symlinks=True)
                 os.fsync(directory_fd)
+        if directory_fd is None:
+            os.link(scratch, path)
     return sha256(payload).hexdigest()
 
 
