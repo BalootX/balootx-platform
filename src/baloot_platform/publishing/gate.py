@@ -1,0 +1,437 @@
+"""Verify the protected standing publishing gate command boundary."""
+
+from __future__ import annotations
+
+from base64 import b64decode
+from collections.abc import Callable
+from dataclasses import InitVar, asdict, dataclass, field, replace
+from datetime import datetime, timedelta
+from hashlib import sha256
+import json
+import re
+from typing import Literal, Protocol
+
+from jsonschema import Draft202012Validator, ValidationError
+from referencing import Registry
+
+from .contracts import _PACKET_ID, _SHA256, _SLOT_WINDOW, _unique_members, derive_intent_id, parse_utc
+
+
+_GATE_OBSERVATION_LIMIT = timedelta(seconds=20)
+_GATE_CONFLICT = "GATE_INVOCATION_CONFLICT"
+
+
+class GateUncertain(ValueError):
+    """The exchange cannot prove the original gate disposition."""
+
+
+class ClockReading(Protocol):
+    utc: datetime
+    monotonic: timedelta
+    continuity_id: str
+
+
+class CommandReply(Protocol):
+    exit_status: int
+    stdout: bytes
+
+
+def _encode(value: dict) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def is_digest(value: object) -> bool:
+    return type(value) is str and _SHA256.fullmatch(value) is not None
+
+
+def observed_time(value: str) -> datetime:
+    """Read UTC evidence with optional subsecond resolution."""
+    moment = datetime.fromisoformat(value)
+    if not value.endswith("Z") or moment.utcoffset() != timedelta(0):
+        raise ValueError("observation time must be UTC")
+    return moment
+
+
+def _decode_command_line(raw: bytes) -> dict:
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=_unique_members)
+    if type(value) is not dict or raw != _encode(value) + b"\n":
+        raise ValueError("invalid canonical command response")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class GateAdmission:
+    invocation_sha256: str
+    exit_status: int
+    output: bytes
+    committed_audit: bytes
+    verified_at_pc_utc: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class GateRequest:
+    intent_id: str
+    day_grant_sha256: str
+    day_pack_sha256: str
+    account_binding_sha256: str
+    slot_utc: str
+    packet_id: str
+    expected_ledger_sha256: str
+    studio_post_id: str
+    studio_observed_at_utc: str
+
+    def __post_init__(self) -> None:
+        if (
+            self.intent_id != derive_intent_id(self.account_binding_sha256, self.slot_utc)
+            or not all(map(is_digest, (
+                self.day_grant_sha256, self.day_pack_sha256, self.expected_ledger_sha256,
+            )))
+            or not _PACKET_ID.fullmatch(self.packet_id) or not re.fullmatch(r"[0-9]{19}", self.studio_post_id)
+        ):
+            raise ValueError("invalid standing gate request binding")
+        observation = observed_time(self.studio_observed_at_utc)
+        if observation.isoformat(timespec="microseconds").replace("+00:00", "Z") != self.studio_observed_at_utc:
+            raise ValueError("invalid standing gate observation format")
+
+    def encode(self) -> bytes:
+        return _encode({"schema_version": 1, "operation": "gate_invoke", **asdict(self)})
+
+    @property
+    def invocation_sha256(self) -> str:
+        return sha256(self.encode()).hexdigest()
+
+
+GateCommandStatus = Literal["ADMITTED", "EVIDENCE_ONLY", "REFUSED", "UNCERTAIN", "ABSENT"]
+
+
+@dataclass(frozen=True, slots=True)
+class GateClockWitness:
+    """Qualified sample taken at Studio observation, with Tower-minus-PC UTC bounds."""
+
+    observation: ClockReading
+    tower_minus_pc_min_us: int
+    tower_minus_pc_max_us: int
+    local_step_limit_us: int
+
+    def __post_init__(self) -> None:
+        bounds = (self.tower_minus_pc_min_us, self.tower_minus_pc_max_us, self.local_step_limit_us)
+        if not all(type(value) is int for value in bounds) or bounds[0] > bounds[1] or bounds[2] < 0:
+            raise ValueError("invalid standing gate clock witness")
+
+    def remaining(self, request: GateRequest, sample: ClockReading) -> timedelta:
+        observed = self.observation
+        if (
+            observed.utc != observed_time(request.studio_observed_at_utc)
+            or not observed.continuity_id or sample.continuity_id != observed.continuity_id
+            or sample.utc.utcoffset() != timedelta(0)
+        ):
+            raise ValueError("standing gate clock continuity unverified")
+        wall_elapsed = sample.utc - observed.utc
+        monotonic_elapsed = sample.monotonic - observed.monotonic
+        if min(wall_elapsed, monotonic_elapsed) < timedelta(0) or abs(wall_elapsed - monotonic_elapsed) > timedelta(
+            microseconds=self.local_step_limit_us,
+        ):
+            raise ValueError("standing gate clock elapsed time unverified")
+        slot_end = parse_utc(request.slot_utc) + _SLOT_WINDOW
+        tower_latest = sample.utc + timedelta(microseconds=self.tower_minus_pc_max_us)
+        if tower_latest >= slot_end:
+            raise ValueError("standing gate slot closed")
+        return min(_GATE_OBSERVATION_LIMIT - max(wall_elapsed, monotonic_elapsed), slot_end - tower_latest)
+
+    def verify_tower(self, stamp: str, response_utc: str, received: ClockReading) -> None:
+        # Gate stamps may be truncated to milliseconds. Include that precision in the upper bound.
+        sampled = observed_time(stamp)
+        response = observed_time(response_utc)
+        lower = timedelta(microseconds=self.tower_minus_pc_min_us)
+        upper = timedelta(microseconds=self.tower_minus_pc_max_us)
+        if (
+            sampled - upper < self.observation.utc
+            or response < sampled
+            or response - lower > min(received.utc, self.observation.utc + _GATE_OBSERVATION_LIMIT)
+            or sampled - lower + timedelta(microseconds=999) > self.observation.utc + _GATE_OBSERVATION_LIMIT
+        ):
+            raise ValueError("standing gate Tower timestamp outside qualified observation window")
+
+
+@dataclass(frozen=True, slots=True)
+class GateCommandResult:
+    status: GateCommandStatus
+    invocation_sha256: str | None = None
+    gate_exit_status: int | None = None
+    decision: dict | None = None
+    audit_bytes: bytes | None = None
+    hold_reason: str | None = None
+    tower_response_utc: str | None = None
+    verified_at_pc_utc: str | None = None
+
+    @property
+    def invocation_conflict(self) -> bool:
+        return self.status in ("EVIDENCE_ONLY", "UNCERTAIN") and self.hold_reason == _GATE_CONFLICT
+
+    @property
+    def admission(self) -> GateAdmission | None:
+        if (
+            self.status != "ADMITTED" or self.gate_exit_status != 0 or self.decision is None
+            or self.invocation_sha256 is None or self.audit_bytes is None or self.verified_at_pc_utc is None
+        ):
+            return None
+        if (
+            self.decision.keys() != {"decision", "reasons", "auditRow"} or self.decision["decision"] != "RELEASED"
+            or self.decision["reasons"] != [] or _encode(self.decision["auditRow"]) + b"\n" != self.audit_bytes
+        ):
+            return None
+        return GateAdmission(
+            self.invocation_sha256, self.gate_exit_status, _encode(self.decision), self.audit_bytes,
+            self.verified_at_pc_utc,
+        )
+
+    @property
+    def known_nonrelease(self) -> bool:
+        return (
+            self.status == "EVIDENCE_ONLY" and self.hold_reason is not None and not self.invocation_conflict
+            and (
+                (self.gate_exit_status is None and self.decision is None and self.audit_bytes is None)
+                or (self.gate_exit_status == 1 and self.decision is not None and self.decision["decision"] == "NEVER_POST")
+            )
+        )
+
+    @property
+    def custody_refusal_readback(self) -> bool:
+        return (
+            self.status == "EVIDENCE_ONLY" and self.gate_exit_status == 0 and self.decision is None
+            and self.hold_reason is not None and not self.invocation_conflict
+        )
+
+    @property
+    def settled_readback(self) -> bool:
+        if self.hold_reason == _GATE_CONFLICT:
+            return False
+        if self.status == "ABSENT" or self.known_nonrelease:
+            return True
+        if self.status != "EVIDENCE_ONLY" or self.decision is None:
+            return False
+        return (
+            self.hold_reason is None and self.gate_exit_status == 0 and self.decision["decision"] == "RELEASED"
+            and self.audit_bytes is not None
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class GateReplySchema:
+    """Validate with the protected writer's v1 schema and an independent digest pin."""
+
+    payload: bytes
+    expected_sha256: str
+    _validators: dict[str, Draft202012Validator] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not is_digest(self.expected_sha256) or sha256(self.payload).hexdigest() != self.expected_sha256:
+            raise ValueError("gate reply schema pin mismatch")
+        schema = json.loads(self.payload, object_pairs_hook=_unique_members)
+        Draft202012Validator.check_schema(schema)
+        definitions = schema["$defs"]
+        validators = {}
+        for operation in ("gate_invoke", "gate_readback"):
+            name = f"{operation}_reply"
+            if name not in definitions:
+                raise ValueError("gate reply schema definition missing")
+            validators[operation] = Draft202012Validator(
+                {"$defs": definitions, "$ref": f"#/$defs/{name}"}, registry=Registry(),
+            )
+        object.__setattr__(self, "_validators", validators)
+
+    def validate(self, operation: str, value: dict) -> None:
+        try:
+            self._validators[operation].validate(value)
+        except ValidationError:
+            raise ValueError("gate reply does not match the verified writer schema") from None
+
+
+def _verified_audit(value: dict) -> bytes | None:
+    records, pending = value["record_count"], value["pending_count"]
+    if any(type(count) is not int or count < 0 for count in (records, pending)):
+        raise ValueError("invalid gate audit counts")
+    if value["bytes_b64"] is None:
+        if any(value[key] is not None for key in ("attempt_id", "record_name", "sha256")):
+            raise ValueError("invalid absent gate audit metadata")
+        return None
+    if records != 1 or pending != 0:
+        raise ValueError("gate audit requires one committed record and no pending records")
+    raw = b64decode(value["bytes_b64"], validate=True)
+    audit = _decode_command_line(raw)
+    digest = sha256(raw).hexdigest()
+    attempt = value["attempt_id"]
+    if (
+        type(attempt) is not str or not re.fullmatch(r"[0-9a-f]{32}", attempt)
+        or audit.get("auditAttemptId") != attempt
+        or value["record_name"] != f"{digest}-{attempt}.json" or value["sha256"] != digest
+    ):
+        raise ValueError("gate audit receipt readback mismatch")
+    return raw
+
+
+@dataclass(frozen=True, slots=True)
+class CommandStandingGate:
+    """Map the protected version 1 standing gate commands without replay."""
+
+    exchange: InitVar[Callable[[bytes, float], CommandReply]]
+    schema: GateReplySchema
+    timing_witness: InitVar[Callable[[GateRequest], GateClockWitness]]
+    _witness: Callable[[GateRequest], GateClockWitness] = field(init=False, repr=False)
+    _transport: Callable[[bytes, float], CommandReply] = field(init=False, repr=False)
+
+    def __post_init__(
+        self, exchange: Callable[[bytes, float], CommandReply],
+        timing_witness: Callable[[GateRequest], GateClockWitness],
+    ) -> None:
+        object.__setattr__(self, "_transport", exchange)
+        object.__setattr__(self, "_witness", timing_witness)
+
+    def _invoke_reserved(
+        self, request: GateRequest, *, clock: Callable[[], ClockReading], reservation_verified: Callable[[], bool],
+    ) -> GateCommandResult:
+        if reservation_verified() is not True:
+            raise GateUncertain("standing gate reservation mismatch")
+        raw_request = request.encode()
+        invocation = sha256(raw_request).hexdigest()
+        try:
+            witness = self._witness(request)
+            sending = clock()
+            remaining = witness.remaining(request, sending)
+            if remaining <= timedelta(0):
+                raise ValueError("standing gate observation expired")
+        except Exception as exc:
+            raise GateUncertain("standing gate timing unverified before send") from exc
+        result = self._exchange("gate_invoke", raw_request, invocation, remaining.total_seconds())
+        if result.status == "ADMITTED":
+            audit = _decode_command_line(result.audit_bytes)
+            expected = {
+                "packetId": request.packet_id, "slotUtc": request.slot_utc,
+                "canonicalLedgerSha256": request.expected_ledger_sha256,
+                "ledgerReadbackSha256": request.expected_ledger_sha256,
+                "studioPostId": request.studio_post_id, "studioObservedAtUtc": request.studio_observed_at_utc,
+            }
+            if any(audit.get(field) != value for field, value in expected.items()):
+                raise GateUncertain("standing gate admission binding mismatch")
+            try:
+                received = clock()
+                if (
+                    received.utc < sending.utc or received.monotonic < sending.monotonic
+                    or witness.remaining(request, received) < timedelta(0)
+                ):
+                    raise ValueError("standing gate response deadline exceeded")
+                stamp = audit["stampUtc"]
+                tower_stamp = observed_time(stamp)
+                slot = parse_utc(request.slot_utc)
+                if not slot <= tower_stamp < slot + _SLOT_WINDOW:
+                    raise ValueError("standing gate audit outside its sealed slot")
+                witness.verify_tower(stamp, result.tower_response_utc, received)
+                result = replace(result, verified_at_pc_utc=received.utc.isoformat().replace("+00:00", "Z"))
+            except Exception as exc:
+                raise GateUncertain("standing gate timing unverified after send") from exc
+        return result
+
+    def gate_readback(self, intent_id: str, invocation_sha256: str) -> GateCommandResult:
+        if not is_digest(intent_id) or not is_digest(invocation_sha256):
+            raise ValueError("invalid standing gate readback key")
+        raw = _encode({"schema_version": 1, "operation": "gate_readback", "intent_id": intent_id,
+                       "invocation_sha256": invocation_sha256})
+        return self._exchange("gate_readback", raw, invocation_sha256, _GATE_OBSERVATION_LIMIT.total_seconds())
+
+    def _exchange(
+        self, operation: str, request: bytes, expected_invocation: str, timeout: float,
+    ) -> GateCommandResult:
+        try:
+            reply = self._transport(request, timeout)
+        except Exception:
+            return GateCommandResult("UNCERTAIN", invocation_sha256=expected_invocation)
+        statuses: dict[int, GateCommandStatus] = {
+            0: "ADMITTED", 10: "EVIDENCE_ONLY", 2: "REFUSED", 3: "UNCERTAIN", 4: "ABSENT",
+        }
+        try:
+            if type(reply.exit_status) is not int:
+                raise ValueError("invalid gate command exit status")
+            status = statuses[reply.exit_status]
+            readback = operation == "gate_readback"
+            if (status == "ADMITTED" and readback) or (status == "ABSENT" and not readback):
+                raise ValueError("gate command exit status mismatches operation")
+            value = _decode_command_line(reply.stdout)
+            self.schema.validate(operation, value)
+            if type(value["schema_version"]) is not int:
+                raise ValueError("invalid gate command response shape")
+            invocation, exit_status = value["invocation_sha256"], value["gate_exit_status"]
+            decision, hold_reason = value["decision"], value["hold_reason"]
+            if decision is not None and any(type(reason) is not str for reason in decision["reasons"]):
+                raise ValueError("invalid standing gate decision reasons")
+            audit_receipt = value["audit"]
+            raw = None if audit_receipt is None else _verified_audit(audit_receipt)
+            timing = value["timing"]
+            response_utc = None if timing is None else timing["tower_response_utc"]
+            if (exit_status is not None and type(exit_status) is not int) or (
+                hold_reason is not None and not re.fullmatch(r"[A-Z_][A-Z0-9_]*", hold_reason)
+            ):
+                raise ValueError("invalid standing gate reply scalar")
+            if hold_reason == "GATE_VERIFIED_ABSENT" and status != "ABSENT":
+                raise ValueError("unexpected verified absence")
+            if hold_reason == _GATE_CONFLICT:
+                if (
+                    readback or status not in ("EVIDENCE_ONLY", "UNCERTAIN")
+                    or not is_digest(invocation) or invocation == expected_invocation
+                    or raw is not None
+                    or (audit_receipt is None and (exit_status is not None or decision is not None))
+                    or (decision is not None and (decision["decision"] == "RELEASED" or decision["auditRow"] != {}))
+                    or (status == "EVIDENCE_ONLY" and response_utc is None)
+                ):
+                    raise ValueError("invalid standing gate conflict evidence")
+                return GateCommandResult(status, invocation, exit_status, decision, hold_reason=hold_reason)
+            if timing is not None and not readback and (
+                timing["studio_observed_at_utc"] != json.loads(request)["studio_observed_at_utc"]
+            ):
+                raise ValueError("standing gate observation mismatch")
+            if invocation != expected_invocation and not (status == "UNCERTAIN" and invocation is None):
+                raise ValueError("invalid gate command response binding")
+            if status in ("ADMITTED", "EVIDENCE_ONLY") and response_utc is None:
+                raise ValueError("gate terminal timing missing")
+            if status == "ADMITTED" and (
+                exit_status != 0 or raw is None or hold_reason is not None
+                or decision is None or decision["decision"] != "RELEASED" or decision["reasons"] != []
+            ):
+                raise ValueError("gate command did not prove original admission")
+            if raw is not None and (decision is None or _encode(decision["auditRow"]) + b"\n" != raw):
+                raise ValueError("gate decision does not match the committed row")
+            prechild_refusal = (
+                exit_status is None and decision is None and audit_receipt is None and hold_reason is not None
+            )
+            child_refusal = (
+                exit_status == 1 and decision is not None and decision["decision"] == "NEVER_POST"
+                and audit_receipt is not None and audit_receipt["pending_count"] == audit_receipt["record_count"] == 0
+                and raw is None and decision["auditRow"] == {}
+                and hold_reason is not None and response_utc is not None
+            )
+            custody_refusal = (
+                exit_status == 0 and decision is None and hold_reason is not None and response_utc is not None
+                and audit_receipt is not None and raw is None and audit_receipt["pending_count"] == 0
+            )
+            if status == "REFUSED" and custody_refusal and not readback:
+                # The gate child ran. The custody fence must be checked before the account can proceed.
+                return GateCommandResult("UNCERTAIN", invocation, exit_status, hold_reason=hold_reason)
+            if status == "REFUSED" and not (child_refusal or prechild_refusal):
+                raise ValueError("gate refusal does not prove non-release")
+            if status == "EVIDENCE_ONLY" and not (
+                exit_status == 0 and decision is not None and decision["decision"] == "RELEASED"
+                and decision["reasons"] == [] and raw is not None and hold_reason is None
+                or child_refusal
+                or custody_refusal
+                or prechild_refusal
+            ):
+                raise ValueError("gate readback has no verified terminal evidence")
+            if status == "ABSENT" and (
+                audit_receipt is not None or decision is not None or exit_status is not None
+                or hold_reason != "GATE_VERIFIED_ABSENT" or timing is not None
+            ):
+                raise ValueError("invalid verified gate absence")
+            return GateCommandResult(status, expected_invocation, exit_status, decision, raw, hold_reason, response_utc)
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
+            raise GateUncertain("invalid standing gate command response") from exc
+
+

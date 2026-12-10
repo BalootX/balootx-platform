@@ -1,0 +1,256 @@
+from dataclasses import replace
+from datetime import datetime, timedelta
+from functools import lru_cache
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+from subprocess import TimeoutExpired
+from types import SimpleNamespace
+
+import pytest
+
+from baloot_platform.publishing.gate import CommandStandingGate, GateClockWitness, GateReplySchema, GateRequest
+from baloot_platform.publishing.gate import GateUncertain
+
+
+def wire(value):
+    return json.dumps(value, separators=(",", ":"), sort_keys=True).encode("ascii") + b"\n"
+
+
+@lru_cache(maxsize=1)
+def cases():
+    payload = (Path(__file__).parent / "fixtures/publishing/custody-wire-v1.golden.json").read_bytes()
+    assert sha256(payload).hexdigest() == "39f9e8197b88dcee7c6e9291c82a1a37a615cc09c3aae928b97a03288f6d712e"
+    return json.loads(payload)["cases"]
+
+
+@lru_cache(maxsize=1)
+def gate_schema():
+    path = os.environ.get("BALOOT_TEST_CUSTODY_WIRE_SCHEMA")
+    if path:
+        return GateReplySchema(Path(path).read_bytes(), os.environ["BALOOT_TEST_CUSTODY_WIRE_SCHEMA_SHA256"])
+
+    def closed(properties, required=None):
+        return {
+            "type": "object", "properties": properties, "required": list(properties) if required is None else required,
+            "additionalProperties": False,
+        }
+
+    def nullable(schema):
+        return {"anyOf": [schema, {"type": "null"}]}
+
+    text = {"type": "string"}
+    utc = {"type": "string", "pattern": r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$"}
+    count = {"type": "integer", "minimum": 0}
+    decision = closed({
+        "decision": {"enum": ["RELEASED", "NEVER_POST", "AUDIT_STATE_UNCERTAIN"]},
+        "reasons": {"type": "array", "items": text}, "auditRow": {"type": "object"},
+    })
+    audit = closed({
+        "attempt_id": nullable(text), "record_name": nullable(text), "sha256": nullable(text),
+        "record_count": count, "pending_count": count, "bytes_b64": nullable(text),
+    })
+    timing = closed({
+        "studio_observed_at_utc": utc, "tower_arrived_utc": utc, "tower_response_utc": nullable(utc),
+        "tower_reserved_utc": nullable(utc), "tower_launch_utc": nullable(utc),
+        "tower_child_exit_utc": nullable(utc), "tower_audit_read_utc": nullable(utc),
+        "tower_elapsed_us": nullable(count), "tower_observation_age_us": nullable({"type": "integer"}),
+    }, ["studio_observed_at_utc", "tower_arrived_utc", "tower_response_utc"])
+    payload = wire({"$defs": {
+        f"{operation}_reply": closed({
+            "schema_version": {"const": 1}, "operation": {"const": operation},
+            "invocation_sha256": nullable(text), "gate_exit_status": nullable(count),
+            "decision": nullable(decision), "audit": nullable(audit), "hold_reason": nullable(text),
+            "timing": nullable(timing),
+        }) for operation in ("gate_invoke", "gate_readback")
+    }})
+    return GateReplySchema(payload, sha256(payload).hexdigest())
+
+
+def original(name="gate_released"):
+    request = json.loads(cases()[name]["stdin"])
+    assert request.pop("operation") == "gate_invoke" and request.pop("schema_version") == 1
+    return GateRequest(**request)
+
+
+def sample(request, elapsed, *, monotonic=None, basis="synthetic-clock"):
+    return SimpleNamespace(
+        utc=datetime.fromisoformat(request.studio_observed_at_utc) + timedelta(microseconds=elapsed),
+        monotonic=timedelta(microseconds=elapsed if monotonic is None else monotonic),
+        continuity_id=basis,
+    )
+
+
+def use_case(case, status=None, response=None):
+    def exchange(raw, timeout):
+        assert raw == case["stdin"].encode("ascii")
+        return SimpleNamespace(
+            exit_status=case["exit"] if status is None else status,
+            stdout=case["stdout"].encode("ascii") if response is None else response,
+        )
+    return exchange
+
+
+def invoke(gate, request, sending=500_000, received=2_000_000):
+    samples = iter((sample(request, sending), sample(request, received)))
+    return gate._invoke_reserved(request, clock=lambda: next(samples), reservation_verified=lambda: True)
+
+
+@pytest.mark.parametrize(("name", "expected"), [
+    ("gate_released", "ADMITTED"), ("gate_completed_readback", "EVIDENCE_ONLY"), ("gate_duplicate", "EVIDENCE_ONLY"),
+    ("gate_held_readback", "EVIDENCE_ONLY"), ("gate_hold", "REFUSED"), ("gate_pending_readback", "UNCERTAIN"),
+    ("gate_unknown", "UNCERTAIN"), ("gate_absent", "ABSENT"), ("gate_finalized_refusal", "UNCERTAIN"),
+    ("gate_finalized_refusal_readback", "EVIDENCE_ONLY"), ("gate_pending_conflict", "UNCERTAIN"),
+])
+def test_gate_writer_golden_replies(name, expected):
+    case = cases()[name]
+    gate = CommandStandingGate(use_case(case), gate_schema(), lambda request: GateClockWitness(sample(request, 0), 0, 0, 0))
+    request = json.loads(case["stdin"])
+    if request["operation"] == "gate_invoke":
+        result = invoke(gate, original(name))
+    else:
+        result = gate.gate_readback(request["intent_id"], request["invocation_sha256"])
+    assert result.status == expected
+    assert (result.admission is not None) == (expected == "ADMITTED")
+    if name == "gate_pending_conflict":
+        assert result.invocation_conflict and result.invocation_sha256 == original().invocation_sha256
+    if name == "gate_finalized_refusal_readback":
+        assert result.custody_refusal_readback and not result.settled_readback
+
+
+def test_completed_conflict_retains_original_key_when_observation_changes():
+    request = replace(original(), studio_observed_at_utc="2099-01-01T09:00:01.100000Z")
+    reply = json.loads(cases()["gate_duplicate"]["stdout"])
+    assert request.studio_observed_at_utc != reply["timing"]["studio_observed_at_utc"]
+    reply.update(hold_reason="GATE_INVOCATION_CONFLICT", decision=None)
+    reply["audit"].update(attempt_id=None, record_name=None, sha256=None, bytes_b64=None)
+
+    def exchange(raw, timeout):
+        assert raw == request.encode()
+        return SimpleNamespace(exit_status=10, stdout=wire(reply))
+
+    gate = CommandStandingGate(exchange, gate_schema(), lambda candidate: GateClockWitness(sample(candidate, 0), 0, 0, 0))
+    result = invoke(gate, request)
+    assert result.invocation_conflict and result.invocation_sha256 == original().invocation_sha256
+    assert result.admission is None and not result.settled_readback
+
+
+def test_bound_prechild_finalized_refusal_is_terminal_evidence_only():
+    case = cases()["gate_held_readback"]
+    response = json.loads(case["stdout"])
+    response.update(gate_exit_status=None, decision=None, audit=None, hold_reason="CUSTODY_GRANT_REFUSED")
+    key = json.loads(case["stdin"])
+    gate = CommandStandingGate(use_case(case, response=wire(response)), gate_schema(), lambda _: None)
+    result = gate.gate_readback(key["intent_id"], key["invocation_sha256"])
+    assert result.invocation_sha256 == key["invocation_sha256"]
+    assert result.known_nonrelease and result.settled_readback and result.admission is None
+
+
+@pytest.mark.parametrize("change", [
+    "wrong-invocation", "wrong-observation", "wrong-audit-digest", "wrong-audit-filename",
+    "wrong-audit-attempt", "zero-rows", "two-rows", "pending-row", "wrong-decision-row",
+    "false-versus-zero", "invalid-status-type", "release-as-refusal", "wrong-refusal-invocation",
+    "wrong-schema-version", "unknown-field", "empty-timing", "invalid-timing",
+])
+def test_gate_refuses_modified_admission_or_unbound_refusal(change):
+    case = cases()["gate_released"]
+    response = json.loads(case["stdout"])
+    status = 0
+    if change in ("wrong-invocation", "wrong-refusal-invocation"):
+        if change == "wrong-refusal-invocation":
+            response = json.loads(cases()["gate_hold"]["stdout"])
+            status = 2
+        response["invocation_sha256"] = "9" * 64
+    elif change == "wrong-observation":
+        response["timing"]["studio_observed_at_utc"] = "2099-01-01T09:00:00.000000Z"
+    elif change in ("wrong-audit-digest", "wrong-audit-filename", "wrong-audit-attempt", "zero-rows", "two-rows", "pending-row"):
+        key, value = {
+            "wrong-audit-digest": ("sha256", "9" * 64), "wrong-audit-filename": ("record_name", "fixture.json"),
+            "wrong-audit-attempt": ("attempt_id", "9" * 32), "zero-rows": ("record_count", 0),
+            "two-rows": ("record_count", 2), "pending-row": ("pending_count", 1),
+        }[change]
+        response["audit"][key] = value
+    elif change in ("wrong-decision-row", "false-versus-zero"):
+        key, value = ("dryRun", 0) if change == "false-versus-zero" else ("studioPostId", "9" * 19)
+        response["decision"]["auditRow"][key] = value
+    elif change in ("invalid-status-type", "release-as-refusal"):
+        status = False if change == "invalid-status-type" else 2
+    elif change == "wrong-schema-version":
+        response["schema_version"] = 2
+    elif change == "unknown-field":
+        response["extra"] = None
+    elif change == "empty-timing":
+        response["timing"] = {}
+    else:
+        response["timing"]["tower_arrived_utc"] = "invalid"
+    gate = CommandStandingGate(
+        use_case(case, status=status, response=wire(response)), gate_schema(),
+        lambda request: GateClockWitness(sample(request, 0), 0, 0, 0),
+    )
+    with pytest.raises(GateUncertain):
+        invoke(gate, original())
+
+
+@pytest.mark.parametrize(("wall", "mono", "basis", "offset", "accepted"), [
+    (20_000_000, 20_000_000, "synthetic-clock", 0, True),
+    (500_000, 500_000, "synthetic-clock", 750_000, True),
+    (20_000_001, 20_000_000, "synthetic-clock", 0, False),
+    (20_000_000, 20_000_001, "synthetic-clock", 0, False),
+    (2_000_000, 2_000_000, "other-clock", 0, False),
+    (2_000_000, 2_000_000, "synthetic-clock", 2_000_000, False),
+])
+def test_original_invoke_requires_qualified_wall_monotonic_and_tower_bounds(wall, mono, basis, offset, accepted):
+    request = original()
+    samples = iter((sample(request, 100_000), sample(request, wall, monotonic=mono, basis=basis)))
+
+    def exchange(raw, timeout):
+        assert timeout == pytest.approx(19.9)
+        return use_case(cases()["gate_released"])(raw, timeout)
+
+    gate = CommandStandingGate(
+        exchange, gate_schema(), lambda _: GateClockWitness(sample(request, 0), offset, offset, 1),
+    )
+    if accepted:
+        result = gate._invoke_reserved(request, clock=lambda: next(samples), reservation_verified=lambda: True)
+        assert result.admission.verified_at_pc_utc == sample(request, wall).utc.isoformat().replace("+00:00", "Z")
+    else:
+        with pytest.raises(GateUncertain):
+            gate._invoke_reserved(request, clock=lambda: next(samples), reservation_verified=lambda: True)
+
+
+def test_unreserved_or_expired_invoke_cannot_send():
+    request = original()
+    gate = CommandStandingGate(
+        lambda *_: pytest.fail("unexpected side effect"), gate_schema(),
+        lambda _: GateClockWitness(sample(request, 0), 0, 0, 0),
+    )
+    with pytest.raises(GateUncertain, match="reservation"):
+        gate._invoke_reserved(request, clock=lambda: sample(request, 0), reservation_verified=lambda: False)
+    with pytest.raises(GateUncertain, match="before send"):
+        gate._invoke_reserved(request, clock=lambda: sample(request, 20_000_000), reservation_verified=lambda: True)
+
+
+def test_timeout_keeps_original_digest_and_never_returns_admission():
+    def exchange(*_):
+        raise TimeoutExpired("fixture-gate", 1)
+
+    request = original()
+    gate = CommandStandingGate(exchange, gate_schema(), lambda _: GateClockWitness(sample(request, 0), 0, 0, 0))
+    result = invoke(gate, request)
+    assert result.status == "UNCERTAIN" and result.invocation_sha256 == request.invocation_sha256
+    assert result.admission is None
+
+
+def test_gate_reply_schema_refuses_wrong_seal():
+    with pytest.raises(ValueError, match="schema pin"):
+        GateReplySchema(gate_schema().payload, "0" * 64)
+
+
+@pytest.mark.parametrize("stamp", [
+    "2099-01-01T09:00:00Z", "2099-01-01T09:00:00.12345Z",
+    "2099-01-01T09:00:00.1234567Z", "2099-01-01T09:00:00.123456+00:00",
+])
+def test_gate_requires_canonical_six_digit_observation(stamp):
+    with pytest.raises(ValueError):
+        replace(original(), studio_observed_at_utc=stamp)
