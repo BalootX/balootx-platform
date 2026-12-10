@@ -64,10 +64,12 @@ class NumpyMultiTaskLinearModel:
         self.intentions=rng.normal(0,scale,(FEATURE_COUNT,INTENTION_SIZE)).astype(np.float32)
     def infer_multitask(self,observation:np.ndarray,legal_mask:tuple[int,...])->MultiTaskOutput:
         x=np.asarray(observation,dtype=np.float32).reshape(FEATURE_COUNT)
-        logits=x@self.policy
+        logits = x @ self.policy
         for i,legal in enumerate(legal_mask):
             if not legal:logits[i]=-1e9
-        values=x@self.values; intent=x@self.intentions; belief=x@self.belief
+        values = x @ self.values
+        intent = x @ self.intentions
+        belief = x @ self.belief
         uncertainty=float(1.0/(1.0+np.linalg.norm(x)))
         return MultiTaskOutput(logits,belief,float(values[0]),float(np.tanh(values[1])),float(values[2]),intent,uncertainty)
 
