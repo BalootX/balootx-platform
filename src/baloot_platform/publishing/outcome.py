@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 from subprocess import TimeoutExpired
 from tempfile import NamedTemporaryFile
+from time import monotonic
 from typing import Literal, Protocol
 
 from baloot_platform.filesystem import acquire_file_lock
@@ -91,6 +92,7 @@ class PendingAction:
     intent_id: str
     gate_invocation_sha256: str
     stage: Literal["GATE", "NATIVE"]
+    studio_observed_at_utc: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -98,6 +100,8 @@ class PendingAction:
             or not is_digest(self.gate_invocation_sha256) or self.stage not in ("GATE", "NATIVE")
         ):
             raise ValueError("invalid pending publication action")
+        if self.studio_observed_at_utc is not None:
+            observed_time(self.studio_observed_at_utc)
 
 
 class LockedSlot(Protocol):
@@ -538,43 +542,63 @@ class CustodyTimedOut(CustodyUncertain):
     """Custody could not complete the exchange within its time budget."""
 
 
-def custody_deadline(
+@dataclass(frozen=True, slots=True)
+class CustodyBudget:
+    """One absolute UTC cutoff and one monotonic deadline for a custody transaction."""
+
+    deadline_utc: datetime
+    deadline_monotonic: float
+    clock: Callable[[], datetime]
+    tick: Callable[[], float]
+
+    def remaining_seconds(self) -> float:
+        now = self.clock()
+        if now.utcoffset() != timedelta(0) or self.deadline_utc.utcoffset() != timedelta(0):
+            raise CustodyUncertain("custody deadlines require UTC")
+        remaining = min((self.deadline_utc - now).total_seconds(), self.deadline_monotonic - self.tick())
+        if not remaining > 0:
+            raise CustodyTimedOut("custody exchange deadline expired")
+        return remaining
+
+    def cap_to(self, deadline_utc: datetime) -> "CustodyBudget":
+        if self.deadline_utc <= deadline_utc:
+            return self
+        return replace(
+            self, deadline_utc=deadline_utc,
+            deadline_monotonic=self.deadline_monotonic - (self.deadline_utc - deadline_utc).total_seconds(),
+        )
+
+
+def custody_budget(
     slot_deadline: datetime, clock: Callable[[], datetime], *, recovery: bool = False,
-) -> datetime:
-    """Cap custody I/O at the slot deadline or open a bounded recovery after the slot."""
+    tick: Callable[[], float] | None = None,
+) -> CustodyBudget:
+    """Cap live custody at the slot and give post-slot recovery one bounded transaction."""
+    tick = monotonic if tick is None else tick
+    start = tick()
     now = clock()
     if now.utcoffset() != timedelta(0) or slot_deadline.utcoffset() != timedelta(0):
         raise CustodyUncertain("custody deadlines require UTC")
-    io_deadline = now + _CUSTODY_IO_WINDOW
-    if recovery and now >= slot_deadline:
-        return io_deadline
-    if now >= slot_deadline:
+    duration = _CUSTODY_IO_WINDOW
+    if not recovery or now < slot_deadline:
+        duration = min(duration, slot_deadline - now)
+    if duration <= timedelta(0):
         raise CustodyTimedOut("custody slot deadline expired")
-    return min(slot_deadline, io_deadline)
-
-
-def custody_time_left(deadline_utc: datetime, clock: Callable[[], datetime]) -> float:
-    now = clock()
-    if now.utcoffset() != timedelta(0) or deadline_utc.utcoffset() != timedelta(0):
-        raise CustodyUncertain("custody deadlines require UTC")
-    remaining = min(deadline_utc - now, _CUSTODY_IO_WINDOW)
-    if remaining <= timedelta(0):
-        raise CustodyTimedOut("custody exchange deadline expired")
-    return remaining.total_seconds()
+    return CustodyBudget(now + duration, start + duration.total_seconds(), clock, tick)
 
 
 class CustodyWriter(Protocol):
-    """Each exchange must return or time out by its supplied deadline."""
+    """Each exchange must enforce the shared UTC and monotonic budget."""
 
-    def check_ready(self, intent_id: str, expected_ledger_sha256: str, *, deadline_utc: datetime) -> bool:
+    def check_ready(self, intent_id: str, expected_ledger_sha256: str, *, budget: CustodyBudget) -> bool:
         """Check the independently configured custody role and current preimage."""
         ...
 
-    def compare_and_append(self, update: LedgerUpdate, *, deadline_utc: datetime) -> None:
+    def compare_and_append(self, update: LedgerUpdate, *, budget: CustodyBudget) -> None:
         """Authenticate the writer and current grant under the mutation lock."""
         ...
 
-    def readback(self, update: LedgerUpdate, *, deadline_utc: datetime) -> LedgerReadback | None:
+    def readback(self, update: LedgerUpdate, *, budget: CustodyBudget) -> LedgerReadback | None:
         """Verify canonical resolution by slot and post ID. None means verified absence."""
         ...
 
@@ -621,27 +645,38 @@ class VerifiedDayGrant:
 class ProtectedGrantAuthority(Protocol):
     @property
     def master_issuer_sha256(self) -> str:
-        """The Master identity pinned independently of the grant journal."""
+        """The locally configured Master identity pinned independently of the grant journal."""
         ...
 
-    def current_head_sha256(self) -> str:
+    def current_head_sha256(self, *, timeout_seconds: float) -> str:
         """Read the authenticated, current sealed head of the grant journal."""
         ...
 
-    def read_verified(self, grant_sha256: str, *, head_sha256: str) -> VerifiedDayGrant | None:
+    def read_verified(
+        self, grant_sha256: str, *, head_sha256: str, timeout_seconds: float,
+    ) -> VerifiedDayGrant | None:
         """Verify the chain through the requested head and resolve its issue and later revocation."""
         ...
 
 
 def require_current_day_grant(
-    authority: ProtectedGrantAuthority, intent: Intent, clock: Callable[[], datetime],
+    authority: ProtectedGrantAuthority, intent: Intent, clock: Callable[[], datetime], *,
+    budget: CustodyBudget | None = None,
 ) -> None:
-    """Bind the exact publication intent to the protected current grant authority."""
+    """Bind the publication intent to the current grant within the same custody budget."""
+    if budget is None:
+        budget = custody_budget(parse_utc(intent.handoff.deadline_utc), clock)
     master = authority.master_issuer_sha256
-    head = authority.current_head_sha256()
-    if not is_digest(master) or not is_digest(head):
-        raise CustodyRefused("sealed grant authority unavailable")
-    grant = authority.read_verified(intent.grant_sha256, head_sha256=head)
+    try:
+        head = authority.current_head_sha256(timeout_seconds=budget.remaining_seconds())
+        if not is_digest(master) or not is_digest(head):
+            raise CustodyRefused("sealed grant authority unavailable")
+        grant = authority.read_verified(
+            intent.grant_sha256, head_sha256=head, timeout_seconds=budget.remaining_seconds(),
+        )
+    except (TimeoutExpired, TimeoutError) as exc:
+        raise CustodyTimedOut("custody grant read timed out") from exc
+    budget.remaining_seconds()
     if grant is None or grant.head_sha256 != head or not is_digest(grant.issue.entry_sha256):
         raise CustodyRefused("current day grant proof unavailable")
     issue = grant.issue
@@ -671,19 +706,20 @@ def require_current_day_grant(
 class CommandCustodyWriter:
     """Map the protected custody command protocol at the runtime boundary."""
 
-    # The transport must cancel its wait at the supplied timeout in seconds.
+    # The transport bounds the caller's wait. The receiver checks the sealed UTC
+    # deadline under its mutation lock before committing an append.
     exchange: Callable[[bytes, float], CommandReply]
     grants: ProtectedGrantAuthority
     clock: Callable[[], datetime]
 
-    def _request(self, operation: str, deadline_utc: datetime, **fields: object) -> CommandReply:
+    def _request(self, operation: str, budget: CustodyBudget, **fields: object) -> CommandReply:
         request = _encode({"schema_version": 1, "operation": operation, **fields})
-        timeout = custody_time_left(deadline_utc, self.clock)
+        timeout = budget.remaining_seconds()
         try:
             reply = self.exchange(request, timeout)
         except (TimeoutExpired, TimeoutError) as exc:
             raise CustodyTimedOut("custody command timed out") from exc
-        custody_time_left(deadline_utc, self.clock)
+        budget.remaining_seconds()
         if type(reply.exit_status) is not int:
             raise CustodyUncertain("invalid custody exit status")
         if reply.exit_status == 2:
@@ -692,29 +728,28 @@ class CommandCustodyWriter:
             raise CustodyUncertain("custody command uncertain")
         return reply
 
-    def check_ready(self, intent_id: str, expected_ledger_sha256: str, *, deadline_utc: datetime) -> bool:
+    def check_ready(self, intent_id: str, expected_ledger_sha256: str, *, budget: CustodyBudget) -> bool:
         try:
             reply = self._request(
-                "check_ready", deadline_utc, intent_id=intent_id, expected_ledger_sha256=expected_ledger_sha256,
+                "check_ready", budget, intent_id=intent_id, expected_ledger_sha256=expected_ledger_sha256,
             )
         except CustodyRefused:
             return False
         return reply.exit_status == 0 and reply.stdout == b'{"ready":true}\n'
 
-    def compare_and_append(self, update: LedgerUpdate, *, deadline_utc: datetime) -> None:
-        deadline_utc = min(deadline_utc, parse_utc(update.intent.handoff.deadline_utc))
-        custody_time_left(deadline_utc, self.clock)
-        require_current_day_grant(self.grants, update.intent, self.clock)
-        # The protected receiver repeats this check with the current journal head under the mutation lock.
+    def compare_and_append(self, update: LedgerUpdate, *, budget: CustodyBudget) -> None:
+        budget = budget.cap_to(parse_utc(update.intent.handoff.deadline_utc))
+        require_current_day_grant(self.grants, update.intent, self.clock, budget=budget)
+        # The receiver rechecks the grant and sealed UTC deadline at the mutation boundary.
         reply = self._request(
-            "compare_and_append", deadline_utc, day_grant_sha256=update.intent.grant_sha256, update=asdict(update),
+            "compare_and_append", budget, day_grant_sha256=update.intent.grant_sha256, update=asdict(update),
         )
         if reply.exit_status not in (0, 10):
             raise CustodyUncertain("unexpected custody append response")
         self._proof(reply.stdout, update)
 
-    def readback(self, update: LedgerUpdate, *, deadline_utc: datetime) -> LedgerReadback | None:
-        reply = self._request("readback", deadline_utc, update=asdict(update))
+    def readback(self, update: LedgerUpdate, *, budget: CustodyBudget) -> LedgerReadback | None:
+        reply = self._request("readback", budget, update=asdict(update))
         if reply.exit_status == 4:
             absence = _encode({"present": False, "update_sha256": update.sha256}) + b"\n"
             if reply.stdout == absence:
@@ -771,7 +806,7 @@ def history_receipt(update: LedgerUpdate) -> bytes:
 
 def sync_custody(
     slot: LockedSlot, writer: CustodyWriter, update: LedgerUpdate, *,
-    clock: Callable[[], datetime], read_only: bool = False, deadline_utc: datetime | None = None,
+    clock: Callable[[], datetime], read_only: bool = False, budget: CustodyBudget | None = None,
 ) -> CustodyStatus:
     """Verify custody readback, permitting an initial append only for a known terminal."""
     _require_intent(slot, update.intent)
@@ -797,14 +832,15 @@ def sync_custody(
     if (attempt is not None and attempt != mark) or (refused is not None and refused != mark):
         raise ValueError("custody attempt binding mismatch")
     try:
-        deadline = custody_deadline(
-            parse_utc(update.intent.handoff.deadline_utc), clock, recovery=read_only or attempt is not None,
-        )
-        if deadline_utc is not None:
-            deadline = min(deadline, deadline_utc)
-        custody_time_left(deadline, clock)
-        proof = writer.readback(update, deadline_utc=deadline)
-        custody_time_left(deadline, clock)
+        slot_deadline = parse_utc(update.intent.handoff.deadline_utc)
+        recovery = read_only or attempt is not None
+        if budget is None:
+            budget = custody_budget(slot_deadline, clock, recovery=recovery)
+        elif not recovery:
+            budget = budget.cap_to(slot_deadline)
+        budget.remaining_seconds()
+        proof = writer.readback(update, budget=budget)
+        budget.remaining_seconds()
     except (CustodyRefused, CustodyUncertain, OSError, TimeoutExpired):
         return "UNKNOWN"
     status: CustodyStatus = "REFUSED" if refused is not None else "UNKNOWN"
@@ -815,9 +851,9 @@ def sync_custody(
         if not claim.created:
             return "UNKNOWN"
         try:
-            custody_time_left(deadline, clock)
-            writer.compare_and_append(update, deadline_utc=deadline)
-            custody_time_left(deadline, clock)
+            budget.remaining_seconds()
+            writer.compare_and_append(update, budget=budget)
+            budget.remaining_seconds()
         except (CustodyTimedOut, TimeoutExpired, TimeoutError):
             # The exclusive attempt remains durable. Recovery must use readback.
             return "UNKNOWN"
@@ -829,9 +865,9 @@ def sync_custody(
             # The request may have reached custody. Its readback decides.
             pass
         try:
-            custody_time_left(deadline, clock)
-            proof = writer.readback(update, deadline_utc=deadline)
-            custody_time_left(deadline, clock)
+            budget.remaining_seconds()
+            proof = writer.readback(update, budget=budget)
+            budget.remaining_seconds()
         except (CustodyRefused, CustodyUncertain, OSError, TimeoutExpired):
             return "UNKNOWN"
     if isinstance(proof, LedgerReadback) and proof.update_sha256 == update.sha256 and is_digest(

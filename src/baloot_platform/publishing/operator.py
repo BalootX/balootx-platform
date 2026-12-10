@@ -6,15 +6,17 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta
 from hashlib import sha256
+from math import isfinite
 import json
 from subprocess import TimeoutExpired
+from time import monotonic
 from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from .contracts import SlotHandoff, _SLOT_WINDOW, _unique_members, derive_intent_id, parse_utc
 from .outcome import (
-    CustodyRefused, CustodyTimedOut, CustodyWriter, DayHold, DispatchEvidence, Intent, LedgerUpdate,
+    CustodyBudget, CustodyRefused, CustodyTimedOut, CustodyWriter, DayHold, DispatchEvidence, Intent, LedgerUpdate,
     LockedSlot, PendingAction, ProtectedGrantAuthority, Reconciliation, ResolutionEvidence, SlotBusy, SlotState,
-    Terminal, _encode, custody_deadline, custody_time_left, history_receipt, is_digest, load_terminal, observed_time,
+    Terminal, _encode, custody_budget, history_receipt, is_digest, load_terminal, observed_time,
     reconcile_unknown, record_outcome, record_refusal, require_current_day_grant, sync_custody,
 )
 
@@ -29,6 +31,7 @@ Checkpoint = Literal["admission", "before_submit", "after_ack"]
 Emit = Callable[[str], bool]
 AuthorizeEvent = Callable[[Event, Emit], bool]
 _APPROVAL_MAX_AGE = timedelta(seconds=60)
+_GATE_OBSERVATION_LIMIT = timedelta(seconds=20)
 _GATE_CONFLICT: Final = "GATE_INVOCATION_CONFLICT"
 
 
@@ -169,18 +172,21 @@ class PublishingPorts:
     observe_read_only: Callable[[Intent, Terminal], ResolutionEvidence | None]
     writer: CustodyWriter
     grants: ProtectedGrantAuthority
-    # The receipt ports use their last argument as an absolute UTC deadline.
-    retain_execution_receipt: Callable[[LedgerUpdate, bytes, datetime], str]
+    # Receipt adapters bound their wait by the shared budget and raise on timeout.
+    retain_execution_receipt: Callable[[LedgerUpdate, bytes, CustodyBudget], str]
     # Return the update digest after the protected receipt service confirms durable UNKNOWN intake.
-    retain_unknown_receipt: Callable[[LedgerUpdate, datetime], str]
+    retain_unknown_receipt: Callable[[LedgerUpdate, CustodyBudget], str]
     # Verify the bound protected acknowledgement after independent no-dispatch verification.
-    verify_no_dispatch_settlement: Callable[[NoDispatchProof, datetime], bool]
+    verify_no_dispatch_settlement: Callable[[NoDispatchProof, CustodyBudget], bool]
     # Verify explicit owner clearance for hold.sha256.
     owner_cleared: Callable[[DayHold], bool]
     # Deliver idempotently by hold.sha256 and return True after verified acceptance.
     notify_master: Callable[[DayHold], bool]
     revoke_grant: Callable[[ScheduledSlot, str], bool]
     alert: Callable[[str, str], bool]
+    # Match the protected receiver's qualified UTC/monotonic tolerance.
+    clock_tolerance_seconds: float
+    custody_tick: Callable[[], float] = monotonic
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,7 +291,7 @@ def _has_capabilities(ports: PublishingPorts) -> bool:
         getattr(ports.writer, "compare_and_append", None), getattr(ports.writer, "readback", None),
         getattr(ports.grants, "current_head_sha256", None), getattr(ports.grants, "read_verified", None),
         ports.retain_execution_receipt, ports.retain_unknown_receipt, ports.verify_no_dispatch_settlement,
-        ports.owner_cleared, ports.notify_master, ports.revoke_grant, ports.alert,
+        ports.owner_cleared, ports.notify_master, ports.revoke_grant, ports.alert, ports.custody_tick,
     ))
 
 
@@ -446,38 +452,53 @@ def _is_child_refusal(result: GateCommandResult | GateHold) -> bool:
     )
 
 
-def _verified_child_times(result: GateCommandResult | GateHold) -> tuple[datetime, ...] | None:
+def _verified_child_times(
+    result: GateCommandResult | GateHold, pending: PendingAction, tolerance_seconds: float,
+) -> tuple[datetime, ...] | None:
     timing = getattr(result, "child_timing", None)
     decision = getattr(result, "decision", None)
     times = tuple(getattr(timing, key, None) for key in (
         "arrived_at_utc", "reserved_at_utc", "launched_at_utc",
         "exited_at_utc", "audit_read_at_utc", "responded_at_utc",
     ))
+    elapsed_us = getattr(timing, "elapsed_us", None)
     if (
         result.hold_reason != "GATE_HELD" or type(getattr(result, "gate_exit_status", None)) is not int
         or result.gate_exit_status != 1 or not isinstance(decision, dict)
         or decision.get("decision") != "NEVER_POST"
         or any(not isinstance(value, datetime) or value.utcoffset() != timedelta(0) for value in times)
         or times != tuple(sorted(times))
+        or type(elapsed_us) is not int
+        or not 0 <= elapsed_us <= _GATE_OBSERVATION_LIMIT // timedelta(microseconds=1)
+        or type(tolerance_seconds) not in (int, float) or not isfinite(tolerance_seconds) or tolerance_seconds < 0
+        or pending.studio_observed_at_utc is None
     ):
         return None
-    response_utc = getattr(result, "tower_response_utc", None)
     try:
-        return times if observed_time(response_utc) == times[-1] else None
-    except (TypeError, ValueError):
+        observed = observed_time(pending.studio_observed_at_utc)
+        arrived, *_, responded = times
+        if (
+            timing.observed_at_utc != observed or arrived < observed
+            or responded - observed > _GATE_OBSERVATION_LIMIT
+            or responded >= parse_utc(pending.slot_utc) + _SLOT_WINDOW
+            or abs(elapsed_us / 1_000_000 - (responded - arrived).total_seconds()) > tolerance_seconds
+            or observed_time(result.tower_response_utc) != responded
+        ):
+            return None
+    except (AttributeError, TypeError, ValueError):
         return None
+    return times
 
 
-def _unproved_child_refusal(result: GateCommandResult | GateHold) -> bool:
-    return _is_child_refusal(result) and _verified_child_times(result) is None
+def _unproved_child_refusal(result: GateCommandResult | GateHold, pending: PendingAction, ports: PublishingPorts) -> bool:
+    return _is_child_refusal(result) and _verified_child_times(result, pending, ports.clock_tolerance_seconds) is None
 
 
-def _settle_gate_nonrelease(
-    slot: LockedSlot, account: LockedSlot, ports: PublishingPorts, schedule: ScheduledSlot,
-    pending: PendingAction, result: GateCommandResult,
-) -> None:
+def _record_gate_nonrelease(
+    slot: LockedSlot, ports: PublishingPorts, pending: PendingAction, result: GateCommandResult,
+) -> PublishResult:
     if result.invocation_sha256 != pending.gate_invocation_sha256 or not (
-        result.status in ("REFUSED", "ABSENT") or result.known_nonrelease
+        result.status == "REFUSED" or result.known_nonrelease
     ):
         raise ValueError("unbound gate non-release evidence")
     proof = {
@@ -486,19 +507,38 @@ def _settle_gate_nonrelease(
         "audit_sha256": sha256(result.audit_bytes).hexdigest() if result.audit_bytes is not None else None,
     }
     if _is_child_refusal(result):
-        times = _verified_child_times(result)
+        times = _verified_child_times(result, pending, ports.clock_tolerance_seconds)
         if times is None:
             raise ValueError("unverified gate child refusal")
         proof["child_timing_sha256"] = sha256(_encode({
             "times_utc": [moment.isoformat() for moment in times],
+            "studio_observed_at_utc": pending.studio_observed_at_utc,
+            "tower_elapsed_us": result.child_timing.elapsed_us,
         })).hexdigest()
     if slot.commit_once("gate-nonrelease", proof).value != proof:
         raise OSError("gate non-release evidence readback mismatch")
-    refusal = _refusal(slot, ports, None, "GATE_REFUSED")
-    if not _hold(ports, schedule, refusal, "GATE_REFUSED").hold_notification_verified:
-        return
-    _clear_gate_hold(account, ports, pending)
-    account.set_pending_action(pending, None)
+    return _refusal(slot, ports, None, "GATE_REFUSED")
+
+
+def _finish_gate_settlement(
+    ports: PublishingPorts, schedule: ScheduledSlot, pending: PendingAction, result: PublishResult, *,
+    verified: bool,
+) -> PublishResult:
+    terminal = result.terminal
+    result = _hold(ports, schedule, result, result.hold_reason or terminal.reason)
+    if verified and result.hold_notification_verified:
+        try:
+            with ports.state.lock(schedule.account_hold_key) as account, ports.state.lock(schedule.intent_id) as slot:
+                if (
+                    account.pending_action() == pending and slot.read("intent") is None
+                    and load_terminal(slot, None) == terminal and _original_gate_invocation(slot, pending) is None
+                ):
+                    _clear_gate_hold(account, ports, pending)
+                    account.set_pending_action(pending, None)
+        except SlotBusy:
+            # The reservation remains recoverable when another operation owns the lock.
+            pass
+    return result
 
 
 def _clear_gate_hold(account: LockedSlot, ports: PublishingPorts, pending: PendingAction) -> None:
@@ -518,29 +558,27 @@ def _settle_custody(account: LockedSlot, key: str, result: PublishResult) -> Pub
     return result
 
 
-def _settle_without_native(
-    slot: LockedSlot, account: LockedSlot, ports: PublishingPorts, schedule: ScheduledSlot,
-    pending: PendingAction, result: PublishResult,
+def _verify_no_dispatch(
+    slot: LockedSlot, ports: PublishingPorts, schedule: ScheduledSlot, pending: PendingAction, result: PublishResult,
 ) -> PublishResult:
     terminal = result.terminal
     if terminal is None or terminal.intent_sha256 is not None or slot.read("intent") is not None:
         raise ValueError("no-dispatch settlement requires a terminal without a native intent")
     proof = NoDispatchProof(slot.intent_id, schedule.slot_utc, pending.gate_invocation_sha256, terminal.sha256)
     try:
+        if _original_gate_invocation(slot, pending) is not None:
+            raise ValueError("invocation conflict requires hold")
         mark = asdict(proof)
         if slot.commit_once("no-dispatch-proof", mark).value != mark:
             raise OSError("no-dispatch proof readback mismatch")
-        deadline = custody_deadline(parse_utc(schedule.slot_utc) + _SLOT_WINDOW, ports.clock, recovery=True)
-        verified = ports.verify_no_dispatch_settlement(proof, deadline) is True
-        custody_time_left(deadline, ports.clock)
+        budget = custody_budget(
+            parse_utc(schedule.slot_utc) + _SLOT_WINDOW, ports.clock, recovery=True, tick=ports.custody_tick,
+        )
+        verified = ports.verify_no_dispatch_settlement(proof, budget) is True
+        budget.remaining_seconds()
     except Exception:
         verified = False
-    disposition = "VERIFIED" if verified else "UNKNOWN"
-    result = _hold(ports, schedule, replace(result, custody_status=disposition), result.hold_reason or terminal.reason)
-    if verified and result.hold_notification_verified:
-        _clear_gate_hold(account, ports, pending)
-        account.set_pending_action(pending, None)
-    return result
+    return replace(result, custody_status="VERIFIED" if verified else "UNKNOWN")
 
 
 def _gate_admission_record(admission: GateAdmission) -> dict:
@@ -559,11 +597,13 @@ def invoke_slot_gate(
     schedule = ScheduledSlot(request.account_binding_sha256, request.slot_utc)
     pending = PendingAction(
         schedule.account_binding_sha256, schedule.slot_utc, schedule.intent_id, request.invocation_sha256, "GATE",
+        request.studio_observed_at_utc,
     )
     if request.intent_id != schedule.intent_id or not _has_capabilities(ports):
         result = _hold(ports, schedule, PublishResult(None), "MISSING_OR_UNBOUND_GATE_CAPABILITY")
         return GateHold("REFUSED", pending.gate_invocation_sha256, result.hold_reason)
     outcome = None
+    settle = False
     with ports.state.lock(schedule.account_hold_key) as account, ports.state.lock(schedule.intent_id) as slot:
         previous = account.pending_action()
         outcome = _pending_hold(account, ports, schedule, previous)
@@ -579,25 +619,30 @@ def invoke_slot_gate(
                 )
             except Exception:
                 result = GateHold("UNCERTAIN", pending.gate_invocation_sha256)
-            if _unproved_child_refusal(result):
-                result = GateHold("UNCERTAIN", pending.gate_invocation_sha256)
-            if result.status == "REFUSED" and result.invocation_sha256 == pending.gate_invocation_sha256:
-                _settle_gate_nonrelease(slot, account, ports, schedule, pending, result)
-                return result
-            admission = result.admission
-            if admission is not None and admission.invocation_sha256 == pending.gate_invocation_sha256:
-                record = _gate_admission_record(admission)
-                committed = slot.commit_once("gate-admission", record)
-                if not committed.created or committed.value != record:
-                    outcome = _hold_gate(slot, account, ports, pending)
-                    result = GateHold("UNCERTAIN", pending.gate_invocation_sha256)
-            else:
-                if result.invocation_conflict:
-                    _record_gate_conflict(slot, pending, result.invocation_sha256)
-                elif result.invocation_sha256 != pending.gate_invocation_sha256 or result.status == "ADMITTED":
-                    result = GateHold("UNCERTAIN", pending.gate_invocation_sha256)
+            if result.invocation_conflict:
+                _record_gate_conflict(slot, pending, result.invocation_sha256)
                 outcome = _hold_gate(slot, account, ports, pending)
-    if outcome is not None:
+            elif _unproved_child_refusal(result, pending, ports):
+                outcome = _hold_gate(slot, account, ports, pending)
+                result = GateHold("UNCERTAIN", pending.gate_invocation_sha256)
+            elif result.status == "REFUSED" and result.invocation_sha256 == pending.gate_invocation_sha256:
+                outcome = _record_gate_nonrelease(slot, ports, pending, result)
+                settle = True
+            else:
+                admission = result.admission
+                if admission is not None and admission.invocation_sha256 == pending.gate_invocation_sha256:
+                    record = _gate_admission_record(admission)
+                    committed = slot.commit_once("gate-admission", record)
+                    if not committed.created or committed.value != record:
+                        outcome = _hold_gate(slot, account, ports, pending)
+                        result = GateHold("UNCERTAIN", pending.gate_invocation_sha256)
+                else:
+                    if result.invocation_sha256 != pending.gate_invocation_sha256 or result.status == "ADMITTED":
+                        result = GateHold("UNCERTAIN", pending.gate_invocation_sha256)
+                    outcome = _hold_gate(slot, account, ports, pending)
+    if settle:
+        _finish_gate_settlement(ports, schedule, pending, outcome, verified=True)
+    elif outcome is not None:
         _hold(ports, schedule, outcome, outcome.hold_reason)
     return result
 
@@ -606,6 +651,8 @@ def readback_slot_gate(
     schedule: ScheduledSlot, *, gate: StandingGate, ports: PublishingPorts,
 ) -> GateCommandResult | GateHold:
     """Reopen the original gate invocation without allowing it to admit a dispatch."""
+    settle = False
+    verified = False
     with ports.state.lock(schedule.account_hold_key) as account, ports.state.lock(schedule.intent_id) as slot:
         pending = account.pending_action()
         if pending is None or pending.stage != "GATE" or pending.intent_id != slot.intent_id:
@@ -618,30 +665,47 @@ def readback_slot_gate(
             result = gate.gate_readback(pending.intent_id, invocation)
         except Exception:
             result = GateHold("UNCERTAIN", invocation)
-        unproved_child = _unproved_child_refusal(result)
-        if result.status == "ADMITTED" or unproved_child:
-            result = GateHold("UNCERTAIN", invocation)
         if original is None and result.invocation_conflict:
             _record_gate_conflict(slot, pending, result.invocation_sha256)
             original = result.invocation_sha256
-        if original is None and local_admission is None and result.invocation_sha256 == invocation and (
-            result.status == "ABSENT" or getattr(result, "known_nonrelease", False)
-        ):
-            _settle_gate_nonrelease(slot, account, ports, schedule, pending, result)
-            return result
-        if original is None and not unproved_child and (
+        bound = original is None and result.invocation_sha256 == invocation
+        child_unproved = original is None and _unproved_child_refusal(result, pending, ports)
+        if result.status == "ADMITTED" or child_unproved:
+            result = GateHold("UNCERTAIN", invocation)
+        expired_absence = (
+            bound and result.status == "ABSENT"
+            and ports.clock() >= parse_utc(schedule.slot_utc) + _SLOT_WINDOW
+        )
+        if bound and local_admission is None and getattr(result, "known_nonrelease", False):
+            outcome = _record_gate_nonrelease(slot, ports, pending, result)
+            settle = verified = True
+        elif original is None and not child_unproved and (result.status != "ABSENT" or expired_absence) and (
             (terminal is not None and terminal.status == "NOT_POSTED" and local_admission is not None)
-            or (result.invocation_sha256 == invocation and result.status == "EVIDENCE_ONLY"
+            or expired_absence
+            or (bound and result.status == "EVIDENCE_ONLY"
                 and (result.settled_readback or getattr(result, "custody_refusal_readback", False)))
         ):
-            outcome = PublishResult(terminal) if terminal is not None else _hold_gate(slot, account, ports, pending)
-            _settle_without_native(slot, account, ports, schedule, pending, outcome)
-            return result
-        outcome = _hold_gate(slot, account, ports, pending)
-        if original is not None:
-            status = "EVIDENCE_ONLY" if result.invocation_sha256 == original and result.status == "EVIDENCE_ONLY" else "UNCERTAIN"
-            result = GateHold(status, original, _GATE_CONFLICT)
-    if outcome is not None:
+            outcome = _hold_gate(slot, account, ports, pending) if terminal is None else PublishResult(
+                terminal, hold_reason=terminal.reason,
+            )
+            outcome = _verify_no_dispatch(slot, ports, schedule, pending, outcome)
+            settle = True
+            verified = outcome.custody_verified
+            if result.status == "ABSENT" and not verified:
+                result = GateHold("UNCERTAIN", invocation)
+        else:
+            outcome = _hold_gate(slot, account, ports, pending)
+            if original is not None:
+                status = (
+                    "EVIDENCE_ONLY" if result.invocation_sha256 == original and result.status == "EVIDENCE_ONLY"
+                    else "UNCERTAIN"
+                )
+                result = GateHold(status, original, _GATE_CONFLICT)
+            elif result.status == "ABSENT":
+                result = GateHold("UNCERTAIN", invocation)
+    if settle:
+        _finish_gate_settlement(ports, schedule, pending, outcome, verified=verified)
+    else:
         _hold(ports, schedule, outcome, outcome.hold_reason)
     return result
 
@@ -663,25 +727,24 @@ def _withdrawal(slot: LockedSlot, intent: Intent, approval: ApprovalAuthority) -
 def _write_custody(
     slot: LockedSlot, ports: PublishingPorts, intent: Intent, terminal: Terminal,
     reconciliation: Reconciliation | None = None, hold_reason: str | None = None,
-    *, read_only: bool = False,
+    *, budget: CustodyBudget, read_only: bool = False,
 ) -> PublishResult:
     update = LedgerUpdate(intent, terminal, reconciliation)
     try:
         mark = {"update_sha256": update.sha256}
         if slot.commit_once("custody-check", mark).value != mark:
             raise OSError("custody check binding mismatch")
-        deadline = custody_deadline(parse_utc(intent.handoff.deadline_utc), ports.clock, recovery=read_only)
         staged = slot.read("custody-staged")
         if staged is None:
             raw = history_receipt(update)
-            custody_time_left(deadline, ports.clock)
-            if ports.retain_execution_receipt(update, raw, deadline) != sha256(raw).hexdigest():
+            budget.remaining_seconds()
+            if ports.retain_execution_receipt(update, raw, budget) != sha256(raw).hexdigest():
                 raise OSError("execution receipt readback mismatch")
-            custody_time_left(deadline, ports.clock)
+            budget.remaining_seconds()
             staged = slot.commit_once("custody-staged", mark).value
         if staged != mark:
             raise OSError("custody evidence binding mismatch")
-        status = sync_custody(slot, ports.writer, update, clock=ports.clock, read_only=read_only, deadline_utc=deadline)
+        status = sync_custody(slot, ports.writer, update, clock=ports.clock, read_only=read_only, budget=budget)
     except Exception:
         status = "UNKNOWN"
     return PublishResult(
@@ -702,7 +765,9 @@ def _post_ack_hold(slot: LockedSlot, ports: PublishingPorts, intent: Intent) -> 
     return None if saved["clear"] else "ACCOUNT_HEALTH_HOLD"
 
 
-def _retain_unknown_receipt(slot: LockedSlot, ports: PublishingPorts, intent: Intent, terminal: Terminal) -> bool:
+def _retain_unknown_receipt(
+    slot: LockedSlot, ports: PublishingPorts, intent: Intent, terminal: Terminal, budget: CustodyBudget,
+) -> bool:
     if terminal.status != "UNKNOWN":
         return True
     update = LedgerUpdate(intent, terminal, None)
@@ -711,9 +776,9 @@ def _retain_unknown_receipt(slot: LockedSlot, ports: PublishingPorts, intent: In
     try:
         saved = slot.read("custody-unknown-intake")
         if saved is None:
-            deadline = custody_deadline(parse_utc(intent.handoff.deadline_utc), ports.clock, recovery=True)
-            confirmed = ports.retain_unknown_receipt(update, deadline)
-            custody_time_left(deadline, ports.clock)
+            budget.remaining_seconds()
+            confirmed = ports.retain_unknown_receipt(update, budget)
+            budget.remaining_seconds()
             if type(confirmed) is not str or confirmed != update_sha:
                 return False
             saved = slot.commit_once("custody-unknown-intake", mark).value
@@ -725,6 +790,7 @@ def _retain_unknown_receipt(slot: LockedSlot, ports: PublishingPorts, intent: In
 def _resume(
     slot: LockedSlot, account: LockedSlot, ports: PublishingPorts, intent: Intent, terminal: Terminal | None,
 ) -> PublishResult:
+    budget = custody_budget(parse_utc(intent.handoff.deadline_utc), ports.clock, recovery=True, tick=ports.custody_tick)
     now = _stamp(ports.clock)
     late_reason = "LATE_POSSIBLE" if terminal is not None and terminal.reason == "LATE_POSSIBLE" else None
     day_hold = None
@@ -753,12 +819,12 @@ def _resume(
     except Exception:
         reason = late_reason or "NATIVE_EVIDENCE_READBACK_UNCERTAIN"
         terminal = terminal or record_outcome(slot, intent, None, now, force_unknown=reason)
-        if not _retain_unknown_receipt(slot, ports, intent, terminal):
+        if not _retain_unknown_receipt(slot, ports, intent, terminal, budget):
             custody_status = "UNKNOWN"
         return PublishResult(terminal, custody_status=custody_status, hold_reason=reason, day_hold=day_hold)
     if terminal is None:
         terminal = record_outcome(slot, intent, None, now, force_unknown=late_reason or "INTERRUPTED_AFTER_INTENT")
-    intake_verified = _retain_unknown_receipt(slot, ports, intent, terminal)
+    intake_verified = _retain_unknown_receipt(slot, ports, intent, terminal, budget)
     if not intake_verified:
         custody_status = "UNKNOWN"
     try:
@@ -782,20 +848,20 @@ def _resume(
             health_hold = _post_ack_hold(slot, ports, intent) if resolution.status == "CONFIRMED" else None
             result = _write_custody(
                 slot, ports, intent, terminal, resolution, late_reason or ("LATE_WITHDRAWAL" if withdrawal else health_hold),
-                read_only=True,
+                read_only=True, budget=budget,
             )
             return replace(result, day_hold=day_hold)
         if withdrawal:
             # Retain the known terminal. The observation can only read the platform.
             ports.observe_read_only(intent, terminal)
             result = _write_custody(
-                slot, ports, intent, terminal, hold_reason=late_reason or "LATE_WITHDRAWAL", read_only=True,
+                slot, ports, intent, terminal, hold_reason=late_reason or "LATE_WITHDRAWAL", read_only=True, budget=budget,
             )
             return replace(result, day_hold=day_hold)
         if terminal.status == "CONFIRMED":
             result = _write_custody(
                 slot, ports, intent, terminal, hold_reason=late_reason or _post_ack_hold(slot, ports, intent),
-                read_only=True,
+                read_only=True, budget=budget,
             )
             return replace(result, day_hold=day_hold)
     except Exception:
@@ -803,13 +869,15 @@ def _resume(
             terminal, custody_status=custody_status, hold_reason=late_reason or "RECONCILIATION_UNCERTAIN",
             day_hold=day_hold,
         )
-    result = _write_custody(slot, ports, intent, terminal, hold_reason=late_reason or terminal.reason, read_only=True)
+    result = _write_custody(
+        slot, ports, intent, terminal, hold_reason=late_reason or terminal.reason, read_only=True, budget=budget,
+    )
     return replace(result, day_hold=day_hold)
 
 
 def _dispatch(
     slot: LockedSlot, account: LockedSlot, ports: PublishingPorts, schedule: ScheduledSlot, intent: Intent,
-    target: NativeTarget,
+    target: NativeTarget, budget: CustodyBudget,
 ) -> PublishResult:
     handoff = intent.handoff
     claimed = claim_failed = False
@@ -825,12 +893,12 @@ def _dispatch(
             if not _in_window(handoff, _stamp(ports.clock)) or slot.read("intent") is not None:
                 return False
             pending = account.pending_action()
-            gate_pending = PendingAction(
-                schedule.account_binding_sha256, schedule.slot_utc, slot.intent_id, intent.gate_invocation_sha256, "GATE",
-            )
-            if pending is not None and pending != gate_pending:
+            if (
+                pending is None or pending.intent_id != slot.intent_id or pending.stage != "GATE"
+                or pending.gate_invocation_sha256 != intent.gate_invocation_sha256
+            ):
                 return False
-            account.set_pending_action(pending, replace(gate_pending, stage="NATIVE"))
+            account.set_pending_action(pending, replace(pending, stage="NATIVE"))
             receipt = slot.commit_once("intent", asdict(intent))
             claimed = receipt.created and receipt.value == asdict(intent)
             claim_failed = not claimed
@@ -854,8 +922,8 @@ def _dispatch(
             ):
                 return False
             try:
-                require_current_day_grant(ports.grants, intent, ports.clock)
-            except (CustodyRefused, OSError, ValueError):
+                require_current_day_grant(ports.grants, intent, ports.clock, budget=budget)
+            except (CustodyRefused, CustodyTimedOut, OSError, ValueError):
                 return False
             if not _in_window(handoff, _stamp(ports.clock)):
                 return False
@@ -932,7 +1000,7 @@ def _dispatch(
         forced = "NEAR_CUTOFF"
     terminal = record_outcome(slot, intent, evidence, _stamp(ports.clock), force_unknown=forced)
     if terminal.status == "UNKNOWN":
-        custody_status = "NOT_REQUESTED" if _retain_unknown_receipt(slot, ports, intent, terminal) else "UNKNOWN"
+        custody_status = "NOT_REQUESTED" if _retain_unknown_receipt(slot, ports, intent, terminal, budget) else "UNKNOWN"
         if terminal.evidence is not None and terminal.evidence.acknowledged is True:
             try:
                 _post_ack_hold(slot, ports, intent)
@@ -944,7 +1012,7 @@ def _dispatch(
         reason = _post_ack_hold(slot, ports, intent) if terminal.status == "CONFIRMED" else terminal.reason
     except Exception:
         reason = "ACCOUNT_HEALTH_UNCERTAIN"
-    return _write_custody(slot, ports, intent, terminal, hold_reason=reason)
+    return _write_custody(slot, ports, intent, terminal, hold_reason=reason, budget=budget)
 
 
 def _publish_locked(
@@ -1010,7 +1078,8 @@ def _publish_locked(
         sealed.ledger_preimage_sha256, sealed.permalink_prefix, now,
     )
     try:
-        require_current_day_grant(ports.grants, intent, ports.clock)
+        budget = custody_budget(parse_utc(handoff.deadline_utc), ports.clock, tick=ports.custody_tick)
+        require_current_day_grant(ports.grants, intent, ports.clock, budget=budget)
         proof = ports.approval.verify_current_approval(
             handoff, grant_authority_sha256=sealed.authority_sha256, clock=ports.clock,
         )
@@ -1021,16 +1090,16 @@ def _publish_locked(
             and sealed.target is not None
         )
         if ready:
-            deadline = custody_deadline(parse_utc(handoff.deadline_utc), ports.clock)
-            ready = ports.writer.check_ready(slot.intent_id, sealed.ledger_preimage_sha256, deadline_utc=deadline) is True
-            custody_time_left(deadline, ports.clock)
+            budget.remaining_seconds()
+            ready = ports.writer.check_ready(slot.intent_id, sealed.ledger_preimage_sha256, budget=budget) is True
+            budget.remaining_seconds()
     except (CustodyTimedOut, TimeoutExpired, TimeoutError):
         return replace(_hold_gate(slot, account, ports, pending), custody_status="UNKNOWN")
     except Exception:
         ready = False
     if not ready:
         return _refusal(slot, ports, handoff, "DISPATCH_ADMISSION_HELD")
-    result = _dispatch(slot, account, ports, schedule, intent, sealed.target)
+    result = _dispatch(slot, account, ports, schedule, intent, sealed.target, budget)
     return _settle_custody(account, slot.intent_id, result)
 
 
@@ -1042,6 +1111,7 @@ def publish_slot(
     key = schedule.intent_id
     if not _has_capabilities(ports):
         return _hold(ports, schedule, PublishResult(None), "MISSING_RUNTIME_CAPABILITY")
+    settle = False
     try:
         with ports.state.lock(schedule.account_hold_key) as account, ports.state.lock(key) as slot:
             result = _publish_locked(slot, account, ports, schedule, payload, decision)
@@ -1052,11 +1122,14 @@ def publish_slot(
                 and pending is not None and pending.intent_id == key
                 and (pending.stage == "NATIVE" or slot.read("gate-admission") is not None)
             ):
-                return _settle_without_native(slot, account, ports, schedule, pending, result)
+                result = _verify_no_dispatch(slot, ports, schedule, pending, result)
+                settle = True
     except SlotBusy:
         return PublishResult(None, hold_reason="SLOT_BUSY")
     except Exception:
         return _hold(ports, schedule, PublishResult(None, custody_status="UNKNOWN"), "OPERATOR_STATE_UNCERTAIN")
+    if settle:
+        return _finish_gate_settlement(ports, schedule, pending, result, verified=result.custody_verified)
     if result.hold_reason is not None:
         return _hold(ports, schedule, result, result.hold_reason)
     return result

@@ -16,7 +16,7 @@ from baloot_platform.publishing.contracts import SlotHandoff, derive_intent_id
 from baloot_platform.publishing.outcome import (
     CommandCustodyWriter, CommandReply, CustodyRefused, CustodyTimedOut, DayGrantIssue, DayGrantRevocation, DayHold, DispatchEvidence,
     FileSlotState, Intent, LedgerReadback, LedgerUpdate, PostProof, ResolutionEvidence, VerifiedDayGrant,
-    custody_deadline, history_receipt, load_terminal, reconcile_unknown, record_outcome, require_current_day_grant,
+    custody_budget, history_receipt, load_terminal, reconcile_unknown, record_outcome, require_current_day_grant,
 )
 
 
@@ -74,10 +74,10 @@ class FixtureLedger:
         self.imported = {}
         self.calls = 0
 
-    def check_ready(self, intent_id, expected_ledger_sha256, *, deadline_utc=None):
+    def check_ready(self, intent_id, expected_ledger_sha256, *, budget=None):
         return sha256(self.snapshot).hexdigest() == expected_ledger_sha256
 
-    def compare_and_append(self, update, *, deadline_utc=None):
+    def compare_and_append(self, update, *, budget=None):
         self.calls += 1
         intent = update.intent
         key = intent.handoff.intent_id
@@ -100,7 +100,7 @@ class FixtureLedger:
         self.snapshot = ledger_bytes([*rows, new_row])
         self.imported[key] = (update.sha256, new_row)
 
-    def readback(self, update, *, deadline_utc=None):
+    def readback(self, update, *, budget=None):
         stored = self.imported.get(update.intent.handoff.intent_id)
         if stored is None:
             return None
@@ -170,7 +170,7 @@ def test_unknown_keeps_first_bytes_and_adds_attributed_read_only_receipt(tmp_pat
         assert slot.read("custody-attempt") is None and writer.calls == 0
         assert writer.snapshot == snapshot
 
-        def protected_readback(candidate, *, deadline_utc):
+        def protected_readback(candidate, *, budget):
             assert candidate == update
             return LedgerReadback(update.sha256, "8" * 64)
 
@@ -314,10 +314,10 @@ class GrantJournalFixture:
     grant_sha256: str
     master_issuer_sha256: str = "a" * 64
 
-    def current_head_sha256(self):
+    def current_head_sha256(self, *, timeout_seconds):
         return self.head
 
-    def read_verified(self, grant_sha256, *, head_sha256):
+    def read_verified(self, grant_sha256, *, head_sha256, timeout_seconds):
         assert (grant_sha256, head_sha256) == (self.grant_sha256, self.head)
         return self.snapshot
 
@@ -413,8 +413,8 @@ def test_writer_command_enforces_independent_grant_at_append(tmp_path, intent, g
         claim(slot, intent)
         terminal = record_outcome(slot, intent, evidence_for(intent), ACK)
         update = LedgerUpdate(intent, terminal, None)
-        deadline = custody_deadline(datetime.fromisoformat(intent.handoff.deadline_utc), clock)
-        assert command.check_ready(intent.handoff.intent_id, intent.ledger_preimage_sha256, deadline_utc=deadline)
+        budget = custody_budget(datetime.fromisoformat(intent.handoff.deadline_utc), clock)
+        assert command.check_ready(intent.handoff.intent_id, intent.ledger_preimage_sha256, budget=budget)
         assert sync_custody(slot, command, update) == ("VERIFIED" if grant_state == "active" else "REFUSED")
         assert writer.calls == (1 if grant_state == "active" else 0)
     if grant_state in ("active", "receiver-revoked"):
@@ -432,7 +432,7 @@ def test_custody_append_cannot_extend_the_sealed_slot_deadline(tmp_path, intent)
         claim(slot, intent)
         terminal = record_outcome(slot, intent, evidence_for(intent), ACK)
         with pytest.raises(CustodyTimedOut):
-            writer.compare_and_append(LedgerUpdate(intent, terminal, None), deadline_utc=expired + timedelta(seconds=20))
+            writer.compare_and_append(LedgerUpdate(intent, terminal, None), budget=custody_budget(expired, lambda: expired, recovery=True))
 
 
 @pytest.mark.parametrize("bad_reply", [
