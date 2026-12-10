@@ -20,7 +20,10 @@ from .contracts import _PACKET_ID, _SHA256, _SLOT_WINDOW, _unique_members, deriv
 _GATE_OBSERVATION_LIMIT = timedelta(seconds=20)
 _GATE_CONFLICT = "GATE_INVOCATION_CONFLICT"
 _GATE_PENDING = "GATE_INVOCATION_PENDING"
-_AUDIT_STAMP_PRECISION = timedelta(microseconds=999)
+_UTC_SECONDS = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+_COMMAND_UTC = re.compile(rf"{_UTC_SECONDS}\.[0-9]{{6}}Z")
+_AUDIT_UTC = re.compile(rf"{_UTC_SECONDS}\.([0-9]{{3}}|[0-9]{{6}})Z")
+_MILLISECOND_TRUNCATION = timedelta(microseconds=999)
 
 
 class GateUncertain(ValueError):
@@ -47,11 +50,19 @@ def is_digest(value: object) -> bool:
 
 
 def observed_time(value: str) -> datetime:
-    """Read UTC evidence with optional subsecond resolution."""
-    moment = datetime.fromisoformat(value)
-    if not value.endswith("Z") or moment.utcoffset() != timedelta(0):
-        raise ValueError("observation time must be UTC")
-    return moment
+    """Read a command timestamp in canonical microsecond UTC format."""
+    if not _COMMAND_UTC.fullmatch(value):
+        raise ValueError("invalid command UTC timestamp")
+    return datetime.fromisoformat(value)
+
+
+def _audit_stamp(value: str) -> tuple[datetime, timedelta]:
+    match = _AUDIT_UTC.fullmatch(value)
+    if match is None:
+        raise ValueError("invalid standing gate audit stamp")
+    # The gate writes milliseconds. The sealed synthetic capture also uses microseconds.
+    truncation = _MILLISECOND_TRUNCATION if len(match[1]) == 3 else timedelta(0)
+    return datetime.fromisoformat(value), truncation
 
 
 def _decode_command_line(raw: bytes) -> dict:
@@ -76,19 +87,31 @@ def _matches_release(decision: dict | None, committed_audit: bytes | None) -> bo
     )
 
 
-def _verify_release_sequence(timing: dict, stamp: str) -> None:
-    launch, child_exit, audit_read, response = (
+@dataclass(frozen=True, slots=True)
+class GateChildTiming:
+    arrived_at_utc: datetime
+    reserved_at_utc: datetime
+    launched_at_utc: datetime
+    exited_at_utc: datetime
+    audit_read_at_utc: datetime
+    responded_at_utc: datetime
+
+
+def _verify_child_sequence(timing: dict, stamp: str | None = None) -> GateChildTiming:
+    arrival, reservation, launch, child_exit, audit_read, response = (
         observed_time(timing[key]) for key in (
-            "tower_launch_utc", "tower_child_exit_utc", "tower_audit_read_utc", "tower_response_utc",
+            "tower_arrived_utc", "tower_reserved_utc", "tower_launch_utc",
+            "tower_child_exit_utc", "tower_audit_read_utc", "tower_response_utc",
         )
     )
-    # The child stamps the row inside its execution. Tower reads it after the child returns.
-    stamped = observed_time(stamp)
-    if (
-        not launch <= child_exit <= audit_read <= response
-        or not launch - _AUDIT_STAMP_PRECISION <= stamped <= child_exit
-    ):
-        raise ValueError("standing gate release timing is out of order")
+    if not arrival <= reservation <= launch <= child_exit <= audit_read <= response:
+        raise ValueError("standing gate child timing is out of order")
+    if stamp is not None:
+        stamped, truncation = _audit_stamp(stamp)
+        # The child stamps the row inside its execution. Tower reads it after the child returns.
+        if not launch - truncation <= stamped <= child_exit:
+            raise ValueError("standing gate audit stamp is outside child execution")
+    return GateChildTiming(arrival, reservation, launch, child_exit, audit_read, response)
 
 
 def _prechild_refusal_reason(reason: str | None) -> bool:
@@ -190,8 +213,7 @@ class GateClockWitness:
         return min(_GATE_OBSERVATION_LIMIT - max(wall_elapsed, monotonic_elapsed), slot_end - tower_latest)
 
     def verify_tower(self, stamp: str, response_utc: str, received: ClockReading) -> None:
-        # Gate stamps may be truncated to milliseconds. Include that precision in the upper bound.
-        sampled = observed_time(stamp)
+        sampled, truncation = _audit_stamp(stamp)
         response = observed_time(response_utc)
         lower = timedelta(microseconds=self.tower_minus_pc_min_us)
         upper = timedelta(microseconds=self.tower_minus_pc_max_us)
@@ -199,7 +221,7 @@ class GateClockWitness:
             sampled - upper < self.observation.utc
             or response < sampled
             or response - lower > min(received.utc, self.observation.utc + _GATE_OBSERVATION_LIMIT)
-            or sampled - lower + _AUDIT_STAMP_PRECISION > self.observation.utc + _GATE_OBSERVATION_LIMIT
+            or sampled - lower + truncation > self.observation.utc + _GATE_OBSERVATION_LIMIT
         ):
             raise ValueError("standing gate Tower timestamp outside qualified observation window")
 
@@ -214,6 +236,7 @@ class GateCommandResult:
     hold_reason: str | None = None
     tower_response_utc: str | None = None
     verified_at_pc_utc: str | None = None
+    child_timing: GateChildTiming | None = None
 
     @property
     def invocation_conflict(self) -> bool:
@@ -240,7 +263,8 @@ class GateCommandResult:
                 (_prechild_refusal_reason(self.hold_reason) and self.gate_exit_status is None
                  and self.decision is None and self.audit_bytes is None)
                 or (self.hold_reason == "GATE_HELD" and self.gate_exit_status == 1
-                    and self.decision is not None and self.decision["decision"] == "NEVER_POST")
+                    and self.decision is not None and self.decision["decision"] == "NEVER_POST"
+                    and self.child_timing is not None)
             )
         )
 
@@ -370,7 +394,7 @@ class CommandStandingGate:
                 ):
                     raise ValueError("standing gate response deadline exceeded")
                 stamp = audit["stampUtc"]
-                tower_stamp = observed_time(stamp)
+                tower_stamp, _ = _audit_stamp(stamp)
                 slot = parse_utc(request.slot_utc)
                 if not slot <= tower_stamp < slot + _SLOT_WINDOW:
                     raise ValueError("standing gate audit outside its sealed slot")
@@ -446,10 +470,14 @@ class CommandStandingGate:
             released = exit_status == 0 and hold_reason is None and _matches_release(decision, raw)
             if status == "ADMITTED" and not released:
                 raise ValueError("gate command did not prove original admission")
+            child_timing = None
             if raw is not None:
                 if not released:
                     raise ValueError("committed audit does not prove a standing release")
-                _verify_release_sequence(timing, decision["auditRow"]["stampUtc"])
+                stamp = decision["auditRow"]["stampUtc"]
+                if type(stamp) is not str:
+                    raise ValueError("standing gate audit stamp missing")
+                child_timing = _verify_child_sequence(timing, stamp)
             prechild_refusal = (
                 exit_status is None and decision is None and audit_receipt is None and response_utc is not None
                 and _prechild_refusal_reason(hold_reason)
@@ -465,6 +493,8 @@ class CommandStandingGate:
                 exit_status == 0 and decision is None and hold_reason is not None and response_utc is not None
                 and audit_receipt is not None and raw is None and audit_receipt["pending_count"] == 0
             )
+            if child_refusal or custody_refusal:
+                child_timing = _verify_child_sequence(timing)
             if status == "REFUSED" and custody_refusal and not readback:
                 # The gate child ran. The custody fence must be checked before the account can proceed.
                 return GateCommandResult("UNCERTAIN", invocation, exit_status, hold_reason=hold_reason)
@@ -477,6 +507,9 @@ class CommandStandingGate:
                 or hold_reason != "GATE_VERIFIED_ABSENT" or timing is not None
             ):
                 raise ValueError("invalid verified gate absence")
-            return GateCommandResult(status, expected_invocation, exit_status, decision, raw, hold_reason, response_utc)
+            return GateCommandResult(
+                status, expected_invocation, exit_status, decision, raw, hold_reason, response_utc,
+                child_timing=child_timing,
+            )
         except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
             raise GateUncertain("invalid standing gate command response") from exc
