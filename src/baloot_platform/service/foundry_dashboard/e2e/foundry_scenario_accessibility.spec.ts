@@ -1,5 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
-import {expect, test, type Locator, type Page} from '@playwright/test';
+import {expect, type Locator, type Page} from '@playwright/test';
+import {test} from './openapiFixtures';
+import {legacyRecipeFixture, recipeFixture, renderBatchIdentity, researchRunIdentity, resultPage} from './researchApiFixtures';
 import {nativeResearchBundleRevision} from './nativeResearchBundle';
 import {selectChallenge} from './settingsFamily';
 
@@ -311,7 +313,7 @@ test('native drawer confines focus, exposes its accessibility tree, and restores
 
 test('distinct performance metrics follow the selected governed copy capability', async ({page}) => {
   await page.route((url) => url.pathname === '/api/v2/research-runs', (route) => route.fulfill({json: {
-    items: [{runCode: 'RUN-PERFORMANCE-COPY', recipeCode: 'RCP-PERFORMANCE-COPY', status: 'completed'}],
+    items: [{...researchRunIdentity('RUN-PERFCOPY0001', 'RCP-PERFCOPY'), progress: 1, status: 'completed'}],
   }}));
   await page.goto('/foundry?section=overview');
   const distinctMetrics = page.locator('[data-performance-metric^="distinct-"]');
@@ -338,7 +340,7 @@ for (const summaryOutcome of ['success', 'failure'] as const) {
     await page.route((url) => url.pathname === '/api/v2/research-runs', async (route) => {
       await runsGate;
       await route.fulfill({json: {
-        items: [{runCode: 'RUN-STARTUP-SETTLEMENT', recipeCode: 'RCP-STARTUP-SETTLEMENT', status: 'completed'}],
+        items: [{...researchRunIdentity('RUN-STARTUPSET01', 'RCP-STARTUPSET'), progress: 1, status: 'completed'}],
       }});
     });
     await page.route('**/api/v2/research-stats', async (route) => {
@@ -444,10 +446,10 @@ test('@zoom drawer remains operable and contained at 200 percent zoom', async ({
 });
 
 async function openProvisionalRun(page: Page) {
-  const runCode = 'RUN-PROGRESSIVE-RESULT';
+  const runCode = 'RUN-PROGRESSIVE1';
   const candidateHash = 'A'.repeat(64);
   const run = {
-    runCode, recipeCode: 'RCP-PROGRESSIVE-RESULT', status: 'running',
+    ...researchRunIdentity(runCode, 'RCP-PROGRESSIVE'), status: 'running',
     progress: 0.5, resultCount: 1, qualifiedCount: 1, quarantineCount: 0,
   };
   await page.route((url) => url.pathname === '/api/v2/research-runs', (route) =>
@@ -466,13 +468,7 @@ async function openProvisionalRun(page: Page) {
     }}});
   });
   await page.route((url) => url.pathname === '/api/v2/research-results', async (route) => {
-    await route.fulfill({json: {
-      items: [],
-      total: 0,
-      offset: 0,
-      limit: 5,
-      groups: [],
-    }});
+    await route.fulfill({json: resultPage([], {limit: 5})});
   });
 
   await openStudio(page);
@@ -498,6 +494,7 @@ test('shows every active render and keeps an open receipt current', async ({page
     reads += 1;
     const status = reads < 5 ? 'running' : 'completed';
     await route.fulfill({json: {items: ['A1', 'B2'].map((suffix, index) => ({
+      ...renderBatchIdentity(),
       jobId: `RENDER-${suffix}`,
       status,
       progress: status === 'completed' ? 1 : 0.25 + index * 0.25,
@@ -548,9 +545,9 @@ test('exact trace prefix is authored visually with a unique deck and legal timel
         schemaVersion: 1,
         configurationAuthority: {
           bundleRevisionId: request.configuration.bundleRevisionId,
-          semanticBundleHash: 'A'.repeat(64),
-          effectiveRuntimeConfigHash: 'B'.repeat(64),
-          backendIdentityHash: 'C'.repeat(64),
+          semanticBundleHash: 'a'.repeat(64),
+          effectiveRuntimeConfigHash: 'b'.repeat(64),
+          backendIdentityHash: 'c'.repeat(64),
         },
         valid: previewReads > 1,
         currentStage: previewReads > 1 ? 'auction' : null,
@@ -563,9 +560,9 @@ test('exact trace prefix is authored visually with a unique deck and legal timel
           action: 'pass',
         }] : [],
         diagnostics: previewReads > 1 ? [] : [{code: 'exact_normalization_incomplete', fieldPath: 'exactTracePrefix'}],
-        prefixHash: previewReads > 1 ? 'D'.repeat(64) : null,
-        previewStateHash: previewReads > 1 ? 'E'.repeat(64) : null,
-        previewReceiptHash: previewReads > 1 ? 'F'.repeat(64) : null,
+        prefixHash: previewReads > 1 ? 'd'.repeat(64) : null,
+        previewStateHash: previewReads > 1 ? 'e'.repeat(64) : null,
+        previewReceiptHash: previewReads > 1 ? 'f'.repeat(64) : null,
         sha256: '0'.repeat(64),
       }});
     },
@@ -700,18 +697,15 @@ test('keyboard-only operator authors the complete five-variant flagship request'
 test('unknown loaded predicate remains visible, announced, removable, and unlaunchable', async ({page}) => {
   await openStudio(page);
   const bundleRevisionId = await page.locator('#research-bundle-select').inputValue();
-  const code = 'RCP-UNSUPPORTED-E2E';
+  const code = 'RCP-UNSUPPORTEDE2E';
   const document = {
-    schemaVersion: 4,
-    code,
-    sha256: 'a'.repeat(64),
+    ...recipeFixture(code, bundleRevisionId, 'draft'),
     titleAr: 'وصفة قديمة فيها قيد غير مدعوم',
     output: {kind: 'laffa', resultCount: 1},
-    configuration: {schemaVersion: 1, bundleRevisionId},
     scenario: {
       schemaVersion: 1,
       origin: {kind: 'search'},
-      constraints: {nodeId: 'EXPR-CONSTRAINTS', op: 'all', children: [{
+      constraints: {op: 'all', children: [{
         predicateId: 'PRED-UNSUPPORTED',
         kind: 'missing.kind',
         version: 1,
@@ -719,7 +713,7 @@ test('unknown loaded predicate remains visible, announced, removable, and unlaun
         arguments: {legacyValue: 7},
       }]},
       decisionPoint: {kind: 'play', selector: {trickIndex: 5, position: 3, remainingCards: 3, actingSeat: 'west'}},
-      outcome: {nodeId: 'EXPR-OUTCOME', op: 'all', children: [{
+      outcome: {op: 'all', children: [{
         predicateId: 'PRED-OUTCOME',
         kind: 'outcome.team_round',
         version: 1,
@@ -749,16 +743,10 @@ test('unknown loaded predicate remains visible, announced, removable, and unlaun
     await route.fulfill({json: {
       items: url.searchParams.get('status') === 'draft'
         ? [
-            {code, schemaVersion: 4, titleAr: document.titleAr, status: 'draft', configuration: document.configuration},
-            {code: 'RCP-LEGACY-V1', schemaVersion: 1, titleAr: 'قديم V1', status: 'draft'},
-            {code: 'RCP-LEGACY-V2', schemaVersion: 2, titleAr: 'قديم V2', status: 'draft'},
-            {
-              code: 'RCP-WRONG-BUNDLE',
-              schemaVersion: 4,
-              titleAr: 'V4 من حزمة ثانية',
-              status: 'draft',
-              configuration: {schemaVersion: 1, bundleRevisionId: 'CBR-WRONG-BUNDLE'},
-            },
+            document,
+            legacyRecipeFixture('RCP-LEGACYV1', 1),
+            legacyRecipeFixture('RCP-LEGACYV2', 2),
+            {...recipeFixture('RCP-WRONGBUNDLE', 'CBR-WRONG-BUNDLE', 'draft'), titleAr: 'V4 من حزمة ثانية'},
           ]
         : [],
       nextCursor: null,
@@ -774,7 +762,7 @@ test('unknown loaded predicate remains visible, announced, removable, and unlaun
   await expect(sourceRecipe.locator('option')).toHaveCount(3);
   await expect(sourceRecipe).not.toContainText('قديم V1');
   await expect(sourceRecipe).not.toContainText('قديم V2');
-  await sourceRecipe.selectOption('RCP-WRONG-BUNDLE');
+  await sourceRecipe.selectOption('RCP-WRONGBUNDLE');
   await expect(library.locator('#scenario-recipe-bundle-mismatch')).toContainText('CBR-WRONG-BUNDLE');
   await expect(library.getByRole('button', {name: 'حمّل'})).toBeDisabled();
   await sourceRecipe.selectOption(code);
@@ -798,8 +786,8 @@ test('saved recipe explains a frozen-bundle mismatch before loading', async ({pa
     const url = new URL(route.request().url());
     await route.fulfill({json: {
       items: url.searchParams.get('status') === 'draft' ? [{
-        code: 'RCP-WRONG-BUNDLE', schemaVersion: 4, titleAr: 'وصفة من نسخة ثانية',
-        status: 'draft', configuration: {schemaVersion: 1, bundleRevisionId: recipeBundleRevisionId},
+        ...recipeFixture('RCP-WRONGBUNDLE', recipeBundleRevisionId, 'draft'),
+        titleAr: 'وصفة من نسخة ثانية',
       }] : [],
       nextCursor: null,
     }});
@@ -808,7 +796,7 @@ test('saved recipe explains a frozen-bundle mismatch before loading', async ({pa
   const bundle = page.locator('#research-bundle-select');
   await bundle.selectOption(await nativeResearchBundleRevision(page, bundle));
   const library = page.locator('.scenario-recipe-library');
-  await library.locator('select').selectOption('RCP-WRONG-BUNDLE');
+  await library.locator('select').selectOption('RCP-WRONGBUNDLE');
   await expect(library.locator('#scenario-recipe-bundle-mismatch')).toContainText(recipeBundleRevisionId);
   await expect(library.locator('#scenario-recipe-bundle-mismatch')).toContainText('ما نبدأ بحثًا بإعدادات مخفية أو قديمة');
   await expect(library.getByRole('button', {name: 'حمّل'})).toBeDisabled();
@@ -836,9 +824,11 @@ test('validation diagnostic moves focus to its failing control', async ({page}) 
 const titleRequired = 'عنوان السيناريو مطلوب';
 
 async function routeTitleRequiredValidation(page: Page) {
+  const bundleRevisionId = await page.locator('#research-bundle-select').inputValue();
   await page.route('**/api/v2/research-recipes:validate', async (route) => route.fulfill({json: {
     schemaVersion: 2,
     valid: false,
+    recipe: recipeFixture('RCP-TITLEE2E', bundleRevisionId, 'draft'),
     issues: [{
       issueId: 'ISSUE-TITLE-E2E',
       severity: 'error',
