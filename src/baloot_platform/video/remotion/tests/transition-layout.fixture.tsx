@@ -7,13 +7,16 @@ type FixtureProps = React.ComponentProps<typeof ProfessionalDecisionClip> & {
   overlapFrame?: number;
 };
 
+type Box = Pick<DOMRectReadOnly, "left" | "top" | "right" | "bottom">;
+
 function clippedRoleBounds(root: Element, elements: Element[]) {
-  const members = elements.map(element => [element, ...element.querySelectorAll("*")]
+  const members = elements.map(element => [element, ...Array.from(element.querySelectorAll("*"))]
     .filter(node => visibleBounds(node, root, false).visible));
-  const targets = new Set(members.flat());
-  return new Promise<Map<Element, {left: number; top: number; right: number; bottom: number}>>(resolve => {
+  const pending = new Set(members.flat());
+  const result = new Map<Element, Box>();
+  if (!pending.size) return Promise.resolve(result);
+  return new Promise<Map<Element, Box>>(resolve => {
     const visible = new Map<Element, DOMRectReadOnly>();
-    const pending = new Set(targets);
     // Chromium applies the overflow, clip-path and SVG viewport clips along each
     // descendant's ancestor chain before we take the union of what remains.
     const observer = new IntersectionObserver(entries => {
@@ -23,20 +26,17 @@ function clippedRoleBounds(root: Element, elements: Element[]) {
       }
       if (pending.size) return;
       observer.disconnect();
-      resolve(new Map(elements.flatMap((element, index) => {
+      elements.forEach((element, index) => {
         const rects = members[index].flatMap(node => visible.has(node) ? [visible.get(node)!] : []);
-        if (!rects.length) return [];
-        return [[element, {
+        if (!rects.length) return;
+        result.set(element, {
           left: Math.min(...rects.map(rect => rect.left)), top: Math.min(...rects.map(rect => rect.top)),
           right: Math.max(...rects.map(rect => rect.right)), bottom: Math.max(...rects.map(rect => rect.bottom)),
-        }]];
-      })));
+        });
+      });
+      resolve(result);
     }, {root});
-    if (!targets.size) {
-      observer.disconnect();
-      resolve(new Map());
-    }
-    targets.forEach(target => observer.observe(target));
+    pending.forEach(target => observer.observe(target));
   });
 }
 
@@ -73,7 +73,7 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
         eastPill: ".row-east .seat",
         viewerPill: ".viewer-identity.is-reveal .seat",
       };
-      const normalize = ({left, top, right, bottom}: Pick<DOMRectReadOnly, "left" | "top" | "right" | "bottom">) =>
+      const normalize = ({left, top, right, bottom}: Box) =>
         ({left: (left - canvas.left) * scaleX, top: (top - canvas.top) * scaleY,
           right: (right - canvas.left) * scaleX, bottom: (bottom - canvas.top) * scaleY});
       const measure = (selector: string, includeDescendants = false) =>
@@ -149,17 +149,31 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
             stack: stack < 0 ? null : `${role}:${stack}`}];
         });
       });
-      const projectTrays = Array.from(root.querySelectorAll(".ptray"), tray => ({
-        ...normalize(tray.getBoundingClientRect()),
-        seat: tray.getAttribute("class")?.match(/tray-at-(north|west|south|east)/)?.[1],
-        visible: clipped.has(tray),
-        groups: Array.from(tray.querySelectorAll(".ptray-group"), group => ({
+      const projectTrays = Array.from(root.querySelectorAll(".ptray"), tray => {
+        const groups = Array.from(tray.querySelectorAll(".ptray-group"), group => ({
           ...normalize(group.getBoundingClientRect()),
           label: group.querySelector(".ptray-label")?.textContent,
           cards: Array.from(group.querySelectorAll(".tray-card"), card =>
-            ({...normalize(card.getBoundingClientRect()), code: card.getAttribute("data-card-code")})),
-        })),
-      }));
+            ({...normalize(card.getBoundingClientRect()), code: card.getAttribute("data-small-card-code")})),
+        }));
+        const lane = tray.parentElement!;
+        const laneWidth = lane.classList.contains("south-callouts")
+          ? parseFloat(getComputedStyle(lane).gridTemplateColumns.split(" ").at(-1) ?? "")
+          : lane.getBoundingClientRect().width * scaleX;
+        const style = getComputedStyle(tray);
+        const chrome = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight)
+          + parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth);
+        const cardCount = groups.reduce((count, group) => count + group.cards.length, 0);
+        const cardGap = parseFloat(getComputedStyle(tray.querySelector(".ptray-cards")!).columnGap);
+        const gaps = (cardCount - groups.length) * cardGap + (groups.length - 1) * parseFloat(style.columnGap);
+        return {
+          ...normalize(tray.getBoundingClientRect()), groups,
+          seat: tray.getAttribute("class")?.match(/tray-at-(north|west|south|east)/)?.[1],
+          visible: clipped.has(tray),
+          availableCardWidth: Math.min(parseFloat(style.getPropertyValue("--tray-card-max-width")),
+            (laneWidth - chrome - gaps) / cardCount),
+        };
+      });
       const table = root.querySelector(".play-table");
       const trick = table?.querySelector<HTMLElement>(".trick-zone");
       if (!table || !trick) throw new Error("synthetic clip table or trick zone is missing");

@@ -9,7 +9,7 @@ import {parseValidatedRenderBundle} from "../scripts/render-options.mjs";
 import {createRenderOutput, writeRenderEvidence} from "../scripts/render-output.mjs";
 import {playbackMotionTiming} from "../src/playback-timing.mjs";
 
-const [inputPath, output, noticeFitPath, r8Path, r8NorthPath] = process.argv.slice(2);
+const [inputPath, output, noticeFitPath, r8Path, r8NorthPath, projectBundlesPath] = process.argv.slice(2);
 const repository = fileURLToPath(new URL("../../../../../", import.meta.url));
 const bytes = await readFile(inputPath);
 const bundleData = parseValidatedRenderBundle(bytes);
@@ -116,7 +116,8 @@ function checkNonDecisionLayout(geometry, expected, {bounds}) {
   assert.equal(geometry.measurementMethod, "DOM.getBoundingClientRect");
   assert.equal(geometry.coordinateSpace, "composition_pixels");
   for (const key of ["phase", "frame", "width", "height", "binding"]) assert.deepEqual(geometry[key], expected[key]);
-  const counts = {promptPill: 0, namePills: 4, buyerBadge: Number(expected.buyerVisible),
+  const counts = {promptPill: Number(Boolean(expected.openingPrompt)), namePills: expected.openingPrompt ? 3 : 4,
+    buyerBadge: Number(expected.buyerVisible),
     dealerBadge: 1, choiceBox: 0, researchNotice: 1, broadcastHud: 1};
   const items = Object.entries(counts).flatMap(([role, count]) => {
     const group = geometry.roles[role];
@@ -191,6 +192,10 @@ function assertSeatClearance({bounds, trickState, seatElements, sideNameLines}, 
 function measureRoleClearance({pairedRoles, bounds, trickState, sideNameLines}, fixture, checkpoint) {
   assert.ok(pairedRoles.some(({role}) => role === "notice") && pairedRoles.some(({role}) => role === "hud"),
     "pairwise geometry includes the notice and score plaque");
+  assert.equal(pairedRoles.filter(({role}) => role === "answer").length, bounds.reveal.length,
+    "the clipped measurement includes the visible answer panel");
+  assert.equal(pairedRoles.filter(({role}) => role === "outcomeLedger").length, Number(checkpoint.phase === "outcome"),
+    "the outcome ledger is visible and measured on the outcome");
   if (checkpoint.projectSample) {
     const {seat, nameLines, badges, simultaneous} = checkpoint.projectSample;
     assert.deepEqual(sideNameLines, [nameLines, nameLines]);
@@ -230,6 +235,24 @@ function measureRoleClearance({pairedRoles, bounds, trickState, sideNameLines}, 
   return {minima, violations};
 }
 
+function assertGroupedTray({projectTrays}, {seat, cardGroups}, fixture) {
+  const trays = projectTrays.filter(tray => tray.seat === seat && tray.visible);
+  assert.equal(trays.length, 1, `${seat} reveals both projects in one tray`);
+  const [tray] = trays;
+  const bottomClearancePx = fixture.render.height - fixture.presentation.safe_areas.bottom_px - tray.bottom;
+  assert.ok(bottomClearancePx >= 0, `${seat} tray bottom clears the safe-area boundary`);
+  assert.deepEqual(tray.groups.map(group => group.cards.map(({code}) => code).sort()).sort(), cardGroups);
+  const groups = [...tray.groups].sort((first, second) => first.left - second.left);
+  assert.ok(groups.every(group => group.label?.trim()), "each project has a visible label");
+  assert.equal(new Set(groups.map(group => group.top)).size, 1, "project groups share a single row");
+  assert.ok(gap(...groups) >= minimumSeatClearancePx, "project groups clear one another by 12 px");
+  const widths = groups.flatMap(group => group.cards.map(card => card.right - card.left));
+  assert.equal(new Set(widths).size, 1, "every card uses the same width");
+  assert.ok(widths[0] > 0 && Math.abs(widths[0] - tray.availableCardWidth) < 1 / 32,
+    `cards fill the lane up to the preferred size: ${widths[0]} / ${tray.availableCardWidth}`);
+  return {seat, bottomClearancePx, cardWidthPx: widths[0]};
+}
+
 async function measure(name, frames, {motionFrame, fixture = bundleData, fixtureBytes = bytes} = {}) {
   const {width, height} = fixture.render;
   const layoutBinding = {
@@ -267,6 +290,9 @@ async function measure(name, frames, {motionFrame, fixture = bundleData, fixture
           assert.equal(row.countdownText, checkpoint.expectedCountdown, `rendered countdown at frame ${frame}`);
         }
         row.roleClearance = measureRoleClearance(row.safeAreaGeometry, fixture, checkpoint);
+        if (checkpoint.groupedProject) {
+          row.groupedTray = assertGroupedTray(row.safeAreaGeometry, checkpoint.groupedProject, fixture);
+        }
         const expected = {...checkpoint, width, height, playDecision: decisionKind === "play", binding};
         row.validation = checkpoint.buyerVisible === undefined
           ? checkLayoutGeometry(geometry, expected, table)
@@ -486,20 +512,82 @@ async function measureProjectCases(label, template, owner, presets, {reveal = fa
   }
 }
 
-function decisionSetupCheckpoints(fixture) {
+function setupCheckpoints(fixture) {
   const setup = fixture.timeline.segments.find(({stage}) => stage === "setup");
-  assert.ok(setup, "the qualified decision fixture includes recorded setup");
+  assert.ok(setup, "the fixture includes recorded setup");
   const {bidHistory, escalationHistory = []} = layer(fixture, "context", "public-lifecycle");
   assert.ok(bidHistory.length, "the setup includes a recorded bid");
-  const roundCalls = new Set(bidHistory.map(({round = 1}) => round)).size;
+  const dealerCalls = fixture.exportPreset === "decision_clip";
+  const roundCalls = dealerCalls ? new Set(bidHistory.map(({round = 1}) => round)).size : 0;
   const actionFrames = setup.durationFrames / (roundCalls + bidHistory.length + 1 + escalationHistory.length);
-  // The decision clip starts setup with a dealer round call, followed by the first bid.
+  // Sample the middle of the first bid, after the opening dealer call if present.
   return [
-    {phase: "setup", frame: setup.startFrame + Math.floor(1.5 * actionFrames),
+    {phase: "setup", frame: setup.startFrame + Math.floor((dealerCalls ? 1.5 : 0.5) * actionFrames),
       samples: ["before-purchase"], buyerVisible: false, bidding: true},
     {phase: "setup", frame: setup.startFrame + setup.durationFrames - 1,
       samples: ["after-purchase"], buyerVisible: true},
   ];
+}
+
+function terminalPhaseCheckpoints(fixture) {
+  const flagship = fixture.exportPreset === "hooked_flagship";
+  const openingSetup = flagship && fixture.timeline.segments.some(({stage}) => stage === "setup");
+  return ["rewind", "outcome"].flatMap(phase => {
+    const segment = fixture.timeline.segments.find(({stage}) => stage === phase);
+    assert.ok(segment, `${fixture.exportPreset} includes ${phase}`);
+    const {startFrame, durationFrames} = segment;
+    return [0, Math.floor(durationFrames / 2), durationFrames - 1].map((offset, index) => ({
+      phase, frame: startFrame + offset, samples: [["phase-entry", "steady", "phase-exit"][index]],
+      buyerVisible: phase === "outcome" || !openingSetup,
+      openingPrompt: phase === "rewind" && !flagship,
+    }));
+  });
+}
+
+async function measureGroupedProjects(fixtures) {
+  assert.deepEqual(Object.keys(fixtures).sort(), ["eight-cards", "two-siri"]);
+  for (const [caseName, bundles] of Object.entries(fixtures)) {
+    const combinations = new Set();
+    for (const fixture of bundles) {
+      const {observerSeat: observer, exportPreset} = fixture;
+      const name = `${caseName}-${exportPreset}-${observer}`;
+      combinations.add(`${exportPreset}-${observer}`);
+      const {buyer, dealer, projects} = layer(fixture, "context", "public-lifecycle");
+      assert.deepEqual([buyer, dealer], ["north", "east"]);
+      assert.deepEqual(playsFrom(fixture).slice(0, 4).map(({card}) => card.code), ["S7", "SA", "D7", "SJ"]);
+      assert.equal(playsFrom(fixture)[4].seat, "west", "West won the first trick and reveals on lead");
+      const expected = caseName === "two-siri" ? [["C7", "C8", "C9"], ["H7", "H8", "H9"]]
+        : [["CA", "DA", "HA", "SA"], ["CK", "DK", "HK", "SK"]];
+      assert.deepEqual(projects.filter(({owner, revealed}) => owner === "west" && revealed)
+        .map(({cards}) => cards.map(({code}) => code).sort()).sort(), expected, "the groups come from the legal replay");
+      const {start, interval} = projectTiming(fixture, "west");
+      const frame = Math.ceil(start + playbackMotionTiming(interval, fixture.presentation.motion).flightFrames);
+      const seat = seatRing[(seatRing.indexOf("west") - seatRing.indexOf(observer) + 6) % 4];
+      const frames = [{phase: "replay", frame, buyerVisible: true, samples: ["grouped-project-turn"],
+        groupedProject: {seat, cardGroups: expected}}];
+      if (caseName === "eight-cards") {
+        frames.push(...setupCheckpoints(fixture));
+        const replay = fixture.timeline.segments.find(({stage}) => stage === "replay");
+        frames.push({phase: "replay", frame: replay.startFrame, buyerVisible: true, samples: ["replay-entry"]});
+      }
+      if (exportPreset === "hooked_flagship" && observer === "west" && caseName === "two-siri") {
+        assert.deepEqual(fixture.timeline.segments.map(({stage}) => stage),
+          ["hook", "rewind", "setup", "replay", "question", "reveal", "continuation", "outcome"]);
+        frames.push({phase: "hook", frame: layoutFrames(fixture)[0].frame, buyerVisible: false, samples: ["pre-purchase-hook"]});
+        frames.push(...terminalPhaseCheckpoints(fixture), ...setupCheckpoints(fixture));
+      }
+      const serialized = JSON.stringify(fixture);
+      await writeRenderEvidence(path.join(output, `${name}-bundle.json`), serialized);
+      const rows = await measure(name, frames, {
+        fixture: parseValidatedRenderBundle(Buffer.from(serialized)), fixtureBytes: serialized,
+      });
+      assert.deepEqual(rows.filter(({validation}) => validation.status !== "passed")
+        .map(({phase, frame, validation}) => ({phase, frame, validation})), [], `see ${name}-layout-evidence.json`);
+      console.log(`${name} tray clearance: ${JSON.stringify(rows[0].groupedTray)}`);
+    }
+    assert.deepEqual([...combinations].sort(),
+      ["decision_clip", "hooked_flagship"].flatMap(preset => seatRing.map(seat => `${preset}-${seat}`)).sort());
+  }
 }
 
 async function measureFourthToPlay(name, template, longName) {
@@ -533,7 +621,7 @@ async function measureFourthToPlay(name, template, longName) {
 try {
   const decisionFrames = [...checkpoints.values()].sort((first, second) => first.frame - second.frame);
   const decisionRows = await measure("decision-clip",
-    [...decisionFrames, ...decisionSetupCheckpoints(bundleData), ...flightCheckpoints(bundleData)]);
+    [...decisionFrames, ...terminalPhaseCheckpoints(bundleData), ...setupCheckpoints(bundleData), ...flightCheckpoints(bundleData)]);
   const oldFrames = steady.map(({frame}) => checkpoints.get(frame));
   const measured = await measure(
     "moving-overlap", [...oldFrames, checkpoints.get(overlapFrame)], {motionFrame: overlapFrame},
@@ -572,7 +660,8 @@ try {
   const flagshipFrames = layoutFrames(flagship).map(checkpoint => ({...checkpoint, samples: ["steady"]}));
   // The production-shaped input opens on the full deal after purchase.
   flagshipFrames.find(({phase}) => phase === "hook").buyerVisible = true;
-  const flagshipRows = await measure("hooked-flagship", [...flagshipFrames, ...flightCheckpoints(flagship)], {
+  const flagshipRows = await measure("hooked-flagship",
+    [...flagshipFrames, ...terminalPhaseCheckpoints(flagship), ...flightCheckpoints(flagship)], {
     fixture: parseValidatedRenderBundle(Buffer.from(serialized)), fixtureBytes: serialized,
   });
   assert.deepEqual(flagshipRows.filter(({validation}) => validation.status !== "passed"), [],
@@ -600,6 +689,7 @@ try {
   await measureProjectCases("r8-west-siri", r8, "west", presets);
   const decisionLifecycle = layer(bundleData, "continuation", "public-lifecycle");
   await measureProjectCases("buyer-project", bundleData, decisionLifecycle.buyer, presets, {reveal: true});
+  await measureGroupedProjects(JSON.parse(await readFile(projectBundlesPath, "utf8")));
 } finally {
   await browser.close({silent: true});
 }
