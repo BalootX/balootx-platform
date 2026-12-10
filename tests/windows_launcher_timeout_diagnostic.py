@@ -21,7 +21,9 @@ a late pipe EOF out of the final checkpoint.
 """
 
 import json
+import math
 import os
+from datetime import datetime, timedelta
 from pathlib import Path
 import subprocess
 import sys
@@ -188,7 +190,60 @@ def _assert_timeout_pipe_eofs(evidence, case):
     else:
         assert stderr is not None, "Missing stderr EOF"
         assert evidence["windowStarted"] <= stderr <= evidence["deadline"]
-        assert after.get("stderr", stderr) == stderr, "Conflicting stderr EOF observations"
+        assert after["stderr"] == stderr, "Conflicting stderr EOF observations"
+
+
+def _timestamp(receipt, field):
+    assert field in receipt, f"Missing timestamp {field}"
+    value = receipt[field]
+    assert type(value) in (int, float) and math.isfinite(value) and value >= 0, f"Invalid timestamp {field}"
+    return value
+
+
+def _assert_timeout_timeline(evidence, case):
+    from scripts.windows_launcher_timeout_fixture import SNAPSHOT_BUDGET_SECONDS
+
+    assert datetime.fromisoformat(evidence["utc"]).utcoffset() == timedelta(0), "Expected a UTC receipt timestamp"
+    start = _timestamp(evidence, "windowStarted")
+    deadline = _timestamp(evidence, "deadline")
+    captured_at = _timestamp(evidence, "capturedAt")
+    assert deadline - start == pytest.approx(_MISSING_TEMP_DEADLINE_SECONDS, abs=0.000001, rel=0)
+    exit_observation = evidence["exitObservation"]
+    if case == "launcher-running":
+        assert exit_observation is None
+        assert evidence["exitTiming"] == "running_at_deadline" and evidence["sampleExitCode"] is None
+    else:
+        exit_at = _timestamp(exit_observation, "at")
+        assert start <= exit_at <= min(deadline, captured_at), "Exit observation outside the parent capture or deadline"
+        assert type(exit_observation["code"]) is int and exit_observation["code"] == 0
+        assert evidence["exitTiming"] == "observer_by_deadline"
+        assert type(evidence["sampleExitCode"]) is int and evidence["sampleExitCode"] == 0
+
+    sample_started = _timestamp(evidence, "sampleStarted")
+    sample_finished = _timestamp(evidence, "sampleFinished")
+    assert evidence["sampleSource"] == "poll" and "sampleError" not in evidence
+    assert deadline <= sample_started <= sample_finished <= captured_at, "Poll outside the parent capture window"
+
+    cleanup = evidence["cleanup"]
+    snapshot_started = _timestamp(cleanup, "snapshotStartedAt")
+    snapshot_seconds = _timestamp(cleanup, "snapshotSeconds")
+    cleanup_started = _timestamp(cleanup, "startedAt")
+    cleanup_finished = _timestamp(cleanup, "finishedAt")
+    cleanup_captured_at = _timestamp(evidence, "afterCleanupCapturedAt")
+    assert snapshot_seconds < SNAPSHOT_BUDGET_SECONDS, cleanup
+    assert captured_at <= snapshot_started <= snapshot_started + snapshot_seconds <= cleanup_started, cleanup
+    assert cleanup_started <= snapshot_started + SNAPSHOT_BUDGET_SECONDS + _SNAPSHOT_CLEANUP_MARGIN_SECONDS, cleanup
+    assert cleanup_started <= cleanup_captured_at <= cleanup_finished, "Pipe capture outside the cleanup window"
+    assert cleanup_finished - cleanup_started <= _FIXTURE_CLEANUP_SECONDS, cleanup
+
+    before, after = evidence["pipeEof"], evidence["afterCleanupPipeEof"]
+    assert before.keys() == after.keys() == {"stdout", "stderr"}, "Missing or unexpected pipe observation"
+    assert evidence["pipeErrors"] == evidence["afterCleanupPipeErrors"] == {"stdout": None, "stderr": None}
+    for stream in before:
+        if before[stream] is not None:
+            assert start <= _timestamp(before, stream) <= captured_at, f"{stream} EOF after the parent capture"
+        assert start <= _timestamp(after, stream) <= cleanup_captured_at, f"{stream} EOF after the cleanup capture"
+    _assert_timeout_pipe_eofs(evidence, case)
 
 
 @pytest.fixture
@@ -221,15 +276,46 @@ def test_running_launcher_rejects_early_stderr_eof(running_launcher_eof_receipt,
         _assert_timeout_pipe_eofs(running_launcher_eof_receipt, "launcher-running")
 
 
+@pytest.mark.parametrize(("field", "value", "message"), [
+    pytest.param("capturedAt", 143, "Exit observation outside the parent capture", id="stale-parent-capture"),
+    pytest.param("capturedAt", None, "Missing timestamp capturedAt", id="missing-parent-capture"),
+    pytest.param("sampleFinished", 145.3, "Poll outside the parent capture", id="late-poll"),
+    pytest.param("afterCleanupCapturedAt", 146.1, "stdout EOF after the cleanup capture", id="stale-cleanup-capture"),
+])
+def test_timeout_timeline_rejects_conflicting_capture(field, value, message):
+    evidence = {
+        "utc": "2026-01-01T00:00:00+00:00",
+        "windowStarted": 100,
+        "deadline": 145,
+        "capturedAt": 145.2,
+        "sampleSource": "poll",
+        "sampleStarted": 145.05,
+        "sampleFinished": 145.1,
+        "sampleExitCode": 0,
+        "exitTiming": "observer_by_deadline",
+        "exitObservation": {"at": 144, "code": 0},
+        "pipeEof": {"stdout": None, "stderr": 144.1},
+        "pipeErrors": {"stdout": None, "stderr": None},
+        "afterCleanupCapturedAt": 146.5,
+        "afterCleanupPipeEof": {"stdout": 146.2, "stderr": 144.1},
+        "afterCleanupPipeErrors": {"stdout": None, "stderr": None},
+        "cleanup": {"snapshotStartedAt": 145.3, "snapshotSeconds": 0.1, "startedAt": 146, "finishedAt": 147},
+    }
+    _assert_timeout_timeline(evidence, "descendant-holds-stdout")
+    if value is None:
+        del evidence[field]
+    else:
+        evidence[field] = value
+    with pytest.raises(AssertionError, match=message):
+        _assert_timeout_timeline(evidence, "descendant-holds-stdout")
+
+
 @pytest.mark.skipif(
     os.name != "nt" or not os.environ.get("BALOOT_LAUNCHER_TRACE_DIR"), reason="Hosted Windows launcher diagnostic",
 )
 @pytest.mark.parametrize("case", ["launcher-running", "descendant-holds-stdout"])
 def test_trace_launcher_distinguishes_timeout_states(case):
-    from scripts.windows_launcher_timeout_fixture import (
-        SNAPSHOT_BUDGET_SECONDS,
-        LauncherFixtureJob,
-    )
+    from scripts.windows_launcher_timeout_fixture import LauncherFixtureJob
 
     root = Path(__file__).resolve().parents[1]
     trace_dir = Path(os.environ["BALOOT_LAUNCHER_TRACE_DIR"]) / "controlled" / case
@@ -241,19 +327,14 @@ def test_trace_launcher_distinguishes_timeout_states(case):
 
     evidence = json.loads((trace_dir / "parent.json").read_bytes())
     assert "checkpointError" not in evidence, evidence
-    start, deadline = evidence["windowStarted"], evidence["deadline"]
-    assert deadline - start == pytest.approx(_MISSING_TEMP_DEADLINE_SECONDS, abs=0.000001, rel=0)
     assert evidence["fixture"] == case and evidence["timedOut"]
     launcher_created = evidence["launcherCreated"]
     assert type(launcher_created) is int and launcher_created > 0 and "launcherIdentityError" not in evidence
-    assert evidence["pipeErrors"] == evidence["afterCleanupPipeErrors"] == {"stdout": None, "stderr": None}
     cleanup = evidence["cleanup"]
     assert not cleanup["errors"], cleanup
     assert cleanup["method"] == "fixture_job"
     assert cleanup["terminationSucceeded"] is True, cleanup
-    assert deadline <= cleanup["startedAt"] <= cleanup["finishedAt"]
-    assert cleanup["finishedAt"] - cleanup["startedAt"] <= _FIXTURE_CLEANUP_SECONDS
-    _assert_timeout_pipe_eofs(evidence, case)
+    _assert_timeout_timeline(evidence, case)
     assert cleanup["snapshotStatus"] == "completed", cleanup
     assert not cleanup["snapshotErrors"], cleanup
     assert cleanup["after"]["active"] == 0
@@ -261,18 +342,7 @@ def test_trace_launcher_distinguishes_timeout_states(case):
     roles = {name: json.loads((trace_dir / f"role-{name}.json").read_bytes()) for name in role_names}
     member_pids = _assert_snapshot_members(cleanup, roles, evidence["launcherPid"], launcher_created)
     if case == "launcher-running":
-        assert evidence["exitTiming"] == "running_at_deadline" and evidence["sampleExitCode"] is None
-        assert evidence["exitObservation"] is None
         assert evidence["launcherPid"] in member_pids
         assert cleanup["rootExitCode"] == 1
     else:
-        assert evidence["exitTiming"] == "observer_by_deadline" and evidence["sampleExitCode"] == 0
-        assert start <= evidence["exitObservation"]["at"] <= deadline and evidence["exitObservation"]["code"] == 0
         assert cleanup["rootExitCode"] == 0
-
-    snapshot_started = cleanup["snapshotStartedAt"]
-    snapshot_seconds = cleanup["snapshotSeconds"]
-    snapshot_finished = snapshot_started + snapshot_seconds
-    snapshot_deadline = snapshot_started + SNAPSHOT_BUDGET_SECONDS
-    assert deadline <= snapshot_started and 0 <= snapshot_seconds < SNAPSHOT_BUDGET_SECONDS, cleanup
-    assert snapshot_finished <= cleanup["startedAt"] <= snapshot_deadline + _SNAPSHOT_CLEANUP_MARGIN_SECONDS, cleanup

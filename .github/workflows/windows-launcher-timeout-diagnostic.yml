@@ -279,6 +279,10 @@ jobs:
           'tests/windows_launcher_timeout_diagnostic.py::test_running_launcher_requires_stderr_eof'
           'tests/windows_launcher_timeout_diagnostic.py::test_running_launcher_rejects_early_stderr_eof[before-sample]'
           'tests/windows_launcher_timeout_diagnostic.py::test_running_launcher_rejects_early_stderr_eof[after-sample]'
+          'tests/windows_launcher_timeout_diagnostic.py::test_timeout_timeline_rejects_conflicting_capture[stale-parent-capture]'
+          'tests/windows_launcher_timeout_diagnostic.py::test_timeout_timeline_rejects_conflicting_capture[missing-parent-capture]'
+          'tests/windows_launcher_timeout_diagnostic.py::test_timeout_timeline_rejects_conflicting_capture[late-poll]'
+          'tests/windows_launcher_timeout_diagnostic.py::test_timeout_timeline_rejects_conflicting_capture[stale-cleanup-capture]'
           'tests/windows_launcher_timeout_diagnostic.py::test_trace_launcher_distinguishes_timeout_states[launcher-running]'
           'tests/windows_launcher_timeout_diagnostic.py::test_trace_launcher_distinguishes_timeout_states[descendant-holds-stdout]'
       - name: Retain diagnostic receipts

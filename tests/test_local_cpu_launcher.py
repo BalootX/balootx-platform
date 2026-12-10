@@ -422,6 +422,7 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
                 observed["afterCleanupPipeEof"] = process.pipe_eof.copy()
                 observed["afterCleanupPipeErrors"] = process.pipe_errors.copy()
                 observed["afterCleanupPipeOutputChars"] = process.pipe_output_chars.copy()
+                observed["afterCleanupCapturedAt"] = monotonic()
 
         def checkpoint_cleanup_pipes():
             capture_cleanup_pipes()
