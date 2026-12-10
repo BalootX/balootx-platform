@@ -1,4 +1,4 @@
-Follows engineering standard r51.
+Follows engineering standard r53.
 
 # BalootX delivery
 
@@ -236,6 +236,20 @@ The [viewer-seat workflow](.github/workflows/viewer-seat-proof.yml) can run the 
 - The clip gate keeps its audit rows in a private evidence store. Each row records the gate and ledger hashes.
 - Require independent media QA, [engine-interest and viewer-seat proof](docs/RESEARCH_SCENARIO_V4.md#engine-interest-v1), the [approved clip presentation](DESIGN.md#rendered-clips), caption policy and a current per-platform publication history. Hold a failing or unverified clip and record the reason.
 - The [account-health guard](src/baloot_platform/publishing/account_health.py) reads all required sources at admission and after acknowledgement. Before submit it requires a fresh admission and verifies the current committed upload document. Its runtime needs qualified read-only observations, independent state custody, signature verification and a verified alert receipt route. Witness each checkpoint before reading. A ready pre-submit checkpoint stays open until its verified acknowledgement. Recover unfinished work to a hold before a fresh admission and retry pending alerts from the last witnessed state. A post-acknowledgement hold blocks future slots while preserving the confirmed outcome.
+
+### Browser publication cutoff
+
+Hosted preflight parses the checked-in and rendered guard with Node before the browser jobs run. The synthetic browser spec loads the exact file, verifies arming and hover during load, and exercises a trusted press with live Chromium clocks. A controlled clock fixture covers different wall and monotonic tick phases.
+
+Render the [cutoff init script](src/baloot_platform/publishing/cutoff_guard.py) from the verified handoff's `deadline_utc`, the uncertainty margin and a fresh host-generated authorization token. Register it with `page.addInitScript` before navigation on the owned Chromium page. Playwright installs it through per-target auto-attach, before site scripts run in each new document. Use a fresh page for a different deadline. Both host and page close admission at the sealed deadline minus the [reviewed admission margin](src/baloot_platform/publishing/cutoff_policy.json).
+
+Call `readCutoffHandshake` in the [Playwright host](src/baloot_platform/publishing/cutoff_handshake.js) with the independently resolved live target and its control locator, expected version, deadline digest, admission margin and trusted desktop touch-emulation state. The collector checks the Chromium census against current frame readbacks and records the control's CDP frame, target, document and node identities. The guard's `identify` method supplies the document and node IDs for the native target. Only a valid `READY` envelope permits `authorizeCutoffTarget` with the matching token and control. Hold on a missing read, an unarmed frame or target, a changed document or control, unknown touch-emulation state, or any touch capability. Recheck the live handshake before the host authorizes each native press and release. The renderer checks touch again on delivery and requires a trusted browser activation of the authorized control. Explicit `requestSubmit()` and `submit()` calls require that activation to be in progress.
+
+Foundry exports the [shared handshake fixtures](tests/fixtures/publishing_cutoff_handshake) from the synthetic collector, with stable aliases for Chromium identities and deliberate wire mutations derived from the live READY snapshot. The spec compares the complete objects and their encoded bytes against the fixtures used by the native decoder.
+
+The guard compares bracketed elapsed time within the precision of both clocks. A backward reading or a wall-clock shortfall outside those bounds latches a hold. Expiry uses the later of wall time and monotonic time projected onto the epoch. The guard checks the cutoff again when input reaches Chromium and when a handler submits the form.
+
+The [hosted synthetic browser spec](src/baloot_platform/service/foundry_dashboard/e2e/publishing_cutoff.spec.ts) measures from the guard's capture sample to the Post handler's end over trusted clicks that submit to the local sink in the two-origin fixture. Foundry retains the samples, the largest observed interval, the configured margin and the minimum margin with headroom in `publishing-cutoff-timing.json`. Record the receipt and chosen margin in the PR, and verify the protected adapter on its exact release candidate.
 
 ### Manual render kickoff
 

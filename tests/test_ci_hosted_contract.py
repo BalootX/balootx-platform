@@ -1060,6 +1060,22 @@ def test_preflight_checks_committed_package_resources(root):
     assert "preflight" in jobs["ci-gate"]["needs"]
 
 
+def test_preflight_parses_the_shipped_cutoff_guard(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    steps = jobs["preflight"]["steps"]
+    parser = next(index for index, step in enumerate(steps) if step.get("name") == "Check publication guard JavaScript syntax")
+    assert steps[parser - 1]["uses"].startswith("actions/setup-node@")
+    assert steps[parser]["run"] == "node --check src/baloot_platform/publishing/cutoff_guard.js"
+    assert "if" not in steps[parser]
+    rendered = next(step for step in steps if step.get("name") == "Check rendered publication guard JavaScript syntax")
+    assert rendered["shell"] == "bash"
+    assert "render_cutoff_init_script" in rendered["run"]
+    assert "sys.stdout.write" in rendered["run"]
+    assert rendered["run"].strip().endswith("| node --check")
+    assert "if" not in rendered
+    assert "preflight" in jobs["ci-gate"]["needs"]
+
+
 REVIEW_TEST_MODULE = "tests/test_coverage_case.py"
 REVIEW_TEST_SOURCE = "def test_existing(example):\n    assert example == (1, 2)\n"
 REVIEW_TEST_ADDITION = "\n\ndef test_added():\n    assert (1, 2)[0] == 1\n"
@@ -3708,6 +3724,8 @@ def test_main_ci_retains_synthetic_visual_evidence(root):
     output_ref = output_dir.removeprefix("${{ ").removesuffix(" }}")
     foundry = next(step for step in foundry_steps if step.get("name") == "Upload Foundry test receipts")
     assert foundry["if"] == "${{ !cancelled() }}"
+    assert "${{ " + output_ref + " }}/**/publishing-cutoff-timing.json" in foundry["with"]["path"].splitlines()
+    assert "${{ " + output_ref + " }}/**/publishing-cutoff-handshake/**/*.json" in foundry["with"]["path"].splitlines()
     assert foundry["with"]["path"].splitlines()[-1] == (
         "${{ " + main_push + " && job.status == 'success' && "
         f"format('{{0}}/**/*.png', {output_ref}) || '' " + "}}"

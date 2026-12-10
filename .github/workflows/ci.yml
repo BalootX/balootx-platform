@@ -112,10 +112,21 @@ jobs:
           ):
               raise SystemExit("::error::Open this pull request through an approved GitHub App.")
           '
+      - &node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Check publication guard JavaScript syntax
+        run: node --check src/baloot_platform/publishing/cutoff_guard.js
       - &py313
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+      - name: Check rendered publication guard JavaScript syntax
+        shell: bash
+        run: |
+          PYTHONPATH=src python -B -c 'import sys; from baloot_platform.publishing.cutoff_guard import render_cutoff_init_script; sys.stdout.write(render_cutoff_init_script("2040-01-01T00:00:10Z", uncertainty_ms=25, authorization_token="f" * 64))' | node --check
       - run: python -m pip install 'pytest>=8.3' 'PyYAML>=6.0' 'ruff>=0.11' 'jsonschema>=4.23'
       - run: |
           ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py
@@ -309,11 +320,7 @@ jobs:
       - if: needs.plan.outputs.full == 'false'
         working-directory: .
         run: python -m pip install -e '.[dev,grpc,security]'
-      - &node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '22'
-          package-manager-cache: false
+      - *node
       - &foundry-restore
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: foundry-cache
@@ -478,6 +485,8 @@ jobs:
             ${{ runner.temp }}/foundry-vitest.xml
             ${{ runner.temp }}/foundry-playwright.xml
             ${{ runner.temp }}/foundry-live-result-latency.json
+            ${{ steps.playwright-output.outputs.path }}/**/publishing-cutoff-timing.json
+            ${{ steps.playwright-output.outputs.path }}/**/publishing-cutoff-handshake/**/*.json
             ${{ steps.playwright-output.outputs.path }}/**/audit-*.png
             ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && job.status == 'success' && format('{0}/**/*.png', steps.playwright-output.outputs.path) || '' }}
           if-no-files-found: error
