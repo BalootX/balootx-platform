@@ -1,6 +1,6 @@
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import partial
 from hashlib import sha256
 import json
@@ -14,7 +14,7 @@ import pytest
 from baloot_platform.publishing import outcome
 from baloot_platform.publishing.contracts import SlotHandoff, derive_intent_id
 from baloot_platform.publishing.outcome import (
-    CommandCustodyWriter, CommandReply, CustodyRefused, DayGrantIssue, DayGrantRevocation, DayHold, DispatchEvidence,
+    CommandCustodyWriter, CommandReply, CustodyRefused, CustodyTimedOut, DayGrantIssue, DayGrantRevocation, DayHold, DispatchEvidence,
     FileSlotState, Intent, LedgerReadback, LedgerUpdate, PostProof, ResolutionEvidence, VerifiedDayGrant,
     custody_deadline, history_receipt, load_terminal, reconcile_unknown, record_outcome, require_current_day_grant,
 )
@@ -421,6 +421,18 @@ def test_writer_command_enforces_independent_grant_at_append(tmp_path, intent, g
         assert calls == ["check_ready", "readback", "compare_and_append", "readback"]
     else:
         assert calls == ["check_ready", "readback", "readback"]
+
+
+def test_custody_append_cannot_extend_the_sealed_slot_deadline(tmp_path, intent):
+    expired = datetime.fromisoformat(intent.handoff.deadline_utc)
+    writer = CommandCustodyWriter(
+        lambda *_: pytest.fail("expired append reached transport"), grant_journal(intent), lambda: expired,
+    )
+    with FileSlotState(tmp_path).lock(intent.handoff.intent_id) as slot:
+        claim(slot, intent)
+        terminal = record_outcome(slot, intent, evidence_for(intent), ACK)
+        with pytest.raises(CustodyTimedOut):
+            writer.compare_and_append(LedgerUpdate(intent, terminal, None), deadline_utc=expired + timedelta(seconds=20))
 
 
 @pytest.mark.parametrize("bad_reply", [

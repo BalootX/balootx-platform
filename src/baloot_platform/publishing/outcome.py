@@ -702,6 +702,7 @@ class CommandCustodyWriter:
         return reply.exit_status == 0 and reply.stdout == b'{"ready":true}\n'
 
     def compare_and_append(self, update: LedgerUpdate, *, deadline_utc: datetime) -> None:
+        deadline_utc = min(deadline_utc, parse_utc(update.intent.handoff.deadline_utc))
         custody_time_left(deadline_utc, self.clock)
         require_current_day_grant(self.grants, update.intent, self.clock)
         # The protected receiver repeats this check with the current journal head under the mutation lock.
