@@ -197,14 +197,39 @@ def test_npm_notices_record_the_verified_public_notice_digest(
             id="path-alias",
         ),
         pytest.param(
+            [("package/LICENSE", b"MIT\n"), ("package/license", b"Other terms\n")],
+            "Duplicate Foundry archive member path",
+            id="member-case",
+        ),
+        pytest.param(
+            [("package/LICENSE-caf\u00e9", b"MIT\n"), ("package/LICENSE-cafe\u0301", b"Other terms\n")],
+            "Duplicate Foundry archive member path",
+            id="member-unicode",
+        ),
+        pytest.param(
             [("package/LICENSE", b"MIT\n"), ("package/LICENSE/child", b"Other terms\n")],
             "Conflicting Foundry archive member path",
             id="non-directory-parent",
         ),
         pytest.param(
+            [("package/LICENSE", b"MIT\n"), ("package/license/child", b"Other terms\n")],
+            "Conflicting Foundry archive member path",
+            id="non-directory-parent-case",
+        ),
+        pytest.param(
             [("package/LICENSE", b"MIT\n"), ("LICENSE", b"Other terms\n")],
             "Conflicting Foundry licence path",
             id="same-rendered-path",
+        ),
+        pytest.param(
+            [("package/LICENSE", b"MIT\n"), ("license", b"Other terms\n")],
+            "Conflicting Foundry licence path",
+            id="label-case",
+        ),
+        pytest.param(
+            [("package/LICENSE-caf\u00e9", b"MIT\n"), ("LICENSE-cafe\u0301", b"Other terms\n")],
+            "Conflicting Foundry licence path",
+            id="label-unicode",
         ),
     ],
 )
@@ -232,8 +257,12 @@ def test_npm_notices_reject_invalid_verified_archive_members(
 
     monkeypatch.setattr(supply_chain, "urlopen", open_archive)
 
+    generated = [npm_notices_checkout / path for path in npm_notice_paths()]
+    generated.extend([supply_chain.FRONTEND_NOTICE_MANIFEST, supply_chain.ATTRIBUTION_REPORT])
+    original = [path.read_bytes() for path in generated]
     with pytest.raises(SystemExit, match=message):
         run_npm_notices(monkeypatch, "--refresh-frontend-notices")
+    assert [path.read_bytes() for path in generated] == original
 
 
 def test_npm_notices_rejects_omitting_an_unaudited_locked_version(

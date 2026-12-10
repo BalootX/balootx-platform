@@ -27,6 +27,7 @@ from importlib import metadata
 from pathlib import Path, PurePosixPath
 from textwrap import fill
 from typing import Any
+from unicodedata import normalize
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
@@ -270,28 +271,37 @@ def check_frontend_notices(
         raise ValueError(f"Missing Foundry frontend notice sections for: {', '.join(labels)}.")
 
 
+def canonical_path_key(path: str) -> str:
+    """Compare POSIX paths with Unicode canonical caseless matching."""
+    decomposed = normalize("NFD", posixpath.normpath(path))
+    return normalize("NFD", decomposed.casefold())
+
+
 def archive_members(upstream: tarfile.TarFile) -> dict[str, tarfile.TarInfo]:
     members = {}
     for member in upstream:
-        path = posixpath.normpath(member.name)
+        path = canonical_path_key(member.name)
         if path.startswith("/") or ".." in member.name.split("/") or (path == "." and not member.isdir()):
             raise ValueError(f"Invalid Foundry archive member path: {member.name}.")
         if path in members:
-            raise ValueError(f"Duplicate Foundry archive member path: {path}.")
+            raise ValueError(f"Duplicate Foundry archive member path: {member.name} conflicts with {members[path].name}.")
         members[path] = member
 
-    for path in members:
+    for path, member in members.items():
         parent = posixpath.dirname(path)
         while parent:
             entry = members.get(parent)
             if entry is not None and not entry.isdir():
-                raise ValueError(f"Conflicting Foundry archive member path: {path} is below non-directory {parent}.")
+                raise ValueError(
+                    f"Conflicting Foundry archive member path: {member.name} is below non-directory {entry.name}."
+                )
             parent = posixpath.dirname(parent)
     return members
 
 
 def inspect_archive(upstream: tarfile.TarFile, *, scan: bool) -> tuple[dict[str, str], dict[str, list[str]]]:
     licences: dict[str, str] = {}
+    licence_paths = set()
     hits: dict[str, list[str]] = {}
     for member in sorted(archive_members(upstream).values(), key=lambda entry: entry.name):
         if not member.isfile():
@@ -315,8 +325,10 @@ def inspect_archive(upstream: tarfile.TarFile, *, scan: bool) -> tuple[dict[str,
             if not source.removeprefix("\ufeff").strip():
                 raise ValueError(f"Blank Foundry licence text: {member.name}.")
             label = f"{path} (decompressed)" if compressed else path
-            if label in licences:
+            key = canonical_path_key(label)
+            if key in licence_paths:
                 raise ValueError(f"Conflicting Foundry licence path: {label}.")
+            licence_paths.add(key)
             licences[label] = source
         elif suffix == ".map":
             scan_source_map(path, json.loads(source), hits)
