@@ -240,7 +240,7 @@ The [viewer-seat workflow](.github/workflows/viewer-seat-proof.yml) can run the 
 
 ### Browser publication cutoff
 
-Hosted preflight parses the checked-in and rendered guard with Node before the browser jobs run. The synthetic browser spec loads the exact file as a script, verifies that it arms before input and checks that hovering during load leaves the activation observations empty.
+Hosted preflight parses the checked-in and rendered guard with Node before the browser jobs run. The synthetic browser spec loads the exact file, verifies arming and hover during load, and exercises a trusted press with live Chromium clocks. A controlled clock fixture covers different wall and monotonic tick phases.
 
 Render the [cutoff init script](src/baloot_platform/publishing/cutoff_guard.py) from the verified handoff's `deadline_utc`, the uncertainty margin and a fresh host-generated authorization token. Register it with `page.addInitScript` before navigation on the owned Chromium page. Playwright installs it through per-target auto-attach, before site scripts run in each new document. Use a fresh page for a different deadline. Both host and page close admission at the sealed deadline minus the [reviewed admission margin](src/baloot_platform/publishing/cutoff_policy.json).
 
@@ -248,7 +248,7 @@ Call `readCutoffHandshake` in the [Playwright host](src/baloot_platform/publishi
 
 Foundry exports the [shared handshake fixtures](tests/fixtures/publishing_cutoff_handshake) from the synthetic collector, with stable aliases for Chromium identities and deliberate wire mutations derived from the live READY snapshot. The spec compares the complete objects and their encoded bytes against the fixtures used by the native decoder.
 
-Use `observeCutoffDispatch` with the native transport's fenced enqueue and a read-only receipt observer. After a possible press, `readCutoffOutcome` checks completion in the same document. Chrome can still receive a queued input and an admitted page handler can continue beyond the cutoff. The guard samples admitted activation at the target, during bubbling and after dispatch. A late renderer sample, handler, network submit or publication observation yields `LATE_POSSIBLE`. Missing or pending renderer completion also holds the day. Record `UNKNOWN`, hold the rest of the day's slots and notify the Master that turn.
+The guard compares bracketed elapsed time within the precision of both clocks. A backward reading or a wall-clock shortfall outside those bounds latches a hold. Expiry uses the later of wall time and monotonic time projected onto the epoch. The guard checks the cutoff again when input reaches Chromium and when a handler submits the form.
 
 The [hosted synthetic browser spec](src/baloot_platform/service/foundry_dashboard/e2e/publishing_cutoff.spec.ts) measures from the guard's capture sample to the Post handler's end over trusted clicks that submit to the local sink in the two-origin fixture. Foundry retains the samples, the largest observed interval, the configured margin and the minimum margin with headroom in `publishing-cutoff-timing.json`. Record the receipt and chosen margin in the PR, and verify the protected adapter on its exact release candidate.
 

@@ -206,49 +206,5 @@
     }
   }
 
-  async function readCutoffOutcome(postControl, snapshot, {
-    acknowledged, completion_utc_ms, network_submit_utc_ms, observed_utc_ms,
-  }) {
-    let completion = null;
-    try {
-      if (await postControl.count() === 1) {
-        completion = await postControl.evaluate((node, documentId) => {
-          const receipt = node.ownerDocument.defaultView?.__balootCutoffGuard?.completion();
-          return receipt?.document_id === documentId ? receipt : null;
-        }, snapshot.target.document_id);
-      }
-    } catch {
-      // A possible press stays UNKNOWN when its document or receipt cannot be read.
-    }
-    const events = Array.isArray(completion?.events) ? completion.events : null;
-    const timestamps = [completion_utc_ms, network_submit_utc_ms, observed_utc_ms].filter(Number.isFinite);
-    const late = !events || completion.pending !== 0 || !Number.isFinite(snapshot?.deadline_ms) || timestamps.length === 0
-      || timestamps.some(time => time >= snapshot.deadline_ms)
-      || (events?.some(event => event.state === "LATE_POSSIBLE") ?? false);
-    const near = events?.some(event => event.state === "NEAR_CUTOFF") ?? false;
-    return {
-      state: "UNKNOWN", replay: false, hold_day: late, notify_master: late, events,
-      reason: late ? "LATE_POSSIBLE" : near ? "NEAR_CUTOFF" : !acknowledged ? "RECEIPT_UNCERTAIN" : "RECONCILE",
-    };
-  }
-
-  async function observeCutoffDispatch(postControl, snapshot, enqueueOnce, readOnlyReceipt) {
-    if (!readyHandshake(snapshot)) throw new Error("A valid guard handshake is required before dispatch");
-    let acknowledged = false;
-    try {
-      // The native transport owns the enqueue fence and acknowledgement deadline.
-      acknowledged = await enqueueOnce() === true;
-    } catch {
-      // A lost acknowledgement still requires a read-only outcome and no replay.
-    }
-    let receipt;
-    try {
-      receipt = await readOnlyReceipt();
-    } catch {
-      receipt = null;
-    }
-    return readCutoffOutcome(postControl, snapshot, {...receipt, acknowledged});
-  }
-
-  return Object.freeze({readCutoffHandshake, authorizeCutoffTarget, readCutoffOutcome, observeCutoffDispatch});
+  return Object.freeze({readCutoffHandshake, authorizeCutoffTarget});
 })

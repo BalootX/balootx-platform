@@ -4,7 +4,6 @@ import {readFileSync, readdirSync} from 'node:fs';
 import {mkdir, writeFile} from 'node:fs/promises';
 import {dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {MessageChannel} from 'node:worker_threads';
 import {expect, test, type Frame, type Locator, type Page} from '@playwright/test';
 
 const deadlineUtc = '2040-01-01T00:00:10Z';
@@ -17,7 +16,7 @@ const leafUrl = 'http://127.0.0.1/cutoff-fixture/leaf';
 const checkedInGuard = new URL('../../../publishing/cutoff_guard.js', import.meta.url);
 
 type Target = {tab_id: string; document_id: string; target_id: string};
-type GuardEvent = {type: string; state: string; reason: string | null; blocked: boolean; remaining_ms: number; phase?: string};
+type GuardEvent = {type: string; state: string; reason: string | null; blocked: boolean; remaining_ms: number};
 type Snapshot = {
   status: 'READY' | 'HOLD';
   reason: string | null;
@@ -105,17 +104,12 @@ function fixtureWire(snapshot: Snapshot, filename: string): Snapshot {
 function expectSharedHandshake(current: Snapshot, filename: string) {
   return recordHandshakeFixture(filename, normalizeHandshake(current));
 }
-type DispatchReceipt = {acknowledged: boolean; completion_utc_ms?: number | null; network_submit_utc_ms?: number; observed_utc_ms: number};
-type CutoffOutcome = {state: string; reason: string; replay: boolean; hold_day: boolean; notify_master: boolean; events: GuardEvent[] | null};
 type CutoffHost = {
   readCutoffHandshake(page: Page, options: {
     target: Target; postControl: Locator; version: number; deadline_sha256: string;
     admit_margin_ms: number; touch_emulation: boolean;
   }): Promise<Snapshot | null>;
   authorizeCutoffTarget(control: Locator, snapshot: Snapshot | null, token: string): Promise<boolean>;
-  readCutoffOutcome(control: Locator, snapshot: Snapshot, receipt: DispatchReceipt): Promise<CutoffOutcome>;
-  observeCutoffDispatch(control: Locator, snapshot: Snapshot, enqueueOnce: () => Promise<boolean>,
-    readOnlyReceipt: () => Promise<Omit<DispatchReceipt, 'acknowledged'>>): Promise<CutoffOutcome>;
 };
 
 declare global {
@@ -124,7 +118,6 @@ declare global {
       read(): {version: number; deadline_sha256: string; armed: boolean; document_id: string};
       identify(control: Element): {document_id: string; control_id: string} | null;
       observations(): GuardEvent[];
-      completion(): {document_id: string; pending: number; events: GuardEvent[]};
     };
     setCutoffTestClock(wall: number, elapsed: number): void;
     startCutoffTestClock(wall: number): number;
@@ -204,7 +197,7 @@ print(json.dumps([
   margin = admitMargin;
 });
 
-async function openFixture(page: Page, missingGuard = false, injectedScript = initScript, deferCompletion = false) {
+async function openFixture(page: Page, missingGuard = false, injectedScript = initScript, rendererClockPhase = 0) {
   await page.route('**/cutoff-fixture/**', async route => {
     const path = new URL(route.request().url()).pathname;
     const body = path.endsWith('/top')
@@ -213,9 +206,6 @@ async function openFixture(page: Page, missingGuard = false, injectedScript = in
     await route.fulfill({contentType: 'text/html', body});
   });
   await page.addInitScript({content: `
-    (() => {
-    const originalTimeout = window.setTimeout;
-    if (${deferCompletion}) window.setTimeout = () => 0;
     (() => {
       const realNow = performance.now.bind(performance);
       const realWall = Date.now.bind(Date);
@@ -226,7 +216,7 @@ async function openFixture(page: Page, missingGuard = false, injectedScript = in
       const advance = (now = realNow()) => started === null ? 0 : now - started;
       Date.now = () => wall + Math.floor(advance());
       Object.defineProperties(performance, {
-        timeOrigin: {value: ${anchor}},
+        timeOrigin: {value: ${anchor + rendererClockPhase}},
         now: {value: () => {
           lastSample = realNow();
           return elapsed + advance(lastSample);
@@ -246,11 +236,9 @@ async function openFixture(page: Page, missingGuard = false, injectedScript = in
         while (realNow() < end) {}
       };
       window.realCutoffTestTime = realNow;
-    })();
-    if (!(${missingGuard} && location.pathname.endsWith('/leaf') && !location.search)) {
-      ${injectedScript}
-    }
-    window.setTimeout = originalTimeout;
+      if (!(${missingGuard} && location.pathname.endsWith('/leaf') && !location.search)) {
+        ${injectedScript}
+      }
     })();
   `});
   await page.goto(topUrl);
@@ -376,6 +364,38 @@ test('arms the checked-in guard bytes before the first input', async ({page}) =>
   expect(await observations(frame)).toContainEqual(expect.objectContaining({
     type: 'click', blocked: true, reason: 'NOT_AUTHORIZED',
   }));
+
+  await arm(page, frame);
+  await button.click();
+  await expect(button).toHaveAttribute('data-activated', 'yes');
+  expect(await page.evaluate(() => window.__balootCutoffGuard?.read().armed)).toBe(true);
+});
+
+test('admits the first authorized press with different wall and monotonic tick phases', async ({page}) => {
+  const frame = await openFixture(page, false, initScript, 0.75);
+  const button = postButton(frame);
+  await arm(page, frame);
+  const submissions = await openSubmissionSink(page, frame);
+  await button.hover();
+  expect(await observations(frame)).toEqual([]);
+
+  // The projected monotonic epoch crosses a millisecond boundary while Date.now() still reads the same tick.
+  await setClock(frame, anchor, 0.5);
+  const sent = waitForSubmission(page);
+  await button.click();
+  expect(await events(frame)).toEqual([...nativePostEvents, 'window:submit']);
+  expect(await observations(frame)).toEqual([]);
+  expect(await frame.evaluate(() => window.__balootCutoffGuard?.read().armed)).toBe(true);
+  expect((await sent).status()).toBe(204);
+  expect(submissions).toEqual(['POST']);
+
+  // A wall reading within the precision bounds cannot move the monotonic cutoff back.
+  await setClock(frame, deadline - 1, deadline - anchor);
+  await button.click();
+  expect(await observations(frame)).toContainEqual(expect.objectContaining({
+    type: 'click', blocked: true, reason: 'EXPIRED',
+  }));
+  expect(await events(frame)).toEqual([...nativePostEvents, 'window:submit']);
 });
 
 test('keeps pre-handshake input closed and blocks the margin and deadline ticks', async ({page}) => {
@@ -405,9 +425,9 @@ test('keeps pre-handshake input closed and blocks the margin and deadline ticks'
     ]);
 });
 
-test('reconciles a queued press whose delivery crosses expiry and whose acknowledgement is lost', async ({page}) => {
+test('blocks a queued press delivered after expiry', async ({page}) => {
   const frame = await openFixture(page);
-  const current = await arm(page, frame);
+  await arm(page, frame);
   const rect = await postButton(frame).boundingBox();
   expect(rect).not.toBeNull();
   const cdp = await page.context().newCDPSession(page);
@@ -420,34 +440,18 @@ test('reconciles a queued press whose delivery crosses expiry and whose acknowle
     window.stallCutoffTestUntil(deadline + 25);
   }, {deadline, margin});
   const realDeadline = await rendererReady;
-  let enqueued = 0;
-  const outcome = await host.observeCutoffDispatch(postButton(frame), current, () => {
-    const {port1: senderReceipt, port2: browserReceipt} = new MessageChannel();
-    const acknowledgement = new Promise<boolean>((resolve, reject) => {
-      senderReceipt.once('message', resolve);
-      senderReceipt.once('close', () => reject(new Error('Acknowledgement channel closed')));
-    });
-    enqueued = Date.now();
-    void cdp.send('Input.dispatchMouseEvent', {
-      type: 'mousePressed', button: 'left', clickCount: 1, buttons: 1,
-      x: rect!.x + rect!.width / 2, y: rect!.y + rect!.height / 2, timestamp: enqueued / 1000,
-    }).then(() => browserReceipt.postMessage(true)).catch(() => browserReceipt.close());
-    senderReceipt.close();
-    browserReceipt.close();
-    return acknowledgement;
-  }, async () => {
-    await busyRenderer;
-    await frame.waitForFunction(() => window.__balootCutoffGuard?.observations().some(event => event.type === 'pointerdown'));
-    return {observed_utc_ms: deadline - 1};
-  });
+  const enqueued = Date.now();
+  await Promise.all([busyRenderer, cdp.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed', button: 'left', clickCount: 1, buttons: 1,
+    x: rect!.x + rect!.width / 2, y: rect!.y + rect!.height / 2, timestamp: enqueued / 1000,
+  })]);
+  await frame.waitForFunction(() => window.__balootCutoffGuard?.observations().some(event => event.type === 'pointerdown'));
   await cdp.detach();
   expect(enqueued).toBeLessThan(realDeadline - margin);
   expect(await events(frame)).toEqual([]);
-  expect(outcome).toMatchObject({
-    state: 'UNKNOWN', replay: false, reason: 'NEAR_CUTOFF', hold_day: false, notify_master: false,
-    events: expect.arrayContaining([expect.objectContaining({type: 'pointerdown', reason: 'EXPIRED'})]),
-  });
-  expect((await observations(frame)).filter(event => event.type === 'pointerdown')).toHaveLength(1);
+  expect((await observations(frame)).filter(event => event.type === 'pointerdown')).toMatchObject([
+    {type: 'pointerdown', blocked: true, reason: 'EXPIRED'},
+  ]);
 });
 
 test('blocks release after a trusted press near the admission margin', async ({page}) => {
@@ -796,15 +800,14 @@ test('measures synchronous dispatch in the two-origin Post fixture', async ({pag
     .toBeGreaterThanOrEqual(timing.minimum_admit_margin_ms);
 });
 
-test('refuses at the margin and holds the day for a real synchronous listener overrun', async ({page}, testInfo) => {
+test('refuses at the margin and blocks submit after a synchronous listener overrun', async ({page}, testInfo) => {
   const frame = await openFixture(page);
-  const current = await arm(page, frame);
+  await arm(page, frame);
   const submissions = await openSubmissionSink(page, frame);
   const onTime = waitForSubmission(page);
   await postButton(frame).click();
   expect((await onTime).status()).toBe(204);
   expect(submissions).toEqual(['POST']);
-  await frame.waitForFunction(() => window.__balootCutoffGuard?.completion().pending === 0);
   await frame.evaluate(() => {
     window.cutoffTestEvents.length = 0;
     window.cutoffTestSlowListener = true;
@@ -821,14 +824,9 @@ test('refuses at the margin and holds the day for a real synchronous listener ov
   // The guard re-checks at submit, even though the earlier click already passed its listener.
   expect(await events(frame)).toEqual(nativePostEvents);
   expect(submissions).toEqual(['POST']);
-  expect(await host.readCutoffOutcome(postButton(frame), current, {
-    acknowledged: true, completion_utc_ms: null, observed_utc_ms: deadline - margin - 100,
-  })).toMatchObject({
-    state: 'UNKNOWN', reason: 'LATE_POSSIBLE', replay: false, hold_day: true, notify_master: true,
-    events: expect.arrayContaining(['target', 'bubble'].map(phase =>
-      expect.objectContaining({type: 'click', phase, blocked: false, state: 'LATE_POSSIBLE'}),
-    )),
-  });
+  expect(await observations(frame)).toContainEqual(expect.objectContaining({
+    type: 'submit', reason: 'EXPIRED', state: 'NEAR_CUTOFF', blocked: true,
+  }));
 
   await frame.goto(`${leafUrl}?fresh-margin`);
   await arm(page, frame);
@@ -843,46 +841,13 @@ test('refuses at the margin and holds the day for a real synchronous listener ov
   }));
 });
 
-test('each late receipt holds independently of an earlier successful observation', async ({page}) => {
-  const frame = await openFixture(page);
-  const current = await arm(page, frame);
-  await postButton(frame).click();
-  await frame.waitForFunction(() => window.__balootCutoffGuard?.completion().pending === 0);
-  const early = {acknowledged: true, completion_utc_ms: deadline - 1, network_submit_utc_ms: deadline - 1,
-    observed_utc_ms: deadline - 1};
-  expect(await host.readCutoffOutcome(postButton(frame), current, early)).toMatchObject({hold_day: false});
-  for (const field of ['completion_utc_ms', 'network_submit_utc_ms', 'observed_utc_ms'] as const) {
-    expect(await host.readCutoffOutcome(postButton(frame), current, {...early, [field]: deadline})).toMatchObject({
-      state: 'UNKNOWN', reason: 'LATE_POSSIBLE', replay: false, hold_day: true, notify_master: true,
-    });
-  }
-});
-
-for (const unavailable of ['navigation', 'removed control', 'pending renderer timer'] as const) {
-  test(`holds the day when completion is unavailable after ${unavailable}`, async ({page}) => {
-    const frame = await openFixture(page, false, initScript, unavailable === 'pending renderer timer');
-    const current = await arm(page, frame);
-    await postButton(frame).click();
-    expect(await events(frame)).toContain('post');
-    if (unavailable === 'navigation') await frame.goto(`${leafUrl}?new-document`);
-    if (unavailable === 'removed control') await postButton(frame).evaluate(node => node.remove());
-    if (unavailable === 'pending renderer timer') {
-      expect(await frame.evaluate(() => window.__balootCutoffGuard!.completion().pending)).toBeGreaterThan(0);
-    }
-    const outcome = await host.readCutoffOutcome(postButton(frame), current, {
-      acknowledged: true, completion_utc_ms: deadline - 1, observed_utc_ms: deadline - 1,
-    });
-    expect(outcome).toMatchObject({state: 'UNKNOWN', reason: 'LATE_POSSIBLE', replay: false, hold_day: true, notify_master: true});
-    if (unavailable !== 'pending renderer timer') expect(outcome.events).toBeNull();
-  });
-}
-
 test('latches a sparse rollback across fractional monotonic samples', async ({page}) => {
   const frame = await openFixture(page);
   await arm(page, frame);
   await setClock(frame, anchor, 0.10);
   expect(await frame.evaluate(() => window.__balootCutoffGuard!.read().armed)).toBe(true);
-  await setClock(frame, anchor + 1999, 2000);
+  // Sample half a tick later so the one-millisecond shortfall exceeds both clocks' quantization bounds.
+  await setClock(frame, anchor + 1999, 2000.5);
   await postButton(frame).click();
   expect(await events(frame)).toEqual([]);
   expect(await observations(frame)).toContainEqual(expect.objectContaining({
@@ -893,7 +858,7 @@ test('latches a sparse rollback across fractional monotonic samples', async ({pa
 for (const [reason, wall, elapsed] of [
   ['CLOCK_DISCONTINUITY', anchor - 1, 1],
   ['CLOCK_DISCONTINUITY', anchor + 1500, 2000],
-  ['CLOCK_DISCONTINUITY', anchor + 1999, 2000],
+  ['CLOCK_DISCONTINUITY', anchor + 1999, 2000.5],
   ['CLOCK_DRIFT', anchor + 2001, 1000],
 ] as const) {
   test(`latches ${reason} at wall offset ${wall - anchor} ms`, async ({page}) => {

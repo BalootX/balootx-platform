@@ -6,13 +6,14 @@ function installCutoffGuard(config) {
 
   const version = 1;
   const drift_limit_ms = 1000;
+  const wallTick_ms = 1;
+  const monotonicTick_ms = 0.1; // Chromium's coarsest performance.now() tick.
   const wallNow = Date.now.bind(Date);
   const monotonicNow = performance.now.bind(performance);
   const monotonicAnchor = monotonicNow();
   const wallAnchor = wallNow();
   // The renderer's epoch estimate also travels across documents in the browsing context.
-  const rendererOrigin = performance.timeOrigin;
-  const rendererAnchor = rendererOrigin + monotonicAnchor;
+  const rendererAnchor = performance.timeOrigin + monotonicAnchor;
   const epochAnchor = Math.max(wallAnchor, rendererAnchor);
   const random = crypto.getRandomValues.bind(crypto);
   function identity() {
@@ -39,10 +40,11 @@ function installCutoffGuard(config) {
     const monotonic_ms = monotonicNow();
     const elapsed = monotonic_ms - monotonicAnchor;
     const remaining_ms = deadline_ms - Math.max(wall_ms, epochAnchor + elapsed);
-    // Quantize the two projected instants, preserving the phase of each wall-clock tick.
-    const elapsedWallTicks = Math.floor(rendererOrigin + before) - Math.floor(rendererOrigin + previousMonotonic);
+    // The wall readings can hide part of one tick. Chromium can round each monotonic endpoint in either direction.
+    const wallElapsedUpperBound = wall_ms - previousWall + wallTick_ms;
+    const monotonicElapsedLowerBound = before - previousMonotonic - 2 * monotonicTick_ms;
     if (!Number.isFinite(remaining_ms) || wall_ms < previousWall || before < previousMonotonic
-        || wall_ms - previousWall < elapsedWallTicks) {
+        || monotonicElapsedLowerBound > wallElapsedUpperBound) {
       clockFault ??= "CLOCK_DISCONTINUITY";
     } else if (Math.abs(wall_ms - wallAnchor - elapsed) > drift_limit_ms
         || Math.abs(wall_ms - rendererAnchor - elapsed) > drift_limit_ms) {
@@ -71,9 +73,7 @@ function installCutoffGuard(config) {
     "pointerdown", "pointerup", "mousedown", "mouseup", "touchstart", "touchend",
     "click", "auxclick", "dblclick", "contextmenu", "keydown", "keyup", "keypress", "submit",
   ]);
-  const admitted = new WeakMap();
   const controlActivations = new Set();
-  let pending = 0;
 
   function touchSession(event) {
     if (navigator.maxTouchPoints !== 0 || (event?.isTrusted
@@ -94,45 +94,6 @@ function installCutoffGuard(config) {
     return clock;
   }
 
-  function observeLate(event, phase) {
-    const clock = observeClock();
-    if (clock.remaining_ms <= 0) {
-      observations[observations.length] = {
-        type: event.type, event_ms: event.timeStamp, ...clock, phase, blocked: false, state: "LATE_POSSIBLE",
-      };
-      return true;
-    }
-    return false;
-  }
-
-  function trackCompletion(event, eventTarget) {
-    const progress = {late: false};
-    admitted.set(event, progress);
-    pending++;
-    function atTarget(current) {
-      if (current !== event) return;
-      eventTarget.removeEventListener(event.type, atTarget);
-      progress.late = observeLate(event, "target") || progress.late;
-    }
-    eventTarget.addEventListener(event.type, atTarget);
-    // Later window listeners or an interrupted propagation path can outlast the bubble sample.
-    schedule(() => {
-      eventTarget.removeEventListener(event.type, atTarget);
-      admitted.delete(event);
-      controlActivations.delete(event);
-      try {
-        if (!progress.late) observeLate(event, "after_dispatch");
-      } finally {
-        pending--;
-      }
-    }, 0);
-  }
-
-  function checkBubble(event) {
-    const progress = admitted.get(event);
-    if (progress) progress.late = observeLate(event, "bubble") || progress.late;
-  }
-
   function checkEvent(event) {
     if (event.type.startsWith("key") && !["Enter", " ", "Spacebar"].includes(event.key)) return;
     const isActivation = activation.has(event.type);
@@ -148,11 +109,9 @@ function installCutoffGuard(config) {
     if (clock.reason) {
       stop(event);
       prevent(event);
-    } else if (isActivation) {
-      if (postControlEvent && (event.type === "click" || event.type === "keydown" || event.type === "keyup")) {
-        controlActivations.add(event);
-      }
-      trackCompletion(event, path[0]);
+    } else if (postControlEvent && (event.type === "click" || event.type === "keydown" || event.type === "keyup")) {
+      controlActivations.add(event);
+      schedule(() => controlActivations.delete(event), 0);
     }
     if (isActivation) record(event.type, event.timeStamp, clock);
   }
@@ -167,10 +126,6 @@ function installCutoffGuard(config) {
   for (const type of events) {
     window.addEventListener(type, checkEvent, {capture: true, passive: false});
   }
-  for (const type of activation) {
-    window.addEventListener(type, checkBubble);
-  }
-
   // submit() skips the submit event. requestSubmit() can run validation before it emits one.
   const form = HTMLFormElement.prototype;
   for (const type of ["submit", "requestSubmit"]) {
@@ -183,11 +138,7 @@ function installCutoffGuard(config) {
         const name = `form.${type}`;
         record(name, null, clock);
         if (clock.reason) return;
-        try {
-          return invoke(this, ...args);
-        } finally {
-          observeLate({type: name, timeStamp: null}, "form_return");
-        }
+        return invoke(this, ...args);
       },
     });
   }
@@ -208,7 +159,6 @@ function installCutoffGuard(config) {
         return true;
       },
       observations: () => clone(observations),
-      completion: () => ({document_id, pending, events: clone(observations)}),
     }),
   });
 }
