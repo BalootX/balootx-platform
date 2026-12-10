@@ -57,7 +57,7 @@ export async function useFlagshipCampaign(
   });
   await page.route((url) => url.pathname === resultsPath, (route) => {
     const items = run ? results.map((result) => ({...result, recipeCode: run?.recipeCode})) : [];
-    return route.fulfill({json: resultPage(items, {limit: resultCount})});
+    return route.fulfill({json: resultPage(items, {limit: Math.max(1, resultCount)})});
   });
   for (const [index, result] of results.entries()) {
     const path = `${resultsPath}/${result.resultCode}`;
