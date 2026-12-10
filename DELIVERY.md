@@ -1,4 +1,4 @@
-Follows engineering standard r51.
+Follows engineering standard r52.
 
 # BalootX delivery
 
@@ -56,6 +56,8 @@ An active identity profile must declare its pagination policy. Before activating
 The address-sanitizer job explicitly selects both [verifier pytest nodes](tests/asan_verifier_integration.py) and requires them to pass against its own build. The Windows job uses a [CPU fixture](ci/windows-ci-local-cpu.json) for its four-vCPU checkout and runs the inherited-limit test through the capped launcher. Both jobs require passing phase receipts for every selected node.
 
 In attach mode, the [Windows CPU launcher](scripts/run_local_capped.ps1) caps the root before enumerating descendants so new direct children inherit the job. It checks parent and child creation times, verifies membership and affinity through each opened process handle, and checks once for descendants created during attachment. It omits process instances that Windows confirms have gone away. Failure to open a live descendant reports the Win32 code and available process identity.
+
+Whenever the plan selects Foundry, the Python wheelhouse builds the checkout and its dependencies once. Foundry verifies the digest of the Python 3.13 wheel artifact from the same run and installs those wheels offline in a fresh environment. The full profile packages the installed runtime from the same wheels for the Python and media jobs.
 
 Foundry restores Chromium and its Ubuntu packages from an exact Actions cache keyed by its format revision, the Playwright version in the dashboard lockfile, and the hosted runner image and architecture. On a cache miss, the locked Playwright installer fetches Chromium and its dependencies and seals the captured archive filenames and SHA-256 digests, including an explicit empty inventory. Only main pushes save the cache. A hit requires an exact inventory match before installing packages in one offline APT transaction. Missing dependencies and required removals fail the job. Both routes check that Chromium launches.
 

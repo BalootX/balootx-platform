@@ -37,12 +37,13 @@ HOSTED_SINGLE_JOB_SLOTS = {
     "media-release-smoke": 1,
 }
 FULL = {
-    "python-wheelhouse", "ffmpeg-packages", "native-build", "native-sanitizers", "python-fast-run",
+    "ffmpeg-packages", "native-build", "native-sanitizers", "python-fast-run",
     "python-backend-run", "python-heavy", "python-windows", "python-coverage", "media-inputs",
     "media-render", "media-release-smoke", "identity-postgres", "postgres-configuration",
 }
 SCOPED = {
-    "sdks": "sdk", "foundry": "foundry", "remotion-checks": "remotion", "remotion-image-parity": "video_worker",
+    "sdks": "sdk", "foundry": "foundry", "python-wheelhouse": "foundry",
+    "remotion-checks": "remotion", "remotion-image-parity": "video_worker",
     "docker-constraints": "docker_constraints",
 }
 DOCKER_CONSTRAINT_INPUTS = {

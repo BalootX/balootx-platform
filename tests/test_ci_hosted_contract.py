@@ -3813,13 +3813,14 @@ def test_nightly_rollup_retains_exact_source_and_available_producer_results(tmp_
 
 @pytest.mark.parametrize(("paths", "producers"), [
     ({f"docs/{__name__}.md"}, set()),
-    ({ci_scope.FOUNDRY + "main.tsx"}, {"foundry", "remotion-image-parity", "python-affected", *ci_scope.TEST_SETUP}),
+    ({ci_scope.FOUNDRY + "main.tsx"},
+     {"foundry", "python-wheelhouse", "remotion-image-parity", "python-affected", *ci_scope.TEST_SETUP}),
     ({"sdk/go/client.go"}, {"sdks", "python-affected", *ci_scope.TEST_SETUP}),
     ({"sdk/go/go.mod"}, {"sdks", "python-affected", *ci_scope.TEST_SETUP}),
     ({"sdk/go/go.sum"}, {"sdks", "python-affected", *ci_scope.TEST_SETUP}),
     ({"sdk/typescript/tsconfig.json"}, {"sdks", "python-affected", *ci_scope.TEST_SETUP}),
     ({f"docs/{__name__}.md", ci_scope.FOUNDRY + "main.tsx", "sdk/typescript/src/client.ts"},
-     {"foundry", "sdks", "remotion-image-parity", "python-affected", *ci_scope.TEST_SETUP}),
+     {"foundry", "sdks", "python-wheelhouse", "remotion-image-parity", "python-affected", *ci_scope.TEST_SETUP}),
 ])
 def test_gate_requires_exact_scoped_producers(root, paths, producers):
     selection = ci_scope.scoped_plan(paths)
@@ -3830,8 +3831,18 @@ def test_gate_requires_exact_scoped_producers(root, paths, producers):
     results = {job: {"result": "success" if job in required else "skipped"} for job in jobs["ci-gate"]["needs"]}
     results["plan"]["outputs"] = {key: json.dumps(value) for key, value in selection.items()}
     ci_scope.validate_results("pull_request", results)
-    assert sum(len(jobs[job].get("strategy", {}).get("matrix", {}).get("python", [None]))
-               for job in required | {"ci-gate"}) <= 20
+    legs = 0
+    for job in required | {"ci-gate"}:
+        versions = jobs[job].get("strategy", {}).get("matrix", {}).get("python", [None])
+        if isinstance(versions, str):
+            pr_matrix = re.fullmatch(
+                r"\$\{\{\s*fromJSON\(github\.event_name == 'pull_request' && '([^']+)' \|\| '[^']+'\)\s*\}\}",
+                versions,
+            )
+            assert pr_matrix, versions
+            versions = json.loads(pr_matrix[1])
+        legs += len(versions)
+    assert legs <= 20
     for job, details in results.items():
         status = details["result"]
         for bad in {"cancelled", "failure", "skipped", "success"} - {status}:
@@ -4162,9 +4173,9 @@ def test_python_job_deadline_and_ortools_wheelhouse_follow_the_matrix(root, monk
     assert "python-wheelhouse" in heavy["needs"]
     assert heavy["strategy"]["matrix"]["python"] == wheelhouse["strategy"]["matrix"]["python"]
     install, verify = [next(step for step in wheelhouse["steps"] if step.get("name") == name)
-                       for name in ("Build wheels and install the run-local Python runtime",
+                       for name in ("Install the run-local Python runtime",
                                     "Verify OR-Tools in the installed runtime")]
-    assert "if" not in install and "if" not in verify
+    assert install["if"] == verify["if"] == "needs.plan.outputs.full == 'true'"
     assert wheelhouse["steps"].index(verify) == wheelhouse["steps"].index(install) + 1
     assert '"$RUNNER_TEMP/ci-venv/bin/python" -I -c' in verify["run"]
     assert "from ortools.sat.python import cp_model; cp_model.CpModel()" in verify["run"]

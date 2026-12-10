@@ -245,7 +245,7 @@ def test_ci_shards_receive_builds_and_required_node_dependencies(root: Path) -> 
 
 def test_full_ci_reuses_only_the_run_local_installed_python_runtime(root: Path) -> None:
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
-    for name in ("foundry", "python-fast-run", "python-backend-run", "python-heavy",
+    for name in ("python-fast-run", "python-backend-run", "python-heavy",
                  "media-inputs", "media-render", "media-release-smoke"):
         steps = jobs[name]["steps"]
         index, = (i for i, step in enumerate(steps) if step.get("with", {}).get("name", "").startswith("python-runtime-"))
@@ -259,18 +259,67 @@ def test_full_ci_reuses_only_the_run_local_installed_python_runtime(root: Path) 
         assert steps[index].get("if") == (None if matrix else "needs.plan.outputs.full == 'true'")
         assert steps[index + 1]["if"] == "needs.plan.outputs.full == 'true'"
         assert steps[index + 1]["name"] == "Activate installed Python runtime"
-    upload = jobs["python-wheelhouse"]["steps"][-1]["with"]
-    assert upload["name"] == "python-runtime-${{ matrix.python }}"
-    assert upload["path"] == "${{ runner.temp }}/python-runtime.tar.gz"
+    upload, = (step for step in jobs["python-wheelhouse"]["steps"]
+               if step.get("with", {}).get("name") == "python-runtime-${{ matrix.python }}")
+    assert upload["if"] == "needs.plan.outputs.full == 'true'"
+    assert upload["with"]["path"] == "${{ runner.temp }}/python-runtime.tar.gz"
+
+
+def test_foundry_installs_only_the_verified_run_local_wheels(root: Path) -> None:
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    foundry = jobs["foundry"]
+    wheelhouse = jobs["python-wheelhouse"]
+    assert foundry["needs"] == ["plan", "python-wheelhouse"] and foundry["timeout-minutes"] == 10
+    assert foundry["if"] == "needs.plan.outputs.foundry == 'true'"
+    assert wheelhouse["if"] == foundry["if"]
+    assert {"foundry", "python-wheelhouse"} <= set(jobs["ci-gate"]["needs"])
+
+    build, = (step for step in wheelhouse["steps"] if step.get("name") == "Build wheels from the exact checkout")
+    assert "if" not in build and 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"' in build["run"]
+    assert 'pip wheel --wheel-dir "$RUNNER_TEMP/wheelhouse" \'.[dev,grpc,security]\'' in build["run"]
+    upload, = (step for step in wheelhouse["steps"] if step.get("id") == "foundry-wheels")
+    assert upload["if"] == "needs.plan.outputs.foundry == 'true' && matrix.python == '3.13'"
+    assert upload["with"]["path"] == "${{ runner.temp }}/wheelhouse"
+    assert upload["with"]["if-no-files-found"] == "error"
+    assert wheelhouse["outputs"]["foundry-wheels-id"] == "${{ steps.foundry-wheels.outputs.artifact-id }}"
+
+    steps = foundry["steps"]
+    setup, = (step for step in steps if step.get("uses", "").startswith("actions/setup-python@"))
+    assert setup["with"]["python-version"] == "3.13"
+    require, = (step for step in steps if step.get("name") == "Require the Python wheelhouse artifact ID")
+    download, = (step for step in steps if step.get("uses", "").startswith("actions/download-artifact@"))
+    install, = (step for step in steps if "pip " in step.get("run", ""))
+    activate, = (step for step in steps if step.get("name") == "Activate the Foundry Python runtime")
+    parity, = (step for step in steps if step.get("id") == "foundry-parity")
+    assert steps.index(require) < steps.index(download) < steps.index(install) < steps.index(activate) < steps.index(parity)
+    assert '[[ "$WHEELHOUSE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]' in require["run"]
+    assert download["with"] == {
+        "artifact-ids": "${{ needs.python-wheelhouse.outputs.foundry-wheels-id }}",
+        "path": upload["with"]["path"],
+        "digest-mismatch": "error",
+    }
+    assert require["env"]["WHEELHOUSE_ARTIFACT_ID"] == download["with"]["artifact-ids"]
+    assert all("if" not in step for step in (require, download, install, activate))
+    assert 'runtime="$RUNNER_TEMP/ci-venv"' in activate["run"]
+    assert '"$runtime/bin" >> "$GITHUB_PATH"' in activate["run"]
+    shared, = (step for step in wheelhouse["steps"] if step.get("name") == "Install the run-local Python runtime")
+    assert install["run"] == shared["run"]
+    assert 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"' in install["run"]
+    pip_install, pip_check, _ = install["run"].splitlines()[-3:]
+    assert shlex.split(pip_install) == [
+        "$runtime/bin/python", "-I", "-m", "pip", "install", "--no-index", "--no-deps",
+        "$RUNNER_TEMP/wheelhouse/*.whl",
+    ]
+    assert shlex.split(pip_check) == ["$runtime/bin/python", "-I", "-m", "pip", "check"]
 
 
 def test_ci_runtime_installs_project_wheel_with_checkout_metadata_on_pythonpath(root: Path, tmp_path: Path) -> None:
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
-    build = next(step["run"] for step in jobs["python-wheelhouse"]["steps"]
-                 if step.get("name") == "Build wheels and install the run-local Python runtime")
-    install, verify, archive = build.splitlines()[-3:]
-    assert "python-runtime.tar.gz" in archive
+    shared = next(step["run"] for step in jobs["python-wheelhouse"]["steps"]
+                  if step.get("name") == "Install the run-local Python runtime")
+    install, check, verify = shared.splitlines()[-3:]
     _, *install_args, wheel_glob = shlex.split(install)
+    _, *check_args = shlex.split(check)
     _, *verify_args = shlex.split(verify)
     assert wheel_glob == "$RUNNER_TEMP/wheelhouse/*.whl"
     assert "--no-index" in install_args
@@ -297,6 +346,7 @@ def test_ci_runtime_installs_project_wheel_with_checkout_metadata_on_pythonpath(
     installed = subprocess.run([python, *install_args, wheel], cwd=tmp_path, env=env,
                                capture_output=True, text=True, timeout=30)
     assert installed.returncode == 0, installed.stdout + installed.stderr
+    subprocess.run([python, *check_args], cwd=tmp_path, env=env, check=True, timeout=10)
     verified = subprocess.run([python, *verify_args], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
     assert verified.returncode == 0, installed.stdout + verified.stderr
     assert verified.stdout.strip() == "1.2.3"
