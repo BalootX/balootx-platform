@@ -11,6 +11,7 @@ import json
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 from typing import Literal, Protocol
+from uuid import uuid4
 
 from .contracts import SlotHandoff, _unique_members, parse_utc
 from .cutoff_guard import guard_admit_margin_ms
@@ -21,6 +22,7 @@ GUARD_VERSION = 1
 HandshakePayload = bytes | str
 _MAX_CLOCK_DRIFT = timedelta(seconds=1)
 _SHUTDOWN_TIMEOUT_SECONDS = 1.0
+_HOLD_TIMEOUT_SECONDS = 1.0
 _HANDSHAKE_FIELDS = frozenset({
     "status", "reason", "version", "deadline_sha256", "deadline_ms", "target",
     "expected_frames", "armed_frames", "expected_targets", "armed_targets",
@@ -104,14 +106,16 @@ class NativeEventEvidence:
     monotonic: timedelta | None
     frame_id: str | None
     guard_log_ref: str | None = None
+    commit_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class NativeDispatchOutcome:
     """Native result with the disposition and observations for reconciliation.
 
-    Events are the observations received during this attempt. Read durable
-    evidence separately before resolving an uncertain attempt.
+    The hold and notice flags require verified readback. DAY_HOLD_UNRESOLVED
+    requires reconciliation of their durable state. Events are the observations
+    received during this attempt.
     """
 
     state: DispatchResult
@@ -138,6 +142,7 @@ class EnqueueFence:
 
     not_after: timedelta
     claim_at_commit: Callable[[ClockReading], bool]
+    commit_id: str
 
 
 CheckEnqueue = Callable[[NativeTarget, str | None, HandshakePayload | None], EnqueueFence | None]
@@ -156,6 +161,8 @@ class EnqueueEdge(Protocol):
         monotonic deadline, identical bindings and open-day state, and call
         claim_at_commit with a fresh qualified reading from the queue's clock.
         The clock domain must serialize continuity changes with that operation.
+        Bind the commit ID to the durable queue entry. Return it with enqueue
+        evidence stamped after the commit in the same clock domain.
         Make the unresolved commit durable in the same admission operation so
         later slots stay fenced until the day disposition has verified readback.
         A refused claim must leave no entry. The claim cannot authorize a later
@@ -186,6 +193,7 @@ class NativeTransport(Protocol):
         """Append durably so reconciliation can reopen these facts by intent ID.
 
         Return only after verified readback. Raise on uncertain persistence.
+        Bound writes independently of the day-hold and notification writer.
         """
         ...
 
@@ -198,7 +206,7 @@ class NativeTransport(Protocol):
         ...
 
     def hold_day_for_late(
-        self, day: date, intent_id: str, evidence: NativeEventEvidence, /
+        self, day: date, intent_id: str, evidence: NativeEventEvidence, deadline_monotonic: float, /
     ) -> None:
         """Commit and read back the day HOLD and an idempotent Master notice.
 
@@ -207,6 +215,8 @@ class NativeTransport(Protocol):
         Evidence identifies a late observation or an unresolved native commit.
         Deliver the notice in this attempt and retain it if delivery is uncertain.
         Keep later slots fenced if commit or readback is uncertain.
+        Return only after both receipts are verified, before the host's
+        time.monotonic deadline. Raise if either result remains uncertain.
         """
         ...
 
@@ -408,17 +418,17 @@ def dispatch_attempt(
     evidence_failed = False
     near_cutoff = False
     late_possible = False
-    hold_attempted = False
+    hold_deadline: float | None = None
     hold_verified = False
     hold_finished = Event()
     frame_id: str | None = None
 
-    def finish(
-        state: DispatchResult, reason: str | None = None, *, hold: bool = False
-    ) -> NativeDispatchOutcome:
+    def finish(state: DispatchResult, reason: str | None = None) -> NativeDispatchOutcome:
         with observation_gate:
-            if late_possible or reason == "LATE_POSSIBLE":
-                state, reason, hold = "UNKNOWN", "LATE_POSSIBLE", True
+            if hold_deadline is not None and not hold_verified:
+                state, reason = "UNKNOWN", "DAY_HOLD_UNRESOLVED"
+            elif late_possible or reason == "LATE_POSSIBLE":
+                state, reason = "UNKNOWN", "LATE_POSSIBLE"
             elif reason != "DISPATCH_DRAIN_TIMEOUT":
                 if evidence_failed:
                     reason = "RECEIPT_UNCERTAIN"
@@ -426,7 +436,7 @@ def dispatch_attempt(
                     reason = "NEAR_CUTOFF"
             return NativeDispatchOutcome(
                 state, reason or ("RECONCILE" if state == "UNKNOWN" else None),
-                hold_day=hold, notify_master=hold, events=tuple(events),
+                hold_day=hold_verified, notify_master=hold_verified, events=tuple(events),
             )
 
     def write_evidence(observation: NativeEventEvidence) -> bool:
@@ -516,7 +526,7 @@ def dispatch_attempt(
     next_event: NativeEvent | None = "press"
     last_event: NativeEvent | None = None
     press_possible = False
-    committed_edge: tuple[NativeEvent, ClockReading] | None = None
+    commits: dict[NativeEvent, tuple[str, ClockReading]] = {}
 
     def dispatch_blocked() -> bool:
         with observation_gate:
@@ -599,10 +609,11 @@ def dispatch_attempt(
                     record_host(event, enqueue_refusal or "CLOCK_REFUSED", enqueue_reading)
                     return None
                 fence = min(not_after, enqueue_reading.monotonic + (cutoff - enqueue_reading.utc))
+                commit_id = uuid4().hex
 
                 def claim_at_commit(reading: ClockReading) -> bool:
                     nonlocal committed, commit_attempted, commit_reading, commit_refusal
-                    nonlocal last, committed_edge
+                    nonlocal last
                     sample = _read_clock(lambda: reading)
                     with observation_gate:
                         if not active or commit_attempted or dispatch_blocked():
@@ -617,7 +628,7 @@ def dispatch_attempt(
                             return False
                         last = sample
                         committed = True
-                        committed_edge = event, sample
+                        commits[event] = commit_id, sample
                         return True
 
                 with observation_gate:
@@ -625,7 +636,7 @@ def dispatch_attempt(
                         return None
                     if event == "press":
                         press_possible = True
-                    return EnqueueFence(fence, claim_at_commit)
+                    return EnqueueFence(fence, claim_at_commit, commit_id)
 
             try:
                 queued = enqueue(check_enqueue)
@@ -643,34 +654,60 @@ def dispatch_attempt(
                 next_event = "release"
             return True
 
-    def persist_day_hold(evidence: NativeEventEvidence) -> bool:
-        nonlocal hold_attempted, hold_verified, evidence_failed
-        with observation_gate:
-            if hold_attempted:
-                return hold_verified
-            hold_attempted = True
+    def wait_for_write(write: Callable[[], object], timeout: float) -> bool:
+        worker = Thread(target=write, daemon=True)
         try:
-            hold_day(day, handoff.intent_id, evidence)
-        except Exception:
-            with observation_gate:
-                evidence_failed = True
+            worker.start()
+        except RuntimeError:
             return False
-        else:
-            with observation_gate:
-                hold_verified = True
-            return True
-        finally:
+        worker.join(timeout=timeout)
+        return not worker.is_alive()
+
+    def request_day_hold(evidence: NativeEventEvidence) -> None:
+        nonlocal hold_deadline
+        with observation_gate:
+            if hold_deadline is not None:
+                return
+            write_deadline = monotonic() + _HOLD_TIMEOUT_SECONDS
+            hold_deadline = write_deadline
+
+        def persist() -> None:
+            nonlocal hold_verified
+            try:
+                if monotonic() >= write_deadline:
+                    return
+                if hold_day(day, handoff.intent_id, evidence, write_deadline) is not None:
+                    return
+            except Exception:
+                return
+            else:
+                with observation_gate:
+                    hold_verified = monotonic() < write_deadline
+            finally:
+                hold_finished.set()
+
+        try:
+            Thread(target=persist, daemon=True).start()
+        except RuntimeError:
             hold_finished.set()
 
-    def mark_late(observation: NativeEventEvidence) -> bool:
+    def retain_late(observation: NativeEventEvidence) -> bool:
         nonlocal late_possible
         with observation_gate:
-            if late_possible:
-                return hold_verified
+            first = not late_possible
             late_possible = True
         late = replace(observation, state="LATE_POSSIBLE")
-        held = persist_day_hold(late)
-        return write_evidence(late) and held
+        request_day_hold(late)
+
+        saved = False
+
+        def journal() -> None:
+            nonlocal saved
+            saved = write_evidence(observation)
+            if first and observation.state != "LATE_POSSIBLE":
+                saved = write_evidence(late) and saved
+
+        return wait_for_write(journal, _SHUTDOWN_TIMEOUT_SECONDS) and saved
 
     def retain_observation(observation: NativeEventEvidence) -> None:
         nonlocal near_cutoff
@@ -695,18 +732,24 @@ def dispatch_attempt(
             raise ValueError("invalid native event evidence")
         press_receipt = observation.event == "press" and observation.state == "ENQUEUED"
         is_completion = observation.state in _COMPLETION_OBSERVATIONS
+        if press_receipt:
+            with observation_gate:
+                press_commit = commits.get("press")
+            if (
+                press_commit is None
+                or observation.frame_id != frame_id
+                or type(observation.commit_id) is not str
+                or observation.commit_id != press_commit[0]
+                or observation.utc <= press_commit[1].utc
+                or observation.monotonic <= press_commit[1].monotonic
+            ):
+                raise ValueError("press receipt is not bound to the current commit")
         with observation_gate:
-            if press_receipt and (committed_edge is None or observation.frame_id != frame_id):
-                raise ValueError("press receipt is not bound to the committed edge")
             near_cutoff |= observation.state == "NEAR_CUTOFF"
         observed_late = observation.state == "LATE_POSSIBLE" or (
             is_completion and observation.utc >= deadline
         )
-        saved = True
-        if observed_late:
-            saved = mark_late(observation)
-        if observation.state != "LATE_POSSIBLE":
-            saved = write_evidence(observation) and saved
+        saved = retain_late(observation) if observed_late else write_evidence(observation)
         if not saved:
             raise ValueError("native event evidence readback uncertain")
         if press_receipt:
@@ -715,7 +758,7 @@ def dispatch_attempt(
     def observe(observation: NativeEventEvidence) -> None:
         nonlocal active_observations, evidence_failed
         with observation_gate:
-            if observations_closed and committed_edge is None:
+            if observations_closed and not (commits or late_possible):
                 raise ValueError("dispatch observations are closed; reconcile read-only")
             active_observations += 1
         try:
@@ -735,28 +778,25 @@ def dispatch_attempt(
     def shutdown_time_left() -> float:
         return max(0.0, shutdown_deadline - monotonic())
 
-    def wait_for_write(write: Callable[[], object], timeout: float) -> bool:
-        worker = Thread(target=write, daemon=True)
-        worker.start()
-        worker.join(timeout=timeout)
-        return not worker.is_alive()
-
     def finish_unknown(reason: str | None = None, *, hold: bool = False) -> NativeDispatchOutcome:
         with observation_gate:
-            edge = committed_edge
-            needs_hold = edge is not None and not hold_attempted
-        if edge is not None:
-            hold = True
-            if needs_hold:
-                event, reading = edge
-                state = "LATE_POSSIBLE" if reason == "LATE_POSSIBLE" else "DISPATCH_UNCERTAIN"
-                evidence = NativeEventEvidence(event, state, reading.utc, reading.monotonic, frame_id)
-                Thread(target=persist_day_hold, args=(evidence,), daemon=True).start()
-            # Give the hold its own budget after the drain. An unresolved commit
-            # stays fenced if the readback port cannot confirm the hold in time.
-            if not hold_finished.wait(timeout=_SHUTDOWN_TIMEOUT_SECONDS) and reason != "LATE_POSSIBLE":
-                reason = "DISPATCH_DRAIN_TIMEOUT"
-        return finish("UNKNOWN", reason, hold=hold)
+            edge = next(reversed(commits), None)
+            commit_id, reading = commits[edge] if edge is not None else (None, last)
+            seen_late = late_possible
+        if reason == "LATE_POSSIBLE" and not seen_late:
+            retain_late(NativeEventEvidence(
+                edge or last_event, reason, reading.utc, reading.monotonic, frame_id, commit_id=commit_id,
+            ))
+        elif edge is not None or hold or seen_late:
+            state = "LATE_POSSIBLE" if seen_late else "DISPATCH_UNCERTAIN"
+            request_day_hold(NativeEventEvidence(
+                edge or last_event, state, reading.utc, reading.monotonic, frame_id, commit_id=commit_id,
+            ))
+        with observation_gate:
+            write_deadline = hold_deadline
+        if write_deadline is not None:
+            hold_finished.wait(timeout=max(0.0, write_deadline - monotonic()))
+        return finish("UNKNOWN", reason)
 
     try:
         observed = transport.dispatch(handoff, target, authorize, observe)
@@ -782,13 +822,14 @@ def dispatch_attempt(
         reason = "LATE_POSSIBLE" if observed is NativeEventState.LATE_POSSIBLE else "DISPATCH_DRAIN_TIMEOUT"
         return finish_unknown(reason, hold=not observations_drained)
 
+    if observed is NativeEventState.LATE_POSSIBLE:
+        return finish_unknown("LATE_POSSIBLE")
+
     final_state = None
     if dispatch_failed:
         final_state = "DISPATCH_UNCERTAIN"
     elif observed is NativeEventState.NEAR_CUTOFF and not near_cutoff:
         final_state = "NEAR_CUTOFF_UNVERIFIED"
-    elif observed is NativeEventState.LATE_POSSIBLE and not late_possible:
-        final_state = "LATE_POSSIBLE"
 
     if final_state is not None:
         def retain_final_evidence() -> None:
@@ -797,15 +838,11 @@ def dispatch_attempt(
                 last_event, final_state, reading.utc if reading else None,
                 reading.monotonic if reading else None, frame_id,
             )
-            if final_state == "LATE_POSSIBLE":
-                mark_late(evidence)
-            else:
-                write_evidence(evidence)
+            write_evidence(evidence)
 
         # A stalled final journal or hold write must also respect the drain budget.
         if not wait_for_write(retain_final_evidence, shutdown_time_left()):
-            reason = "LATE_POSSIBLE" if final_state == "LATE_POSSIBLE" else "DISPATCH_DRAIN_TIMEOUT"
-            return finish_unknown(reason)
+            return finish_unknown("DISPATCH_DRAIN_TIMEOUT")
         reason = "NEAR_CUTOFF" if final_state == "NEAR_CUTOFF_UNVERIFIED" else final_state
         return finish_unknown(reason)
 

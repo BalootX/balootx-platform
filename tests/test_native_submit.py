@@ -150,7 +150,7 @@ class FakeTransport:
     def day_is_open(self, day):
         return day not in self.day_state.holds and day not in self.day_state.uncertain_days
 
-    def hold_day_for_late(self, day, intent_id, evidence):
+    def hold_day_for_late(self, day, intent_id, evidence, deadline_monotonic):
         self.day_state.hold(day, intent_id, evidence)
 
     def dispatch(self, handoff, target, authorize, observe):
@@ -170,8 +170,8 @@ class FakeTransport:
                 return False
             self.events.append(event if name is None else name)
             observe(NativeEventEvidence(
-                event, "ENQUEUED", self.clock.utc, self.clock.monotonic,
-                self.target.frame_id, "synthetic-guard-log",
+                event, "ENQUEUED", self.clock.utc + TICK, self.clock.monotonic + TICK,
+                self.target.frame_id, "synthetic-guard-log", fence.commit_id,
             ))
             return True
 
@@ -807,10 +807,10 @@ def test_late_day_hold_readback_loss_keeps_disposition(
     day_state = SyntheticDayState()
 
     class LostHoldReceipt(FakeTransport):
-        def hold_day_for_late(self, day, intent_id, evidence):
+        def hold_day_for_late(self, day, intent_id, evidence, deadline_monotonic):
             self.day_state.uncertain_days.add(day)
             if persisted_before_failure:
-                super().hold_day_for_late(day, intent_id, evidence)
+                super().hold_day_for_late(day, intent_id, evidence, deadline_monotonic)
             raise ConnectionError("synthetic day HOLD acknowledgement loss")
 
         def dispatch(self, handoff, target, authorize, observe):
@@ -820,7 +820,7 @@ def test_late_day_hold_readback_loss_keeps_disposition(
                 "release", late_event, self.clock.utc, self.clock.monotonic,
                 POST_FRAME, "synthetic-network-log",
             ))
-            pytest.fail("uncertain day hold must exit the dispatch")
+            return NativeEventState.PAIR
 
     transport = LostHoldReceipt(day_state=day_state)
     transport.clock = FakeClock()
@@ -832,10 +832,10 @@ def test_late_day_hold_readback_loss_keeps_disposition(
         "state", "reason", "replay", "hold_day", "notify_master", "events",
     }
     assert result.state == "UNKNOWN"
-    assert result.reason == "LATE_POSSIBLE"
+    assert result.reason == "DAY_HOLD_UNRESOLVED"
     assert result.replay is False
-    assert result.hold_day is True
-    assert result.notify_master is True
+    assert result.hold_day is False
+    assert result.notify_master is False
     assert {receipt.state for receipt in result.events} >= {"LATE_POSSIBLE", late_event}
     restarted = FakeTransport(day_state=day_state)
     assert not restarted.day_is_open(SLOT.date())
@@ -870,6 +870,7 @@ def test_per_event_evidence_survives_lost_acknowledgement(handoff, tmp_path):
                     "intent_id": intent_id, "event": evidence.event, "state": evidence.state,
                     "utc": evidence.utc.isoformat(), "monotonic": evidence.monotonic.total_seconds(),
                     "frame_id": evidence.frame_id, "guard_log_ref": evidence.guard_log_ref,
+                    "commit_id": evidence.commit_id,
             }) + "\n").encode("utf-8")
             with journal.open("ab") as stream:
                 offset = stream.tell()
@@ -905,11 +906,13 @@ def test_per_event_evidence_survives_lost_acknowledgement(handoff, tmp_path):
         ("release", "DISPATCH_UNCERTAIN"),
     ]
     receipts = [row for row in reopened if row["state"] == "ENQUEUED"]
+    assert len({row["commit_id"] for row in receipts}) == 2
     for row in receipts:
-        assert row["utc"] == SLOT.isoformat()
-        assert row["monotonic"] == clock.monotonic.total_seconds()
+        assert row["utc"] == (SLOT + TICK).isoformat()
+        assert row["monotonic"] == (clock.monotonic + TICK).total_seconds()
         assert row["frame_id"] == POST_FRAME
         assert row["guard_log_ref"] == "synthetic-guard-log"
+        assert len(row["commit_id"]) == 32
     restarted = FakeTransport()
     assert invoke(handoff, SyntheticIntentStore(tmp_path), clock, restarted) == "UNKNOWN"
     assert restarted.requests == []
@@ -978,6 +981,37 @@ def test_concurrent_press_receipt_readback_must_finish_before_release(handoff, t
     assert any(row.state == "PRESS_RECEIPT_UNVERIFIED" for _, row in transport.evidence)
 
 
+@pytest.mark.parametrize("stale_field", ["utc", "monotonic", "commit_id"])
+def test_stale_press_readback_cannot_authorize_release(handoff, tmp_path, stale_field):
+    class StaleReceiptTransport(FakeTransport):
+        def dispatch(self, handoff, target, authorize, observe):
+            def stale_receipt(evidence):
+                stale = {
+                    "utc": self.clock.utc - TICK,
+                    "monotonic": self.clock.monotonic - TICK,
+                    "commit_id": "0" * 32,
+                }
+                try:
+                    observe(replace(evidence, **{stale_field: stale[stale_field]}))
+                except ValueError:
+                    pass
+
+            self.send("press", authorize, stale_receipt)
+            self.send("release", authorize, observe)
+            return NativeEventState.PRESS_ONLY
+
+    transport = StaleReceiptTransport()
+    transport.clock = FakeClock(SLOT + TICK)
+    outcome = dispatch_attempt(
+        handoff, target=TARGET, claim_intent=SyntheticIntentStore(tmp_path),
+        clock=transport.clock, transport=transport, read_admit_margin_ms=lambda: MARGIN_MS,
+    )
+
+    assert outcome.state == "UNKNOWN" and outcome.reason == "RECEIPT_UNCERTAIN"
+    assert transport.events == ["press"]
+    assert outcome.hold_day is True and outcome.notify_master is True
+
+
 def test_disconnect_drains_active_release_and_late_studio_observation(
     handoff, tmp_path, monkeypatch
 ):
@@ -1002,7 +1036,7 @@ def test_disconnect_drains_active_release_and_late_studio_observation(
 
     with ThreadPoolExecutor(max_workers=3) as executor:
         class FailedStudioHoldReadback(FakeTransport):
-            def hold_day_for_late(self, day, intent_id, evidence):
+            def hold_day_for_late(self, day, intent_id, evidence, deadline_monotonic):
                 raise OSError("synthetic late day hold readback loss")
 
             def dispatch(self, handoff, target, authorize, observe):
@@ -1013,8 +1047,8 @@ def test_disconnect_drains_active_release_and_late_studio_observation(
                     assert fence is not None and fence.claim_at_commit(self.clock())
                     self.events.append("release")
                     observe(NativeEventEvidence(
-                        "release", "ENQUEUED", self.clock.utc, self.clock.monotonic,
-                        POST_FRAME, "synthetic-guard-log",
+                        "release", "ENQUEUED", self.clock.utc + TICK, self.clock.monotonic + TICK,
+                        POST_FRAME, "synthetic-guard-log", fence.commit_id,
                     ))
                     self.clock.advance_to(CLOSE)
                     self.studio = executor.submit(observe, NativeEventEvidence(
@@ -1048,13 +1082,12 @@ def test_disconnect_drains_active_release_and_late_studio_observation(
             finish_studio.set()
         result = attempt.result(timeout=2)
         assert transport.release.result(timeout=2)
-        with pytest.raises(ValueError, match="native event evidence readback uncertain"):
-            transport.studio.result(timeout=2)
+        transport.studio.result(timeout=2)
 
-    assert result.state == "UNKNOWN" and result.reason == "LATE_POSSIBLE"
-    assert result.hold_day is True and result.notify_master is True and result.replay is False
+    assert result.state == "UNKNOWN" and result.reason == "DAY_HOLD_UNRESOLVED"
+    assert result.hold_day is False and result.notify_master is False and result.replay is False
     assert [row.state for row in result.events][-3:] == [
-        "LATE_POSSIBLE", "STUDIO_OBSERVED", "DISPATCH_UNCERTAIN",
+        "STUDIO_OBSERVED", "LATE_POSSIBLE", "DISPATCH_UNCERTAIN",
     ]
 
 
@@ -1080,6 +1113,7 @@ def test_disconnect_revokes_deferred_release_before_uncertainty_journal(handoff,
 @pytest.mark.parametrize("port", ["enqueue", "evidence", "late-hold", "failure-journal"])
 def test_disconnect_returns_while_a_shutdown_port_is_stalled(handoff, tmp_path, monkeypatch, port):
     monkeypatch.setattr(native_submit, "_SHUTDOWN_TIMEOUT_SECONDS", 0.1, raising=False)
+    monkeypatch.setattr(native_submit, "_HOLD_TIMEOUT_SECONDS", 0.1, raising=False)
     port_entered = Event()
     port_resume = Event()
     clock = FakeClock()
@@ -1099,9 +1133,10 @@ def test_disconnect_returns_while_a_shutdown_port_is_stalled(handoff, tmp_path, 
                     stall()
                 super().record_evidence(intent_id, evidence)
 
-            def hold_day_for_late(self, day, intent_id, evidence):
-                stall()
-                super().hold_day_for_late(day, intent_id, evidence)
+            def hold_day_for_late(self, day, intent_id, evidence, deadline_monotonic):
+                if port == "late-hold":
+                    stall()
+                super().hold_day_for_late(day, intent_id, evidence, deadline_monotonic)
 
             def dispatch(self, handoff, target, authorize, observe):
                 if port == "enqueue":
@@ -1127,9 +1162,9 @@ def test_disconnect_returns_while_a_shutdown_port_is_stalled(handoff, tmp_path, 
             result = attempt.result(timeout=2)
             assert result.state == "UNKNOWN" and result.replay is False
             assert result.reason == (
-                "LATE_POSSIBLE" if port == "late-hold" else "DISPATCH_DRAIN_TIMEOUT"
+                "DAY_HOLD_UNRESOLVED" if port == "late-hold" else "DISPATCH_DRAIN_TIMEOUT"
             )
-            assert result.hold_day is (port in {"evidence", "late-hold"})
+            assert result.hold_day is (port == "evidence")
             assert result.notify_master is result.hold_day
         finally:
             port_resume.set()
@@ -1187,8 +1222,129 @@ def test_committed_edge_timeout_holds_day_before_delayed_observation(handoff, tm
             resume.set()
         assert transport.pending.result(timeout=2)
 
-    assert [item.state for _, item in transport.evidence][-2:] == ["LATE_POSSIBLE", "NETWORK_SUBMIT"]
+    assert [item.state for _, item in transport.evidence][-2:] == ["NETWORK_SUBMIT", "LATE_POSSIBLE"]
     assert len(transport.day_state.notifications) == 1
+
+
+@pytest.mark.parametrize("hold_succeeds", [True, False])
+def test_late_summary_during_drain_timeout_requires_hold_readback(handoff, tmp_path, monkeypatch, hold_succeeds):
+    monkeypatch.setattr(native_submit, "_SHUTDOWN_TIMEOUT_SECONDS", 0.1)
+    journal_entered = Event()
+    resume = Event()
+    clock = FakeClock()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        class LateSummary(FakeTransport):
+            hold_requests = 0
+
+            def record_evidence(self, intent_id, evidence):
+                if evidence.state == "GUARD_BLOCKED":
+                    journal_entered.set()
+                    assert resume.wait(timeout=3)
+                super().record_evidence(intent_id, evidence)
+
+            def hold_day_for_late(self, day, intent_id, evidence, deadline_monotonic):
+                self.hold_requests += 1
+                if not hold_succeeds:
+                    raise OSError("synthetic hold readback unavailable")
+                super().hold_day_for_late(day, intent_id, evidence, deadline_monotonic)
+
+            def dispatch(self, handoff, target, authorize, observe):
+                self.pending = executor.submit(observe, NativeEventEvidence(
+                    "press", "GUARD_BLOCKED", clock.utc, clock.monotonic,
+                    POST_FRAME, "synthetic-guard-log",
+                ))
+                assert journal_entered.wait(timeout=2)
+                return NativeEventState.LATE_POSSIBLE
+
+        transport = LateSummary()
+        transport.clock = clock
+        try:
+            outcome = dispatch_attempt(
+                handoff, target=TARGET, claim_intent=SyntheticIntentStore(tmp_path),
+                clock=clock, transport=transport, read_admit_margin_ms=lambda: MARGIN_MS,
+            )
+            assert transport.hold_requests == 1
+            assert outcome.state == "UNKNOWN"
+            assert outcome.reason == ("LATE_POSSIBLE" if hold_succeeds else "DAY_HOLD_UNRESOLVED")
+            assert outcome.hold_day is hold_succeeds and outcome.notify_master is hold_succeeds
+            assert (SLOT.date() in transport.day_state.holds) is hold_succeeds
+            assert any(row.state == "LATE_POSSIBLE" for _, row in transport.evidence)
+        finally:
+            resume.set()
+        transport.pending.result(timeout=2)
+
+
+def test_distinct_late_receipts_after_return_keep_one_day_hold(handoff, tmp_path):
+    class ReportsLate(FakeTransport):
+        def dispatch(self, handoff, target, authorize, observe):
+            assert super().dispatch(handoff, target, authorize, observe) is NativeEventState.PAIR
+            self.observe_after_return = observe
+            self.clock.advance_to(CLOSE)
+            observe(NativeEventEvidence(
+                "release", "NETWORK_SUBMIT", CLOSE, self.clock.monotonic,
+                POST_FRAME, "synthetic-network-log",
+            ))
+            return NativeEventState.PAIR
+
+    transport = ReportsLate()
+    transport.clock = FakeClock()
+    outcome = dispatch_attempt(
+        handoff, target=TARGET, claim_intent=SyntheticIntentStore(tmp_path),
+        clock=transport.clock, transport=transport, read_admit_margin_ms=lambda: MARGIN_MS,
+    )
+    assert outcome.hold_day is True and outcome.notify_master is True
+
+    delayed = NativeEventEvidence(
+        "release", "LATE_POSSIBLE", CLOSE, transport.clock.monotonic,
+        POST_FRAME, "synthetic-delayed-guard-log",
+    )
+    transport.observe_after_return(delayed)
+
+    assert (handoff.intent_id, delayed) in transport.evidence
+    assert transport.day_state.notifications == [(SLOT.date(), handoff.intent_id, "LATE_POSSIBLE")]
+
+
+def test_stalled_hold_keeps_original_late_receipt_in_journal(handoff, tmp_path, monkeypatch):
+    monkeypatch.setattr(native_submit, "_HOLD_TIMEOUT_SECONDS", 0.1, raising=False)
+    hold_entered = Event()
+    hold_done = Event()
+    resume = Event()
+
+    class StalledHold(FakeTransport):
+        def hold_day_for_late(self, day, intent_id, evidence, deadline_monotonic):
+            hold_entered.set()
+            try:
+                assert resume.wait(timeout=3)
+                super().hold_day_for_late(day, intent_id, evidence, deadline_monotonic)
+            finally:
+                hold_done.set()
+
+        def dispatch(self, handoff, target, authorize, observe):
+            assert super().dispatch(handoff, target, authorize, observe) is NativeEventState.PAIR
+            self.clock.advance_to(CLOSE)
+            self.completion = NativeEventEvidence(
+                "release", "NETWORK_SUBMIT", CLOSE, self.clock.monotonic,
+                POST_FRAME, "synthetic-network-log",
+            )
+            observe(self.completion)
+            assert hold_entered.wait(timeout=2)
+            return NativeEventState.PAIR
+
+    transport = StalledHold()
+    transport.clock = FakeClock()
+    try:
+        outcome = dispatch_attempt(
+            handoff, target=TARGET, claim_intent=SyntheticIntentStore(tmp_path),
+            clock=transport.clock, transport=transport, read_admit_margin_ms=lambda: MARGIN_MS,
+        )
+        assert not hold_done.is_set()
+        assert (handoff.intent_id, transport.completion) in transport.evidence
+        assert (outcome.state, outcome.reason) == ("UNKNOWN", "DAY_HOLD_UNRESOLVED")
+        assert outcome.hold_day is False and outcome.notify_master is False
+    finally:
+        resume.set()
+    assert hold_done.wait(timeout=2)
 
 
 def test_committed_pair_without_completion_holds_day(handoff, tmp_path):
