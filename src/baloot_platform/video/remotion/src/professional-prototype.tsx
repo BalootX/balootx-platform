@@ -890,36 +890,36 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
     if (announcements.length) {
       const age = frame - projectTurnStart(announcements[0], projectAnnouncementTrick);
       placed.push({visual, node: (
-      <CallBubble key={`call-${owner}`} seat={visual} kind="proj" placement="play" opacity={fade(age, announcementFrames - age)}>
-        <small>{localized("video.project.call_label")}</small>
-        {announcements.length === 1 ? <b>{projectLabel(announcements[0])}</b> :
-          <span className="project-call-labels">{announcements.map((project, index) => <b key={index}>{projectLabel(project)}</b>)}</span>}
-      </CallBubble>
+        <CallBubble key={`call-${owner}`} seat={visual} kind="proj" placement="play" opacity={fade(age, announcementFrames - age)}>
+          <small>{localized("video.project.call_label")}</small>
+          {announcements.length === 1 ? <b>{projectLabel(announcements[0])}</b> :
+            <span className="project-call-labels">{announcements.map((project, index) => <b key={index}>{projectLabel(project)}</b>)}</span>}
+        </CallBubble>
       )});
     }
     if (reveals.length) {
       const age = frame - projectTurnStart(reveals[0].project, projectRevealTrick);
       const cardCount = reveals.reduce((total, {cards}) => total + cards.length, 0);
       placed.push({visual, node: (
-      <div key={`tray-${owner}`} className={`ptray tray-at-${visual}`} aria-label={localized("video.project.call_label")}
-        style={{opacity: fade(age, projectRevealFrames - age), "--tray-cards": cardCount, "--tray-groups": reveals.length} as React.CSSProperties}>
-        {reveals.map(({project, cards}) => (
-          <div key={cards.map(card => card.code).join("-")} className="ptray-group" style={{"--tray-group-cards": cards.length} as React.CSSProperties}>
-            <span className="ptray-label"><b>{projectLabel(project)}</b></span>
-            <span className="ptray-cards">{cards.map(card => <Card key={card.id} size="small" card={card} className="tray-card" />)}</span>
-          </div>
-        ))}
-      </div>
+        <div key={`tray-${owner}`} className={`ptray tray-at-${visual}`} aria-label={localized("video.project.call_label")}
+          style={{opacity: fade(age, projectRevealFrames - age), "--tray-cards": cardCount, "--tray-groups": reveals.length} as React.CSSProperties}>
+          {reveals.map(({project, cards}) => (
+            <div key={cards.map(card => card.id).join("-")} className="ptray-group" style={{"--tray-group-cards": cards.length} as React.CSSProperties}>
+              <span className="ptray-label"><b>{projectLabel(project)}</b></span>
+              <span className="ptray-cards">{cards.map(card => <Card key={card.id} size="small" card={card} className="tray-card" />)}</span>
+            </div>
+          ))}
+        </div>
       )});
     }
     for (const [index, project] of owned.entries()) {
       if (!showProjectBadge(project)) continue;
       const cards = asCards(project.cards);
       placed.push({visual, node: (
-      <div key={`badge-${owner}-${index}`} className={`project-badge tray-at-${visual}`}>
-        <span>{projectLabel(project)}</span>
-        <b className={cards[0] && redSuit(cards[0].suit) ? "red" : undefined}>{cards[0] ? suitSymbol[cards[0].suit] : ""}</b>
-      </div>
+        <div key={`badge-${owner}-${index}`} className={`project-badge tray-at-${visual}`}>
+          <span>{projectLabel(project)}</span>
+          <b className={cards[0] && redSuit(cards[0].suit) ? "red" : undefined}>{cards[0] ? suitSymbol[cards[0].suit] : ""}</b>
+        </div>
       )});
     }
     return placed;
