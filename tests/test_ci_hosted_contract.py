@@ -4388,7 +4388,7 @@ def test_merge_preflight_requires_current_ci_evidence(monkeypatch, capsys, case,
         first = other_runs[:99 if case == "partial page" else 100]
         last = [*other_runs[len(first):], run]
         if case == "duplicate rows":
-            last[0] = dict(run, id=first[0]["id"])
+            first[0] = dict(first[0], id=run["id"])
         pages = [
             {"total_count": 101, "workflow_runs": first},
             {"total_count": 102 if case == "total changes between pages" else 101, "workflow_runs": last},
