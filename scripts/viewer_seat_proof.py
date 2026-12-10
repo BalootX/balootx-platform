@@ -203,7 +203,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixture", type=Path, required=True)
     parser.add_argument("--fixture-sha256", required=True)
-    parser.add_argument("--projected-source", help="Verified commit ID captured before hosted source projection")
+    parser.add_argument("--projected-source", help="Expected commit of the hosted source projection")
+    parser.add_argument("--source-projection", nargs=2, metavar=("MANIFEST", "SHA256"))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--native-library", type=Path)
     parser.add_argument("--backend", choices=("auto", "native", "ortools"), default="auto")
@@ -211,13 +212,16 @@ def main():
     parser.add_argument("--maximum-nodes", type=int, default=2_000_000)
     parser.add_argument("--cp-work-per-deal", type=float, default=1)
     args = parser.parse_args()
+    if (args.projected_source is None) != (args.source_projection is None):
+        parser.error("--projected-source and --source-projection are required together")
     repo = RULES_PATH.parents[2]
     if args.projected_source is not None:
         from scripts import render_kickoff
 
         source = args.projected_source
+        manifest, manifest_sha256 = args.source_projection
         try:
-            render_kickoff.verify_projected_source(repo, source)
+            render_kickoff.verify_projected_source(repo, source, Path(manifest), manifest_sha256)
         except ValueError as error:
             parser.error(str(error))
     else:

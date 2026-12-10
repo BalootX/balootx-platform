@@ -1278,7 +1278,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--source", required=True)
-    parser.add_argument("--source-tree", help="Verified tree ID captured before hosted source projection")
+    parser.add_argument("--source-projection", nargs=2, metavar=("MANIFEST", "SHA256"))
     parser.add_argument("--native-library", type=Path)
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--target", type=int)
@@ -1288,10 +1288,12 @@ def main():
     if args.run_id <= 0:
         parser.error("the checkout or batch inputs do not match the workflow run")
     source = args.source
-    if args.source_tree is not None:
-        tree = args.source_tree
+    if args.source_projection is not None:
+        manifest, manifest_sha256 = args.source_projection
         try:
-            render_kickoff.verify_projected_source(notice.ROOT, source, tree)
+            tree = render_kickoff.verify_projected_source(
+                notice.ROOT, source, Path(manifest), manifest_sha256,
+            )
         except ValueError as error:
             parser.error(str(error))
     else:

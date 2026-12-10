@@ -52,12 +52,26 @@ jobs:
         with:
           path: ~/.npm
           key: ${{ runner.os }}-node22-remotion-${{ hashFiles('src/baloot_platform/video/remotion/package-lock.json') }}
-      - name: Project source and install the locked Remotion dependencies
-        timeout-minutes: 3
+      - &project-source
+        name: Project and bind the verified source
+        id: project-source
+        timeout-minutes: 1
         run: |
-          tree=$(python -B -c 'import os; from scripts.render_kickoff import project_nightly_checkout; print(project_nightly_checkout(os.environ["GITHUB_SHA"]))')
-          echo "BALOOT_NIGHTLY_SOURCE_TREE=$tree" >> "$GITHUB_ENV"
-          cd src/baloot_platform/video/remotion
+          manifest="$RUNNER_TEMP/nightly-source.json"
+          digest=$(python -B - "$manifest" <<'PY'
+          import os
+          from pathlib import Path
+          import sys
+          from scripts.render_kickoff import project_nightly_checkout
+
+          print(project_nightly_checkout(os.environ["GITHUB_SHA"], Path(sys.argv[1])))
+          PY
+          )
+          printf 'manifest=%s\nsha256=%s\n' "$manifest" "$digest" >> "$GITHUB_OUTPUT"
+      - name: Install the locked Remotion dependencies
+        timeout-minutes: 3
+        working-directory: src/baloot_platform/video/remotion
+        run: |
           npm ci --omit=dev --ignore-scripts --no-audit --no-fund
       - &ffmpeg-cache
         id: ffmpeg-cache
@@ -95,11 +109,14 @@ jobs:
         id: qualify
         env:
           SHARD: ${{ matrix.shard }}
+          SOURCE_MANIFEST: ${{ steps.project-source.outputs.manifest }}
+          SOURCE_MANIFEST_SHA256: ${{ steps.project-source.outputs.sha256 }}
         run: |
           remaining=$(( BALOOT_NIGHTLY_JOB_DEADLINE - $(date +%s) ))
           (( remaining > 0 ))
           timeout --kill-after=10s "${remaining}s" python -B -P scripts/nightly_candidates.py \
-            --run-id "$GITHUB_RUN_ID" --source "$GITHUB_SHA" --source-tree "$BALOOT_NIGHTLY_SOURCE_TREE" \
+            --run-id "$GITHUB_RUN_ID" --source "$GITHUB_SHA" \
+            --source-projection "$SOURCE_MANIFEST" "$SOURCE_MANIFEST_SHA256" \
             --native-library build/native-release/libbaloot_native.so \
             --rounds 144 --target 5 --shard "$SHARD" --out "$RUNNER_TEMP/nightly-candidates"
       - name: Ensure an index exists after an early failure
@@ -144,6 +161,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+      - *project-source
       - *ffmpeg-cache
       - *ffmpeg-install
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -152,11 +170,14 @@ jobs:
           path: ${{ runner.temp }}/shards
           digest-mismatch: error
       - name: Seal and verify the candidate pool
+        env:
+          SOURCE_MANIFEST: ${{ steps.project-source.outputs.manifest }}
+          SOURCE_MANIFEST_SHA256: ${{ steps.project-source.outputs.sha256 }}
         run: |
-          tree=$(python -B -c 'import os; from scripts.render_kickoff import project_nightly_checkout; print(project_nightly_checkout(os.environ["GITHUB_SHA"]))')
           python -m pip install .
           python -B -P scripts/nightly_candidates.py \
-            --run-id "$GITHUB_RUN_ID" --source "$GITHUB_SHA" --source-tree "$tree" \
+            --run-id "$GITHUB_RUN_ID" --source "$GITHUB_SHA" \
+            --source-projection "$SOURCE_MANIFEST" "$SOURCE_MANIFEST_SHA256" \
             --seal-shards "$RUNNER_TEMP/shards" --out "$RUNNER_TEMP/nightly-pool"
           (cd "$RUNNER_TEMP/nightly-pool" && sha256sum --check --strict SHA256SUMS.txt)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

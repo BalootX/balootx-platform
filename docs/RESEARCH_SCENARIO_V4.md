@@ -143,7 +143,11 @@ The nightly jobs capture the verified commit and tree, then remove the reviewed
 `nightlyExcludedPaths` and the Git object store before running builds and
 producers. The exclusions match literal files, directory contents or a
 single-directory filename pattern. Checkout attributes stay available at every
-depth. The original commit and tree bind the seal.
+depth. Before removing Git, each job writes a manifest outside the checkout
+that binds each retained file's bytes and executable bit to the original commit
+and tree. Generation, sealing and viewer-seat proof check the manifest against
+the digest captured at projection and refuse any retained-file drift. The
+original commit and tree bind the seal.
 
 Hosted preflight checks that producer entry points, their imports and literal
 workflow test targets remain available. Manual render and manual pool source
