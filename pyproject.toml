@@ -66,7 +66,6 @@ markers = ["real_clock: test intentionally exercises wall-clock, timeout, CPU, o
 [tool.setuptools.package-data]
 "baloot_platform.publishing" = ["cutoff_policy.json"]
 "baloot_platform.video" = [
-  "renderer-fingerprints/*.json",
   "remotion/package.json",
   "remotion/package-lock.json",
   "remotion/tsconfig.json",
