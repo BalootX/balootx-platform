@@ -74,6 +74,7 @@ jobs:
             "timedOut": false,
             "exitTiming": "poll_by_deadline",
             "exitObservation": null,
+            "sampleSource": "poll",
             "sampleStarted": 103.081,
             "sampleFinished": 103.083,
             "sampleExitCode": 0,
@@ -86,6 +87,12 @@ jobs:
               $PSVersionTable.PSVersion, $sample.windowStarted.GetType().Name, $sample.sampleFinished.GetType().Name,
               $sample.pipeEof.stdout.GetType().Name)
           Assert-PassingLauncherParentTrace $sample
+          $nearDeadline = $sampleJson | ConvertFrom-Json
+          $nearDeadline.sampleSource = 'communicate'
+          $nearDeadline.exitTiming = 'communicate_by_deadline'
+          $nearDeadline.sampleStarted = $nearDeadline.sampleFinished = 145.105
+          $nearDeadline.capturedAt = 145.145
+          Assert-PassingLauncherParentTrace $nearDeadline
           $quotedTimestamp = $sampleJson.Replace('"windowStarted": 100.125', '"windowStarted": "100.125"') | ConvertFrom-Json
           try {
             Assert-PassingLauncherParentTrace $quotedTimestamp

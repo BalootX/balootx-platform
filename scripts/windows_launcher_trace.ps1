@@ -110,7 +110,8 @@ function Test-ZeroExitCode($Value) {
 
 function Assert-PassingLauncherParentTrace($Parent) {
     foreach ($field in @('launcherPid', 'launcherCreated', 'windowStarted', 'deadline', 'capturedAt', 'timedOut',
-        'exitTiming', 'exitObservation', 'sampleStarted', 'sampleFinished', 'sampleExitCode', 'pipeEof', 'pipeErrors')) {
+        'exitTiming', 'exitObservation', 'sampleSource', 'sampleStarted', 'sampleFinished', 'sampleExitCode',
+        'pipeEof', 'pipeErrors')) {
         if ($null -eq $Parent.PSObject.Properties[$field]) { throw "Missing parent receipt field $field." }
     }
     foreach ($field in @('windowStarted', 'deadline', 'capturedAt', 'sampleStarted', 'sampleFinished')) {
@@ -125,7 +126,9 @@ function Assert-PassingLauncherParentTrace($Parent) {
         ($Parent.launcherCreated -isnot [long] -and $Parent.launcherCreated -isnot [int]) -or
         $Parent.launcherCreated -le 0 -or $null -ne $Parent.launcherIdentityError -or
         [Math]::Abs(($deadline - $windowStart) - 45) -gt 0.000001 -or
+        $Parent.sampleSource -cnotin @('communicate', 'poll') -or
         $Parent.sampleStarted -lt $windowStart -or $Parent.sampleStarted -gt $Parent.sampleFinished -or
+        ($Parent.sampleSource -ceq 'communicate' -and $Parent.sampleStarted -ne $Parent.sampleFinished) -or
         $Parent.sampleFinished -gt $capturedAt -or
         $null -ne $Parent.sampleError -or -not (Test-ZeroExitCode $Parent.sampleExitCode)) {
         throw 'Invalid parent exit sample in a passing test.'
@@ -158,7 +161,7 @@ function Assert-PassingLauncherParentTrace($Parent) {
     $exitTiming = if ($null -ne $exit.code -and $exit.at -le $deadline) {
         'observer_by_deadline'
     } elseif ($Parent.sampleFinished -le $deadline) {
-        'poll_by_deadline'
+        "$($Parent.sampleSource)_by_deadline"
     } else {
         'unproved'
     }

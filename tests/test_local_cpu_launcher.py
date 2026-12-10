@@ -273,8 +273,9 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
                 state = {"code": self.wait()}
             except OSError as error:
                 state = {"error": type(error).__name__}
+            observed_at = monotonic()
             with self.observation_lock:
-                self.exit_observation = {"at": monotonic(), **state}
+                self.exit_observation = {"at": observed_at, **state}
 
         def _communicate(self, input, endtime, orig_timeout):
             self.deadline = endtime
@@ -299,12 +300,14 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
 
     process = TraceProcess()
     failure = None
+    communicated_at = None
     try:
         if fixture:
             fixture.assign(process)
         stdout, stderr = process.communicate(
             input="1" if fixture else None, timeout=_MISSING_TEMP_DEADLINE_SECONDS,
         )
+        communicated_at = monotonic()
     except Exception as error:
         failure = error
         raise
@@ -343,9 +346,14 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
         if fixture:
             observed["fixture"] = trace_dir.name
             observed["cleanup"] = cleanup
+        if communicated_at is not None:
+            # A successful communicate already waited for both EOFs and the process exit.
+            observed.update(sampleSource="communicate", sampleStarted=communicated_at,
+                            sampleFinished=communicated_at, sampleExitCode=process.returncode)
         capture_parent_observations()
-        if write_parent():
+        if write_parent() and communicated_at is None:
             try:
+                observed["sampleSource"] = "poll"
                 observed["sampleStarted"] = monotonic()
                 observed["sampleExitCode"] = process.poll()
                 observed["sampleFinished"] = monotonic()
@@ -363,7 +371,7 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
             if valid_observer and exit_observation["at"] <= deadline:
                 exit_timing = "observer_by_deadline"
             elif sample_code is not None and sample_finished <= deadline:
-                exit_timing = "poll_by_deadline"
+                exit_timing = f"{observed['sampleSource']}_by_deadline"
             elif sample_finished is not None and sample_code is None and sample_started >= deadline:
                 exit_timing = "running_at_deadline"
             elif valid_observer or sample_code is not None:
