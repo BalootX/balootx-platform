@@ -95,6 +95,32 @@ $rootCreated = [long]$env:BALOOT_DIAGNOSTIC_LAUNCHER_CREATED
 if ($root -le 0 -or $rootCreated -le 0) { throw 'Expected a verified launcher identity.' }
 . $env:BALOOT_DIAGNOSTIC_TRACE_HELPER
 
+# Process.Handle on Windows PowerShell opens with PROCESS_ALL_ACCESS.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class LauncherCleanupProcess {
+    [DllImport("kernel32.dll")]
+    public static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll")]
+    public static extern bool GetProcessTimes(SafeProcessHandle process, out long created,
+        out long exited, out long kernel, out long user);
+    [DllImport("kernel32.dll")]
+    public static extern bool TerminateProcess(SafeProcessHandle process, uint code);
+    [DllImport("kernel32.dll")]
+    private static extern uint WaitForSingleObject(SafeProcessHandle process, uint milliseconds);
+
+    public static bool HasExited(SafeProcessHandle process, uint milliseconds) {
+        uint state = WaitForSingleObject(process, milliseconds);
+        if (state == 0) return true;
+        if (state == 258) return false;
+        throw new InvalidOperationException("Process wait failed.");
+    }
+}
+'@
+
 function Write-Cleanup([int]$Id, [string]$State) {
     @{ pid = $Id; state = $State } | ConvertTo-Json -Compress
 }
@@ -108,7 +134,7 @@ $seen = [Collections.Generic.HashSet[int]]::new()
 $rootStopped = $env:BALOOT_DIAGNOSTIC_LAUNCHER_STOPPED -ceq 'True'
 $incomplete = -not $rootStopped
 $stopped = @{}
-$handles = [Collections.Generic.List[Diagnostics.Process]]::new()
+$handles = [Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeProcessHandle]]::new()
 try {
     while ($parents.Count) {
         $parent = $parents.Dequeue()
@@ -132,15 +158,17 @@ try {
             $child = $null
             $verified = $false
             try {
-                try { $child = [Diagnostics.Process]::GetProcessById($id) }
-                catch {
-                    if ($_.Exception.GetBaseException() -isnot [ArgumentException]) { throw }
-                    Write-Cleanup $id 'already_exited_ancestry_unverified'
-                    $incomplete = $true
-                    continue
+                # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+                $child = [LauncherCleanupProcess]::OpenProcess(0x101000, $false, $id)
+                if ($child.IsInvalid) { throw 'Process identity handle unavailable.' }
+                [long]$actual = 0
+                [long]$exited = 0
+                [long]$kernel = 0
+                [long]$user = 0
+                if (-not [LauncherCleanupProcess]::GetProcessTimes(
+                    $child, [ref]$actual, [ref]$exited, [ref]$kernel, [ref]$user)) {
+                    throw 'Process creation time unavailable.'
                 }
-                [void]$child.Handle
-                $actual = $child.StartTime.ToUniversalTime().ToFileTimeUtc()
                 if ($actual -lt $created -or $actual -ge $created + 10) {
                     Write-Cleanup $id 'identity_mismatch_ancestry_unverified'
                     $incomplete = $true
@@ -151,15 +179,24 @@ try {
                 $verified = $true
                 $parents.Enqueue(@{ Id = $id; Created = $actual })
                 $state = 'already_exited'
-                if (-not $child.HasExited) {
+                if (-not [LauncherCleanupProcess]::HasExited($child, 0)) {
+                    # The pinned query handle keeps this PID bound to the verified process.
+                    $terminate = [LauncherCleanupProcess]::OpenProcess(0x0001, $false, $id)  # PROCESS_TERMINATE
                     try {
-                        $child.Kill()
-                        $state = 'exited_after_stop_request'
-                    } catch {
-                        if (-not $child.HasExited) { throw }
-                        $state = 'exited_during_cleanup'
+                        if (-not $terminate.IsInvalid -and
+                            [LauncherCleanupProcess]::TerminateProcess($terminate, [uint32]::MaxValue)) {
+                            $state = 'exited_after_stop_request'
+                        } elseif ([LauncherCleanupProcess]::HasExited($child, 0)) {
+                            $state = 'exited_during_cleanup'
+                        } else {
+                            throw 'Process termination failed.'
+                        }
+                    } finally {
+                        $terminate.Dispose()
                     }
-                    if (-not $child.WaitForExit(1000)) { throw 'Process exit was not verified.' }
+                    if (-not [LauncherCleanupProcess]::HasExited($child, 1000)) {
+                        throw 'Process exit was not verified.'
+                    }
                 }
                 $stopped[$id] = @{ Parent = $parent.Id; Created = $actual }
                 Write-Cleanup $id $state
@@ -202,7 +239,7 @@ exit 0
         trace_helper = Path(__file__).resolve().parents[1] / "scripts/windows_launcher_trace.ps1"
         current = _winapi.GetCurrentProcess()
         # The helper also pins the PID if it outlives this Python process.
-        anchor = Handle(_winapi.DuplicateHandle(current, int(process._handle), current, 0x100000, True, 0))
+        anchor = Handle(_winapi.DuplicateHandle(current, int(process._handle), current, 0x100000, True, 0))  # SYNCHRONIZE
         startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [int(anchor)]})
         # Write directly to the receipt. Popen's context manager can wait without a deadline.
         helper = subprocess.Popen(
