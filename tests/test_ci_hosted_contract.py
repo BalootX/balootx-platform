@@ -453,6 +453,7 @@ SCREEN_IDENTITY = f"{SCREEN_NAME} <{SCREEN_ADDRESS}>"
 OTHER_ADDRESS = f"unlisted@{SCREEN_DOMAIN}"
 DEPENDABOT_NAME = "dependabot[bot]"
 SCREEN_OPENER_ID = 10001
+SCREEN_PATH_POLICY = "ci/commit-screen-paths.json"
 
 
 @pytest.fixture
@@ -485,13 +486,15 @@ def screen_history(tmp_path, monkeypatch, root, commit_identity_policy):
     policy.write_text(json.dumps({
         "schemaVersion": 1, "pullRequestOpenerIds": [SCREEN_OPENER_ID], "identities": [row, *provider_rows],
     }), encoding="utf-8")
+    path_policy = tmp_path / SCREEN_PATH_POLICY
+    path_policy.write_bytes((root / SCREEN_PATH_POLICY).read_bytes())
     git("add", ".")
     base = commit("Install identity policy")
     git("update-ref", "refs/remotes/origin/main", base)
     git("switch", "-qc", "topic")
     monkeypatch.setattr(commit_screen, "git", git)
     return SimpleNamespace(git=git, commit=commit, base=base, legacy=legacy, policy=policy, schema=schema, row=row,
-                           provider_addresses=provider_addresses)
+                           provider_addresses=provider_addresses, path_policy=path_policy)
 
 
 def screen_push(before, head, *, branch="topic", commits=(), forced=False):
@@ -832,6 +835,304 @@ def test_commit_screen_requires_a_valid_base_policy(screen_history):
 
 
 
+@pytest.mark.parametrize(("path", "denied"), [
+    ("tests/fixtures/synthetic/example.schema.json", True),
+    ("tests/fixtures/synthetic/extra/example with spaces.SCHEMA.JSON", True),
+    ("tests/fixtures/synthetic/example.json", False),
+    ("schemas/contracts/synthetic/example.schema.json", False),
+])
+def test_commit_screen_checks_new_fixture_schema_paths(screen_history, tmp_path, path, denied, capsys):
+    file = tmp_path / path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text("{}\n", encoding="utf-8")
+    screen_history.git("add", "--", path)
+    head = screen_history.commit("Add a synthetic contract example")
+    event = screen_push(screen_history.base, head)
+
+    if denied:
+        with pytest.raises(commit_screen.ScreenError, match="protected contract path") as error:
+            commit_screen.screen("push", event, head)
+        assert path not in str(error.value)
+    else:
+        commit_screen.screen("push", event, head)
+        assert "Screened 1 commits" in capsys.readouterr().out
+
+
+def test_commit_screen_checks_modified_fixture_schema_before_later_removal(screen_history, tmp_path, capsys):
+    path = "tests/fixtures/synthetic/existing.schema.json"
+    file = tmp_path / path
+    file.parent.mkdir(parents=True)
+    file.write_text("{}\n", encoding="utf-8")
+    screen_history.git("add", "--", path)
+    before = screen_history.commit("Seed a synthetic contract example")
+    file.write_text('{"type":"object"}\n', encoding="utf-8")
+    screen_history.git("add", "--", path)
+    modified = screen_history.commit("Update a synthetic contract example")
+    screen_history.git("rm", "-q", "--", path)
+    removed = screen_history.commit("Remove the synthetic contract example")
+
+    with pytest.raises(commit_screen.ScreenError, match="protected contract path"):
+        commit_screen.screen("push", screen_push(before, removed), removed)
+
+    commit_screen.screen("push", screen_push(modified, removed), removed)
+    assert "Screened 1 commits" in capsys.readouterr().out
+
+
+def test_commit_screen_checks_moved_fixture_schema_path_in_merge_group(screen_history, tmp_path):
+    path = "tests/fixtures/synthetic"
+    (tmp_path / path).mkdir(parents=True)
+    (tmp_path / path / "example.json").write_text("{}\n", encoding="utf-8")
+    screen_history.git("add", "--", path)
+    before = screen_history.commit("Seed a synthetic data example")
+    screen_history.git("mv", f"{path}/example.json", f"{path}/example.schema.json")
+    head = screen_history.commit("Move the synthetic data example")
+    event = {"merge_group": {"base_sha": before, "head_sha": head}}
+
+    with pytest.raises(commit_screen.ScreenError, match="protected contract path"):
+        commit_screen.screen("merge_group", event, head)
+
+
+@pytest.mark.parametrize("path", [
+    rb".\tests\fixtures\synthetic\example.schema.json",
+    rb"tests\\fixtures\synthetic\example.schema.json",
+    rb"tests\elsewhere\..\fixtures\synthetic\example.schema.json",
+    rb"tests\fixtures\synthetic\example.schema.json\\",
+    rb"..\elsewhere\example.json",
+    rb"\\elsewhere\example.json",
+    rb"C:\..\example.json",
+    rb".\\",
+    b"tests. /fixtures /synthetic/example.schema.json. ",
+    b"tests/.. /fixtures/example.schema.json",
+], ids=["dot", "repeated", "parent", "trailing", "escapes-root", "absolute", "drive", "empty",
+        "win32-components", "ambiguous-win32-parent"])
+def test_commit_screen_checks_path_aliases(screen_history, monkeypatch, path):
+    history = screen_history
+    head = history.commit("Check a synthetic path")
+
+    def git(*args):
+        if "--raw" in args:
+            return head.encode() + b"\0\n:000000 100644 " + b"0" * 40 + b" " + b"1" * 40 + b" A\0" + path + b"\0"
+        if "--name-only" in args:
+            return path + b"\0"
+        return history.git(*args)
+
+    monkeypatch.setattr(commit_screen, "git", git)
+    with pytest.raises(commit_screen.ScreenError, match="protected contract path|ambiguous Git path"):
+        commit_screen.screen("push", screen_push(history.base, head), head)
+
+
+def test_commit_screen_checks_copy_destinations(screen_history, tmp_path):
+    history = screen_history
+    source = tmp_path / "example.json"
+    source.write_text("{}\n", encoding="utf-8")
+    history.git("add", "--", source.name)
+    before = history.commit("Seed a synthetic data example")
+    history.git("config", "diff.renames", "copies")
+    destination = tmp_path / r"tests\.\fixtures\synthetic\copied.schema.json"
+    destination.write_bytes(source.read_bytes())
+    source.write_text('{"type":"object"}\n', encoding="utf-8")
+    history.git("add", "--", source.name, destination.name)
+    head = history.commit("Copy the synthetic data example")
+    assert b"C100\0" in history.git("diff", "--name-status", "-z", "-C", before, head)
+
+    with pytest.raises(commit_screen.ScreenError, match="protected contract path"):
+        commit_screen.screen("push", screen_push(before, head), head)
+
+
+def stage_screen_symlink(history, tmp_path, path, target):
+    blob = tmp_path / "link-target"
+    blob.write_bytes(target)
+    oid = history.git("hash-object", "-w", "--", blob.name).decode().strip()
+    history.git("update-index", "--add", "--cacheinfo", f"120000,{oid},{path}")
+
+
+@pytest.mark.parametrize(("path", "target", "diagnostic"), [
+    ("links/example", b"../tests/fixtures/synthetic/example.schema.json", "protected contract path"),
+    ("tests/fixtures/synthetic/example.schema.json", b"../ordinary.json", "protected contract path"),
+    ("links/example", b"../ordinary.json", None),
+    ("links/example", b"../ordinary\0.json", "ambiguous Git path"),
+], ids=["target", "name", "ordinary", "nul"])
+def test_commit_screen_checks_symlink_paths(screen_history, tmp_path, path, target, diagnostic, capsys):
+    (tmp_path / "ordinary.json").write_text("{}\n", encoding="utf-8")
+    protected = tmp_path / "tests/fixtures/synthetic/example.schema.json"
+    protected.parent.mkdir(parents=True)
+    protected.write_text("{}\n", encoding="utf-8")
+    screen_history.git("add", "--", "ordinary.json", "tests")
+    before = screen_history.commit("Seed synthetic link targets")
+    stage_screen_symlink(screen_history, tmp_path, path, target)
+    head = screen_history.commit("Add a synthetic link")
+    event = screen_push(before, head)
+
+    if diagnostic:
+        with pytest.raises(commit_screen.ScreenError, match=diagnostic):
+            commit_screen.screen("push", event, head)
+    else:
+        commit_screen.screen("push", event, head)
+        assert "Screened 1 commits" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("bridge", "target", "diagnostic"), [
+    (b"tests/fixtures", b"bridge/example.schema.json", "protected contract path"),
+    (b"tests/fixtures/nested", b"bridge/../example.schema.json", "protected contract path"),
+    (b"bridge", b"bridge", "resolve a Git symlink"),
+    (None, b"absent/example.json", "resolve a Git symlink"),
+    (b".", b"bridge/ordinary.json", None),
+], ids=["indirect", "parent-after-link", "loop", "missing", "ordinary"])
+def test_commit_screen_resolves_links_in_the_commit_tree(screen_history, tmp_path, bridge, target, diagnostic, capsys):
+    history = screen_history
+    for path in ("tests/fixtures/example.schema.json", "tests/fixtures/nested/example.json",
+                 "ordinary.json", "ordinary/ordinary.json"):
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("{}\n", encoding="utf-8")
+        history.git("add", "--", path)
+    if bridge is not None:
+        stage_screen_symlink(history, tmp_path, "bridge", bridge)
+    before = history.commit("Seed synthetic targets")
+    stage_screen_symlink(history, tmp_path, "entry", target)
+    head = history.commit("Add a synthetic symlink")
+    stage_screen_symlink(history, tmp_path, "bridge", b"ordinary")
+    tip = history.commit("Retarget the synthetic bridge")
+
+    event = screen_push(before, tip, commits=(head, tip))
+    if diagnostic:
+        with pytest.raises(commit_screen.ScreenError, match=diagnostic):
+            commit_screen.screen("push", event, tip)
+    else:
+        commit_screen.screen("push", event, tip)
+        assert "Screened 2 commits" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("mode", "status"), [("100755", b"M"), ("120000", b"T")])
+def test_commit_screen_checks_mode_only_protected_changes(screen_history, tmp_path, mode, status):
+    history = screen_history
+    path = "tests/fixtures./example.schema.json"
+    file = tmp_path / path
+    file.parent.mkdir(parents=True)
+    file.write_bytes(b"../ordinary.json")
+    (tmp_path / "tests/ordinary.json").write_text("{}\n", encoding="utf-8")
+    history.git("add", "--", path, "tests/ordinary.json")
+    before = history.commit("Seed a synthetic file")
+    oid = history.git("rev-parse", f"{before}:{path}").decode().strip()
+    history.git("update-index", "--cacheinfo", f"{mode},{oid},{path}")
+    head = history.commit("Change only the synthetic file mode")
+    assert history.git("rev-parse", f"{head}:{path}").decode().strip() == oid
+    assert history.git("diff", "--name-status", "-z", before, head).split(b"\0")[0] == status
+
+    with pytest.raises(commit_screen.ScreenError, match="protected contract path"):
+        commit_screen.screen("push", screen_push(before, head), head)
+
+
+@pytest.mark.parametrize("event_name", ["pull_request", "merge_group"])
+@pytest.mark.parametrize("problem", ["shallow", "incomplete"])
+def test_commit_screen_requires_complete_review_history(screen_history, tmp_path, event_name, problem):
+    history = screen_history
+    head = history.commit("Review a synthetic change")
+    if event_name == "pull_request":
+        candidate, event = screen_pull_request(history, head, {"type": "Bot", "id": SCREEN_OPENER_ID})
+    else:
+        candidate = head
+        event = {"merge_group": {"base_sha": history.base, "head_sha": head}}
+    if problem == "shallow":
+        (tmp_path / ".git/shallow").write_text(f"{history.legacy}\n", encoding="ascii")
+    else:
+        (tmp_path / ".git/objects" / history.legacy[:2] / history.legacy[2:]).unlink()
+
+    with pytest.raises(commit_screen.ScreenError, match="complete Git history"):
+        commit_screen.screen(event_name, event, candidate)
+
+
+@pytest.mark.parametrize("problem", ["missing-tree", "truncated-record"])
+def test_commit_screen_refuses_unreadable_diff(screen_history, tmp_path, monkeypatch, problem):
+    history = screen_history
+    file = tmp_path / "ordinary.json"
+    file.write_text("{}\n", encoding="utf-8")
+    history.git("add", "--", file.name)
+    head = history.commit("Add a synthetic data file")
+    if problem == "missing-tree":
+        tree = history.git("rev-parse", f"{head}^{{tree}}").decode().strip()
+        (tmp_path / ".git/objects" / tree[:2] / tree[2:]).unlink()
+    else:
+        def git(*args):
+            return b"incomplete diff record" if "--raw" in args or "--name-only" in args else history.git(*args)
+
+        monkeypatch.setattr(commit_screen, "git", git)
+
+    with pytest.raises(commit_screen.ScreenError, match="complete Git diff"):
+        commit_screen.screen("push", screen_push(history.base, head), head)
+
+
+@pytest.mark.parametrize("alias", [False, True], ids=["canonical", "alias"])
+def test_commit_screen_checks_pr_addition_removed_in_later_commit(screen_history, tmp_path, alias):
+    history = screen_history
+    path = "tests/fixtures/synthetic/example.schema.json"
+    if alias:
+        path = path.replace("tests/", "tests/./", 1).replace("/", "\\")
+    file = tmp_path / path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text("{}\n", encoding="utf-8")
+    history.git("add", "--", path)
+    history.commit("Add a synthetic contract example")
+    history.git("rm", "-q", "--", path)
+    head = history.commit("Remove the synthetic contract example")
+    candidate, event = screen_pull_request(history, head, {"type": "Bot", "id": SCREEN_OPENER_ID})
+    assert history.git("diff", "--name-only", history.base, candidate) == b""
+
+    with pytest.raises(commit_screen.ScreenError, match="protected contract path"):
+        commit_screen.screen("pull_request", event, candidate)
+
+
+@pytest.mark.parametrize("event_name", ["push", "pull_request"])
+def test_commit_screen_uses_trusted_path_policy(screen_history, tmp_path, event_name):
+    history = screen_history
+    directory = "alternate" if event_name == "push" else "caf\u00e9"
+    history.path_policy.write_text(
+        json.dumps({"schemaVersion": 1, "rules": [{"directory": directory, "suffix": ".schema.json"}]}),
+        encoding="utf-8",
+    )
+    history.git("add", "--", SCREEN_PATH_POLICY)
+    base = history.commit("Change the trusted synthetic policy")
+    history.git("update-ref", "refs/remotes/origin/main", base)
+    history.path_policy.write_bytes(history.git("show", f"{history.base}:{SCREEN_PATH_POLICY}"))
+    candidate_directory = directory if event_name == "push" else "cafe\u0301"
+    file = tmp_path / candidate_directory / "example.schema.json"
+    file.parent.mkdir()
+    file.write_text("{}\n", encoding="utf-8")
+    history.git("add", "--", SCREEN_PATH_POLICY, candidate_directory)
+    head = history.commit("Change the candidate policy and add a synthetic schema")
+
+    if event_name == "pull_request":
+        history.git("branch", "-f", "main", base)
+        history.base = base
+        candidate, event = screen_pull_request(history, head, {"type": "Bot", "id": SCREEN_OPENER_ID})
+    else:
+        candidate, event = head, screen_push(base, head)
+    with pytest.raises(commit_screen.ScreenError, match="protected contract path"):
+        commit_screen.screen(event_name, event, candidate)
+
+
+@pytest.mark.parametrize("data", [
+    None,
+    '{"schemaVersion":2,"rules":[]}',
+    '{"schemaVersion":1,"rules":[]}',
+    '{"schemaVersion":1,"rules":[{"directory":"../fixtures","suffix":".schema.json"}]}',
+    '{"schemaVersion":1,"schemaVersion":1,"rules":[{"directory":"fixtures","suffix":".schema.json"}]}',
+], ids=["missing", "version", "empty", "directory", "duplicate-member"])
+def test_commit_screen_requires_valid_trusted_path_policy(screen_history, data):
+    history = screen_history
+    if data is None:
+        history.git("rm", "-q", "--", SCREEN_PATH_POLICY)
+    else:
+        history.path_policy.write_text(data, encoding="utf-8")
+        history.git("add", "--", SCREEN_PATH_POLICY)
+    base = history.commit("Install an invalid synthetic policy")
+    head = history.commit("Add an ordinary change")
+    event = {"merge_group": {"base_sha": base, "head_sha": head}}
+
+    with pytest.raises(commit_screen.ScreenError, match="valid base commit path policy"):
+        commit_screen.screen("merge_group", event, head)
+
+
 def test_commit_screen_workflow_contract(root):
     caller = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
     shared = yaml.safe_load((root / ".github/workflows/commit-screen.yml").read_bytes())
@@ -872,9 +1173,13 @@ def test_commit_screen_workflow_contract(root):
         if "uses" in step:
             assert re.fullmatch(r"[0-9a-f]{40}", step["uses"].rsplit("@", 1)[-1])
     config = json.loads((root / critical_review.POLICY_PATH).read_bytes())
+    critical_globs = config["classes"]["repo-settings-branch-protection-and-release-gates"]
     assert {commit_screen.POLICY_PATH, commit_screen.SCHEMA_PATH, "ci/commit_screen.py"} <= set(
-        config["classes"]["repo-settings-branch-protection-and-release-gates"]
+        critical_globs
     )
+    assert any(pattern.fullmatch(SCREEN_PATH_POLICY) for pattern in
+               critical_review.path_patterns(critical_globs, "repository controls", "fixture"))
+    assert "/ci/ @BalootX/maintainers" in (root / ".github/CODEOWNERS").read_text().splitlines()
 
 
 @pytest.mark.parametrize(("event_name", "ref", "present"), [
