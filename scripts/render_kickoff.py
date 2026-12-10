@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 from functools import partial
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -49,6 +51,15 @@ def load_policy() -> dict:
             field = error.message
         raise ValueError(f"render kickoff policy has an invalid field ({field})")
     return policy
+
+
+def source_path_is_excluded(name: str, paths: list[str]) -> bool:
+    """Apply the reviewed exclusions, preserving checkout attributes."""
+    return name.rsplit("/", 1)[-1] != ".gitattributes" and any(
+        name.count("/") == path.count("/") and fnmatchcase(name, path)
+        if "*" in path else name == path or name.startswith(f"{path}/")
+        for path in paths
+    )
 
 
 def verify_worker_build(
@@ -94,13 +105,56 @@ def git(checkout: Path, *args: str, timeout: int, outside_repository: bool = Fal
             env=env,
             check=True,
             capture_output=True,
-            text=True,
             timeout=timeout,
-        ).stdout.strip()
+        ).stdout.decode("utf-8").strip()
     except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
         if args[:2] == ("diff", "--quiet") and isinstance(exc, subprocess.CalledProcessError) and exc.returncode == 1:
             raise RenderContentMismatch("render source differs from public main; repin and rebuild") from exc
         raise ValueError(f"cannot verify render source with git {args[0]}") from exc
+
+
+def project_nightly_checkout(source_head: str, checkout: Path = TRUSTED_ROOT) -> str:
+    """Strip a clean hosted checkout to producer files and return its original tree ID."""
+    policy = read_object(POLICY, "render kickoff policy")
+    schema = read_object(POLICY_SCHEMA, "render kickoff policy schema")
+    path_pattern = schema["$defs"]["nightlyRepositoryPath"]["pattern"]
+    paths = policy["nightlyExcludedPaths"]
+    if not isinstance(paths, list) or not all(
+        isinstance(path, str) and re.fullmatch(path_pattern, path) for path in paths
+    ):
+        raise ValueError("render kickoff policy has invalid nightly exclusions")
+
+    git_dir = checkout / ".git"
+    if not git_dir.is_dir() or git_dir.is_symlink():
+        raise ValueError("nightly projection requires a standalone checkout")
+    timeout = policy["gitTimeoutSeconds"]["local"]
+    source_tree = git(checkout, "rev-parse", "--verify", "HEAD^{tree}", timeout=timeout)
+    verify_checkout(checkout, source_head, source_tree, timeout=timeout)
+    entries = git(checkout, "ls-files", "--stage", "-z", timeout=timeout)
+    excluded = []
+    for entry in entries.removesuffix("\0").split("\0"):
+        metadata, name = entry.split("\t", 1)
+        mode, _, stage = metadata.split()
+        if mode not in {"100644", "100755"} or stage != "0":
+            raise ValueError("nightly projection requires regular tracked files")
+        target = checkout / name
+        if not target.is_file() or target.is_symlink():
+            raise ValueError("nightly projection requires a complete checkout")
+        if source_path_is_excluded(name, paths):
+            excluded.append(target)
+
+    for target in excluded:
+        target.unlink()
+    shutil.rmtree(git_dir)
+    verify_projected_source(checkout, source_head, source_tree)
+    return source_tree
+
+
+def verify_projected_source(checkout: Path, *source_ids: str) -> None:
+    if not all(SOURCE_SHA.fullmatch(value) for value in source_ids):
+        raise ValueError("nightly projection requires full source IDs")
+    if any(os.path.lexists(path / ".git") for path in (checkout, *checkout.parents)):
+        raise ValueError("nightly projection must not have an accessible Git checkout")
 
 
 def verify_checkout(checkout: Path, source_head: str, source_tree: str, *, timeout: int) -> None:
