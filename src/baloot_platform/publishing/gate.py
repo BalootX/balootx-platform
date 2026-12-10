@@ -433,5 +433,3 @@ class CommandStandingGate:
             return GateCommandResult(status, expected_invocation, exit_status, decision, raw, hold_reason, response_utc)
         except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
             raise GateUncertain("invalid standing gate command response") from exc
-
-
