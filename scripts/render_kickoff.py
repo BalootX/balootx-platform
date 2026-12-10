@@ -6,11 +6,13 @@ import argparse
 from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from functools import partial
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+from stat import S_IXUSR
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -113,8 +115,23 @@ def git(checkout: Path, *args: str, timeout: int, outside_repository: bool = Fal
         raise ValueError(f"cannot verify render source with git {args[0]}") from exc
 
 
-def project_nightly_checkout(source_head: str, checkout: Path = TRUSTED_ROOT) -> str:
-    """Strip a clean hosted checkout to producer files and return its original tree ID."""
+def _projected_file(checkout: Path, name: str) -> list[bool | str]:
+    path = checkout / name
+    try:
+        if not path.is_relative_to(checkout) or path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError(f"projected source is not a regular file: {name}")
+        with path.open("rb") as stream:
+            executable = bool(os.fstat(stream.fileno()).st_mode & S_IXUSR)
+            return [executable, file_digest(stream, "sha256").hexdigest()]
+    except (OSError, RuntimeError) as error:
+        raise ValueError(f"projected source file is unavailable: {name}") from error
+
+
+def project_nightly_checkout(source_head: str, manifest: Path, checkout: Path = TRUSTED_ROOT) -> str:
+    """Project a verified checkout and return the digest of its retained-file manifest."""
+    checkout = checkout.resolve()
+    if manifest.resolve().is_relative_to(checkout):
+        raise ValueError("nightly projection manifest must be outside the checkout")
     policy = read_object(POLICY, "render kickoff policy")
     schema = read_object(POLICY_SCHEMA, "render kickoff policy schema")
     path_pattern = schema["$defs"]["nightlyRepositoryPath"]["pattern"]
@@ -132,6 +149,7 @@ def project_nightly_checkout(source_head: str, checkout: Path = TRUSTED_ROOT) ->
     verify_checkout(checkout, source_head, source_tree, timeout=timeout)
     entries = git(checkout, "ls-files", "--stage", "-z", timeout=timeout)
     excluded = []
+    retained = {}
     for entry in entries.removesuffix("\0").split("\0"):
         metadata, name = entry.split("\t", 1)
         mode, _, stage = metadata.split()
@@ -142,19 +160,52 @@ def project_nightly_checkout(source_head: str, checkout: Path = TRUSTED_ROOT) ->
             raise ValueError("nightly projection requires a complete checkout")
         if source_path_is_excluded(name, paths):
             excluded.append(target)
+        else:
+            file_state = _projected_file(checkout, name)
+            if file_state[0] != (mode == "100755"):
+                raise ValueError(f"projected source executable bit differs from Git: {name}")
+            retained[name] = file_state
 
+    payload = json.dumps(
+        {"sourceHead": source_head, "sourceTree": source_tree, "files": retained},
+        sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    manifest_sha256 = sha256(payload).hexdigest()
+    with manifest.open("xb") as stream:
+        stream.write(payload)
     for target in excluded:
         target.unlink()
     shutil.rmtree(git_dir)
-    verify_projected_source(checkout, source_head, source_tree)
-    return source_tree
+    verify_projected_source(checkout, source_head, manifest, manifest_sha256)
+    return manifest_sha256
 
 
-def verify_projected_source(checkout: Path, *source_ids: str) -> None:
-    if not all(SOURCE_SHA.fullmatch(value) for value in source_ids):
-        raise ValueError("nightly projection requires full source IDs")
+def verify_projected_source(checkout: Path, source_head: str, manifest: Path, manifest_sha256: str) -> str:
+    checkout = checkout.resolve()
     if any(os.path.lexists(path / ".git") for path in (checkout, *checkout.parents)):
         raise ValueError("nightly projection must not have an accessible Git checkout")
+    try:
+        payload = manifest.read_bytes()
+    except OSError as error:
+        raise ValueError("nightly projection manifest is unreadable") from error
+    if sha256(payload).hexdigest() != manifest_sha256:
+        raise ValueError("nightly projection manifest digest mismatch")
+    record = json.loads(payload)
+    if (
+        not isinstance(record, dict)
+        or record.keys() != {"sourceHead", "sourceTree", "files"}
+        or not SOURCE_SHA.fullmatch(source_head)
+        or record["sourceHead"] != source_head
+        or not isinstance(record["sourceTree"], str)
+        or not SOURCE_SHA.fullmatch(record["sourceTree"])
+        or not isinstance(record["files"], dict)
+        or not record["files"]
+    ):
+        raise ValueError("nightly projection manifest does not bind the requested source")
+    for name, expected in record["files"].items():
+        if _projected_file(checkout, name) != expected:
+            raise ValueError(f"projected source changed: {name}")
+    return record["sourceTree"]
 
 
 def verify_checkout(checkout: Path, source_head: str, source_tree: str, *, timeout: int) -> None:

@@ -227,7 +227,10 @@ def test_nightly_workflow_retains_executed_paths_and_projects_producers(root):
                 if step.get("uses", "").startswith("actions/checkout@")
             ]
             assert checkout < projection
-            assert 'os.environ["GITHUB_SHA"]' in steps[projection]["run"]
+            projector = steps[projection]["run"]
+            assert 'os.environ["GITHUB_SHA"]' in projector
+            assert '"$GITHUB_OUTPUT"' in projector
+            source_outputs = steps[projection]["id"]
             for index, step in enumerate(steps):
                 run = step.get("run", "")
                 working_directory = step.get("working-directory", ".").removeprefix("./")
@@ -239,9 +242,13 @@ def test_nightly_workflow_retains_executed_paths_and_projects_producers(root):
                 if paths or any(command in run for command in ("pip install .", "npm ci", "cmake ", "scripts/")):
                     assert index >= projection, f"Project the checkout before {workflow}:{name} consumes it"
                 if "scripts/nightly_candidates.py" in run:
-                    assert '--source "$GITHUB_SHA" --source-tree "$' in run
+                    assert '--source "$GITHUB_SHA"' in run
                 if "scripts/viewer_seat_proof.py" in run:
                     assert '--projected-source "$GITHUB_SHA"' in run
+                if "scripts/nightly_candidates.py" in run or "scripts/viewer_seat_proof.py" in run:
+                    assert '--source-projection "$SOURCE_MANIFEST" "$SOURCE_MANIFEST_SHA256"' in run
+                    assert step["env"]["SOURCE_MANIFEST"] == f"${{{{ steps.{source_outputs}.outputs.manifest }}}}"
+                    assert step["env"]["SOURCE_MANIFEST_SHA256"] == f"${{{{ steps.{source_outputs}.outputs.sha256 }}}}"
                 assert not [
                     path for path in (working_directory, *(path.removeprefix("./") for path in paths))
                     if render_kickoff.source_path_is_excluded(path, exclusions)
@@ -269,6 +276,7 @@ def test_nightly_projection_exclusions_are_explicit(path, excluded):
 
 
 def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout"
     files = {
         "DESIGN.md": "design documentation",
         "docs/ENGINE_GUIDE_AR.md": "engine documentation",
@@ -281,28 +289,30 @@ def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypat
         "src/baloot_platform/resources/assets/audio/example/README.md": "packaged documentation",
     }
     for relative, contents in files.items():
-        target = tmp_path / relative
+        target = checkout / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(contents, encoding="utf-8")
 
     def git(*args):
-        return render_kickoff.git(tmp_path, *args, timeout=10)
+        return render_kickoff.git(checkout, *args, timeout=10)
 
     git("init", "--quiet", "--template=")
     git("add", "--", ".")
     git("-c", "user.name=Test Bot", "-c", "user.email=test@example.invalid", "commit", "-qm", "Synthetic checkout")
     source, tree = git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
     assert git("show", "HEAD:docs/ENGINE_GUIDE_AR.md") == files["docs/ENGINE_GUIDE_AR.md"]
-    assert render_kickoff.project_nightly_checkout(source, tmp_path) == tree
+    manifest = tmp_path / "nightly-source.json"
+    digest = render_kickoff.project_nightly_checkout(source, manifest, checkout)
+    assert render_kickoff.verify_projected_source(checkout, source, manifest, digest) == tree
     with pytest.raises(ValueError, match="cannot verify render source with git show"):
         git("show", "HEAD:docs/ENGINE_GUIDE_AR.md")
-    assert not (tmp_path / ".git").exists()
+    assert not (checkout / ".git").exists()
     with pytest.raises(ValueError, match="cannot verify render source with git"):
-        git("--git-dir", str(tmp_path / ".git"), "show", "HEAD:docs/ENGINE_GUIDE_AR.md")
+        git("--git-dir", str(checkout / ".git"), "show", "HEAD:docs/ENGINE_GUIDE_AR.md")
 
     # Exercise the actual read operations after applying the same projection
     # used by the producing workflow.
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.chdir(checkout)
     exclusions = render_kickoff.load_policy()["nightlyExcludedPaths"]
     for stem, extension, readable in (("nightly", "_defaults.json", True), ("ENGINE", "_GUIDE_AR.md", False)):
         targets = (
@@ -324,6 +334,14 @@ def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypat
         "native/tests/example.cpp", "src/baloot_platform/resources/assets/audio/example/README.md",
     ):
         assert Path(name).read_text(encoding="utf-8") == files[name]
+
+    retained = Path("native/tests/example.cpp")
+    retained.write_text(files[retained.as_posix()] + "\n// edited after projection\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="projected source changed"):
+        render_kickoff.verify_projected_source(checkout, source, manifest, digest)
+    manifest.write_bytes(manifest.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="manifest digest mismatch"):
+        render_kickoff.verify_projected_source(checkout, source, manifest, digest)
 
 
 def test_nightly_first_post_cutoff_is_a_pickup_deadline(root: Path) -> None:
