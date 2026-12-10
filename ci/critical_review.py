@@ -52,7 +52,7 @@ def path_patterns(globs, name, commit):
         raise ValueError(f"Invalid critical-path globs in {name} at {commit}")
     return [
         re.compile(
-            re.escape(pattern).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*").replace(r"\*", "[^/]*"),
+            re.escape(pattern.casefold()).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*").replace(r"\*", "[^/]*"),
             re.DOTALL,
         )
         for pattern in globs
@@ -189,8 +189,29 @@ def comparison_base(repo, number, base, head):
 
 
 def matching_paths(paths, patterns):
-    names = ((path, path.decode("utf-8")) for path in paths)
+    names = ((path, path.decode("utf-8").casefold()) for path in paths)
     return {path for path, name in names if any(pattern.fullmatch(name) for pattern in patterns)}
+
+
+def reject_case_collisions(number, paths, patterns):
+    spellings = {}
+    collisions = set()
+    for path in paths:
+        name = path.decode("utf-8")
+        while name:
+            folded = name.casefold()
+            if spellings.setdefault(folded, name) != name:
+                collisions.add(folded)
+            name = name.rpartition("/")[0]
+    if not collisions:
+        return
+    for path in sorted(matching_paths(paths, patterns)):
+        name = path.decode("utf-8")
+        prefix = name.casefold()
+        while prefix:
+            if prefix in collisions:
+                raise ValueError(f"PR #{number} has a case collision involving protected path {name!r}")
+            prefix = prefix.rpartition("/")[0]
 
 
 def critical_entries(commit, paths=None):
@@ -310,6 +331,8 @@ def evaluate(event_name, event, repo, ref, candidate, *, comments=None, expected
     critical_changes, head_entries, coverage_changed = critical_paths(
         repo, number, head, expected_base, patterns, coverage_patterns,
     )
+    # A collision can also first appear when the base and head are combined.
+    reject_case_collisions(number, critical_entries(candidate), patterns + coverage_patterns)
     if not critical_changes:
         return f"No critical paths changed (policy {policy_base[:12]})."
 

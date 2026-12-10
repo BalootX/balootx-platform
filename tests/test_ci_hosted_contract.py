@@ -1112,6 +1112,8 @@ def review_history(tmp_path, monkeypatch, root):
         file.write_text(content, encoding="utf-8")
     for name in REVIEW_REQUIRED_CI_SCRIPTS:
         (tmp_path / name).write_text("EXPECTED_COUNT = 2\n", encoding="utf-8")
+    for name in ("AGENTS.md", "DELIVERY.md", "DESIGN.md", "ci/TIMINGS.md"):
+        (tmp_path / name).write_text("# Synthetic documentation\n", encoding="utf-8")
     git("add", ".")
     git("commit", "-qm", "base")
     base = git("rev-parse", "HEAD").decode().strip()
@@ -1179,6 +1181,12 @@ def review_history(tmp_path, monkeypatch, root):
     ("ci/critical-paths.json", None, False, (), False, "needs a VERDICT"),
     ("ci/critical_review.py", None, False, (), False, "needs a VERDICT"),
     ("ci/expected-pytest-skips.txt", None, False, (), False, "needs a VERDICT"),
+    ("AGENTS.md", None, False, (), False, "needs a VERDICT: GO"),
+    ("AGENTS.override.md", None, False, (), False, "needs a VERDICT: GO"),
+    ("agents.override.md", None, False, (), False, "needs a VERDICT: GO"),
+    ("DELIVERY.md", None, False, (), False, "needs a VERDICT: GO"),
+    ("ci/TIMINGS.md", None, False, (), False, "needs a VERDICT: GO"),
+    ("DESIGN.md", None, False, (), False, None),
     ("README.md", None, False, (), False, None),
 ])
 def test_critical_review_on_pull_request(review_history, monkeypatch, path, followup, remove, records, other_verdict, error):
@@ -1188,7 +1196,8 @@ def test_critical_review_on_pull_request(review_history, monkeypatch, path, foll
     repo = "test/example"
     event = {"pull_request": {"number": 104, "base": {"sha": base}, "head": {"sha": head}}}
     endpoint = f"repos/{repo}/pulls/104"
-    files = [{"filename": path, "status": "removed" if remove else "modified"}]
+    status = "modified" if path.encode("utf-8") in critical_review.critical_entries(base) else "added"
+    files = [{"filename": path, "status": "removed" if remove else status}]
     if followup and followup != path:
         files.append({"filename": followup, "status": "added"})
 
@@ -1197,7 +1206,7 @@ def test_critical_review_on_pull_request(review_history, monkeypatch, path, foll
             return {**event["pull_request"], "state": "open", "changed_files": len(files)}
         if args == ("--paginate", "--slurp", f"{endpoint}/files?per_page=100"):
             return [files]
-        assert path != "README.md"
+        assert path not in {"DESIGN.md", "README.md"}
         assert args == ("--paginate", "--slurp", f"repos/{repo}/issues/104/comments?per_page=100")
         pages = [
             [{"id": index, "user": author, "body": record.format(head=head, reviewed=reviewed)}]
@@ -1226,10 +1235,62 @@ def test_critical_review_on_pull_request(review_history, monkeypatch, path, foll
             repo, "main", {"number": 104, "headRefOid": head, "baseRefOid": base},
             "refs/heads/main", args[3], candidate, reviewer_input=(author["id"], "success"),
         )
-        if path == "README.md":
+        if path in {"DESIGN.md", "README.md"}:
             assert state == "success"
         else:
             assert state == "failure" and "needs independent reviewer input" in reason
+
+
+@pytest.mark.parametrize(("path", "protected_path", "advancing_path"), [
+    ("delivery.md", "DELIVERY.md", None),
+    ("delivery.md/fixture.md", "DELIVERY.md", None),
+    ("CI/notes.md", "CI/notes.md", None),
+    ("agents.override.md", "AGENTS.override.md", "AGENTS.override.md"),
+])
+def test_review_rejects_protected_case_collisions(review_history, monkeypatch, path, protected_path, advancing_path):
+    base, _, _, _ = review_history("README.md")
+    git = critical_review.git
+    blob = git("rev-parse", f"{base}:DELIVERY.md").decode().strip()
+
+    def add_to_tree(source, filename):
+        # Build the tree without materializing case variants on the fixture filesystem.
+        git("read-tree", source)
+        git("-c", "core.ignoreCase=false", "update-index", "--add", "--cacheinfo", f"100644,{blob},{filename}")
+        return git("write-tree").decode().strip()
+
+    tree = add_to_tree(base, path)
+    head = git("commit-tree", tree, "-p", base, "-m", "Synthetic one-file change").decode().strip()
+    pr_base = base
+    if advancing_path:
+        base_tree = add_to_tree(base, advancing_path)
+        pr_base = git("commit-tree", base_tree, "-p", base, "-m", "Advanced PR base").decode().strip()
+        git("update-ref", "refs/heads/main", pr_base)
+        tree = add_to_tree(head, advancing_path)
+    candidate = git("commit-tree", tree, "-p", pr_base, "-p", head, "-m", "PR merge").decode().strip()
+    ref = "refs/pull/104/merge"
+    git("update-ref", "--no-deref", "HEAD", candidate)
+    git("update-ref", ref, candidate)
+    repo = "test/example"
+    pr = {"number": 104, "state": "open", "head": {"sha": head}, "base": {"sha": pr_base}, "changed_files": 1}
+
+    def github(*args):
+        endpoint = f"repos/{repo}/pulls/104"
+        if args == (endpoint,):
+            return pr
+        if args == (f"repos/{repo}/compare/{pr_base}...{head}?per_page=1",):
+            return {"base_commit": {"sha": pr_base}, "merge_base_commit": {"sha": base}}
+        assert args == ("--paginate", "--slurp", f"{endpoint}/files?per_page=100")
+        return [[{"filename": path, "status": "added"}]]
+
+    monkeypatch.setattr(critical_review, "github", github)
+    message = f"case collision involving protected path {protected_path!r}"
+    with pytest.raises(ValueError, match=re.escape(message)):
+        critical_review.check("pull_request", {"pull_request": pr}, repo, ref, candidate)
+    state, reason = review_verdict_poster.decision(
+        repo, "main", {"number": 104, "headRefOid": head, "baseRefOid": pr_base}, "refs/heads/main", ref, candidate,
+        reviewer_input=(1003, "success"),
+    )
+    assert state == "failure" and message in reason
 
 
 def test_pull_request_review_uses_merge_base_and_binds_head(review_history, monkeypatch):
