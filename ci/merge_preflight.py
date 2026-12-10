@@ -7,8 +7,13 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ci.tier3 import CI_WORKFLOW, complete_page, require_unique_ids
+
 
 REPO = "BalootX/balootx-platform"
+COMMIT_SCREEN = f"{REPO}/.github/workflows/commit-screen.yml"
+RUN_PAGE_SIZE = 100
 SHA = re.compile(r"[0-9a-f]{40}")
 PR_SNAPSHOT = """
 query($owner: String!, $repo: String!, $pr: Int!) {
@@ -61,63 +66,67 @@ def snapshot(request, pr: int) -> tuple[str, str]:
     return sha(pull["headRefOid"]), sha(data["ref"]["target"]["oid"])
 
 
-def checkout_sha(log: str, pr: int) -> str:
-    # actions/checkout logs the checked-out object immediately after git log -1 --format=%H.
-    # Only accept it in the pinned checkout step for this PR's synthetic merge ref.
-    lines = [line.partition(" ")[2] for line in log.splitlines()]
-    checkout_steps = [i for i, line in enumerate(lines) if re.fullmatch(
-        r"##\[group\]Run actions/checkout@[0-9a-f]{40}", line,
-    )]
-    if len(checkout_steps) != 1:
-        raise Refused("ci-gate has no unique pinned checkout log")
-    start = checkout_steps[0] + 1
-    end = next((i for i in range(start, len(lines)) if lines[i].startswith("##[group]Run ")), len(lines))
-    checkout = lines[start:end]
-    ref = f"[command]/usr/bin/git checkout --progress --force refs/remotes/pull/{pr}/merge"
-    reports = [i for i, line in enumerate(checkout) if line == "[command]/usr/bin/git log -1 --format=%H"]
-    if checkout.count(ref) != 1 or len(reports) != 1 or not checkout.index(ref) < reports[0] < len(checkout) - 1:
-        raise Refused("ci-gate checkout SHA could not be proved for this PR; start fresh CI")
-    return sha(checkout[reports[0] + 1])
-
-
 def api(request, path: str, permissions: str = "actions=read", *flags: str):
     return json.loads(request(permissions, *flags, f"repos/{REPO}/{path}"))
 
 
+def tested_merge(request, pr: int, run: dict) -> str:
+    record = api(request, f"actions/runs/{run['id']}/attempts/{run['run_attempt']}")
+    identity = ("id", "run_attempt", "workflow_id", "path", "event", "head_sha", "status", "conclusion")
+    if any(record[key] != run[key] for key in identity):
+        raise Refused("GitHub workflow evidence is from a different CI run or attempt")
+
+    # Relative calls resolve to the caller's commit and carry both @SHA and the caller ref.
+    # Absolute calls retain their requested path suffix. SHA-pinned calls omit the ref.
+    # Check every call so a nested workflow cannot introduce an alternate source.
+    ref = f"refs/pull/{pr}/merge"
+    references = record["referenced_workflows"] or []
+    screen = [row for row in references if row["path"].partition("@")[0] == COMMIT_SCREEN]
+    if len(screen) != 1:
+        raise Refused("CI attempt has no unique commit-screen provenance for the PR merge ref")
+    merge = sha(screen[0]["sha"])
+    local_source = re.compile(rf"{re.escape(REPO)}/\.github/workflows/[\w.-]+@{merge}")
+    if any(
+        row.get("ref") != ref or row["sha"] != merge or not local_source.fullmatch(row["path"])
+        for row in references
+    ):
+        raise Refused("CI attempt's reusable workflow sources disagree with the PR merge ref")
+    return merge
+
+
 def tested_base(request, pr: int, head: str) -> str:
     pages = api(
-        request, f"actions/workflows/ci.yml/runs?event=pull_request&status=completed&head_sha={head}&per_page=100",
+        request, f"actions/workflows/ci.yml/runs?event=pull_request&status=completed&head_sha={head}"
+        f"&per_page={RUN_PAGE_SIZE}",
         "actions=read", "--paginate", "--slurp",
     )
-    listed_runs = [run for page in pages for run in page["workflow_runs"]]
-    if not pages or pages[0]["total_count"] != len(listed_runs):
-        raise Refused("GitHub returned an incomplete CI run list")
+    try:
+        listed_runs = complete_page(pages, "workflow_runs", page_size=RUN_PAGE_SIZE)
+        require_unique_ids(listed_runs, "CI runs")
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
     runs = [run for run in listed_runs if any(pull["number"] == pr for pull in run["pull_requests"])]
     if not runs:
         raise Refused(f"no completed pull_request ci run for PR #{pr} at {head}")
     run = max(runs, key=lambda row: row["run_number"])
     run_id, attempt = run["id"], run["run_attempt"]
-    if not all(type(value) is int and value > 0 for value in (run_id, attempt)) or (
-        run["event"], run["status"], run["head_sha"], run["conclusion"]
-    ) != ("pull_request", "completed", head, "success"):
+    if type(attempt) is not int or attempt < 1 or (
+        run["path"], run["event"], run["status"], run["head_sha"], run["conclusion"]
+    ) != (CI_WORKFLOW, "pull_request", "completed", head, "success"):
         raise Refused(f"newest completed ci run for PR #{pr} did not succeed at {head}")
 
-    response = api(request, f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
-    jobs = response["jobs"]
+    jobs = complete_page(api(request, f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"), "jobs")
+    require_unique_ids(jobs, "workflow jobs")
     gates = [job for job in jobs if job["name"] == "ci-gate"]
-    if response["total_count"] != len(jobs) or len(gates) != 1:
+    if len(gates) != 1:
         raise Refused("ci run has no unique ci-gate result")
     gate = gates[0]
-    job_id = gate["id"]
-    if type(job_id) is not int or job_id < 1 or (
+    if (
         gate["run_id"], gate["run_attempt"], gate["head_sha"], gate["status"], gate["conclusion"]
     ) != (run_id, attempt, head, "completed", "success"):
         raise Refused("ci-gate did not succeed at the exact head and run attempt")
 
-    log = request(
-        "actions=read", "--allow-escape-sequences", f"repos/{REPO}/actions/jobs/{job_id}/logs",
-    )
-    merge = checkout_sha(log, pr)
+    merge = tested_merge(request, pr, run)
     commit = api(request, f"git/commits/{merge}", "contents=read")
     parents = commit["parents"]
     if commit["sha"] != merge or len(parents) != 2 or parents[1]["sha"] != head:

@@ -81,11 +81,22 @@ def require_current_main(head: str) -> None:
         raise ValueError("protected main differs from the scheduled head")
 
 
-def complete_page(response: dict, key: str) -> list[dict]:
-    rows = response[key]
-    count = response["total_count"]
-    if not isinstance(rows, list) or type(count) is not int or count != len(rows):
-        raise ValueError(f"incomplete GitHub response for {key}")
+def complete_page(response: dict | list[dict], key: str, *, page_size: int | None = None) -> list[dict]:
+    pages = [response] if isinstance(response, dict) else response
+    error = f"incomplete GitHub response for {key}"
+    if not isinstance(pages, list) or not pages:
+        raise ValueError(error)
+    count = pages[0]["total_count"]
+    rows = []
+    for page in pages:
+        batch = page[key]
+        if not isinstance(batch, list) or type(page["total_count"]) is not int or page["total_count"] != count:
+            raise ValueError(error)
+        if page_size is not None and len(batch) != min(page_size, count - len(rows)):
+            raise ValueError(error)
+        rows.extend(batch)
+    if len(rows) != count or (page_size is not None and len(pages) != max(1, (count + page_size - 1) // page_size)):
+        raise ValueError(error)
     return rows
 
 

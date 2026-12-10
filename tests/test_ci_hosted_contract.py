@@ -4356,7 +4356,17 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
     ("run missing", "no completed pull_request ci run"),
     ("auto-merge armed", "auto-merge is armed"),
     ("auto-merge armed after first read", "auto-merge is armed"),
-    ("checkout ambiguous", "ci-gate checkout SHA could not be proved"),
+    ("PR-printed checkout block", "CI attempt has no unique commit-screen provenance"),
+    ("later step checkout block", "CI attempt has no unique commit-screen provenance"),
+    ("checkout block from older attempt", "GitHub workflow evidence is from a different CI run or attempt"),
+    ("explicit reusable ref", "CI attempt's reusable workflow sources disagree"),
+    ("explicit reusable SHA", "CI attempt's reusable workflow sources disagree"),
+    ("other reusable commit", "CI attempt's reusable workflow sources disagree"),
+    ("attempt API read failure", "GitHub evidence request failed"),
+    ("run list API read failure", "GitHub evidence request failed"),
+    ("duplicate rows", "CI runs must have positive, unique provider IDs"),
+    ("partial page", "incomplete GitHub response for workflow_runs"),
+    ("total changes between pages", "incomplete GitHub response for workflow_runs"),
     ("wrong parent", "ci-gate did not test a two-parent merge commit"),
 ])
 def test_merge_preflight_requires_current_ci_evidence(monkeypatch, capsys, case, refusal):
@@ -4366,23 +4376,53 @@ def test_merge_preflight_requires_current_ci_evidence(monkeypatch, capsys, case,
     base = "d" * 40 if case in {"base contains main", "stale base"} else main
     run = {
         "head_sha": head, "id": 42, "run_number": 11, "run_attempt": 2, "event": "pull_request",
+        "path": ".github/workflows/ci.yml", "workflow_id": 9,
         "status": "completed", "conclusion": "failure" if case == "ci failed" else "success",
         "pull_requests": [{"number": 13, "base": {"sha": "e" * 40}}],
     }
     older = dict(run, id=41, run_number=10, conclusion="success")
     runs = [older, run] if case != "run missing" else [dict(run, pull_requests=[{"number": 17}])]
+    pages = [{"total_count": len(runs), "workflow_runs": runs}]
+    if case in {"duplicate rows", "partial page", "total changes between pages"}:
+        other_runs = [dict(older, id=ident, pull_requests=[{"number": 17}]) for ident in range(100, 200)]
+        first = other_runs[:99 if case == "partial page" else 100]
+        last = [*other_runs[len(first):], run]
+        if case == "duplicate rows":
+            last[0] = dict(run, id=first[0]["id"])
+        pages = [
+            {"total_count": 101, "workflow_runs": first},
+            {"total_count": 102 if case == "total changes between pages" else 101, "workflow_runs": last},
+        ]
     gate = {
         "id": 43, "run_id": 42, "run_attempt": 1 if case == "wrong attempt" else 2,
         "head_sha": head, "name": "ci-gate", "status": "completed",
         "conclusion": "failure" if case == "gate failed" else "success",
     }
+    call_path = f"{merge_preflight.REPO}/.github/workflows/commit-screen.yml"
+    ref = "refs/pull/13/merge"
+    sources = [{"path": f"{call_path}@{merge}", "ref": ref, "sha": merge}]
+    if case in {"PR-printed checkout block", "later step checkout block"}:
+        sources = []
+    elif case == "explicit reusable ref":
+        sources[0]["path"] = f"{call_path}@{ref}"
+    elif case == "explicit reusable SHA":
+        del sources[0]["ref"]
+    elif case == "other reusable commit":
+        sources.append({
+            "path": f"{merge_preflight.REPO}/.github/workflows/viewer-seat-proof.yml@{base}",
+            "ref": ref, "sha": base,
+        })
+    attempt = dict(run, referenced_workflows=sources)
+    if case == "checkout block from older attempt":
+        attempt["run_attempt"] = 1
+
     checkout = [
         f"##[group]Run actions/checkout@{'0' * 40}",
         "[command]/usr/bin/git checkout --progress --force refs/remotes/pull/13/merge",
         "[command]/usr/bin/git log -1 --format=%H", merge,
     ]
-    if case == "checkout ambiguous":
-        checkout.extend(checkout[-2:])
+    if case == "later step checkout block":
+        checkout[:0] = ["##[group]Run repository-code", "##[endgroup]"]
     log = "\n".join(f"2026-01-01T01:00:00.1234567Z {line}" for line in checkout)
     snapshot_count = 0
 
@@ -4402,13 +4442,20 @@ def test_merge_preflight_requires_current_ci_evidence(monkeypatch, capsys, case,
                 "ref": {"target": {"oid": "f" * 40 if is_final and case == "main moved" else main}},
             }}})
         endpoint = args[-1].removeprefix(f"repos/{merge_preflight.REPO}/")
+        runs_endpoint = (
+            f"actions/workflows/ci.yml/runs?event=pull_request&status=completed&head_sha={head}&per_page=100"
+        )
         if endpoint == "actions/jobs/43/logs":
             assert "--allow-escape-sequences" in args
             return log
+        if (case, endpoint) in {
+            ("attempt API read failure", "actions/runs/42/attempts/2"),
+            ("run list API read failure", runs_endpoint),
+        }:
+            raise merge_preflight.Refused("GitHub evidence request failed")
         return json.dumps({
-            f"actions/workflows/ci.yml/runs?event=pull_request&status=completed&head_sha={head}&per_page=100": [
-                {"total_count": len(runs), "workflow_runs": [listed_run]} for listed_run in runs
-            ],
+            runs_endpoint: pages,
+            "actions/runs/42/attempts/2": attempt,
             "actions/runs/42/attempts/2/jobs?per_page=100": {"total_count": 1, "jobs": [gate]},
             f"git/commits/{merge}": {
                 "sha": merge, "parents": [{"sha": base}, {"sha": "e" * 40 if case == "wrong parent" else head}],
