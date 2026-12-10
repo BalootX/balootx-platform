@@ -2595,7 +2595,8 @@ def test_scheduled_slot_holds_unsafe_record_directory(slot_commit_job, monkeypat
         def foreign_owner_on_record_fd(fd):
             status = stat_fd(fd)
             if (status.st_dev, status.st_ino) == (directory.st_dev, directory.st_ino):
-                return SimpleNamespace(st_mode=status.st_mode, st_uid=os.geteuid() + 1)
+                return SimpleNamespace(st_dev=status.st_dev, st_ino=status.st_ino,
+                                       st_mode=status.st_mode, st_uid=os.geteuid() + 1)
             return status
 
         monkeypatch.setattr(os, "fstat", foreign_owner_on_record_fd)
@@ -2606,6 +2607,62 @@ def test_scheduled_slot_holds_unsafe_record_directory(slot_commit_job, monkeypat
         1, "UNKNOWN", "PRIVATE_SLOT_RECORD_DIRECTORY_REQUIRED", 0,
     )
     assert {path: path.read_bytes() for directory in directories for path in directory.iterdir()} == original
+
+
+@pytest.mark.parametrize(("option", "reason"), [
+    ("output", "PRIVATE_SLOT_RECORD_DIRECTORY_REQUIRED"),
+    ("slot-authority", "PRIVATE_SLOT_AUTHORITY_DIRECTORY_REQUIRED"),
+])
+@pytest.mark.parametrize("component", ["parent", "leaf"])
+def test_scheduled_slot_holds_when_directory_component_becomes_symlink(
+    slot_commit_job, tmp_path, monkeypatch, option, reason, component,
+):
+    job = slot_commit_job
+    parent = tmp_path / "slot-boundary"
+    path = parent / "private-directory"
+    parent.mkdir()
+    path.mkdir(mode=0o700)
+    replaced = parent if component == "parent" else path
+    moved = replaced.with_name("moved-directory")
+    real_open = os.open
+    swapped = False
+
+    def open_after_directory_swap(name, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is not None and name == replaced.name:
+            replaced.rename(moved)
+            replaced.symlink_to(moved, target_is_directory=True)
+            swapped = True
+        return real_open(name, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", open_after_directory_swap)
+    code, result = job.execute(**{option: path})
+    assert swapped
+    assert (code, result["outcome"], result["reason"], result["submissionAttempts"]) == (
+        1, "UNKNOWN", reason, 0,
+    )
+    original = moved / path.name if component == "parent" else moved
+    assert all(not list(directory.iterdir()) for directory in (original, job.receipt.parent, job.authority))
+
+
+@pytest.mark.parametrize("relationship", ["same", "nested-records", "nested-authority"])
+def test_scheduled_slot_holds_overlapping_private_directories(slot_commit_job, relationship):
+    job = slot_commit_job
+    output = job.receipt.parent
+    authority = job.authority
+    if relationship == "same":
+        authority = output
+    elif relationship == "nested-records":
+        output = authority / "nested"
+        output.mkdir(mode=0o700)
+    else:
+        authority = output / "nested"
+        authority.mkdir(mode=0o700)
+
+    code, result = job.execute(output=output, **{"slot-authority": authority})
+    assert (code, result["outcome"], result["reason"], result["submissionAttempts"]) == (
+        1, "UNKNOWN", "PRIVATE_SLOT_AUTHORITY_DIRECTORY_REQUIRED", 0,
+    )
+    assert not any(path.is_file() for directory in (output, authority) for path in directory.iterdir())
 
 
 def test_scheduled_slot_reuse_rejects_twelve_millisecond_step_across_fsync(slot_commit_job, monkeypatch):

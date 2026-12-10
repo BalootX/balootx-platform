@@ -252,7 +252,7 @@ python -B -m scripts.build_nightly_shadow_day \
   --slot-authority "$SLOT_AUTHORITY"
 ```
 
-Use the same two private directories across runs. Both `SLOT_RECORDS` and `SLOT_AUTHORITY` must be owned by the effective user of the preparation and acceptance commands and have mode `0700`.
+Use the same two private directories across runs. Both `SLOT_RECORDS` and `SLOT_AUTHORITY` must be owned by the effective user of the preparation and acceptance commands and have mode `0700`. They must be separate, non-nested directories outside Git checkouts. Supply paths with no symlinks or `..` components.
 
 A clip must pass at least one sealed combination for the exact slot and pass the current canonical history screen. A verified TikTok post with no explicit slot occupies the slot if its verified post time falls between the scheduled start and the deadline, exclusive of the deadline. A range that crosses either boundary leaves occupancy uncertain.
 

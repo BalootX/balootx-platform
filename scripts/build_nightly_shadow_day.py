@@ -1,7 +1,7 @@
 """Build and verify a private research-only shadow day from a nightly pick."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from hashlib import sha256
@@ -965,23 +965,33 @@ def write_slot_record(args, destination, directory, custody_path, custody, admis
     return handoff, False, verified
 
 
-def private_slot_path(path, reason):
-    require(path is not None and not path.is_symlink(), reason)
-    directory = path.resolve(strict=True)
-    require(directory.is_dir() and not any((parent / ".git").exists() for parent in (directory, *directory.parents)),
-            reason)
-    return directory
-
-
 @contextmanager
 def open_private_slot_directory(path, reason):
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        status = os.fstat(descriptor)
+    """Pin the custody directory and its ancestry without resolving symlinks."""
+    require(path is not None, reason)
+    directory_flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as opened:
+        descriptor = None
+        lineage = []
+        try:
+            components = path.absolute().parts
+            require(".." not in components, reason)
+            for index, component in enumerate(components, start=1):
+                access = os.O_RDONLY if index == len(components) else os.O_PATH
+                descriptor = os.open(component, directory_flags | access, dir_fd=descriptor)
+                opened.callback(os.close, descriptor)
+                try:
+                    os.stat(".git", dir_fd=descriptor, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise PlanError(reason)
+                status = os.fstat(descriptor)
+                lineage.append((status.st_dev, status.st_ino))
+        except OSError as error:
+            raise PlanError(reason) from error
         require(status.st_uid == os.geteuid() and S_IMODE(status.st_mode) == 0o700, reason)
-        yield descriptor, Path(f"/proc/self/fd/{descriptor}")
-    finally:
-        os.close(descriptor)
+        yield descriptor, Path(f"/proc/self/fd/{descriptor}"), lineage
 
 
 def prepared_slot_response(record, admission):
@@ -1038,25 +1048,24 @@ def run_slot(args):
         require(not args.override_deadline, "CALLER_SLOT_DEADLINE_UNSUPPORTED")
         record_directory_reason = "PRIVATE_SLOT_RECORD_DIRECTORY_REQUIRED"
         authority_reason = "PRIVATE_SLOT_AUTHORITY_DIRECTORY_REQUIRED"
-        output = private_slot_path(args.output, record_directory_reason)
-        authority = private_slot_path(args.slot_authority, authority_reason)
-        require(authority != output and authority not in output.parents and output not in authority.parents,
-                authority_reason)
-        with open_private_slot_directory(output, record_directory_reason) as (directory, record_path):
+        with (
+            open_private_slot_directory(args.output, record_directory_reason) as (directory, record_path, records),
+            open_private_slot_directory(args.slot_authority, authority_reason) as (custody, custody_path, authority),
+        ):
+            require(records[-1] not in authority and authority[-1] not in records, authority_reason)
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(custody, fcntl.LOCK_EX | fcntl.LOCK_NB)
             destination = record_path / f"{slot.replace(':', '')}.json"
-            with open_private_slot_directory(authority, authority_reason) as (custody, custody_path):
-                fcntl.flock(custody, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                admission, args.scheduled_slots = load_slot_admission(
-                    custody_path / destination.with_suffix(".admission.json").name, custody, stamp,
-                    create=received is None,
+            admission, args.scheduled_slots = load_slot_admission(
+                custody_path / destination.with_suffix(".admission.json").name, custody, stamp,
+                create=received is None,
+            )
+            if received is None:
+                record, reused, verified = write_slot_record(
+                    args, destination, directory, custody_path, custody, admission, run_id,
                 )
-                if received is None:
-                    record, reused, verified = write_slot_record(
-                        args, destination, directory, custody_path, custody, admission, run_id,
-                    )
-                else:
-                    record, reused, verified = accept_slot_response(received, destination, custody_path, admission)
+            else:
+                record, reused, verified = accept_slot_response(received, destination, custody_path, admission)
         if verified is not None:
             admission.sample(verified.utc, verified)
         if record["outcome"] == "PREPARED":
