@@ -49,7 +49,7 @@ def _launcher_created_at(process):
     return times[0].value
 
 
-def _clean_traced_launcher(process, trace_dir, root_created):
+def _stop_traced_launcher(process):
     # Keep the launcher handle open even after exit so its PID cannot be reused.
     outcome = {
         "root": "unknown",
@@ -74,9 +74,14 @@ def _clean_traced_launcher(process, trace_dir, root_created):
             outcome["root"] = "already_exited"
     except (OSError, subprocess.TimeoutExpired) as error:
         errors.append(f"launcher_cleanup:{type(error).__name__}")
+    return outcome
+
+
+def _clean_traced_descendants(process, trace_dir, root_created, outcome, checkpoint):
+    errors = outcome["errors"]
     if root_created is None:
         errors.append("launcher_identity_unavailable")
-        return outcome
+        return
 
     cleanup = r"""
 $ErrorActionPreference = 'Stop'
@@ -185,36 +190,51 @@ exit 0
         receipt = (trace_dir / "cleanup.jsonl").open("wb")
     except (OSError, ValueError) as error:
         errors.append(f"cleanup_receipt:{type(error).__name__}")
+        checkpoint()
     try:
         trace_helper = Path(__file__).resolve().parents[1] / "scripts/windows_launcher_trace.ps1"
-        result = subprocess.run(
+        # Write directly to the receipt. Popen's context manager can wait without a deadline.
+        helper = subprocess.Popen(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cleanup],
             env={**os.environ, "BALOOT_DIAGNOSTIC_LAUNCHER_PID": str(process.pid),
                  "BALOOT_DIAGNOSTIC_LAUNCHER_CREATED": str(root_created),
                  "BALOOT_DIAGNOSTIC_LAUNCHER_STOPPED": str(outcome["root"] != "unknown"),
                  "BALOOT_DIAGNOSTIC_TRACE_HELPER": str(trace_helper)},
-            stdout=receipt if receipt is not None else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
+            stdin=subprocess.DEVNULL, stdout=receipt if receipt is not None else subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
         )
-        outcome["descendantCheckExitCode"] = result.returncode
-        if result.returncode == 0:
+        try:
+            returncode = helper.wait(timeout=5)
+        except subprocess.TimeoutExpired as error:
+            outcome["descendants"] = "helper_failed"
+            errors.append(f"descendant_check:{type(error).__name__}")
+            checkpoint()
+            try:
+                helper.kill()
+                helper.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired) as stop_error:
+                errors.append(f"descendant_helper_stop:{type(stop_error).__name__}")
+            return
+        outcome["descendantCheckExitCode"] = returncode
+        if returncode == 0:
             outcome["descendants"] = "snapshot_verified"
-        elif result.returncode == 2:
+        elif returncode == 2:
             outcome["descendants"] = "snapshot_partial"
             errors.append("descendant_snapshot_partial")
         else:
             outcome["descendants"] = "helper_failed"
-            errors.append(f"descendant_check_exit:{result.returncode}")
-    except (OSError, subprocess.TimeoutExpired) as error:
+            errors.append(f"descendant_check_exit:{returncode}")
+    except OSError as error:
         outcome["descendants"] = "helper_failed"
         errors.append(f"descendant_check:{type(error).__name__}")
     finally:
+        checkpoint()
         if receipt is not None:
             try:
                 receipt.close()
             except OSError as error:
                 errors.append(f"cleanup_receipt_close:{type(error).__name__}")
-    return outcome
 
 
 def _trace_launcher(args, env, trace_dir, *, fixture=None):
@@ -279,17 +299,37 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
             "launcherPid": process.pid,
             "launcherCreated": None,
         }
+
+        def write_parent():
+            try:
+                atomic_write_text(trace_dir / "parent.json", json.dumps(observed) + "\n", fsync=True)
+            except (OSError, ValueError) as error:
+                detail = f"Diagnostic parent receipt unavailable: {type(error).__name__}"
+                if failure is not None:
+                    failure.add_note(detail)
+                else:
+                    print(detail, file=sys.stderr)
+
+        def capture_parent_observations():
+            with process.observation_lock:
+                observed["exitObservation"] = process.exit_observation
+                observed["pipeEof"] = process.pipe_eof.copy()
+                observed["pipeErrors"] = process.pipe_errors.copy()
+                observed["capturedAt"] = monotonic()
+
+        cleanup = {}
+        if fixture:
+            observed["fixture"] = trace_dir.name
+            observed["cleanup"] = cleanup
+        capture_parent_observations()
+        write_parent()
         try:
             observed["sampleStarted"] = monotonic()
             observed["sampleExitCode"] = process.poll()
             observed["sampleFinished"] = monotonic()
         except OSError as error:
             observed["sampleError"] = type(error).__name__
-        with process.observation_lock:
-            observed["exitObservation"] = process.exit_observation
-            observed["pipeEof"] = process.pipe_eof.copy()
-            observed["pipeErrors"] = process.pipe_errors.copy()
-            observed["capturedAt"] = monotonic()
+        capture_parent_observations()
         deadline = observed["deadline"]
         exit_observation = observed["exitObservation"] or {}
         valid_observer = "code" in exit_observation
@@ -308,28 +348,14 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
                 exit_timing = "exit_first_observed_after_deadline"
         observed["exitTiming"] = exit_timing
 
-        def write_parent():
-            try:
-                atomic_write_text(trace_dir / "parent.json", json.dumps(observed) + "\n", fsync=True)
-            except (OSError, ValueError) as error:
-                detail = f"Diagnostic parent receipt unavailable: {type(error).__name__}"
-                if failure is not None:
-                    failure.add_note(detail)
-                else:
-                    print(detail, file=sys.stderr)
-
-        cleanup = {}
-
         def record_termination(succeeded):
             cleanup["terminationSucceeded"] = succeeded
             write_parent()
 
         try:
-            if fixture:
-                observed["fixture"] = trace_dir.name
-                observed["cleanup"] = cleanup
-                if observed["timedOut"]:
-                    cleanup.update(fixture.snapshot())
+            write_parent()
+            if fixture and observed["timedOut"]:
+                cleanup.update(fixture.snapshot())
         except BaseException as error:
             cleanup["snapshotStatus"] = "error"
             cleanup["snapshotError"] = type(error).__name__
@@ -347,15 +373,21 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
                     cleanup["finishedAt"] = monotonic()
                     if cleanup.get("snapshotStatus") == "completed":
                         fixture.label_member_roles(cleanup, trace_dir)
-                # The process handle still carries its creation time after fixture cleanup.
+                elif failure is not None:
+                    cleanup = _stop_traced_launcher(process)
+                    observed["cleanup"] = cleanup
+                    write_parent()
+                # The original process handle still carries its creation time after cleanup.
                 try:
                     observed["launcherCreated"] = _launcher_created_at(process)
                 except OSError as error:
                     observed["launcherIdentityError"] = type(error).__name__
                 if failure is not None or fixture:
                     if not fixture:
-                        cleanup = _clean_traced_launcher(process, trace_dir, observed["launcherCreated"])
-                        observed["cleanup"] = cleanup
+                        write_parent()
+                        _clean_traced_descendants(
+                            process, trace_dir, observed["launcherCreated"], cleanup, write_parent,
+                        )
                     with process.observation_lock:
                         observed["afterCleanupPipeEof"] = process.pipe_eof.copy()
                         observed["afterCleanupPipeErrors"] = process.pipe_errors.copy()
