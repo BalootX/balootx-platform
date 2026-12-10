@@ -30,11 +30,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  # Keep one group per PR and a unique group for every other run.
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name != 'pull_request' && github.run_id || 'pr' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 env:
   PIP_RETRIES: '2'
   PIP_TIMEOUT: '30'
@@ -43,14 +38,14 @@ env:
   CMAKE_BUILD_PARALLEL_LEVEL: '4'
   PYTHONPATH: src
 
-# Keep four slot positions for protected main and merge groups.
+# Keep PR gating queues specific to the current attempt and share the numbered producer slots.
 jobs:
   plan:
     if: ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
     # Keep planning outside the numbered producer queues.
     concurrency:
-      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}plan
+      group: ${{ github.event_name == 'pull_request' && format('pr-{0}-{1}-', github.run_id, github.run_attempt) || '' }}balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}plan
       queue: max
     timeout-minutes: 5
     outputs:
@@ -64,6 +59,33 @@ jobs:
       hosted-group-prefix: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}
       hosted-job-slots: ${{ steps.plan.outputs.hosted-job-slots }}
     steps:
+      - &current-pr-head
+        id: current-pr-head
+        name: Require the current pull request head
+        if: github.event_name == 'pull_request'
+        shell: python -I {0}
+        working-directory: .
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          import os
+          import re
+          import subprocess
+
+          number, head = os.environ['PR_NUMBER'], os.environ['PR_HEAD']
+          if not re.fullmatch(r'[1-9][0-9]*', number) or not re.fullmatch(r'[0-9a-f]{40}', head):
+              raise SystemExit('The pull request event identity is invalid.')
+          ref = f'refs/pull/{number}/head'
+          repository = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}.git"
+          try:
+              live = subprocess.run(['git', 'ls-remote', '--exit-code', '--refs', repository, ref],
+                                    check=True, capture_output=True, text=True, timeout=10).stdout
+          except (OSError, subprocess.SubprocessError):
+              raise SystemExit('The current pull request head could not be verified.') from None
+          if live != f'{head}\t{ref}\n':
+              raise SystemExit('A newer pull request revision superseded this run.')
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
@@ -72,7 +94,7 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          # Standing PR budget is 5. Restore it when pending PR jobs stay under 20 for 2 h or by 2026-12-11T10:00Z.
+          # Standing shared PR budget is 5. Restore it when pending PR jobs stay under 20 for 2 h or by 2026-12-11T10:00Z.
           # Restore it immediately if the release-cut CI queues.
           PR_HOSTED_SLOT_COUNT: '10'
         run: python3 -P scripts/ci_scope.py plan
@@ -81,7 +103,7 @@ jobs:
     if: ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
     concurrency: &hosted-gate
-      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}gate
+      group: ${{ github.event_name == 'pull_request' && format('pr-{0}-{1}-', github.run_id, github.run_attempt) || '' }}balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}gate
       queue: max
     timeout-minutes: 8
     outputs:
@@ -139,6 +161,7 @@ jobs:
       queue: max
     timeout-minutes: 5
     steps:
+      - *current-pr-head
       - *checkout
       - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
@@ -156,6 +179,7 @@ jobs:
       queue: max
     timeout-minutes: 10
     steps:
+      - *current-pr-head
       - *checkout
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -175,6 +199,7 @@ jobs:
       queue: max
     timeout-minutes: 3
     steps:
+      - *current-pr-head
       - *checkout
       - run: docker build --progress=plain --target docker-constraints .
 
@@ -198,6 +223,7 @@ jobs:
           - 5432/tcp
         options: --health-cmd "pg_isready -U baloot_test -d baloot_test" --health-interval 2s --health-timeout 3s --health-retries 10
     steps:
+      - *current-pr-head
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
@@ -243,6 +269,7 @@ jobs:
       queue: max
     timeout-minutes: 5
     steps:
+      - *current-pr-head
       - *checkout
       - *py313
       - run: python -m pip install -c requirements-docker.txt '.[dev,postgres]'
@@ -279,6 +306,7 @@ jobs:
       run:
         working-directory: src/baloot_platform/service/foundry_dashboard
     steps:
+      - *current-pr-head
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
@@ -340,7 +368,7 @@ jobs:
         run: npm run test:research -- --reporter=default --reporter=junit --outputFile.junit="$RUNNER_TEMP/foundry-vitest.xml"
       - name: Check localization usage and stage a repair on drift
         id: localization-usage
-        if: ${{ !cancelled() && steps.foundry-install.outcome == 'success' }}
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') && steps.foundry-install.outcome == 'success' }}
         working-directory: .
         shell: bash
         run: |
@@ -357,21 +385,21 @@ jobs:
           fi
           exit "$status"
       - name: Retain localization usage repair on drift
-        if: ${{ !cancelled() && steps.localization-usage.outputs.repair-staged == 'true' }}
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') && steps.localization-usage.outputs.repair-staged == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: localization-usage-candidate-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/localization-usage-candidate/
           if-no-files-found: error
           retention-days: 7
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') }}
         name: Build Foundry from the locked sources
         id: foundry-build
         env:
           BALOOT_STAGE_OPENAPI_REPAIR: ${{ steps.foundry-install.outcome == 'success' && '1' || '0' }}
         run: npm run build -- --outDir "$RUNNER_TEMP/foundry-dashboard"
       - name: Retain generated Foundry OpenAPI repair on drift
-        if: ${{ !cancelled() && steps.foundry-build.outcome == 'failure' && steps.foundry-build.outputs.openapi-repair-path != '' }}
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') && steps.foundry-build.outcome == 'failure' && steps.foundry-build.outputs.openapi-repair-path != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: foundry-openapi-repair-${{ github.sha }}-${{ github.run_attempt }}
@@ -379,7 +407,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Verify served Foundry bundle parity
-        if: ${{ !cancelled() && steps.foundry-build.outcome == 'success' }}
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') && steps.foundry-build.outcome == 'success' }}
         id: foundry-parity
         run: |
           fresh="$RUNNER_TEMP/foundry-dashboard"
@@ -388,7 +416,7 @@ jobs:
           diff -qr --no-dereference -- "$fresh" "$committed"
           diff -qr --no-dereference -- "$fresh" "$installed"
       - name: Retain replacement bundle on pull request parity failure
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.foundry-parity.outcome == 'failure' }}
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') && github.event_name == 'pull_request' && steps.foundry-parity.outcome == 'failure' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: foundry-bundle-candidate
@@ -396,13 +424,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Identify the locked Playwright runtime
-        if: ${{ !cancelled() && steps.foundry-parity.outcome == 'success' }}
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') && steps.foundry-parity.outcome == 'success' }}
         id: playwright-runtime
         run: |
           version=$(node -p "require('./package-lock.json').packages['node_modules/playwright'].version")
           echo "key=$RUNNER_OS-$RUNNER_ARCH-${ImageVersion:?}-playwright-chromium-v2-$version" >> "$GITHUB_OUTPUT"
           echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/playwright-browsers" >> "$GITHUB_ENV"
-      - if: ${{ !cancelled() && steps.playwright-runtime.outcome == 'success' }}
+      - if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') && steps.playwright-runtime.outcome == 'success' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: playwright-cache
         with: &playwright-cache
@@ -412,7 +440,7 @@ jobs:
             ${{ runner.temp }}/playwright-debs/inventory.json
           key: ${{ steps.playwright-runtime.outputs.key }}
       - name: Install locked Playwright Chromium
-        if: ${{ !cancelled() && steps.playwright-cache.outcome == 'success' }}
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') && steps.playwright-cache.outcome == 'success' }}
         id: playwright-install
         shell: bash
         env:
@@ -445,11 +473,11 @@ jobs:
         with: *playwright-cache
       - name: Stage the PR base stylesheet for audit screenshots
         id: foundry-audit-base-css
-        if: ${{ !cancelled() && steps.playwright-install.outcome == 'success' && github.event_name == 'pull_request' }}
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') && steps.playwright-install.outcome == 'success' && github.event_name == 'pull_request' }}
         run: git show HEAD^1:src/baloot_platform/service/foundry_dashboard/src/styles.css > "$RUNNER_TEMP/foundry-audit-base.css"
       - name: Run Foundry Playwright suite
         if: >-
-          ${{ !cancelled() && steps.playwright-install.outcome == 'success' &&
+          ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') && steps.playwright-install.outcome == 'success' &&
               (github.event_name != 'pull_request' || steps.foundry-audit-base-css.outcome == 'success') }}
         id: foundry-playwright
         run: npm run test:operator-e2e -- --reporter=list,junit
@@ -470,7 +498,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Upload Foundry test receipts
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: foundry-test-receipts
@@ -482,7 +510,7 @@ jobs:
             ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && job.status == 'success' && format('{0}/**/*.png', steps.playwright-output.outputs.path) || '' }}
           if-no-files-found: error
       - name: Upload Foundry Playwright failure diagnostics
-        if: ${{ !cancelled() && steps.foundry-playwright.outcome == 'failure' }}
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') && steps.foundry-playwright.outcome == 'failure' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: foundry-playwright-failure-diagnostics
@@ -499,6 +527,7 @@ jobs:
       queue: max
     timeout-minutes: 8
     steps:
+      - *current-pr-head
       - *checkout
       - *node
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -534,6 +563,7 @@ jobs:
       matrix:
         python: &full-python ${{ fromJSON(github.event_name == 'pull_request' && '["3.13"]' || '["3.12","3.13"]') }}
     steps:
+      - *current-pr-head
       - *checkout
       - &matrix-python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -576,6 +606,7 @@ jobs:
       queue: max
     timeout-minutes: 6
     steps:
+      - *current-pr-head
       - *checkout
       - id: ffmpeg-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -621,6 +652,7 @@ jobs:
       queue: max
     timeout-minutes: 10
     steps:
+      - *current-pr-head
       - *checkout
       - name: Fingerprint the native toolchain
         id: toolchain
@@ -663,6 +695,7 @@ jobs:
           - sanitizer: undefined
             extra: -fno-sanitize-recover=all
     steps:
+      - *current-pr-head
       - *checkout
       - *py313
       - env:
@@ -696,6 +729,7 @@ jobs:
       queue: max
     timeout-minutes: 10
     steps:
+      - *current-pr-head
       - *checkout
       - *py313
       - run: python -m pip install '.[dev,grpc,security]'
@@ -722,7 +756,7 @@ jobs:
           $nodes = @(($env:WINDOWS_PYTEST_NODES -split '\r?\n').Where({ $_ }))
           python -m scripts.run_required_pytest @nodes
       - name: Verify inherited Windows CPU limits through the capped launcher
-        if: '!cancelled() && steps.cpu-fixture.outcome == ''success'''
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') && steps.cpu-fixture.outcome == 'success' }}
         shell: powershell
         env:
           CAPPED_PYTEST_NODE: tests/test_local_cpu_launcher.py::test_current_capped_process_has_verified_inherited_limits
@@ -757,6 +791,7 @@ jobs:
           --health-timeout 3s
           --health-retries 15
     steps: &python-shard
+      - *current-pr-head
       - &pytest-job-deadline
         name: Set pytest deadline before setup
         shell: bash
@@ -829,7 +864,7 @@ jobs:
           python -P scripts/generate_openapi.py
           git diff --exit-code -- api/openapi.json
       - name: Verify OIDC migration on PostgreSQL
-        if: ${{ !cancelled() && github.job == 'python-fast-run' && matrix.python == '3.13' && matrix.shard == 1 }}
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') && github.job == 'python-fast-run' && matrix.python == '3.13' && matrix.shard == 1 }}
         env:
           BALOOT_TEST_OIDC_POSTGRES_DSN: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/oidc_ci
           BALOOT_TEST_OIDC_LEGACY_REF: 8424ad4302911f7d3d0a193640cae38368c460f1
@@ -854,7 +889,7 @@ jobs:
             'tests/oidc_postgres_integration.py::test_oidc_migration_replay_is_atomic_and_preserves_data[corrected-pre-receipt]' \
             tests/oidc_postgres_integration.py::test_oidc_issuer_transition_on_postgres
       - name: Run isolated Python shard
-        if: '!cancelled()'
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') }}
         env:
           SHARD: ${{ matrix.shard }}
           REPORT_CODE_COVERAGE: ${{ github.job == 'python-fast-run' && matrix.python == '3.13' && matrix.shard == 2 }}
@@ -870,7 +905,7 @@ jobs:
             *) exit 1 ;;
           esac
       - name: Record final fast shard status
-        if: '!cancelled() && github.job == ''python-fast-run'''
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') && github.job == 'python-fast-run' }}
         env:
           FAST_RESULT: ${{ job.status }}
           FAST_PYTHON: ${{ matrix.python }}
@@ -888,7 +923,7 @@ jobs:
           }), encoding='utf-8')
           PY
       - name: Upload Python shard receipts and logs
-        if: '!cancelled()'
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ github.job }}-${{ matrix.python }}-${{ matrix.shard }}
@@ -909,6 +944,7 @@ jobs:
       matrix:
         python: ['3.12', '3.13']
     steps:
+      - *current-pr-head
       - *pytest-job-deadline
       - *checkout
       - *matrix-python
@@ -934,7 +970,7 @@ jobs:
           from scripts.run_isolated_pytest import run
           raise SystemExit(run(json.loads(os.environ["AFFECTED_TESTS"]), Path(os.environ["RUNNER_TEMP"], "affected")))
           PY
-      - if: '!cancelled()'
+      - if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-affected-results-${{ matrix.python }}
@@ -984,6 +1020,7 @@ jobs:
       queue: max
     timeout-minutes: 8
     steps:
+      - *current-pr-head
       - *checkout
       - *merge-group-base
       - *py313
@@ -1003,6 +1040,7 @@ jobs:
       queue: max
     timeout-minutes: 10
     steps:
+      - *current-pr-head
       - *checkout
       - *py313
       - *ffmpeg-download
@@ -1041,6 +1079,7 @@ jobs:
       run:
         working-directory: src/baloot_platform/video/remotion
     steps:
+      - *current-pr-head
       - *checkout
       - *node
       - *remotion-restore
@@ -1059,6 +1098,7 @@ jobs:
       queue: max
     timeout-minutes: 20
     steps:
+      - *current-pr-head
       - *checkout
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: video-worker-build-cache
@@ -1209,6 +1249,7 @@ jobs:
       BALOOT_RENDER_TIMEOUT_SECONDS: '1200'
       OMP_NUM_THREADS: '4'
     steps:
+      - *current-pr-head
       - *checkout
       - *py313
       - *node
@@ -1290,7 +1331,7 @@ jobs:
           cd src/baloot_platform/video/remotion
           node tests/transition-layout.integration.mjs "$bundle" "$RUNNER_TEMP/media-stage-logs/transition-layout"
       - name: Record render stage status
-        if: always()
+        if: ${{ always() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') }}
         timeout-minutes: 1
         working-directory: .
         shell: python
@@ -1376,7 +1417,7 @@ jobs:
           if errors:
               raise SystemExit("\n".join(errors))
       - name: Retain render stage diagnostics
-        if: always()
+        if: ${{ always() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: media-stage-logs-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
@@ -1395,6 +1436,7 @@ jobs:
     env:
       SOURCE_DATE_EPOCH: '315532800'
     steps:
+      - *current-pr-head
       - *checkout
       - *py313
       - *ffmpeg-download
@@ -1591,6 +1633,11 @@ jobs:
         env:
           CI_RESULTS: ${{ toJSON(needs) }}
         run: python3 -P scripts/ci_scope.py gate
+      - name: Reject a cancelled pull request run
+        if: ${{ github.event_name == 'pull_request' && cancelled() }}
+        run: |
+          echo '::error::The pull request CI run was cancelled.'
+          exit 1
       - name: Retain the nightly rollup
         if: ${{ !cancelled() && github.event_name == 'schedule' && steps.validate-results.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

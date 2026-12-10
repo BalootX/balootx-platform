@@ -235,7 +235,10 @@ def test_ci_shards_receive_builds_and_required_node_dependencies(root: Path) -> 
     assert diagnostics["with"]["path"] == output_dir
     assert diagnostics["with"]["if-no-files-found"] == "ignore"
     assert diagnostics["with"]["retention-days"] == 7
-    assert diagnostics["if"] == f"${{{{ !cancelled() && steps.{e2e['id']}.outcome == 'failure' }}}}"
+    assert diagnostics["if"] == (
+        "${{ !cancelled() && (github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success')"
+        f" && steps.{e2e['id']}.outcome == 'failure' }}}}"
+    )
     assert installs <= {step.get("working-directory") for step in foundry
                         if step.get("run", "").startswith("npm ci ")}
     assert jobs["media-render"]["strategy"]["matrix"]["shard"] == ["flagship", "decision", "companion", "parity"]

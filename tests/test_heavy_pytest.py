@@ -301,12 +301,13 @@ def test_full_workflow_requires_coverage_for_all_matrices(root):
         assert jobs[name]["strategy"]["fail-fast"] is False
         assert any("--workers 4" in step.get("run", "") for step in jobs[name]["steps"])
     assert jobs["python-coverage"]["needs"] == ["plan", "python-fast-run", "python-backend-run", "python-heavy"]
-    base_step = jobs["python-fast-run"]["steps"][2]
+    base_step = next(step for step in jobs["python-fast-run"]["steps"]
+                     if step.get("name") == "Fetch the trusted merge-group base if missing")
     assert base_step["if"] == "github.event_name == 'merge_group'"
     assert base_step["env"] == {"MERGE_GROUP_BASE": "${{ github.event.merge_group.base_sha }}"}
     assert 'git fetch --no-tags --depth=1 origin "$MERGE_GROUP_BASE"' in base_step["run"]
-    assert all(jobs[name]["steps"][2] is base_step for name in ("python-backend-run", "python-heavy"))
-    assert jobs["python-coverage"]["steps"][1] is base_step
+    for name in ("python-backend-run", "python-heavy", "python-coverage"):
+        assert any(step is base_step for step in jobs[name]["steps"]), name
     assert jobs["python-coverage"]["steps"][-1]["run"].startswith("python -P scripts/ci_scope.py coverage ")
 
 

@@ -25,7 +25,7 @@ Use the next exact-head run to recalculate this table. Compare job durations, qu
 
 Report scoped PR timings by change type. A docs-only run exercises the smoke path, while SDK and Foundry runs exercise their named producers and the Python 3.12 and 3.13 affected-test jobs. Record the full fallback separately because workflow changes select it.
 
-Each PR has one CI concurrency group. A new run for that PR supersedes the previous run. Main pushes, workflow dispatches and merge-group runs each use a distinct run-ID group with cancellation disabled. Track cancelled runs and their runner minutes separately from completed PR gate timings.
+Track cancelled and superseded PR runs and their runner minutes separately from completed current-head gate timings. [CI routing contract](../DELIVERY.md#current-checks)
 
 CI builds the committed Dockerfile's full `video-worker` target on main pushes and on PRs that change worker inputs, including Foundry UI changes copied with `src`. It verifies that the built image's recorded SHA-256 and installed Remotion production dependencies match the checkout's lockfile. Main pushes populate the BuildKit cache, and PRs can restore it.
 
@@ -37,15 +37,15 @@ For the main merge queue, GitHub requests checks on the temporary merge-group re
 
 On 2026-12-08 at 09:57 UTC the Actions API listed 44 pending standalone screens and 10 pending PR screens routed to the same group as the PR `plan` job. The oldest of the pending standalone screens had waited 1h 44m since job creation. [Oldest screen](https://github.com/BalootX/balootx-platform/actions/runs/48017510270/job/147310074974)
 
-The screening workflow gives topic pushes, PRs, main pushes and merge groups separate concurrency keys on the same shared GitHub-hosted runners. Each queue allows one active screen and up to 100 waiting jobs. As before, GitHub cancels new arrivals when their queue is full. Topic pushes can fill their own queue only. Check the standalone workflow's cancelled runs on the affected push SHA for screens that did not run. `ci-gate` fails if a required screen is cancelled. Earlier runs keep their original group until they finish. [Screening workflow](../.github/workflows/commit-screen.yml) · [GitHub queue limits](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+Topic pushes, main pushes and merge groups each have a screening queue on GitHub-hosted runners. Each PR attempt has its own screening key. A shared queue allows one active screen and up to 100 waiting jobs. GitHub cancels new arrivals when the queue is full. Check the standalone workflow's cancelled runs on the affected push SHA for screens that did not run. `ci-gate` fails if a required screen is cancelled. Earlier runs keep their original group until they finish. [Screening workflow](../.github/workflows/commit-screen.yml) · [GitHub queue limits](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
 
 ## PR hosted job slots
 
-The standing PR heavy-pool size is five, temporarily raised to ten. Set `PR_HOSTED_SLOT_COUNT` back to five when pending PR jobs stay under 20 for 2 h, by 2026-12-11T10:00Z at the latest, or immediately if the release-cut CI queues. Main-push and merge-group jobs each use four producer keys. Other CI events share the first four standard producer keys with PR jobs. [Configured workflow](../.github/workflows/ci.yml)
+All PRs share one numbered producer pool. Scheduled and diagnostic CI share its first four keys. Superseded runs from any PR can fill one slot's queue of 100 waiting jobs. A cancelled current-head producer makes `ci-gate` fail. Once the queue has room, rerun CI for the current head. Main pushes and merge groups each use four separate producer keys. [Configured workflow](../.github/workflows/ci.yml) · [CI routing and overflow recovery](../DELIVERY.md#current-checks)
 
 ## CI gating queues
 
-Each of the standard, main-push and merge-group families has one `plan` key and one key shared by `preflight` and `ci-gate`. Each key allows one active job, adding up to six concurrent runner jobs. With ten PR producer slots the repository-controlled ceiling is 30 jobs (18 producer slots, six gating keys, four screening keys and two main fast guard jobs), or 35 with one five-job managed CodeQL run. The shared 180-job enterprise ceiling also covers other repositories and workflows, so GitHub may still delay pickup. [Shared hosted capacity](https://github.com/WasalX/wasalx-platform/issues/952#issuecomment-7407846644) · [Managed CodeQL sample](https://github.com/BalootX/balootx-platform/actions/runs/48035661902)
+The [CI routing contract](../DELIVERY.md#current-checks) reserves keys for planning and gating. The shared 180-job enterprise ceiling also covers other repositories and workflows, so GitHub may delay runner pickup during overlapping runs. [Shared hosted capacity](https://github.com/WasalX/wasalx-platform/issues/952#issuecomment-7407846644) · [Managed CodeQL sample](https://github.com/BalootX/balootx-platform/actions/runs/48035661902)
 
 | Sample | PR `plan` time from creation to runner pickup |
 | --- | --- |
