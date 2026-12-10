@@ -47,15 +47,24 @@ def _fixture(
     tracked.write_text("frozen\n", encoding="utf-8", newline="\n")
     test_file = "tests/test_repository_structure.py"
     node = f"{test_file}::test_pass"
-    nodes = sorted({node} | verify_archive.SOURCE_ONLY_NODES | {
-        f"{path}::test_source_only" for path in verify_archive.SOURCE_ONLY_FILES
-    })
-    test_paths = [root / path for path in sorted(verify_archive.SOURCE_ONLY_FILES | {
+    checkout_file = "tests/test_checkout_module.py"
+    checkout_node = f"{test_file}::test_needs_checkout"
+    nodes = sorted([node, checkout_node, f"{checkout_file}::test_only"])
+    test_paths = [root / path for path in sorted({
+        checkout_file,
         test_file, verify_archive.PYTEST_CONFIG, "ci/expected-pytest-skips.txt",
     })]
     for path in test_paths:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("", encoding="utf-8")
+    (root / test_file).write_text(
+        "import pytest\ndef test_pass(): pass\n@pytest.mark.requires_git_checkout\ndef test_needs_checkout(): pass\n",
+        encoding="utf-8",
+    )
+    (root / checkout_file).write_text(
+        "import pytest\npytestmark = pytest.mark.requires_git_checkout\ndef test_only(): pass\n",
+        encoding="utf-8",
+    )
     subprocess.run(["git", "add", "."], cwd=root, check=True)
     subprocess.run(
         [
@@ -281,7 +290,7 @@ def _fixture(
                             "exitstatus": 0,
                             "collected": [node],
                             "collectionIssues": [],
-                            "deselected": sorted(verify_archive.SOURCE_ONLY_NODES),
+                            "deselected": [checkout_node],
                             "reports": {node: [
                                 {"phase": phase, "outcome": "passed", "xfail": False}
                                 for phase in ("setup", "call", "teardown")

@@ -4,15 +4,37 @@ from html import escape
 import os
 from pathlib import Path
 
+import _pytest
 import pytest
 
 from ci import flaky_quarantine
+from ci.quarantine_protection import CriticalCoverage, EXECUTION_HOOKS
 
 _ENTRIES = pytest.StashKey[dict]()
 _SELECTED = pytest.StashKey[set[str]]()
 _CALLS = pytest.StashKey[set[str]]()
 _SKIPPED = pytest.StashKey[set[str]]()
 _SOURCE = pytest.StashKey[str | None]()
+_BUILTIN_PYTEST = Path(_pytest.__file__).resolve().parent
+
+
+def _protected_hook(item, coverage):
+    # Use the item's actual hook registrations, including conftest plugins and entry points.
+    for name in sorted(EXECUTION_HOOKS):
+        hooks = item.config.hook if name == "pytest_runtest_protocol" else item.ihook
+        for implementation in getattr(hooks, name).get_hookimpls():
+            code = getattr(implementation.function, "__code__", None)
+            if code is None:
+                return name
+            file = Path(code.co_filename).resolve()
+            if file.is_relative_to(_BUILTIN_PYTEST):
+                continue
+            if (
+                not file.is_relative_to(coverage.checkout)
+                or coverage.protects(file.relative_to(coverage.checkout).as_posix())
+            ):
+                return name
+    return None
 
 
 def pytest_configure(config):
@@ -44,6 +66,7 @@ def pytest_collection_modifyitems(session, config, items):
             required.add(node)
     if missing := required - selected:
         raise pytest.UsageError(f"{flaky_quarantine.POLICY} nodes were not collected or were deselected: {', '.join(sorted(missing))}")
+    coverage = CriticalCoverage(config.rootpath, flaky_quarantine._critical_sources(config.rootpath))
     for item in initial_items:
         if item.nodeid not in entries:
             continue
@@ -52,6 +75,8 @@ def pytest_collection_modifyitems(session, config, items):
         if (item.get_closest_marker("usefixtures")
                 or flaky_quarantine.has_unclassified_fixtures(item.path, getattr(item, "fixturenames", []))):
             raise pytest.UsageError(f"{flaky_quarantine.POLICY} has an unclassified fixture context: {item.nodeid}")
+        if hook := _protected_hook(item, coverage):
+            raise pytest.UsageError(f"{flaky_quarantine.POLICY} has a protected or unclassified {hook} hook: {item.nodeid}")
         if not any(mark.name == flaky_quarantine.ELIGIBLE_MARKER for mark in item.own_markers):
             raise pytest.UsageError(f"{flaky_quarantine.POLICY} test does not declare quarantine eligibility: {item.nodeid}")
     config.stash[_SELECTED] = required

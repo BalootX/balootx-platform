@@ -112,6 +112,7 @@ def test_npm_lockfiles_keep_security_fixes(root, package_dir, dependency, first_
     )
 
 
+@pytest.mark.requires_git_checkout
 def test_runtime_and_build_directories_are_not_tracked(root: Path) -> None:
     tracked = subprocess.run(
         ["git", "ls-files"],
@@ -131,6 +132,7 @@ def test_runtime_and_build_directories_are_not_tracked(root: Path) -> None:
     assert not [path for path in tracked if path.startswith(forbidden)]
 
 
+@pytest.mark.requires_git_checkout
 def test_workspace_root_is_the_repository_root(root: Path) -> None:
     git_root = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
@@ -144,6 +146,7 @@ def test_workspace_root_is_the_repository_root(root: Path) -> None:
     assert not (root / "deliveries").exists()
 
 
+@pytest.mark.requires_git_checkout
 def test_localization_history_receipt_copies_are_marked_generated(root: Path) -> None:
     receipt = "54c66cf722210dbbc72ff2c552597c4f2c039419be7165f0be41c099ab23a582.json"
     generated = f"generated/localization-history/{receipt}"

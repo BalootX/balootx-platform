@@ -66,6 +66,7 @@ markers = [
   "quarantine_protected: test enforces a rule that must always block CI",
   "quarantine_eligible: test has been classified as eligible for quarantine",
   "requires_private_inputs: optional historical comparison with approved host inputs",
+  "requires_git_checkout: requires Git metadata for the project checkout",
 ]
 
 [tool.setuptools.package-data]

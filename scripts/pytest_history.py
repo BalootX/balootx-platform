@@ -1,4 +1,4 @@
-"""Select the optional historical comparisons when approved inputs are on the host."""
+"""Select pytest cases when the verifier has their required inputs."""
 
 import ast
 import os
@@ -10,12 +10,46 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 QUARANTINE_FLAG = "BALOOT_CI_FLAKY_QUARANTINE"
 ARCHIVE_VERIFICATION_FLAG = "BALOOT_VERIFY_ARCHIVE"
-SOURCE_ONLY_FILES = {"tests/test_performance_evidence.py", "tests/test_security_report.py"}
-SOURCE_ONLY_NODES = {
-    "tests/test_repository_structure.py::test_localization_history_receipt_copies_are_marked_generated",
-    "tests/test_repository_structure.py::test_runtime_and_build_directories_are_not_tracked",
-    "tests/test_repository_structure.py::test_workspace_root_is_the_repository_root",
-}
+GIT_CHECKOUT_MARK = "requires_git_checkout"
+WITHOUT_GIT_CHECKOUT = f"not {GIT_CHECKOUT_MARK}"
+
+
+def repository_test_files(root: Path) -> set[str]:
+    return {path.relative_to(root).as_posix() for path in (root / "tests").glob("test_*.py")}
+
+
+def _requires_git(mark: ast.AST) -> bool:
+    if isinstance(mark, (ast.List, ast.Tuple)):
+        return any(_requires_git(item) for item in mark.elts)
+    if isinstance(mark, ast.Call):
+        mark = mark.func
+    return ast.unparse(mark) == f"pytest.mark.{GIT_CHECKOUT_MARK}"
+
+
+def git_checkout_tests(root: Path, files: set[str]) -> tuple[set[str], set[str]]:
+    """Read module and test markers without importing tests in a Git-free checkout."""
+    checkout_files, checkout_nodes = set(), set()
+    for file in sorted(files):
+        source = (root / file).read_bytes()
+        if GIT_CHECKOUT_MARK.encode("ascii") not in source:
+            continue
+        statements = ast.parse(source, filename=file).body
+        if any(
+            isinstance(statement, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in statement.targets)
+            and _requires_git(statement.value)
+            for statement in statements
+        ):
+            checkout_files.add(file)
+            continue
+        for statement in statements:
+            if (
+                isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and statement.name.startswith("test_")
+                and any(_requires_git(mark) for mark in statement.decorator_list)
+            ):
+                checkout_nodes.add(f"{file}::{statement.name}")
+    return checkout_files, checkout_nodes
 
 
 def history_hold(variable: str, *, host_inputs: bool) -> str | None:
@@ -54,12 +88,12 @@ def historical_holds(root: Path, files: set[str], *, host_inputs: bool = False) 
 
 if __name__ == "__main__":
     argv = sys.argv[1:]
+    files = repository_test_files(ROOT)
     source_only = []
     if argv and argv[0] == "--no-git":
         argv = argv[1:]
-        source_only = [*(f"--ignore={file}" for file in sorted(SOURCE_ONLY_FILES)),
-                       *(f"--deselect={node}" for node in sorted(SOURCE_ONLY_NODES))]
-    files = {path.relative_to(ROOT).as_posix() for path in (ROOT / "tests").glob("test_*.py")}
+        checkout_files, _ = git_checkout_tests(ROOT, files)
+        source_only = ["-m", WITHOUT_GIT_CHECKOUT, *(f"--ignore={file}" for file in sorted(checkout_files))]
     holds = historical_holds(ROOT, files)
     for node, reason in holds.items():
         print(f"HOLD {node}: {reason}", flush=True)

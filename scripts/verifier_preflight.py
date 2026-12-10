@@ -18,16 +18,19 @@ from baloot_platform.config import build_bundle
 from baloot_platform.service.container import build_container
 from baloot_platform.version import __version__
 try:
-    from scripts.pytest_history import SOURCE_ONLY_FILES, SOURCE_ONLY_NODES, blocking_test_environment, historical_holds
+    from scripts.pytest_history import (
+        WITHOUT_GIT_CHECKOUT, blocking_test_environment, git_checkout_tests, historical_holds, repository_test_files,
+    )
 except ModuleNotFoundError:
-    from pytest_history import SOURCE_ONLY_FILES, SOURCE_ONLY_NODES, blocking_test_environment, historical_holds
+    from pytest_history import (
+        WITHOUT_GIT_CHECKOUT, blocking_test_environment, git_checkout_tests, historical_holds, repository_test_files,
+    )
 
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "release/verifier-preflight.json"
 REMOTION = ROOT / "src/baloot_platform/video/remotion"
 FOUNDRY = ROOT / "src/baloot_platform/service/foundry_dashboard"
-SOURCE_ONLY_TESTS = tuple(sorted(SOURCE_ONLY_FILES | SOURCE_ONLY_NODES))
 ISOLATED_CONTAINER_TESTS = (
     "tests/test_exact_holdout_labels.py::test_exact_holdout_labels_replay_and_preserve_all_optimal_ties",
     "tests/test_search_performance.py::test_v21_search_benchmark_is_reproducible_and_state_safe",
@@ -161,14 +164,9 @@ def authority_check() -> dict[str, Any]:
 
 
 def container_suite_commands(holds: dict[str, str] | None = None) -> tuple[list[str], ...]:
-    excluded_files = {
-        selection for selection in SOURCE_ONLY_TESTS if "::" not in selection
-    }
-    test_files = tuple(
-        str(path.relative_to(ROOT)).replace("\\", "/")
-        for path in sorted((ROOT / "tests").glob("test_*.py"))
-        if str(path.relative_to(ROOT)).replace("\\", "/") not in excluded_files
-    )
+    files = repository_test_files(ROOT)
+    checkout_files, _ = git_checkout_tests(ROOT, files)
+    test_files = sorted(files - checkout_files)
     if holds is None:
         holds = {}
     holds.update(historical_holds(ROOT, set(test_files)))
@@ -179,7 +177,7 @@ def container_suite_commands(holds: dict[str, str] | None = None) -> tuple[list[
     commands: list[list[str]] = []
     deselections = tuple(
         selection
-        for selection in (*SOURCE_ONLY_TESTS, *ISOLATED_CONTAINER_TESTS, *holds)
+        for selection in (*ISOLATED_CONTAINER_TESTS, *holds)
         if "::" in selection
     )
     for files in shards:
@@ -190,6 +188,8 @@ def container_suite_commands(holds: dict[str, str] | None = None) -> tuple[list[
             "-vv",
             "--override-ini=addopts=",
             "--durations=25",
+            "-m",
+            WITHOUT_GIT_CHECKOUT,
             *files,
         ]
         selected_files = set(files)
@@ -276,11 +276,12 @@ def main() -> None:
                 timeout=120,
             )
         )
+        checkout_files, checkout_nodes = git_checkout_tests(ROOT, repository_test_files(ROOT))
         checks.append(
             {
                 "name": "source-only-test-boundary",
                 "status": "passed",
-                "excluded": list(SOURCE_ONLY_TESTS),
+                "excluded": sorted(checkout_files | checkout_nodes),
                 "reason": "These checks require Git history and already pass in the source-tree release gate.",
             }
         )

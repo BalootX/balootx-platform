@@ -172,6 +172,9 @@ def test_observer_safety_inventory_covers_the_protected_files(root):
 @pytest.mark.parametrize(("link", "definition"), [
     ("[case](tests/test_example.py#test_example)", ""),
     ("[case][boundary]", "[boundary]: tests/test_example.py"),
+    ("[x][boundary]", "[boundary]: tests/test_example.py"),
+    ("[x][]", "[x]: tests/test_example.py"),
+    ("[X]", "[x]: tests/test_example.py"),
     ("[case][]", "[case]: tests/test_example.py"),
     ("[case]", "[case]: tests/test_example.py"),
     ("[`test_example`]", "[`test_example`]: tests/test_example.py"),
@@ -181,6 +184,7 @@ def test_observer_safety_inventory_covers_the_protected_files(root):
     ("[case](https://github.com/BalootX/balootx-platform/blob/main/tests/test_example.py)", ""),
     ("<https://github.com/BalootX/balootx-platform/blob/main/tests/test_example.py>", ""),
     ("[case][unresolved]", None),
+    ("[x][unresolved]", None),
     ("[case]", None),
     ("[`test_example`]", None),
     (r"[call \| check]", None),
@@ -361,6 +365,8 @@ def test_quarantine_keeps_same_assertion_failure_blocking_when_provider_changes(
     (14, "unclassified", 4, None, None),
     (14, "runtime_unclassified", 4, None, None),
     (14, "plugin_fixture", 4, None, None),
+    (14, "plugin_hook", 4, None, None),
+    (14, "explicit_plugin_hook", 4, None, None),
     (14, "missing", 4, None, None),
     (15, "deselected", 4, None, None),
     (14, "invalid", 4, None, None),
@@ -385,12 +391,22 @@ def test_flaky_quarantine_pytest_execution(
         + ("def pytest_collection_modifyitems(items):\n"
            "    for item in items:\n"
            "        item.own_markers.clear()\n" if mode == "runtime_unclassified" else "")
-        + ("pytest_plugins = ('synthetic_context',)\n" if mode == "plugin_fixture" else ""),
+        + ("pytest_plugins = ('synthetic_context',)\n" if mode in {"plugin_fixture", "plugin_hook"} else ""),
         encoding="utf-8",
     )
     if mode == "plugin_fixture":
         (tmp_path / "synthetic_context.py").write_text(
             "import pytest\n@pytest.fixture(autouse=True)\ndef external_context(): pass\n", encoding="utf-8",
+        )
+    if mode in {"plugin_hook", "explicit_plugin_hook"}:
+        protected_hook = tmp_path / "src/baloot_platform/service/grpc_service.py"
+        protected_hook.parent.mkdir(parents=True)
+        (protected_hook.parent / "__init__.py").touch()
+        (protected_hook.parent.parent / "__init__.py").touch()
+        protected_hook.write_text("def guard(): pass\n", encoding="utf-8")
+        (tmp_path / "synthetic_context.py").write_text(
+            "from baloot_platform.service.grpc_service import guard\n"
+            "def pytest_runtest_call(item): guard()\n", encoding="utf-8",
         )
     source = "from pathlib import Path\nimport pytest\n"
     if mode == "shared_helper":
@@ -433,9 +449,12 @@ def test_flaky_quarantine_pytest_execution(
     env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")}
     env.update(PYTHONPATH=str(root), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", GITHUB_STEP_SUMMARY=str(summary),
                BALOOT_CI_NODE_RECEIPT=str(receipt), **{flaky_quarantine.ENABLED: "1"})
+    if mode in {"plugin_hook", "explicit_plugin_hook"}:
+        env["PYTHONPATH"] += os.pathsep + str(tmp_path / "src")
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-qx", "-p", "ci.pytest_quarantine",
          "-p", "scripts.run_heavy_pytest", test_file,
+         *(["-p", "synthetic_context"] if mode == "explicit_plugin_hook" else []),
          *(["--quarantine-nonexistent"] if mode == "usage_failure" else []),
          *(["-k", "test_other"] if mode == "deselected" else [])],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15,
@@ -445,6 +464,8 @@ def test_flaky_quarantine_pytest_execution(
         error = {"protected": "names a protected test", "observer_protected": f"protected test: {node}",
                  "unclassified": "declare quarantine eligibility", "runtime_unclassified": "declare quarantine eligibility",
                  "plugin_fixture": "unclassified fixture context",
+                 "plugin_hook": "protected or unclassified pytest_runtest_call hook",
+                 "explicit_plugin_hook": "protected or unclassified pytest_runtest_call hook",
                  "missing": "were not collected",
                  "invalid": "entry 1", "deselected": "were deselected", "collection_failure": "collection failure",
                  "usage_failure": "unrecognized arguments: --quarantine-nonexistent"}
@@ -3439,6 +3460,7 @@ def test_tier3_api_failure_never_yields_evidence(monkeypatch, failure):
 @pytest.mark.skipif(
     os.name == "nt", reason="hosted producer uses Linux Bash and Docker"
 )
+@pytest.mark.requires_git_checkout
 @pytest.mark.parametrize("final_state", ["running healthy", "exited starting"])
 def test_dev_runtime_waits_for_startup_before_using_the_published_port(
     root, tmp_path, final_state

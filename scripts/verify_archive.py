@@ -21,10 +21,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 try:
-    from scripts.pytest_history import SOURCE_ONLY_FILES, SOURCE_ONLY_NODES, historical_holds
+    from scripts.pytest_history import WITHOUT_GIT_CHECKOUT, git_checkout_tests, historical_holds, repository_test_files
     from scripts.run_isolated_pytest import expected_skip_phases, validate_execution
 except ModuleNotFoundError:
-    from pytest_history import SOURCE_ONLY_FILES, SOURCE_ONLY_NODES, historical_holds
+    from pytest_history import WITHOUT_GIT_CHECKOUT, git_checkout_tests, historical_holds, repository_test_files
     from run_isolated_pytest import expected_skip_phases, validate_execution
 
 
@@ -322,7 +322,7 @@ def _run_complete(
         }
 
 
-def archive_python_plan(manifest: dict, inventory_bytes: bytes) -> dict[str, list[str]]:
+def archive_python_plan(manifest: dict, inventory_bytes: bytes, root: Path) -> dict[str, list[str]]:
     if hashlib.sha256(inventory_bytes).hexdigest() != manifest["files"][TEST_INVENTORY]["sha256"]:
         raise ValueError("archive test inventory digest differs from its source manifest")
     inventory = json.loads(inventory_bytes)
@@ -340,14 +340,16 @@ def archive_python_plan(manifest: dict, inventory_bytes: bytes) -> dict[str, lis
         if file not in plan or not test:
             raise ValueError(f"unexpected node in archive test inventory: {node}")
         plan[file].append(node)
+    if files != repository_test_files(root):
+        raise ValueError("archive test inventory does not cover the exact test files and nodes")
+    checkout_files, checkout_nodes = git_checkout_tests(root, files)
     if (
         nodes != sorted(set(nodes))
-        or not SOURCE_ONLY_NODES <= set(nodes)
-        or not SOURCE_ONLY_FILES <= files
+        or not checkout_nodes <= {node.split("[", 1)[0] for node in nodes}
         or any(not file_nodes for file_nodes in plan.values())
     ):
         raise ValueError("archive test inventory does not cover the exact test files and nodes")
-    return {file: nodes for file, nodes in plan.items() if file not in SOURCE_ONLY_FILES}
+    return {file: nodes for file, nodes in plan.items() if file not in checkout_files}
 
 
 def archive_python_binding(manifest: dict, manifest_sha: str, archive_sha: str) -> dict:
@@ -361,7 +363,8 @@ def archive_python_binding(manifest: dict, manifest_sha: str, archive_sha: str) 
 
 
 def _archive_skip_phases(root: Path, files: set[str], system: str) -> dict:
-    available = files | SOURCE_ONLY_FILES
+    checkout_files, _ = git_checkout_tests(root, repository_test_files(root))
+    available = files | checkout_files
     allowed = expected_skip_phases(available, policy=root / "ci/expected-pytest-skips.txt")
     if system == "nt":
         allowed.update(expected_skip_phases(
@@ -374,7 +377,7 @@ def _validate_archive_file(result: dict, nodes: list[str], allowed: dict, holds=
     if result.get("returnCode") != 0:
         raise ValueError("archive pytest process did not exit successfully")
     execution = result["execution"]
-    deselected = SOURCE_ONLY_NODES.intersection(nodes) | {node for node in nodes if node.split("[", 1)[0] in holds}
+    deselected = {node for node in nodes if node.split("[", 1)[0] in holds}
     selected = set(nodes) - deselected
     if (execution["exitstatus"] != 0 or not selected
             or sorted(execution["collected"]) != sorted(selected)):
@@ -404,7 +407,8 @@ def validate_archive_python_check(
     if [result["path"] for result in results] != list(plan):
         raise ValueError("archive Python phase receipts do not cover the selected files")
     allowed = _archive_skip_phases(root, set(plan), tools["os"])
-    holds = historical_holds(root, set(plan))
+    _, checkout_nodes = git_checkout_tests(root, set(plan))
+    holds = historical_holds(root, set(plan)).keys() | checkout_nodes
     for result in results:
         if result.get("status") != "passed":
             raise ValueError(f"archive Python file did not pass: {result['path']}")
@@ -421,6 +425,7 @@ def _run_archive_python_files(
     results: list[dict[str, Any]] = []
     started = time.perf_counter()
     allowed = _archive_skip_phases(clean_root, set(plan), os.name)
+    _, checkout_nodes = git_checkout_tests(clean_root, set(plan))
     for index, (relative_test, nodes) in enumerate(plan.items()):
         holds = historical_holds(clean_root, {relative_test})
         test_file = Path(relative_test)
@@ -447,9 +452,10 @@ def _run_archive_python_files(
             "scripts.run_heavy_pytest",
             "-p",
             "no:cacheprovider",
+            "-m",
+            WITHOUT_GIT_CHECKOUT,
             relative_test,
-            *(f"--deselect={node}" for node in sorted(SOURCE_ONLY_NODES.intersection(nodes))),
-            *(f"--deselect={node}" for node in holds),
+            *(f"--deselect={node}" for node in sorted(holds)),
         ]
         environment = {
             "PYTHONPATH": os.pathsep.join(
@@ -486,7 +492,7 @@ def _run_archive_python_files(
         if result["status"] == "passed":
             try:
                 result["execution"] = json.loads(receipt.read_bytes())
-                _validate_archive_file(result, nodes, allowed, holds)
+                _validate_archive_file(result, nodes, allowed, holds.keys() | checkout_nodes)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 result.update(status="failed", receiptError=str(exc))
         results.append(result)
@@ -613,7 +619,7 @@ def main() -> None:
             checks.append(result)
             if result["status"] != "passed":
                 raise ArchiveVerificationError(f"archive {name} preflight failed")
-        python_plan = archive_python_plan(manifest, (clean_root / TEST_INVENTORY).read_bytes())
+        python_plan = archive_python_plan(manifest, (clean_root / TEST_INVENTORY).read_bytes(), clean_root)
         python_binding = archive_python_binding(manifest, manifest_sha, archive_sha)
         native_build_parent = (
             Path(os.environ["LOCALAPPDATA"]) / "BalootPlatform/native-verification"
@@ -774,11 +780,12 @@ def main() -> None:
                 "archive Node checks failed: "
                 + json.dumps(node_failures, ensure_ascii=False, sort_keys=True)
             )
+        checkout_files, checkout_nodes = git_checkout_tests(clean_root, repository_test_files(clean_root))
         checks.append(
             {
                 "name": "source-only-test-boundary",
                 "status": "passed",
-                "excluded": sorted(SOURCE_ONLY_FILES | SOURCE_ONLY_NODES),
+                "excluded": sorted(checkout_files | checkout_nodes),
                 "reason": "These checks require Git history, which is intentionally excluded from the deterministic source archive and passed in the source-tree release gate.",
             }
         )

@@ -13,14 +13,19 @@ import time
 from pathlib import Path
 
 try:
-    from scripts.pytest_history import ARCHIVE_VERIFICATION_FLAG, blocking_test_environment, historical_holds
+    from scripts.pytest_history import (
+        ARCHIVE_VERIFICATION_FLAG, WITHOUT_GIT_CHECKOUT, blocking_test_environment, git_checkout_tests, historical_holds,
+    )
 except ModuleNotFoundError:
-    from pytest_history import ARCHIVE_VERIFICATION_FLAG, blocking_test_environment, historical_holds
+    from pytest_history import (
+        ARCHIVE_VERIFICATION_FLAG, WITHOUT_GIT_CHECKOUT, blocking_test_environment, git_checkout_tests, historical_holds,
+    )
 
 ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / "release/pytest-lanes-v20.json"
 LOGS = ROOT / "release/test-lanes-v20"
 TESTS = sorted((ROOT / "tests").glob("test_*.py"))
+GIT_CHECKOUT_HOLD = "the archive has no project Git checkout"
 SUMMARY_RE = re.compile(
     r"(\d+) passed"
     r"(?:, \d+ (?:skipped|warnings?|xfailed|xpassed|deselected))*"
@@ -63,10 +68,14 @@ def run_file(test_file: Path) -> dict:
         "TERM": "dumb",
     })
     file = test_file.relative_to(ROOT).as_posix()
-    holds = historical_holds(ROOT, {file}, host_inputs=env.get(ARCHIVE_VERIFICATION_FLAG) != "1")
-    for node, reason in holds.items():
+    archive = env.get(ARCHIVE_VERIFICATION_FLAG) == "1"
+    holds = historical_holds(ROOT, {file}, host_inputs=not archive)
+    checkout_nodes = git_checkout_tests(ROOT, {file})[1] if archive else set()
+    git_holds = dict.fromkeys(sorted(checkout_nodes), GIT_CHECKOUT_HOLD)
+    for node, reason in (holds | git_holds).items():
         print(f"HOLD {node}: {reason}", flush=True)
     command = [sys.executable, "-m", "pytest", "-vv", "--color=no", "--override-ini=addopts=",
+               *(["-m", WITHOUT_GIT_CHECKOUT] if archive else []),
                *(f"--deselect={node}" for node in holds), str(test_file)]
     started = time.perf_counter()
     capture_path = runtime / "pytest-output.log"
@@ -107,7 +116,7 @@ def run_file(test_file: Path) -> dict:
         "timedOut": timed_out,
         "durationSeconds": round(time.perf_counter() - started, 3),
         "outputTail": output[-16000:],
-        "prerequisiteHolds": holds,
+        "prerequisiteHolds": holds | git_holds,
     }
 
 
@@ -119,6 +128,12 @@ def main() -> int:
     args = parser.parse_args()
 
     selected = TESTS[args.start:args.end]
+    checkout_files = set()
+    if os.environ.get(ARCHIVE_VERIFICATION_FLAG) == "1":
+        checkout_files, _ = git_checkout_tests(ROOT, {file.relative_to(ROOT).as_posix() for file in selected})
+        selected = [file for file in selected if file.relative_to(ROOT).as_posix() not in checkout_files]
+        for file in sorted(checkout_files):
+            print(f"HOLD {file}: {GIT_CHECKOUT_HOLD}", flush=True)
     LOGS.mkdir(parents=True, exist_ok=True)
     results: list[dict] = []
     started_all = time.perf_counter()
@@ -133,6 +148,8 @@ def main() -> int:
     payload = persist(results, started_all, expected_files=len(selected), report=args.report)
     payload["status"] = "passed"
     payload["selection"] = {"start": args.start, "end": args.end, "files": [x.name for x in selected]}
+    if checkout_files:
+        payload["gitCheckoutHolds"] = dict.fromkeys(sorted(checkout_files), GIT_CHECKOUT_HOLD)
     args.report.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps({k: payload[k] for k in ("status", "testFiles", "testsPassed", "durationSeconds")}, indent=2))
     return 0

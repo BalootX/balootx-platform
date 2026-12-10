@@ -19,7 +19,7 @@ _LINK = re.compile(
 )
 # Consume escapes before looking for a cell boundary to preserve escaped link labels.
 _TABLE_SEPARATOR = re.compile(r"\\.|(\|)")
-_EXECUTION_HOOKS = {
+EXECUTION_HOOKS = {
     "pytest_fixture_setup", "pytest_runtest_protocol", "pytest_runtest_setup",
     "pytest_runtest_call", "pytest_pyfunc_call", "pytest_runtest_teardown",
 }
@@ -67,14 +67,11 @@ def _links(text: str, document: str) -> list[str]:
         label, angle, plain, reference, autolink, code = match.groups()
         if code:
             continue
-        destination = angle or plain or autolink
+        destination = angle or plain or autolink or targets.get(key(reference or label))
         if destination:
             links.append(destination)
-        elif label.strip() not in {"", "x", "X"}:
-            resolved = targets.get(key(reference or label))
-            if not resolved:
-                raise ValueError(f"cannot resolve enforcement reference [{reference or label}]")
-            links.append(resolved)
+        elif reference is not None or label.strip() not in {"", "x", "X"}:
+            raise ValueError(f"cannot resolve enforcement reference [{reference or label}]")
     return links
 
 
@@ -224,13 +221,13 @@ class CriticalCoverage:
             except (OSError, SyntaxError, ValueError):
                 return None
             if any(
-                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _EXECUTION_HOOKS
-                or isinstance(node, ast.alias) and (node.asname or node.name) in _EXECUTION_HOOKS
-                or isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in _EXECUTION_HOOKS
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in EXECUTION_HOOKS
+                or isinstance(node, ast.alias) and (node.asname or node.name) in EXECUTION_HOOKS
+                or isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in EXECUTION_HOOKS
                 or isinstance(node, ast.keyword) and (
                     node.arg == "autouse" and not (isinstance(node.value, ast.Constant) and node.value.value is False)
                     or node.arg == "specname" and (
-                        not isinstance(node.value, ast.Constant) or node.value.value in _EXECUTION_HOOKS
+                        not isinstance(node.value, ast.Constant) or node.value.value in EXECUTION_HOOKS
                     )
                 )
                 for node in ast.walk(tree)
