@@ -54,7 +54,6 @@ const layoutBinding = {
 };
 const binding = {...layoutBinding, propsSha256: propsSha256(bundleData)};
 await createRenderOutput(output, "synthetic-transition");
-await writeRenderEvidence(path.join(output, "bundle.json"), bytes);
 await writeRenderEvidence(path.join(output, "layout-table.json"), table.bytes);
 const serveUrl = await bundle({
   entryPoint: fileURLToPath(new URL("./transition-layout.fixture.tsx", import.meta.url)),
