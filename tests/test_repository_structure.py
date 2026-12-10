@@ -163,6 +163,79 @@ def test_npm_notices_match_lockfiles(npm_notices_checkout: Path, monkeypatch: py
         assert b"Non-licence file." not in notice
 
 
+def test_npm_notices_record_the_verified_public_notice_digest(
+    npm_notices_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = json.loads(supply_chain.ATTRIBUTION_REPORT.read_bytes())
+    public = supply_chain.FRONTEND_NOTICES.read_bytes()
+    assert report["noticeSha256"] == hashlib.sha256(public).hexdigest()
+    report["noticeSha256"] = hashlib.sha256(public + b"Edited licence.\n").hexdigest()
+    supply_chain.ATTRIBUTION_REPORT.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    with pytest.raises(SystemExit, match="Foundry attribution report differs"):
+        run_npm_notices(monkeypatch, "--check")
+
+
+@pytest.mark.parametrize(
+    ("members", "message"),
+    [
+        pytest.param([("package/LICENSE", b"")], "Blank Foundry licence text", id="empty"),
+        pytest.param([("package/LICENSE", b" \t\r\n")], "Blank Foundry licence text", id="blank"),
+        pytest.param(
+            [("package/LICENSE", b"MIT\n"), ("package/LICENSE", b"MIT\n")],
+            "Duplicate Foundry archive member path",
+            id="duplicate",
+        ),
+        pytest.param(
+            [("package/LICENSE", b"MIT\n"), ("package/LICENSE", b"Other terms\n")],
+            "Duplicate Foundry archive member path",
+            id="conflicting",
+        ),
+        pytest.param(
+            [("package/LICENSE", b"MIT\n"), ("package/./LICENSE", b"Other terms\n")],
+            "Duplicate Foundry archive member path",
+            id="path-alias",
+        ),
+        pytest.param(
+            [("package/LICENSE", b"MIT\n"), ("package/LICENSE/child", b"Other terms\n")],
+            "Conflicting Foundry archive member path",
+            id="non-directory-parent",
+        ),
+        pytest.param(
+            [("package/LICENSE", b"MIT\n"), ("LICENSE", b"Other terms\n")],
+            "Conflicting Foundry licence path",
+            id="same-rendered-path",
+        ),
+    ],
+)
+def test_npm_notices_reject_invalid_verified_archive_members(
+    npm_notices_checkout: Path, monkeypatch: pytest.MonkeyPatch, members: list[tuple[str, bytes]], message: str,
+) -> None:
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w:gz") as archive:
+        for path, payload in members:
+            entry = tarfile.TarInfo(path)
+            entry.size = len(payload)
+            archive.addfile(entry, io.BytesIO(payload))
+    archive_bytes = output.getvalue()
+    lock = json.loads(supply_chain.FOUNDRY_LOCK.read_bytes())
+    package = lock["packages"]["node_modules/vite"]
+    integrity = base64.b64encode(hashlib.sha512(archive_bytes).digest()).decode("ascii")
+    package["integrity"] = f"sha512-{integrity}"
+    supply_chain.FOUNDRY_LOCK.write_text(json.dumps(lock), encoding="utf-8")
+    open_original = supply_chain.urlopen
+
+    def open_archive(url: str, *, timeout: int) -> io.BytesIO:
+        if url == package["resolved"]:
+            return io.BytesIO(archive_bytes)
+        return open_original(url, timeout=timeout)
+
+    monkeypatch.setattr(supply_chain, "urlopen", open_archive)
+
+    with pytest.raises(SystemExit, match=message):
+        run_npm_notices(monkeypatch, "--refresh-frontend-notices")
+
+
 def test_npm_notices_rejects_omitting_an_unaudited_locked_version(
     npm_notices_checkout: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import re
 import tarfile
 import tomllib
@@ -269,10 +270,30 @@ def check_frontend_notices(
         raise ValueError(f"Missing Foundry frontend notice sections for: {', '.join(labels)}.")
 
 
+def archive_members(upstream: tarfile.TarFile) -> dict[str, tarfile.TarInfo]:
+    members = {}
+    for member in upstream:
+        path = posixpath.normpath(member.name)
+        if path.startswith("/") or ".." in member.name.split("/") or (path == "." and not member.isdir()):
+            raise ValueError(f"Invalid Foundry archive member path: {member.name}.")
+        if path in members:
+            raise ValueError(f"Duplicate Foundry archive member path: {path}.")
+        members[path] = member
+
+    for path in members:
+        parent = posixpath.dirname(path)
+        while parent:
+            entry = members.get(parent)
+            if entry is not None and not entry.isdir():
+                raise ValueError(f"Conflicting Foundry archive member path: {path} is below non-directory {parent}.")
+            parent = posixpath.dirname(parent)
+    return members
+
+
 def inspect_archive(upstream: tarfile.TarFile, *, scan: bool) -> tuple[dict[str, str], dict[str, list[str]]]:
     licences: dict[str, str] = {}
     hits: dict[str, list[str]] = {}
-    for member in sorted(upstream, key=lambda entry: entry.name):
+    for member in sorted(archive_members(upstream).values(), key=lambda entry: entry.name):
         if not member.isfile():
             continue
         path = member.name.removeprefix("package/")
@@ -291,7 +312,11 @@ def inspect_archive(upstream: tarfile.TarFile, *, scan: bool) -> tuple[dict[str,
         except UnicodeDecodeError as error:
             raise ValueError(f"Foundry archive entry {member.name} is not UTF-8 text.") from error
         if is_licence:
+            if not source.removeprefix("\ufeff").strip():
+                raise ValueError(f"Blank Foundry licence text: {member.name}.")
             label = f"{path} (decompressed)" if compressed else path
+            if label in licences:
+                raise ValueError(f"Conflicting Foundry licence path: {label}.")
             licences[label] = source
         elif suffix == ".map":
             scan_source_map(path, json.loads(source), hits)
@@ -501,6 +526,7 @@ def frontend_notices(*, refresh: bool) -> tuple[str, dict[str, str], str]:
     digests = {key: frontend_section_digest(section, all_packages[key]) for key, section in rendered.items()}
     packaged_digests = {name: digests[name, row["version"]] for name, row in packages.items()}
     expected = FRONTEND_SECTION.join([FRONTEND_INTRODUCTION, *rendered.values()])
+    report["noticeSha256"] = hashlib.sha256(expected.encode()).hexdigest()
     audit = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     if not refresh:
         notices = FRONTEND_NOTICES.read_bytes().decode("utf-8")

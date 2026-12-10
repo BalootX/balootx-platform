@@ -1,3 +1,6 @@
+import {createHash} from 'node:crypto';
+import {readFile} from 'node:fs/promises';
+import {join} from 'node:path';
 import {defineConfig, normalizePath, type Plugin} from 'vite';
 import react from '@vitejs/plugin-react';
 import attribution from './frontend-attribution.json' with {type: 'json'};
@@ -14,12 +17,22 @@ const outsideServedOutput = new Set(
 
 export function checkBundledNotices(notices: Readonly<Record<string, string>> = frontendNotices): Plugin {
   let dashboardRoot: string;
+  let noticeDirectory: string;
   return {
     name: 'foundry-bundled-notices',
     apply: 'build',
     enforce: 'pre',
-    configResolved({configFile, root}) {
+    configResolved({configFile, root, publicDir}) {
       dashboardRoot = configFile ? normalizePath(configFile).replace(/\/[^/]+$/, '') : root;
+      noticeDirectory = publicDir;
+    },
+    async buildStart() {
+      if (!noticeDirectory) this.error('Foundry builds require the generated public notice directory.');
+      const notice = await readFile(join(noticeDirectory, 'THIRD-PARTY-NOTICES.txt'));
+      const digest = createHash('sha256').update(notice).digest('hex');
+      if (digest !== attribution.noticeSha256) {
+        this.error('Foundry public notice differs from the generated notice. Regenerate the npm notices.');
+      }
     },
     transform(source, id) {
       const path = normalizePath(id.split('?', 1)[0]);

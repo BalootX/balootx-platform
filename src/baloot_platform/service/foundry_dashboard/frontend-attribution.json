@@ -1400,5 +1400,6 @@
     "wmr": [
       "dist/node/chunks/node.js"
     ]
-  }
+  },
+  "noticeSha256": "fa32019115bdd719439273a9c4dbadd0ca2bdc45366ee2d3c4417d16b7f4c628"
 }

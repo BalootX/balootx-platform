@@ -133,7 +133,7 @@ Use the [CI-only PC rule](#ci-only-pc-rule) and [hosted profiles](#ci) for check
 | --- | --- |
 | Python setup (3.12 or 3.13) | `python -m pip install -e ".[dev,grpc,security]"` |
 | Foundry and Remotion setup | `npm ci --ignore-scripts --no-audit --no-fund` |
-| npm notices | Run `python scripts/generate_supply_chain.py --notices --refresh-frontend-notices` from the repository root to verify the locked tarballs and regenerate the notices. Foundry's build checks its bundled modules against the [notice manifest](src/baloot_platform/service/foundry_dashboard/frontend-notices.json). |
+| npm notices | Run `python scripts/generate_supply_chain.py --notices --refresh-frontend-notices` from the repository root to verify the locked tarballs and regenerate the notices. Foundry's build checks its bundled modules against the [notice manifest](src/baloot_platform/service/foundry_dashboard/frontend-notices.json) and checks the public notice bytes against the digest in the generated attribution report. |
 | Python lint | `python -m ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py` |
 | Format edited Python files | `python -m ruff format <edited-python-files>` |
 | Typecheck | Foundry `npm run check`. Remotion `npm run typecheck`. |
