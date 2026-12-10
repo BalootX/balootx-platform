@@ -49,7 +49,6 @@ HISTORICAL_RENDERER_PINS = {
             "video/audio_postprocess.py": "3ef9c2985d5a4f1d2a9855327838265223681ae6a0f51f650579035916cb2c97",
             "video/encoded_audio_diagnostics.py": "e0775a4f8a39d92ddc549c409a5259ff735cf3b934953f9d5e4157688558213e",
             "video/media_probe.py": "aa0ef4cdee014814e2b826bbabea436ece74b983d7fbb379cb922c5bde3dbaaf",
-            "video/remotion/package-lock.json": "2f2d206b2190d83ecb00b93f251301f2e3dd2968bf1ad7116eb3304cfe14e96e",
             "video/remotion/package.json": "96658b474ff46460f142b234a73b9049ad5b66d6103ba98729dc3f402dcad7d4",
             "video/remotion/scripts/approved-layout-adjacencies.json": "7c1aeee912e4b032d8fb35b50cacde5f464ebf279cbb34464e4054e322ae6a1c",
             "video/remotion/scripts/approved-layout-pin.json": "0ed7ae977bd03ab84c17e73a64c8c3b571beeb529b6ff84cbed36326286f16ee",
@@ -80,6 +79,7 @@ HISTORICAL_RENDERER_PINS = {
         },
         retained_files={
             "video/media_validation.py": "5a63a1cf51b29fcd957f664847f26eb08b591bc1020c70ff3a473927545c938d",
+            "video/remotion/package-lock.json": "2f2d206b2190d83ecb00b93f251301f2e3dd2968bf1ad7116eb3304cfe14e96e",
             "video/render_bundle.py": "ae6a672da4d31c9de9a6b5baaa0ebf6731cdeb7f0be4dbabae88fac563228495",
         },
     ),
