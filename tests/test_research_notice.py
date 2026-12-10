@@ -350,7 +350,7 @@ def test_render_kickoff_checks_live_public_renderer_history(tmp_path, monkeypatc
         fixture_git(public, "revert", "--no-edit", fix)
     docs = public / "docs"
     docs.mkdir()
-    (docs / "ENGINE_GUIDE_AR.md").write_text("review notes\n", encoding="utf-8")
+    (docs / "notes.md").write_text("review notes\n", encoding="utf-8")
     fixture_git(public, "add", "docs")
     fixture_git(public, "commit", "-m", "unrelated documentation change")
     main_head = fixture_git(public, "rev-parse", "HEAD")
