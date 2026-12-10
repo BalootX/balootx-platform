@@ -24,6 +24,7 @@
   --prompt-offset: 106px;
   --viewer-reveal-offset: 86px;
   --hand-top: calc(100% - var(--safe-bottom) - var(--hand-depth));
+  --viewer-pill-top: calc(var(--hand-top) - var(--seat-pill-height) - var(--viewer-pill-hand-gap));
   --prompt-top: calc(var(--hand-top) - var(--prompt-offset));
   --viewer-reveal-bottom: calc(var(--hand-top) - var(--viewer-reveal-offset));
   /* Leave the east seat row clear even when the viewer name wraps. */
@@ -592,7 +593,7 @@
 
 .row-south {
   z-index: 45;
-  top: calc(var(--hand-top) - var(--seat-pill-height) - var(--viewer-pill-hand-gap));
+  top: var(--viewer-pill-top);
   left: 0;
   width: 1080px;
 }
@@ -946,6 +947,7 @@
 
 /* ---- Call speech bubbles ---- */
 .call {
+  --call-tail-size: 16px;
   position: absolute;
   z-index: 60;
   display: inline-flex;
@@ -964,8 +966,8 @@
 
 .call::after {
   position: absolute;
-  width: 16px;
-  height: 16px;
+  width: var(--call-tail-size);
+  height: var(--call-tail-size);
   border: inherit;
   background: inherit;
   content: "";
@@ -1103,17 +1105,19 @@
   right: calc(var(--safe-right) + var(--side-row-width) + 12px);
 }
 
-.call-layer > .call-at-south {
-  bottom: 713px;
+.call-layer > .call-at-south.call-setup {
+  /* Reserve room for the tail below the bubble as well as the pill gap. */
+  bottom: calc(100% - var(--viewer-pill-top) + var(--viewer-pill-hand-gap) + var(--call-tail-size));
   left: calc(50% + 56px);
   transform: translateX(-50%);
 }
 
 /* The viewer's callouts flank the hand below the decision controls. */
 .south-callouts {
+  --south-callouts-hand-offset: 132px;
   position: absolute;
   z-index: 41;
-  top: calc(var(--hand-top) + 132px);
+  top: calc(var(--hand-top) + var(--south-callouts-hand-offset));
   right: var(--safe-right);
   left: var(--safe-left);
   display: grid;
@@ -1138,6 +1142,11 @@
   inset: auto;
   direction: rtl;
   max-width: 100%;
+}
+
+.south-callouts > .ptray {
+  /* Lift a wrapped tray by the amount it would enter the bottom inset. */
+  transform: translateY(min(0px, calc(var(--hand-depth) - var(--south-callouts-hand-offset) - 100%)));
 }
 
 .canvas:has(.south-callouts, :is(.row-west, .row-east) > .ptray) {
@@ -1188,14 +1197,23 @@
   --tray-card-gap: 6px;
   --tray-padding-inline: 10px;
   --tray-border-width: 2px;
-  --tray-card-max-width: 56px;
-  /* Disjoint projects share a single row. Reserve gaps and chrome before dividing up the lane. */
-  --tray-card-width: min(var(--tray-card-max-width), calc((var(--tray-lane-width)
-    - 2 * (var(--tray-padding-inline) + var(--tray-border-width))
-    - (var(--tray-groups) - 1) * var(--tray-group-gap)
-    - (var(--tray-cards) - var(--tray-groups)) * var(--tray-card-gap)) / var(--tray-cards)));
+  --tray-card-width: 56px;
+  --tray-card-height: 78.75px;
+  --tray-index-padding: 2px;
+  /* Goodall Baloot faces: the 32-unit rank starts 5.6 units into a 240-unit card. */
+  --tray-index-step: calc(var(--tray-card-width) * 37.6 / 240 + var(--tray-index-padding));
+  --tray-content-width: calc(var(--tray-lane-width) - 2 * (var(--tray-padding-inline) + var(--tray-border-width)));
+  /* Distribute the lane among the card steps. A whole group wraps if the index step will not fit. */
+  --tray-card-step: clamp(var(--tray-index-step), round(down, calc((var(--tray-content-width)
+      - (var(--tray-groups) - 1) * var(--tray-group-gap) - var(--tray-groups) * var(--tray-card-width))
+    / max(1, var(--tray-cards) - var(--tray-groups))), 1px),
+    calc(var(--tray-card-width) + var(--tray-card-gap)));
   display: flex;
+  flex-wrap: wrap;
+  width: max-content;
+  max-width: var(--tray-lane-width);
   align-items: start;
+  justify-content: center;
   gap: var(--tray-group-gap);
   padding: 4px var(--tray-padding-inline);
   border: var(--tray-border-width) solid var(--mj-team-us);
@@ -1206,9 +1224,9 @@
 
 .ptray-group {
   display: grid;
+  flex: none;
   justify-items: center;
   gap: 4px;
-  width: calc(var(--tray-group-cards) * var(--tray-card-width) + (var(--tray-group-cards) - 1) * var(--tray-card-gap));
 }
 
 .ptray-label {
@@ -1223,16 +1241,20 @@
 
 .ptray-cards {
   display: flex;
-  gap: var(--tray-card-gap);
+  direction: ltr;
 }
 
 .tray-card {
   width: var(--tray-card-width);
-  height: calc(var(--tray-card-width) * 90 / 64);
+  height: var(--tray-card-height);
   flex: none;
   object-fit: contain;
   border-radius: 6px;
   box-shadow: 0 4px 10px rgba(0, 0, 0, 0.4);
+}
+
+.tray-card + .tray-card {
+  margin-inline-start: calc(var(--tray-card-step) - var(--tray-card-width));
 }
 
 .tray-at-north {

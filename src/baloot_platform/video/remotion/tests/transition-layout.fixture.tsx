@@ -9,6 +9,18 @@ type FixtureProps = React.ComponentProps<typeof ProfessionalDecisionClip> & {
 
 type Box = Pick<DOMRectReadOnly, "left" | "top" | "right" | "bottom">;
 
+function trayCardIndex(card: HTMLImageElement, box: DOMRectReadOnly): Box {
+  // Union of the upper-left rank and suit viewports in the Goodall face SVGs.
+  // The PNG is centered within the card's object-fit: contain box.
+  const scale = Math.min(box.width / card.naturalWidth, box.height / card.naturalHeight);
+  const width = card.naturalWidth * scale;
+  const height = card.naturalHeight * scale;
+  const left = box.left + (box.width - width) / 2;
+  const top = box.top + (box.height - height) / 2;
+  return {left: left + width * 5.6 / 240, right: left + width * 37.6 / 240,
+    top: top + height * 12 / 336, bottom: top + height * 75.769 / 336};
+}
+
 function clippedRoleBounds(root: Element, elements: Element[]) {
   const members = elements.map(element => [element, ...Array.from(element.querySelectorAll("*"))]
     .filter(node => visibleBounds(node, root, false).visible));
@@ -134,7 +146,8 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
       } as const;
       const pairs = Object.entries(pairSelectors).map(([role, [selector, stackSelector]]) =>
         ({role, elements: Array.from(root.querySelectorAll(selector)), stackSelector}));
-      const clipped = await clippedRoleBounds(root, pairs.flatMap(({elements}) => elements));
+      const trayCards = Array.from(root.querySelectorAll(".tray-card"));
+      const clipped = await clippedRoleBounds(root, [...pairs.flatMap(({elements}) => elements), ...trayCards]);
       const pairedRoles = pairs.flatMap(({role, elements, stackSelector}) => {
         const stacks = stackSelector ? Array.from(root.querySelectorAll(stackSelector)) : [];
         return elements.flatMap((element, index) => {
@@ -150,12 +163,27 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
         });
       });
       const projectTrays = Array.from(root.querySelectorAll(".ptray"), tray => {
-        const groups = Array.from(tray.querySelectorAll(".ptray-group"), group => ({
-          ...normalize(group.getBoundingClientRect()),
-          label: group.querySelector(".ptray-label")?.textContent,
-          cards: Array.from(group.querySelectorAll(".tray-card"), card =>
-            ({...normalize(card.getBoundingClientRect()), code: card.getAttribute("data-small-card-code")})),
-        }));
+        const groups = Array.from(tray.querySelectorAll(".ptray-group"), group => {
+          const label = group.querySelector(".ptray-label")!;
+          const labelBounds = visibleBounds(label, root, false);
+          const cards = Array.from(group.querySelectorAll<HTMLImageElement>(".tray-card"), (card, index) => {
+            const box = card.getBoundingClientRect();
+            const visibleBox = clipped.get(card);
+            const style = getComputedStyle(card);
+            return {...normalize(box), code: card.dataset.smallCardCode, index,
+              corner: normalize(trayCardIndex(card, box)),
+              visibleBox: visibleBox && normalize(visibleBox),
+              zIndex: Number(style.zIndex) || 0, order: Number(style.order)};
+          });
+          // Flex items with equal stacking levels paint in order-modified DOM order.
+          const paintOrder = [...cards].sort((a, b) => a.zIndex - b.zIndex || a.order - b.order || a.index - b.index);
+          return {
+            ...normalize(group.getBoundingClientRect()),
+            label: label.textContent,
+            labelBounds: labelBounds.visible && normalize(labelBounds),
+            cards: cards.map(card => ({...card, paintRank: paintOrder.indexOf(card)})),
+          };
+        });
         const lane = tray.parentElement!;
         const laneWidth = lane.classList.contains("south-callouts")
           ? parseFloat(getComputedStyle(lane).gridTemplateColumns.split(" ").at(-1) ?? "")
@@ -163,15 +191,13 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
         const style = getComputedStyle(tray);
         const chrome = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight)
           + parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth);
-        const cardCount = groups.reduce((count, group) => count + group.cards.length, 0);
-        const cardGap = parseFloat(getComputedStyle(tray.querySelector(".ptray-cards")!).columnGap);
-        const gaps = (cardCount - groups.length) * cardGap + (groups.length - 1) * parseFloat(style.columnGap);
         return {
           ...normalize(tray.getBoundingClientRect()), groups,
           seat: tray.getAttribute("class")?.match(/tray-at-(north|west|south|east)/)?.[1],
           visible: clipped.has(tray),
-          availableCardWidth: Math.min(parseFloat(style.getPropertyValue("--tray-card-max-width")),
-            (laneWidth - chrome - gaps) / cardCount),
+          availableWidth: laneWidth - chrome,
+          preferredCardWidth: parseFloat(style.getPropertyValue("--tray-card-width")),
+          preferredCardHeight: parseFloat(style.getPropertyValue("--tray-card-height")),
         };
       });
       const table = root.querySelector(".play-table");

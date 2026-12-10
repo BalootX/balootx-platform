@@ -297,7 +297,7 @@ const rule = (selector) => {
   assert.ok(match, selector);
   return match[1];
 };
-const px = (selector, property) => Number(rule(selector).match(new RegExp(`(?:^|[;\\s])${property}:\\s*(-?\\d+)px`))[1]);
+const px = (selector, property) => Number(rule(selector).match(new RegExp(`(?:^|[;\\s])${property}:\\s*(-?\\d+(?:\\.\\d+)?)px`))[1]);
 
 test("reveal: choice badge, name pills and the raised card keep a 12 px gap at every seat", () => {
   const MIN_GAP = 12;
@@ -438,10 +438,9 @@ test("north tray meets the pill-row bottom", () => {
   assert.ok(rowHeight <= tableGap, "tray bottom stays above the rug");
   const padding = Number(rule(".ptray").match(/padding:\s*(\d+)px var\(--tray-padding-inline\)/)[1]);
   assert.match(rule(".ptray"), /border: var\(--tray-border-width\)/);
-  const [height, width] = rule(".tray-card").match(/height: calc\(var\(--tray-card-width\) \* (\d+) \/ (\d+)\)/)
-    .slice(1).map(Number);
+  assert.match(rule(".tray-card"), /height: var\(--tray-card-height\)/);
   const trayHeight = 2 * (padding + px(".ptray", "--tray-border-width"))
-    + px(".ptray", "--tray-card-max-width") * height / width
+    + px(".ptray", "--tray-card-height")
     + px(".ptray-label", "line-height") + px(".ptray-group", "gap");
   assert.ok(Math.abs(rowHeight - trayHeight + 54) <= 5, "tray top stays near its designed offset from the north row");
 });

@@ -60,6 +60,8 @@ const chromiumOptions = {enableMultiProcessOnLinux: true};
 const browser = await openBrowser("chrome", {chromiumOptions});
 
 const gap = (a, b) => Math.max(b.left - a.right, a.left - b.right, b.top - a.bottom, a.top - b.bottom);
+const contains = (outer, inner) => outer && inner && outer.left <= inner.left && outer.top <= inner.top
+  && outer.right >= inner.right && outer.bottom >= inner.bottom;
 const visible = ({items}) => items.filter(item => item.visible);
 const layer = (fixture, stage, id) => fixture.scenes.find(scene => scene.stage === stage)
   .layers.find(item => item.id === id).content;
@@ -196,6 +198,12 @@ function measureRoleClearance({pairedRoles, bounds, trickState, sideNameLines}, 
     "the clipped measurement includes the visible answer panel");
   assert.equal(pairedRoles.filter(({role}) => role === "outcomeLedger").length, Number(checkpoint.phase === "outcome"),
     "the outcome ledger is visible and measured on the outcome");
+  if (checkpoint.viewerSetupCall) {
+    for (const role of ["announcement", "namePill"]) {
+      assert.equal(pairedRoles.filter(box => box.seat === "south" && box.role === role).length, 1,
+        `the opening bid checkpoint measures the viewer's ${role}`);
+    }
+  }
   if (checkpoint.projectSample) {
     const {seat, nameLines, badges, simultaneous} = checkpoint.projectSample;
     assert.deepEqual(sideNameLines, [nameLines, nameLines]);
@@ -242,15 +250,31 @@ function assertGroupedTray({projectTrays}, {seat, cardGroups}, fixture) {
   const bottomClearancePx = fixture.render.height - fixture.presentation.safe_areas.bottom_px - tray.bottom;
   assert.ok(bottomClearancePx >= 0, `${seat} tray bottom clears the safe-area boundary`);
   assert.deepEqual(tray.groups.map(group => group.cards.map(({code}) => code).sort()).sort(), cardGroups);
-  const groups = [...tray.groups].sort((first, second) => first.left - second.left);
-  assert.ok(groups.every(group => group.label?.trim()), "each project has a visible label");
-  assert.equal(new Set(groups.map(group => group.top)).size, 1, "project groups share a single row");
+  const groups = [...tray.groups].sort((first, second) => first.top - second.top || first.left - second.left);
+  const rows = [...new Set(groups.map(group => group.top))];
+  const singleRowWidth = groups.reduce((width, group) => width + group.right - group.left, minimumSeatClearancePx);
+  assert.equal(rows.length, singleRowWidth <= tray.availableWidth ? 1 : 2,
+    "wrap whole projects when both groups exceed the lane");
   assert.ok(gap(...groups) >= minimumSeatClearancePx, "project groups clear one another by 12 px");
-  const widths = groups.flatMap(group => group.cards.map(card => card.right - card.left));
-  assert.equal(new Set(widths).size, 1, "every card uses the same width");
-  assert.ok(widths[0] > 0 && Math.abs(widths[0] - tray.availableCardWidth) < 1 / 32,
-    `cards fill the lane up to the preferred size: ${widths[0]} / ${tray.availableCardWidth}`);
-  return {seat, bottomClearancePx, cardWidthPx: widths[0]};
+  for (const group of groups) {
+    assert.ok(contains(tray, group), "the tray contains the entire project group");
+    assert.ok(group.label?.trim() && contains(group, group.labelBounds), "each project has a visible label");
+    for (const card of group.cards) {
+      const width = card.right - card.left;
+      const height = card.bottom - card.top;
+      assert.ok(contains(group, card) && width >= tray.preferredCardWidth && height >= tray.preferredCardHeight,
+        `${card.code} has at least the preferred size inside its group: ${width} × ${height}`);
+      assert.ok(contains(card.visibleBox, card.corner), `${card.code} has an unclipped corner index`);
+      for (const sibling of group.cards.filter(sibling => sibling.paintRank > card.paintRank)) {
+        assert.ok(gap(card.corner, sibling) >= 0, `${sibling.code} covers the corner of ${card.code}`);
+      }
+    }
+  }
+  const cards = groups.flatMap(group => group.cards);
+  return {seat, bottomPx: tray.bottom, bottomClearancePx, cardsByRow: rows.map(top =>
+    groups.filter(group => group.top === top).map(group => group.cards.length)),
+  minimumCardWidthPx: Math.min(...cards.map(card => card.right - card.left)),
+  minimumCardHeightPx: Math.min(...cards.map(card => card.bottom - card.top))};
 }
 
 async function measure(name, frames, {motionFrame, fixture = bundleData, fixtureBytes = bytes} = {}) {
@@ -286,6 +310,17 @@ async function measure(name, frames, {motionFrame, fixture = bundleData, fixture
           },
         });
         Object.assign(row, {geometry, pngSha256: pngHash(await readFile(stillPath), width, height)});
+        if (checkpoint.phoneCapture) {
+          const phoneWidth = 360;
+          const scale = phoneWidth / width;
+          const phoneSource = source.replace(".png", "-360w.png");
+          const phonePath = path.join(output, phoneSource);
+          await renderStill({
+            composition, serveUrl, frame, inputProps, output: phonePath, imageFormat: "png", scale,
+            chromiumOptions, puppeteerInstance: browser, onArtifact: () => undefined,
+          });
+          row.phoneCapture = {source: phoneSource, sha256: pngHash(await readFile(phonePath), phoneWidth, Math.round(height * scale))};
+        }
         if (checkpoint.expectedCountdown !== undefined) {
           assert.equal(row.countdownText, checkpoint.expectedCountdown, `rendered countdown at frame ${frame}`);
         }
@@ -565,9 +600,10 @@ async function measureGroupedProjects(fixtures) {
       const frame = Math.ceil(start + playbackMotionTiming(interval, fixture.presentation.motion).flightFrames);
       const seat = seatRing[(seatRing.indexOf("west") - seatRing.indexOf(observer) + 6) % 4];
       const frames = [{phase: "replay", frame, buyerVisible: true, samples: ["grouped-project-turn"],
-        groupedProject: {seat, cardGroups: expected}}];
+        groupedProject: {seat, cardGroups: expected}, phoneCapture: caseName === "eight-cards" && seat === "south"}];
       if (caseName === "eight-cards") {
-        frames.push(...setupCheckpoints(fixture));
+        const [openingBid, afterPurchase] = setupCheckpoints(fixture);
+        frames.push({...openingBid, viewerSetupCall: observer === buyer}, afterPurchase);
         const replay = fixture.timeline.segments.find(({stage}) => stage === "replay");
         frames.push({phase: "replay", frame: replay.startFrame, buyerVisible: true, samples: ["replay-entry"]});
       }

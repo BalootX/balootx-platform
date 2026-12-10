@@ -904,7 +904,7 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
         <div key={`tray-${owner}`} className={`ptray tray-at-${visual}`} aria-label={localized("video.project.call_label")}
           style={{opacity: fade(age, projectRevealFrames - age), "--tray-cards": cardCount, "--tray-groups": reveals.length} as React.CSSProperties}>
           {reveals.map(({project, cards}) => (
-            <div key={cards.map(card => card.id).join("-")} className="ptray-group" style={{"--tray-group-cards": cards.length} as React.CSSProperties}>
+            <div key={cards.map(card => card.id).join("-")} className="ptray-group">
               <span className="ptray-label"><b>{projectLabel(project)}</b></span>
               <span className="ptray-cards">{cards.map(card => <Card key={card.id} size="small" card={card} className="tray-card" />)}</span>
             </div>
