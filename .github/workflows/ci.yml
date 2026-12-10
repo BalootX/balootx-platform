@@ -30,11 +30,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  # Keep one group per PR and a unique group for every other run.
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name != 'pull_request' && github.run_id || 'pr' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 env:
   PIP_RETRIES: '2'
   PIP_TIMEOUT: '30'

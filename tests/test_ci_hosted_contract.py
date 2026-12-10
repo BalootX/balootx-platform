@@ -3086,17 +3086,10 @@ def test_dev_runtime_replaces_packaged_foundry_only_with_a_valid_build(root, tmp
         assert stale.read_text(encoding="utf-8") == "previous"
 
 
-def test_workflow_only_cancels_superseded_runs_of_the_same_pr(root):
+def test_ci_workflow_admits_replacements_while_the_previous_run_is_cancelling(root):
     workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
-    # A PR group has its PR number and a stable suffix. Push, dispatch and merge
-    # group events include their unique run ID, protecting pending runs as well.
-    assert workflow["concurrency"] == {
-        "group": (
-            "ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-"
-            "${{ github.event_name != 'pull_request' && github.run_id || 'pr' }}"
-        ),
-        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
-    }
+    # An always-running gate can outlive cancellation until it gets a runner.
+    assert "concurrency" not in workflow
 
 
 def test_main_fast_guard_runs_every_push_without_blocking_pr_slots(root):
