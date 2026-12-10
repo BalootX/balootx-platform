@@ -14,6 +14,7 @@ import pytest
 
 _MISSING_TEMP_DEADLINE_SECONDS = 45
 _FIXTURE_CLEANUP_SECONDS = 5
+_RETAINED_LAUNCHER_HANDLES = []
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
@@ -78,6 +79,9 @@ def _stop_traced_launcher(process):
 
 
 def _clean_traced_descendants(process, trace_dir, root_created, outcome, checkpoint):
+    import _winapi
+    from subprocess import Handle
+
     errors = outcome["errors"]
     if root_created is None:
         errors.append("launcher_identity_unavailable")
@@ -185,7 +189,7 @@ try {
 if ($incomplete) { exit 2 }
 exit 0
 """
-    receipt = None
+    receipt = helper = anchor = None
     try:
         receipt = (trace_dir / "cleanup.jsonl").open("wb")
     except (OSError, ValueError) as error:
@@ -193,6 +197,10 @@ exit 0
         checkpoint()
     try:
         trace_helper = Path(__file__).resolve().parents[1] / "scripts/windows_launcher_trace.ps1"
+        current = _winapi.GetCurrentProcess()
+        # The helper also pins the PID if it outlives this Python process.
+        anchor = Handle(_winapi.DuplicateHandle(current, int(process._handle), current, 0x100000, True, 0))
+        startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [int(anchor)]})
         # Write directly to the receipt. Popen's context manager can wait without a deadline.
         helper = subprocess.Popen(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cleanup],
@@ -202,7 +210,7 @@ exit 0
                  "BALOOT_DIAGNOSTIC_TRACE_HELPER": str(trace_helper)},
             stdin=subprocess.DEVNULL, stdout=receipt if receipt is not None else subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            creationflags=subprocess.CREATE_NO_WINDOW, startupinfo=startup,
         )
         try:
             returncode = helper.wait(timeout=5)
@@ -229,7 +237,12 @@ exit 0
         outcome["descendants"] = "helper_failed"
         errors.append(f"descendant_check:{type(error).__name__}")
     finally:
+        if helper is not None and helper.returncode is None:
+            _RETAINED_LAUNCHER_HANDLES.append(process._handle)
+            outcome["launcherHandleRetained"] = True
         checkpoint()
+        if anchor is not None:
+            anchor.Close()
         if receipt is not None:
             try:
                 receipt.close()
