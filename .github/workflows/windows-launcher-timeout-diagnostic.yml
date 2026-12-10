@@ -267,6 +267,7 @@ jobs:
           'tests/windows_launcher_timeout_diagnostic.py::test_snapshot_members_reject_partial_resolution'
           'tests/windows_launcher_timeout_diagnostic.py::test_snapshot_members_reject_conflicting_descendant_pids'
           'tests/windows_launcher_timeout_diagnostic.py::test_snapshot_members_reject_conflicting_receipt_identities[launcher-pid]'
+          'tests/windows_launcher_timeout_diagnostic.py::test_snapshot_members_reject_conflicting_receipt_identities[launcher-creation-time]'
           'tests/windows_launcher_timeout_diagnostic.py::test_snapshot_members_reject_conflicting_receipt_identities[executable-label]'
           'tests/windows_launcher_timeout_diagnostic.py::test_trace_launcher_distinguishes_timeout_states[launcher-running]'
           'tests/windows_launcher_timeout_diagnostic.py::test_trace_launcher_distinguishes_timeout_states[descendant-holds-stdout]'

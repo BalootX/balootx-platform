@@ -57,7 +57,7 @@ def test_fixture_skips_accounting_after_checkpoint_failure():
     job._counts.assert_not_called()
 
 
-def _assert_snapshot_members(snapshot, roles, launcher_pid):
+def _assert_snapshot_members(snapshot, roles, launcher_pid, launcher_created):
     from scripts.windows_launcher_timeout_fixture import EXECUTABLE_LABELS
 
     member_pids = snapshot["memberPidsBeforeStop"]
@@ -88,6 +88,8 @@ def _assert_snapshot_members(snapshot, roles, launcher_pid):
         if role in roles:
             assert row["parentPid"] == roles[role]["parentPid"], row
             assert row["executable"] == roles[role]["executable"], f"Conflicting executable labels: {row}"
+        if role == "launcher":
+            assert row["created"] == launcher_created, f"Conflicting launcher creation times: {row}"
     return set(member_pids)
 
 
@@ -103,7 +105,7 @@ def test_snapshot_members_reject_partial_resolution():
     }
     roles = {"launcher": {"role": "launcher", "pid": 100, "parentPid": 99, "executable": "python.exe"}}
     with pytest.raises(AssertionError, match="access-denied"):
-        _assert_snapshot_members(snapshot, roles, launcher_pid=100)
+        _assert_snapshot_members(snapshot, roles, launcher_pid=100, launcher_created=123)
 
 
 def test_snapshot_members_reject_conflicting_descendant_pids():
@@ -122,18 +124,21 @@ def test_snapshot_members_reject_conflicting_descendant_pids():
         "descendant": {"role": "descendant", "pid": 102, "parentPid": 100, "executable": "python.exe"},
     }
     with pytest.raises(AssertionError, match="Conflicting spawned and descendant PIDs"):
-        _assert_snapshot_members(snapshot, roles, launcher_pid=100)
+        _assert_snapshot_members(snapshot, roles, launcher_pid=100, launcher_created=123)
 
 
-@pytest.mark.parametrize(("launcher_pid", "executable", "message"), [
-    pytest.param(100, "python.exe", "Launcher role PID does not match", id="launcher-pid"),
-    pytest.param(200, "other", "Conflicting executable labels", id="executable-label"),
+@pytest.mark.parametrize(("launcher_pid", "launcher_created", "executable", "message"), [
+    pytest.param(100, 123, "python.exe", "Launcher role PID does not match", id="launcher-pid"),
+    pytest.param(200, 124, "python.exe", "Conflicting launcher creation times", id="launcher-creation-time"),
+    pytest.param(200, 123, "other", "Conflicting executable labels", id="executable-label"),
 ])
-def test_snapshot_members_reject_conflicting_receipt_identities(launcher_pid, executable, message):
+def test_snapshot_members_reject_conflicting_receipt_identities(launcher_pid, launcher_created, executable, message):
     snapshot = {
-        "assignedProcessesBeforeStop": 1,
-        "memberPidsBeforeStop": [201],
+        "assignedProcessesBeforeStop": 2,
+        "memberPidsBeforeStop": [200, 201],
         "memberIdentitiesBeforeStop": [
+            {"pid": 200, "role": "launcher", "status": "resolved", "parentPid": 99,
+             "created": 123, "executable": "python.exe"},
             {"pid": 201, "role": "descendant", "status": "resolved", "parentPid": 200,
              "created": 124, "executable": executable},
         ],
@@ -143,7 +148,7 @@ def test_snapshot_members_reject_conflicting_receipt_identities(launcher_pid, ex
         "descendant": {"role": "descendant", "pid": 201, "parentPid": 200, "executable": "python.exe"},
     }
     with pytest.raises(AssertionError, match=message):
-        _assert_snapshot_members(snapshot, roles, launcher_pid)
+        _assert_snapshot_members(snapshot, roles, launcher_pid, launcher_created)
 
 
 @pytest.mark.skipif(
@@ -169,7 +174,8 @@ def test_trace_launcher_distinguishes_timeout_states(case):
     start, deadline = evidence["windowStarted"], evidence["deadline"]
     assert deadline - start == pytest.approx(_MISSING_TEMP_DEADLINE_SECONDS, abs=0.000001, rel=0)
     assert evidence["fixture"] == case and evidence["timedOut"]
-    assert evidence["launcherCreated"] > 0 and "launcherIdentityError" not in evidence
+    launcher_created = evidence["launcherCreated"]
+    assert type(launcher_created) is int and launcher_created > 0 and "launcherIdentityError" not in evidence
     assert evidence["pipeEof"]["stdout"] is None
     assert evidence["pipeErrors"] == evidence["afterCleanupPipeErrors"] == {"stdout": None, "stderr": None}
     cleanup = evidence["cleanup"]
@@ -185,7 +191,7 @@ def test_trace_launcher_distinguishes_timeout_states(case):
     assert cleanup["after"]["active"] == 0
     role_names = ("launcher",) if case == "launcher-running" else ("launcher", "descendant")
     roles = {name: json.loads((trace_dir / f"role-{name}.json").read_bytes()) for name in role_names}
-    member_pids = _assert_snapshot_members(cleanup, roles, evidence["launcherPid"])
+    member_pids = _assert_snapshot_members(cleanup, roles, evidence["launcherPid"], launcher_created)
     if case == "launcher-running":
         assert evidence["exitTiming"] == "running_at_deadline" and evidence["sampleExitCode"] is None
         assert evidence["exitObservation"] is None and evidence["pipeEof"]["stderr"] is None
