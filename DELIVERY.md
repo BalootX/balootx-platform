@@ -235,6 +235,7 @@ The [viewer-seat workflow](.github/workflows/viewer-seat-proof.yml) can run the 
 - Qualify the route with one scheduled or approved manual server run that exits zero and reports `qaStatus: PASS` in `shadow-day.json`. Record its exit status, both `NEVER_POST` outputs and the verified `SHA256SUMS.txt`. Exact media QA and the approved clip release gate still control publication.
 - The clip gate keeps its audit rows in a private evidence store. Each row records the gate and ledger hashes.
 - Require independent media QA, [engine-interest and viewer-seat proof](docs/RESEARCH_SCENARIO_V4.md#engine-interest-v1), the [approved clip presentation](DESIGN.md#rendered-clips), caption policy and a current per-platform publication history. Hold a failing or unverified clip and record the reason.
+- The [account-health guard](src/baloot_platform/publishing/account_health.py) reads all required sources at admission and after acknowledgement. Before submit it requires a fresh admission and verifies the current committed upload document. Its runtime needs qualified read-only observations, independent state custody, signature verification and a verified alert receipt route. Witness each checkpoint before reading. A ready pre-submit checkpoint stays open until its verified acknowledgement. Recover unfinished work to a hold before a fresh admission and retry pending alerts from the last witnessed state. A post-acknowledgement hold blocks future slots while preserving the confirmed outcome.
 
 ### Manual render kickoff
 
