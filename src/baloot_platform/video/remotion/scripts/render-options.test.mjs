@@ -1,8 +1,30 @@
 import assert from "node:assert/strict";
+import {mkdtempSync, rmSync, writeFileSync} from "node:fs";
 import test from "node:test";
-import {availableParallelism} from "node:os";
+import {availableParallelism, tmpdir} from "node:os";
+import {join} from "node:path";
 import {RenderInternals} from "@remotion/renderer";
-import {cgroupCpuLimit, governedH264Options, hostSafeConcurrency} from "./render-options.mjs";
+import {cgroupCpuLimit, governedH264Options, hostSafeConcurrency, verifiedTypeScriptOverride} from "./render-options.mjs";
+
+test("hosted bundling uses the verified config with a separate runtime root", t => {
+  const root = mkdtempSync(join(tmpdir(), "remotion-tsconfig-"));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  const tsconfigPath = join(root, "tsconfig.json");
+  const tsconfigRaw = '{"compilerOptions":{"jsx":"react-jsx"}}';
+  writeFileSync(tsconfigPath, tsconfigRaw);
+  const loader = {
+    loader: join("dependencies", "esbuild-loader", "index.js"),
+    options: {remotionRoot: join(root, "runtime"), target: "chrome85"},
+  };
+  const config = {module: {rules: [{use: [loader]}]}};
+  const override = verifiedTypeScriptOverride(root);
+  assert.equal(override(config), config);
+  assert.equal(loader.options.tsconfigRaw, tsconfigRaw);
+  assert.equal(loader.options.target, "chrome85");
+  assert.throws(() => override({module: {rules: []}}), /esbuild loader is missing/);
+  rmSync(tsconfigPath);
+  assert.throws(() => verifiedTypeScriptOverride(root), {code: "ENOENT"});
+});
 
 test("all render entrypoints respect process CPU availability", () => {
   const render = {codec: "libx264", pixel_format: "yuv420p", preset: "fast", concurrency: 32, crf: 18, audio_rate: 48000};

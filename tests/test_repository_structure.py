@@ -179,8 +179,24 @@ def _checkout_imports(root, tracked, entries):
     return visited
 
 
+def _projection_source_files(root):
+    if (root / ".git").exists():
+        return _tracked_files(root)
+    manifest = root / "release/source-manifest.json"
+    if manifest.is_file():
+        return set(json.loads(manifest.read_bytes())["files"])
+    # The verifier image can also be built from source without an archive manifest.
+    sources = set()
+    for directory in ("scripts", "src", "assets", "native"):
+        for current, subdirs, files in os.walk(root / directory):
+            subdirs[:] = [name for name in subdirs if name not in {"node_modules", "__pycache__"}]
+            prefix = Path(current).relative_to(root)
+            sources.update((prefix / name).as_posix() for name in files)
+    return sources
+
+
 def test_nightly_pickup_retains_the_renderer_picker_and_gate_imports(root):
-    tracked = _tracked_files(root)
+    tracked = _projection_source_files(root)
     entries = {
         "scripts/build_nightly_shadow_day.py",
         "scripts/nightly_candidates.py",
@@ -201,6 +217,33 @@ def test_nightly_pickup_retains_the_renderer_picker_and_gate_imports(root):
     exclusions = render_kickoff.load_policy()["nightlyExcludedPaths"]
     blocked = sorted(path for path in inputs if render_kickoff.source_path_is_excluded(path, exclusions))
     assert not blocked, f"nightlyExcludedPaths removes producing inputs: {blocked}"
+
+
+@pytest.mark.parametrize("layout", ["archive", "verifier-image"])
+def test_nightly_source_inventory_works_without_git(tmp_path, monkeypatch, layout):
+    source = tmp_path / "src/baloot_platform/video/remotion/tsconfig.json"
+    source.parent.mkdir(parents=True)
+    source.write_text("{}", encoding="utf-8")
+    generated = source.parent / "node_modules/dependency/index.js"
+    generated.parent.mkdir(parents=True)
+    generated.write_text("", encoding="utf-8")
+    relative = source.relative_to(tmp_path).as_posix()
+    if layout == "archive":
+        manifest = tmp_path / "release/source-manifest.json"
+        manifest.parent.mkdir()
+        manifest.write_text(json.dumps({"files": {relative: {}}}), encoding="utf-8")
+
+    def unexpected_git(*args, **kwargs):
+        pytest.fail("source-only verification must work without Git metadata")
+
+    monkeypatch.setattr(subprocess, "run", unexpected_git)
+    assert _projection_source_files(tmp_path) == {relative}
+
+
+def test_nightly_render_uses_verified_tsconfig(root):
+    renderer = root / "src/baloot_platform/video/remotion/scripts/render-decision-clip.mjs"
+    source = renderer.read_text(encoding="utf-8")
+    assert "webpackOverride: runtimeRoot ? verifiedTypeScriptOverride(rendererRoot) : undefined," in source
 
 
 def test_nightly_workflow_retains_executed_paths_and_projects_producers(root):
@@ -299,6 +342,7 @@ def _make_nightly_source_fixture(checkout, files):
     return git
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the nightly export requires full POSIX file modes")
 def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypatch):
     checkout = tmp_path / "checkout"
     projected = tmp_path / "source"
@@ -373,6 +417,7 @@ def test_nightly_first_post_cutoff_is_a_pickup_deadline(root: Path) -> None:
 
 
 @pytest.mark.parametrize("case", ["missing", "extra", "symlink", "mode"])
+@pytest.mark.skipif(os.name == "nt", reason="the nightly export requires full POSIX file modes")
 def test_nightly_projection_rejects_inventory_drift(tmp_path, case):
     checkout = tmp_path / "checkout"
     projected = tmp_path / "source"
