@@ -27,6 +27,7 @@ import asan_verifier_integration
 
 
 NO_QA_JOURNEY = "(!inputs.qa-journey || inputs.qa-journey == 'none')"
+PR_HEAD_ADMITTED = "(github.event_name != 'pull_request' || steps.current-pr-head.outcome == 'success')"
 
 
 SYNTHETIC_ENDPOINT = "https://service.source-literal-fixture.internal/v1"
@@ -3143,7 +3144,9 @@ def test_foundry_retains_localization_repair_without_masking_drift(root):
     assert 'if [[ "$status" == 3 ]]; then' in check["run"]
     assert 'exit "$status"' == check["run"].splitlines()[-1]
     assert not check.get("continue-on-error")
-    assert upload["if"] == "${{ !cancelled() && steps.localization-usage.outputs.repair-staged == 'true' }}"
+    assert upload["if"] == "${{ !cancelled() && " + PR_HEAD_ADMITTED + (
+        " && steps.localization-usage.outputs.repair-staged == 'true' }}"
+    )
     assert upload["uses"].startswith("actions/upload-artifact@")
     assert upload["with"]["name"] == "localization-usage-candidate-${{ github.sha }}-${{ github.run_attempt }}"
     assert upload["with"]["if-no-files-found"] == "error"
@@ -3236,7 +3239,7 @@ def test_media_render_records_and_requires_stage_diagnostics(root, tmp_path, cas
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     steps = jobs["media-render"]["steps"]
     finalize, upload = steps[-2:]
-    assert finalize["if"] == upload["if"] == "always()"
+    assert finalize["if"] == upload["if"] == "${{ always() && " + PR_HEAD_ADMITTED + " }}"
     assert upload["with"]["if-no-files-found"] == "error"
     assert "${{ github.run_attempt }}" in upload["with"]["name"]
     assert finalize["env"] == {
@@ -3310,7 +3313,8 @@ def test_remotion_image_parity_builds_and_checks_the_video_worker(root):
     assert parity["if"] == "needs.plan.outputs.video_worker == 'true'"
     assert jobs["plan"]["outputs"]["video_worker"] == "${{ steps.plan.outputs.video_worker }}"
     assert "remotion-image-parity" in jobs["media-render"]["needs"]
-    checkout, restore, build, check_checkout, save = parity["steps"]
+    admission, checkout, restore, build, check_checkout, save = parity["steps"]
+    assert admission["id"] == "current-pr-head"
     assert checkout["with"]["persist-credentials"] is False
     assert restore["with"] == save["with"]
     assert all(path in restore["with"]["key"] for path in (
@@ -3467,7 +3471,9 @@ def test_windows_job_requires_all_platform_nodes_and_the_capped_launcher(root, m
     assert "python -m scripts.run_required_pytest @nodes" in verify["run"]
     assert "./scripts/run_local_capped.ps1" in capped["run"]
     assert "'scripts.run_required_pytest', $env:CAPPED_PYTEST_NODE" in capped["run"]
-    assert capped["if"] == f"!cancelled() && steps.{configure['id']}.outcome == 'success'"
+    assert capped["if"] == "${{ !cancelled() && " + PR_HEAD_ADMITTED + (
+        f" && steps.{configure['id']}.outcome == 'success' }}}}"
+    )
     assert all("continue-on-error" not in step for step in (configure, verify, capped))
     nodes = verify["env"]["WINDOWS_PYTEST_NODES"].splitlines() + [capped["env"]["CAPPED_PYTEST_NODE"]]
     assert len(nodes) == len(set(nodes)) == 12
@@ -3688,7 +3694,7 @@ def test_foundry_audit_base_stylesheet_is_staged_before_playwright(root):
     steps = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]["foundry"]["steps"]
     stage = next(step for step in steps if step.get("id") == "foundry-audit-base-css")
     playwright = next(step for step in steps if step.get("id") == "foundry-playwright")
-    ready = "!cancelled() && steps.playwright-install.outcome == 'success'"
+    ready = f"!cancelled() && {PR_HEAD_ADMITTED} && steps.playwright-install.outcome == 'success'"
     assert stage["if"] == "${{ " + ready + " && github.event_name == 'pull_request' }}"
     assert " ".join(playwright["if"].split()) == (
         "${{ " + ready + " && "
@@ -3705,7 +3711,7 @@ def test_main_ci_retains_synthetic_visual_evidence(root):
     output_dir = playwright["env"]["BALOOT_OPERATOR_E2E_OUTPUT_DIR"]
     output_ref = output_dir.removeprefix("${{ ").removesuffix(" }}")
     foundry = next(step for step in foundry_steps if step.get("name") == "Upload Foundry test receipts")
-    assert foundry["if"] == "${{ !cancelled() }}"
+    assert foundry["if"] == "${{ !cancelled() && " + PR_HEAD_ADMITTED + " }}"
     assert foundry["with"]["path"].splitlines()[-1] == (
         "${{ " + main_push + " && job.status == 'success' && "
         f"format('{{0}}/**/*.png', {output_ref}) || '' " + "}}"
@@ -3959,8 +3965,7 @@ PR_ATTEMPT_PREFIX = (
     "${{ github.event_name == 'pull_request' && format('pr-{0}-{1}-', github.run_id, github.run_attempt) || '' }}"
 )
 PR_PRODUCER_PREFIX = (
-    "${{ github.event_name == 'pull_request' && "
-    "format('pr-{0}-{1}-', github.event.pull_request.number, github.event.pull_request.head.sha) || '' }}"
+    "${{ github.event_name == 'pull_request' && format('pr-{0}-', github.event.pull_request.number) || '' }}"
 )
 HOSTED_GROUP_PREFIX = (
     "balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || "
@@ -4050,7 +4055,7 @@ def test_ci_gating_jobs_have_disjoint_hosted_groups(root):
         family = {"push": "main-", "merge_group": "merge-"}.get(event, "")
         attempt = "pr-123-1-" if event == "pull_request" else ""
         prefix = f"{attempt}balootx-hosted-{family}"
-        producer_prefix = f"pr-42-{'a' * 40}-balootx-hosted-" if event == "pull_request" else prefix
+        producer_prefix = "pr-42-balootx-hosted-" if event == "pull_request" else prefix
         groups = {
             job_id: group.replace(PR_ATTEMPT_PREFIX + HOSTED_GROUP_PREFIX, prefix)
             for job_id, group in gates.items()
@@ -4083,7 +4088,7 @@ def test_pr_hosted_groups_use_the_current_attempt_even_when_plan_is_reused(root)
     assert "format('pr-{0}-{1}', github.run_id, github.run_attempt)" in screen["concurrency"]["group"]
 
 
-def test_pr_producer_slots_are_shared_across_attempts_of_the_same_head(root):
+def test_pr_producer_slots_are_shared_across_revisions_and_attempts(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     prefix = jobs["plan"]["outputs"]["hosted-group-prefix"]
     assert prefix.startswith(PR_PRODUCER_PREFIX)
@@ -4099,23 +4104,41 @@ def test_pr_producer_slots_are_shared_across_attempts_of_the_same_head(root):
         assert rule["queue"] == "max" and not rule.get("cancel-in-progress"), job_id
 
 
-def test_current_pr_producer_has_room_when_superseded_revision_queue_is_full(root):
+@pytest.mark.parametrize("producer_result", ["cancelled", "failure", "skipped"])
+def test_gate_fails_when_current_head_cannot_run_a_required_producer(root, monkeypatch, producer_result):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
-    prefix = jobs["plan"]["outputs"]["hosted-group-prefix"].removesuffix(HOSTED_GROUP_PREFIX)
-    template = re.fullmatch(
-        r"\$\{\{ github.event_name == 'pull_request' && format\('([^']+)', (.+)\) \|\| '' \}\}", prefix,
+    gate = jobs["ci-gate"]
+    assert gate["if"] == "${{ always() && !inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}"
+    assert "native-build" in gate["needs"]
+    assert next(step for step in gate["steps"] if step.get("id") == "validate-results")["run"] == (
+        "python3 -P scripts/ci_scope.py gate"
     )
-    assert template
+    results = full_gate_results("pull_request")
+    # Queue overflow cancels the newcomer. A rejected live-head probe fails its producer.
+    results["native-build"]["result"] = producer_result
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("CI_RESULTS", json.dumps(results))
+    monkeypatch.setattr(ci_scope.sys, "argv", ["ci_scope.py", "gate"])
+    with pytest.raises(ValueError, match="CI producers differ from the plan"):
+        ci_scope.main()
 
-    def producer_slot(head):
-        context = {"github.event.pull_request.number": 42, "github.event.pull_request.head.sha": head}
-        key = template[1].format(*(context[arg] for arg in template[2].split(", ")))
-        return f"{key}balootx-hosted-1"
 
-    # GitHub cancels arrivals to a queue of 100 pending jobs with queue: max.
-    assert jobs["native-build"]["concurrency"]["queue"] == "max"
-    pending = {producer_slot("a" * 40): 100}
-    assert pending.get(producer_slot("b" * 40), 0) < 100
+@pytest.mark.parametrize("job_id", sorted(ci_scope.FULL | ci_scope.SCOPED.keys() | {
+    "dependency-review", "python-version-smoke", "python-affected",
+}))
+def test_pr_producer_commands_and_uploads_require_a_passed_head_probe(root, job_id):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    guard = jobs["plan"]["steps"][0]
+    steps = jobs[job_id]["steps"]
+    assert guard["id"] == "current-pr-head" and not guard.get("continue-on-error")
+    assert steps[0] is guard
+    for step in steps[1:]:
+        condition = " ".join(step.get("if", "").split())
+        if re.search(r"\b(?:always|cancelled|failure)\(\)", condition):
+            assert condition.startswith((
+                "${{ !cancelled() && " + PR_HEAD_ADMITTED,
+                "${{ always() && " + PR_HEAD_ADMITTED,
+            )), step.get("name", step.get("uses"))
 
 
 @pytest.mark.parametrize(("case", "error"), [
@@ -4130,14 +4153,6 @@ def test_pr_producer_rechecks_live_head_when_a_rerun_reuses_the_plan(root, monke
     assert gate["shell"] == "python -I {0}"
     assert not gate.get("continue-on-error")
     assert gate["env"]["PR_HEAD"] == "${{ github.event.pull_request.head.sha }}"
-    producers = ci_scope.FULL | ci_scope.SCOPED.keys() | {
-        "dependency-review", "python-version-smoke", "python-affected",
-    }
-    for job_id in producers:
-        steps = jobs[job_id]["steps"]
-        first_checkout = next(step for step in steps if step.get("uses", "").startswith("actions/checkout@"))
-        assert steps[steps.index(first_checkout) - 1] is gate, job_id
-
     live_head = "a" * 40
     event_head = "b" * 40 if case == "superseded" else live_head
     monkeypatch.setenv("PR_HEAD", event_head)
@@ -4253,12 +4268,12 @@ def test_python_job_deadline_and_ortools_wheelhouse_follow_the_matrix(root, monk
     from scripts import run_isolated_pytest as isolated
 
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
-    deadline = jobs["python-fast-run"]["steps"][0]
+    deadline = jobs["python-fast-run"]["steps"][1]
     assert '$(date +%s) + BALOOT_PYTEST_JOB_MINUTES * 60 - 60' in deadline["run"]
     assert '>> "$GITHUB_ENV"' in deadline["run"]
     for name in ("python-fast-run", "python-backend-run", "python-heavy", "python-affected"):
         job = jobs[name]
-        assert job["steps"][0] is deadline
+        assert job["steps"][1] is deadline
         assert job["env"]["BALOOT_PYTEST_JOB_MINUTES"] == job["timeout-minutes"]
     monkeypatch.setattr(isolated.time, "time", lambda: 1000)
     for cutoff, remaining in ((2320, 1320), (1050, 50), (980, 0)):
