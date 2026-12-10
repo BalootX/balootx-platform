@@ -4342,3 +4342,91 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
         assert update["schedule"]["interval"] == "weekly"
         group, = update["groups"].values()
         assert group == {"patterns": ["*"], "update-types": ["minor", "patch"]}
+
+
+@pytest.mark.parametrize(("case", "refusal"), [
+    ("same base", None),
+    ("base contains main", None),
+    ("stale base", "CI tested stale base"),
+    ("head moved", "head moved during preflight"),
+    ("main moved", "main moved during preflight"),
+    ("ci failed", "newest completed ci run"),
+    ("gate failed", "ci-gate did not succeed"),
+    ("wrong attempt", "ci-gate did not succeed"),
+    ("run missing", "no completed pull_request ci run"),
+    ("auto-merge armed", "auto-merge is armed"),
+    ("auto-merge armed after first read", "auto-merge is armed"),
+    ("checkout ambiguous", "checkout SHA could not be proved"),
+    ("wrong parent", "did not test a two-parent merge commit"),
+])
+def test_merge_preflight_requires_current_ci_evidence(monkeypatch, capsys, case, refusal):
+    from ci import merge_preflight
+
+    head, main, merge = "a" * 40, "b" * 40, "c" * 40
+    base = "d" * 40 if case in {"base contains main", "stale base"} else main
+    run = {
+        "head_sha": head, "id": 42, "run_number": 11, "run_attempt": 2, "event": "pull_request",
+        "status": "completed", "conclusion": "failure" if case == "ci failed" else "success",
+        "pull_requests": [{"number": 13, "base": {"sha": "e" * 40}}],
+    }
+    older = dict(run, id=41, run_number=10, conclusion="success")
+    runs = [older, run] if case != "run missing" else [dict(run, pull_requests=[{"number": 17}])]
+    gate = {
+        "id": 43, "run_id": 42, "run_attempt": 1 if case == "wrong attempt" else 2,
+        "head_sha": head, "name": "ci-gate", "status": "completed",
+        "conclusion": "failure" if case == "gate failed" else "success",
+    }
+    checkout = [
+        f"##[group]Run actions/checkout@{'0' * 40}",
+        "[command]/usr/bin/git checkout --progress --force refs/remotes/pull/13/merge",
+        "[command]/usr/bin/git log -1 --format=%H", merge,
+    ]
+    if case == "checkout ambiguous":
+        checkout.extend(checkout[-2:])
+    log = "\n".join(f"2026-01-01T01:00:00.1234567Z {line}" for line in checkout)
+    snapshot_count = 0
+
+    def github(_helper, _permissions, *args):
+        nonlocal snapshot_count
+        if args[0] == "graphql":
+            assert args[-1] == "pr=13"
+            snapshot_count += 1
+            is_final = snapshot_count == 2
+            armed = case == "auto-merge armed" or (is_final and case == "auto-merge armed after first read")
+            return json.dumps({"data": {"repository": {
+                "pullRequest": {
+                    "state": "OPEN", "baseRefName": "main",
+                    "headRefOid": "e" * 40 if is_final and case == "head moved" else head,
+                    "autoMergeRequest": {"enabledAt": "2026-01-01T01:00:00Z"} if armed else None,
+                },
+                "ref": {"target": {"oid": "f" * 40 if is_final and case == "main moved" else main}},
+            }}})
+        endpoint = args[-1].removeprefix(f"repos/{merge_preflight.REPO}/")
+        if endpoint == "actions/jobs/43/logs":
+            assert "--allow-escape-sequences" in args
+            return log
+        return json.dumps({
+            f"actions/workflows/ci.yml/runs?event=pull_request&status=completed&head_sha={head}&per_page=100": [
+                {"total_count": len(runs), "workflow_runs": [listed_run]} for listed_run in runs
+            ],
+            "actions/runs/42/attempts/2/jobs?per_page=100": {"total_count": 1, "jobs": [gate]},
+            f"git/commits/{merge}": {
+                "sha": merge, "parents": [{"sha": base}, {"sha": "e" * 40 if case == "wrong parent" else head}],
+            },
+            f"compare/{main}...{base}?per_page=1": {
+                "status": "behind" if case == "stale base" else "ahead",
+                "merge_base_commit": {"sha": base if case == "stale base" else main},
+            },
+        }[endpoint])
+
+    monkeypatch.setattr(merge_preflight, "github", github)
+    exit_code = merge_preflight.main(["13", "--app-helper", "sample-helper.py"])
+    output = capsys.readouterr()
+    assert not output.err
+    line, = output.out.splitlines()
+    if refusal is None:
+        assert exit_code == 0
+        assert line == f"MERGE_PREFLIGHT: PASS 13 {head} base={base} main={main}"
+    else:
+        assert exit_code == 1
+        assert line.startswith(f"MERGE_PREFLIGHT: REFUSE {refusal}")
