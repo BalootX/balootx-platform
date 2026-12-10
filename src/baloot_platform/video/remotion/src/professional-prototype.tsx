@@ -881,30 +881,47 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
     const visual = visualOfActual(seat);
     return {visual, node: <CallBubble key={`setup-${seat}`} seat={visual} kind={kind} placement="setup" opacity={fade(call.current ? currentActionAge : fadeInFrames, setupRemaining)}>{body}</CallBubble>};
   });
-  const playCallouts: Placed[] = projects.flatMap((project, index) => {
-    const visual = visualOfActual(project.owner);
-    const key = `${project.owner}-${project.kind}-${index}`;
-    const announcementAge = frame - projectTurnStart(project, projectAnnouncementTrick);
-    const revealAge = frame - projectTurnStart(project, projectRevealTrick);
-    const cards = asCards(project.cards);
+  const playCallouts: Placed[] = seatRing.flatMap(owner => {
+    const visual = visualOfActual(owner);
+    const owned = projects.filter(project => project.owner === owner);
+    const announcements = owned.filter(showProjectAnnouncement);
+    const reveals = owned.filter(showProjectReveal).map(project => ({project, cards: asCards(project.cards)}));
     const placed: Placed[] = [];
-    if (showProjectAnnouncement(project)) placed.push({visual, node: (
-      <CallBubble key={`call-${key}`} seat={visual} kind="proj" placement="play" opacity={fade(announcementAge, announcementFrames - announcementAge)}>
-        <small>{localized("video.project.call_label")}</small><b>{projectLabel(project)}</b>
+    if (announcements.length) {
+      const age = frame - projectTurnStart(announcements[0], projectAnnouncementTrick);
+      placed.push({visual, node: (
+      <CallBubble key={`call-${owner}`} seat={visual} kind="proj" placement="play" opacity={fade(age, announcementFrames - age)}>
+        <small>{localized("video.project.call_label")}</small>
+        {announcements.length === 1 ? <b>{projectLabel(announcements[0])}</b> :
+          <span className="project-call-labels">{announcements.map((project, index) => <b key={index}>{projectLabel(project)}</b>)}</span>}
       </CallBubble>
-    )});
-    if (showProjectReveal(project)) placed.push({visual, node: (
-      <div key={`tray-${key}`} className={`ptray tray-at-${visual} ${cards.length > 3 ? "is-dense" : ""}`} style={{opacity: fade(revealAge, projectRevealFrames - revealAge)}}>
-        <span className="ptray-label"><small>{localized("video.project.call_label")}</small><b>{projectLabel(project)}</b></span>
-        <span className="ptray-cards">{cards.map((card) => <Card key={card.id} size="small" card={card} className="tray-card" />)}</span>
+      )});
+    }
+    if (reveals.length) {
+      const age = frame - projectTurnStart(reveals[0].project, projectRevealTrick);
+      const cardCount = reveals.reduce((total, {cards}) => total + cards.length, 0);
+      placed.push({visual, node: (
+      <div key={`tray-${owner}`} className={`ptray tray-at-${visual}`} aria-label={localized("video.project.call_label")}
+        style={{opacity: fade(age, projectRevealFrames - age), "--tray-cards": cardCount, "--tray-groups": reveals.length} as React.CSSProperties}>
+        {reveals.map(({project, cards}) => (
+          <div key={cards.map(card => card.code).join("-")} className="ptray-group" style={{"--tray-group-cards": cards.length} as React.CSSProperties}>
+            <span className="ptray-label"><b>{projectLabel(project)}</b></span>
+            <span className="ptray-cards">{cards.map(card => <Card key={card.id} size="small" card={card} className="tray-card" />)}</span>
+          </div>
+        ))}
       </div>
-    )});
-    if (showProjectBadge(project)) placed.push({visual, node: (
-      <div key={`badge-${key}`} className={`project-badge tray-at-${visual}`}>
+      )});
+    }
+    for (const [index, project] of owned.entries()) {
+      if (!showProjectBadge(project)) continue;
+      const cards = asCards(project.cards);
+      placed.push({visual, node: (
+      <div key={`badge-${owner}-${index}`} className={`project-badge tray-at-${visual}`}>
         <span>{projectLabel(project)}</span>
         <b className={cards[0] && redSuit(cards[0].suit) ? "red" : undefined}>{cards[0] ? suitSymbol[cards[0].suit] : ""}</b>
       </div>
-    )});
+      )});
+    }
     return placed;
   });
   if (showBaloot && lastTablePlay) {

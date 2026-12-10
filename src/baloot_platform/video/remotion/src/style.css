@@ -13,11 +13,14 @@
   --hud-top: calc(var(--safe-top) + 12px);
   --hud-height: 128px;
   --north-fan-top: max(calc(var(--safe-top) + 200px), calc(var(--hud-top) + 144px));
+  --north-fan-scale: 0.56;
   --seat-fan-width: 220px;
   --north-row-top: calc(var(--north-fan-top) + 94px);
   --table-top: calc(var(--north-row-top) + 66px);
   --side-row-width: min(206px, calc((var(--canvas-width) - var(--safe-left) - var(--safe-right)) / 4));
   --hand-depth: 324px;
+  --seat-pill-height: 64px;
+  --viewer-pill-hand-gap: 14px;
   --prompt-offset: 106px;
   --viewer-reveal-offset: 86px;
   --hand-top: calc(100% - var(--safe-bottom) - var(--hand-depth));
@@ -520,7 +523,7 @@
 .backs-north {
   top: calc(var(--north-fan-top) - 26px);
   left: calc(50% - var(--seat-fan-width) / 2);
-  transform: rotate(180deg) scale(0.6);
+  transform: rotate(180deg) scale(var(--north-fan-scale));
 }
 
 .backs-west {
@@ -589,14 +592,14 @@
 
 .row-south {
   z-index: 45;
-  top: calc(var(--hand-top) - 72px);
+  top: calc(var(--hand-top) - var(--seat-pill-height) - var(--viewer-pill-hand-gap));
   left: 0;
   width: 1080px;
 }
 
 .seat {
   display: flex;
-  height: 64px;
+  height: var(--seat-pill-height);
   align-items: center;
   gap: 12px;
   padding: 6px 6px 6px 24px;
@@ -742,7 +745,7 @@
 }
 
 .row-south.is-reveal {
-  top: calc(var(--viewer-reveal-bottom) - 64px);
+  top: calc(var(--viewer-reveal-bottom) - var(--seat-pill-height));
   left: var(--safe-left);
   right: calc(var(--safe-right) + 2 * var(--reveal-center-shift));
   width: auto;
@@ -768,6 +771,7 @@
 
 /* Tray bottom meets the pill-row bottom. */
 .lane-north .ptray {
+  --tray-lane-width: 100cqi;
   align-self: end;
   max-width: 100%;
 }
@@ -777,6 +781,11 @@
   align-self: end;
   align-items: start;
   flex-direction: column;
+}
+
+.lane-north .lane-end:has(> .ptray) {
+  width: 100%;
+  container-type: inline-size;
 }
 
 /* A combined callout grows down from the plaque, including the protruding medallion. */
@@ -1025,7 +1034,17 @@
   padding: 4px 26px 8px;
   border-color: var(--mj-team-us);
   font-size: 38px;
+  max-width: 100%;
+  white-space: normal;
   box-shadow: 0 0 0 5px color-mix(in srgb, var(--mj-team-us) 30%, transparent), 0 12px 26px rgba(0, 0, 0, 0.45);
+}
+
+.project-call-labels {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0 12px;
+  font-size: 22px;
 }
 
 .call-proj small {
@@ -1164,66 +1183,56 @@
 }
 
 .ptray {
+  --tray-lane-width: var(--side-row-width);
+  --tray-group-gap: 12px;
+  --tray-card-gap: 6px;
+  --tray-padding-inline: 10px;
+  --tray-border-width: 2px;
+  --tray-card-max-width: 56px;
+  /* Disjoint projects share a single row. Reserve gaps and chrome before dividing up the lane. */
+  --tray-card-width: min(var(--tray-card-max-width), calc((var(--tray-lane-width)
+    - 2 * (var(--tray-padding-inline) + var(--tray-border-width))
+    - (var(--tray-groups) - 1) * var(--tray-group-gap)
+    - (var(--tray-cards) - var(--tray-groups)) * var(--tray-card-gap)) / var(--tray-cards)));
   display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px 10px 18px;
-  border: 2px solid var(--mj-team-us);
+  align-items: start;
+  gap: var(--tray-group-gap);
+  padding: 4px var(--tray-padding-inline);
+  border: var(--tray-border-width) solid var(--mj-team-us);
   border-radius: 18px;
   background: color-mix(in srgb, var(--mj-tile) 90%, transparent);
   box-shadow: 0 0 30px color-mix(in srgb, var(--mj-team-us) 35%, transparent), 0 12px 26px rgba(0, 0, 0, 0.5);
 }
 
-.ptray-label {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  line-height: 1.2;
+.ptray-group {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  width: calc(var(--tray-group-cards) * var(--tray-card-width) + (var(--tray-group-cards) - 1) * var(--tray-card-gap));
 }
 
-.ptray-label small {
-  color: var(--mj-muted);
-  font-size: 15px;
+.ptray-label {
+  font-size: 18px;
+  line-height: 20px;
+  white-space: nowrap;
 }
 
 .ptray-label b {
   color: var(--mj-team-us-text);
-  font-size: 32px;
 }
 
 .ptray-cards {
   display: flex;
-  gap: 10px;
-  min-width: 0;
+  gap: var(--tray-card-gap);
 }
 
 .tray-card {
-  width: 64px;
-  min-width: 0;
-  height: 90px;
+  width: var(--tray-card-width);
+  height: calc(var(--tray-card-width) * 90 / 64);
+  flex: none;
   object-fit: contain;
   border-radius: 6px;
   box-shadow: 0 4px 10px rgba(0, 0, 0, 0.4);
-}
-
-.ptray.is-dense .tray-card + .tray-card {
-  margin-right: -40px;
-}
-
-/* Side projects share the badge row's width with the label above the cards. */
-:is(.row-west, .row-east, .south-callouts) > .ptray {
-  flex-direction: column;
-  padding-inline: 10px;
-  gap: 6px;
-}
-
-:is(.row-west, .row-east, .south-callouts) .ptray-cards {
-  gap: 6px;
-}
-
-:is(.row-west, .row-east, .south-callouts) .tray-card {
-  width: min(56px, calc((var(--side-row-width) - 36px) / 3));
-  height: auto;
 }
 
 .tray-at-north {
