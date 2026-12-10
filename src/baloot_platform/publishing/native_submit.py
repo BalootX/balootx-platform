@@ -114,8 +114,9 @@ class NativeDispatchOutcome:
     """Native result with the disposition and observations for reconciliation.
 
     The hold and notice flags require verified readback. DAY_HOLD_UNRESOLVED
-    requires reconciliation of their durable state. Events are the observations
-    received during this attempt.
+    requires reconciliation of their durable state. JOURNAL_UNRESOLVED means
+    the intent journal could not be verified. ON_TIME_COMPLETION_VERIFIED
+    confirms that the pending commit was resolved. Events contain verified writes.
     """
 
     state: DispatchResult
@@ -220,6 +221,26 @@ class NativeTransport(Protocol):
         """
         ...
 
+    def resolve_day_commit(
+        self,
+        day: date,
+        intent_id: str,
+        release_commit_id: str,
+        completion: tuple[NativeEventEvidence, ...],
+        can_resolve: Callable[[], bool],
+        deadline_monotonic: float,
+        /,
+    ) -> None:
+        """Verify terminal receipts and resolve this intent's pending commit.
+
+        Compare the durable commit and receipts under the same ordering as
+        day holds and queue admissions. Use can_resolve at the atomic commit
+        point. Resolve only the named pending intent, preserving any day HOLD
+        and all other pending commits. Return only after verified readback
+        before the host's monotonic deadline. Fence admission on uncertainty.
+        """
+        ...
+
     def dispatch(
         self,
         handoff: SlotHandoff,
@@ -238,7 +259,8 @@ class NativeTransport(Protocol):
         transport call even when acknowledgement is lost.
         The installed page guard enforces the cutoff again at page delivery.
         Report page handler, network and Studio observations independently,
-        even after an earlier completion was observed. Read-only observation
+        including after an earlier completion. Bind them to the originating
+        commit ID and stamp them in its clock domain. Read-only observation
         after this call uses the same late day-hold port. NO_PRESS requires
         terminal evidence of zero presses and no deferred input.
         """
@@ -387,9 +409,9 @@ def dispatch_attempt(
 
     Zero is proof of no native press for the freshly claimed intent. After a
     possible press, even an observed pair needs separate publication evidence.
-    UNKNOWN directs the caller to read-only reconciliation. A late observation
-    or unresolved commit requires a day hold and notification even if readback
-    is uncertain.
+    The reason distinguishes verified completion from uncertainty that requires
+    read-only reconciliation. A late observation or unresolved commit requires
+    a day hold and notification even if readback is uncertain.
     """
     if (
         type(handoff) is not SlotHandoff
@@ -410,12 +432,14 @@ def dispatch_attempt(
     record = getattr(transport, "record_evidence", None)
     day_is_open = getattr(transport, "day_is_open", None)
     hold_day = getattr(transport, "hold_day_for_late", None)
+    resolve_day = getattr(transport, "resolve_day_commit", None)
     if not all(callable(port) for port in (record, day_is_open, hold_day)):
         return NativeDispatchOutcome(0, "MISSING_TRANSPORT_PORT")
 
     observation_gate = Condition()
     events: list[NativeEventEvidence] = []
     evidence_failed = False
+    journal_unresolved = False
     near_cutoff = False
     late_possible = False
     hold_deadline: float | None = None
@@ -425,7 +449,9 @@ def dispatch_attempt(
 
     def finish(state: DispatchResult, reason: str | None = None) -> NativeDispatchOutcome:
         with observation_gate:
-            if hold_deadline is not None and not hold_verified:
+            if journal_unresolved:
+                state, reason = "UNKNOWN", "JOURNAL_UNRESOLVED"
+            elif hold_deadline is not None and not hold_verified:
                 state, reason = "UNKNOWN", "DAY_HOLD_UNRESOLVED"
             elif late_possible or reason == "LATE_POSSIBLE":
                 state, reason = "UNKNOWN", "LATE_POSSIBLE"
@@ -440,16 +466,17 @@ def dispatch_attempt(
             )
 
     def write_evidence(observation: NativeEventEvidence) -> bool:
-        nonlocal evidence_failed
-        with observation_gate:
-            events.append(observation)
+        nonlocal journal_unresolved
         try:
-            record(handoff.intent_id, observation)
+            saved = record(handoff.intent_id, observation) is None
         except Exception:
-            with observation_gate:
-                evidence_failed = True
-            return False
-        return True
+            saved = False
+        with observation_gate:
+            if saved:
+                events.append(observation)
+            else:
+                journal_unresolved = True
+        return saved
 
     def record_host(event: NativeEvent | None, state: str, read: ClockReading | None) -> bool:
         return write_evidence(NativeEventEvidence(
@@ -530,7 +557,7 @@ def dispatch_attempt(
 
     def dispatch_blocked() -> bool:
         with observation_gate:
-            return authorization_closed or evidence_failed or late_possible
+            return authorization_closed or evidence_failed or journal_unresolved or late_possible
 
     def binding_refusal(
         observed_target: NativeTarget,
@@ -692,7 +719,7 @@ def dispatch_attempt(
             hold_finished.set()
 
     def retain_late(observation: NativeEventEvidence) -> bool:
-        nonlocal late_possible
+        nonlocal journal_unresolved, late_possible
         with observation_gate:
             first = not late_possible
             late_possible = True
@@ -707,7 +734,11 @@ def dispatch_attempt(
             if first and observation.state != "LATE_POSSIBLE":
                 saved = write_evidence(late) and saved
 
-        return wait_for_write(journal, _SHUTDOWN_TIMEOUT_SECONDS) and saved
+        if wait_for_write(journal, _SHUTDOWN_TIMEOUT_SECONDS) and saved:
+            return True
+        with observation_gate:
+            journal_unresolved = True
+        return False
 
     def retain_observation(observation: NativeEventEvidence) -> None:
         nonlocal near_cutoff
@@ -798,6 +829,64 @@ def dispatch_attempt(
             hold_finished.wait(timeout=max(0.0, write_deadline - monotonic()))
         return finish("UNKNOWN", reason)
 
+    def can_resolve_commit() -> bool:
+        with observation_gate:
+            return (
+                not active_observations
+                and not (late_possible or near_cutoff or evidence_failed or journal_unresolved)
+                and hold_deadline is None
+                and not any(item.state == "GUARD_BLOCKED" for item in events)
+            )
+
+    def terminal_completion() -> tuple[NativeEventEvidence, ...]:
+        with observation_gate:
+            if not can_resolve_commit() or commits.keys() != {"press", "release"}:
+                return ()
+            receipts = tuple(events)
+        for edge, (commit_id, reading) in commits.items():
+            monotonic_deadline = min(
+                initial.monotonic + (deadline - initial.utc),
+                reading.monotonic + (deadline - reading.utc),
+            )
+            completion = {
+                item.state: item
+                for item in receipts
+                if item.state in _COMPLETION_OBSERVATIONS
+                and item.event == edge and item.commit_id == commit_id and item.frame_id == frame_id
+                and item.utc is not None and reading.utc <= item.utc < deadline
+                and item.monotonic is not None and reading.monotonic <= item.monotonic < monotonic_deadline
+            }
+            if completion.keys() == _COMPLETION_OBSERVATIONS:
+                return tuple(completion.values())
+        return ()
+
+    def resolve_completed_commit(completion: tuple[NativeEventEvidence, ...]) -> bool:
+        if not callable(resolve_day):
+            return False
+        write_deadline = monotonic() + _HOLD_TIMEOUT_SECONDS
+        release_id, _ = commits["release"]
+        claimed = verified = False
+
+        def claim_resolution() -> bool:
+            nonlocal claimed
+            with observation_gate:
+                if claimed or monotonic() >= write_deadline or not can_resolve_commit():
+                    return False
+                claimed = True
+                return True
+
+        def resolve() -> None:
+            nonlocal verified
+            try:
+                result = resolve_day(
+                    day, handoff.intent_id, release_id, completion, claim_resolution, write_deadline,
+                )
+            except Exception:
+                return
+            verified = result is None and claimed and monotonic() < write_deadline
+
+        return wait_for_write(resolve, max(0.0, write_deadline - monotonic())) and verified
+
     try:
         observed = transport.dispatch(handoff, target, authorize, observe)
     except Exception:
@@ -846,6 +935,15 @@ def dispatch_attempt(
         reason = "NEAR_CUTOFF" if final_state == "NEAR_CUTOFF_UNVERIFIED" else final_state
         return finish_unknown(reason)
 
+    if observed is NativeEventState.PAIR:
+        completion = terminal_completion()
+        if completion:
+            if resolve_completed_commit(completion):
+                with observation_gate:
+                    if can_resolve_commit():
+                        return finish("UNKNOWN", "ON_TIME_COMPLETION_VERIFIED")
+            return finish_unknown("DAY_RESOLUTION_UNRESOLVED")
+
     if observed is NativeEventState.NO_PRESS:
         with observation_gate:
             activity = {item.state for item in events} & _OBSERVATIONS
@@ -853,6 +951,6 @@ def dispatch_attempt(
             return finish_unknown("COMPLETION_WITH_NO_PRESS")
         if activity:
             return finish_unknown("EDGE_OBSERVED_WITH_NO_PRESS")
-        if not press_possible and not near_cutoff and not late_possible and not evidence_failed:
+        if not (press_possible or near_cutoff or late_possible or evidence_failed or journal_unresolved):
             return finish(0)
     return finish_unknown()
