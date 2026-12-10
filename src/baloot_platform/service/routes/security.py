@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -12,6 +14,7 @@ from baloot_platform.security import (
     AuthorizationPolicy, PasskeyChallengeService, ROLE_SCOPES, Scope,
     SignedAccessTokenService, WebSocketTicketService,
 )
+from baloot_platform.security.oidc import OIDC_RESTART_SIGN_IN, OidcExchangeError, OidcSigningKeyError
 from baloot_platform.security.state_v20 import OidcIdentityConflict, SQLiteOidcIssuerChange, complete_oidc_sign_in
 
 from .auth import require_identity
@@ -20,6 +23,34 @@ SECURITY_PREFIX = "/api/v1/security"
 OIDC_BEGIN = "/oidc:begin"
 OIDC_CALLBACK = "/oidc:callback"
 OIDC_SIGN_IN_PATHS = frozenset((SECURITY_PREFIX + OIDC_BEGIN, SECURITY_PREFIX + OIDC_CALLBACK))
+_OIDC_VERIFY_FAILED = "Unable to verify sign-in. Start a new sign-in and try again."
+
+
+def _callback_request_id(request: Request) -> str:
+    return getattr(request.state, "request_id", None) or uuid4().hex
+
+
+def _verify_oidc_callback(
+    attempt: Callable[[], dict[str, Any]], request: Request, *, restart_reply: bool = False,
+) -> dict[str, Any]:
+    try:
+        return attempt()
+    except OidcExchangeError as exc:
+        log_event(
+            "oidc.exchange_failed", level=logging.WARNING, request_id=_callback_request_id(request),
+            error_type=exc.error_type,
+        )
+        raise HTTPException(502 if restart_reply else 400, OIDC_RESTART_SIGN_IN) from None
+    except (ValueError, RuntimeError) as exc:
+        if isinstance(exc, OidcSigningKeyError):
+            log_event(
+                "oidc.signing_keys_failed", level=logging.WARNING, request_id=_callback_request_id(request),
+                error_type=type(exc).__name__,
+            )
+        if restart_reply:
+            raise HTTPException(400, _OIDC_VERIFY_FAILED) from None
+        raise HTTPException(400, str(exc)) from exc
+
 
 def _current_oidc(request: Request):
     runtime = getattr(request.app.state, "oidc", None)
@@ -133,10 +164,12 @@ def build_security_router(
         oidc = _current_oidc(request)
         if oidc is None:
             raise HTTPException(400, "OIDC provider is not configured")
-        try:
-            result = oidc.complete(provider_id=body.providerId, state=body.state, code=body.code)
-        except (ValueError, RuntimeError) as exc:
-            raise HTTPException(400, str(exc)) from exc
+        result = _verify_oidc_callback(
+            lambda: oidc.complete(provider_id=body.providerId, state=body.state, code=body.code), request,
+        )
+        return link_oidc_sign_in(result, request)
+
+    def link_oidc_sign_in(result: dict[str, Any], request: Request) -> dict[str, Any]:
         claims = dict(result["claims"])
         display = str(claims.get("name") or claims.get("preferred_username") or claims.get("email") or "مستخدم البلوت")[:40]
         try:
@@ -149,10 +182,10 @@ def build_security_router(
             raise HTTPException(409, "Unable to complete sign-in for this account. Contact support to continue.") from exc
         except Exception as exc:
             log_event(
-                "oidc.link_failed", level=logging.ERROR, request_id=request.state.request_id,
+                "oidc.link_failed", level=logging.ERROR, request_id=_callback_request_id(request),
                 error_type=type(exc).__name__,
             )
-            raise HTTPException(503, "Sign-in is temporarily unavailable. Start a new sign-in and try again.") from None
+            raise HTTPException(503, OIDC_RESTART_SIGN_IN) from None
         return {**session, "returnTo": result["returnTo"], "providerId": result["providerId"]}
 
     @router.post("/passkeys:begin")
