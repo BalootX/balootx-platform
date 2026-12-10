@@ -1,12 +1,19 @@
 """One Windows acceptance check for the operational process-tree CPU ceiling."""
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import sys
+from threading import Lock, Thread
+from time import monotonic
 from unittest.mock import Mock
 
 import pytest
+
+
+_MISSING_TEMP_DEADLINE_SECONDS = 45
+_FIXTURE_CLEANUP_SECONDS = 5
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
@@ -16,11 +23,322 @@ def test_launcher_restores_missing_add_type_temp_directory(tmp_path):
     env = {**os.environ, "TEMP": str(missing), "TMP": str(missing)}
     command = (f"& '{root / 'scripts/run_local_capped.ps1'}' -Executable '{sys.executable}' "
                "-CommandArguments @('-X','utf8','-c','from baloot_platform.config import platform_root; platform_root(); print(123)')")
-    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
-        env=env, text=True, capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW)
+    args = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command]
+    if trace_dir := env.get("BALOOT_LAUNCHER_TRACE_DIR"):
+        result = _trace_launcher(args, env, Path(trace_dir))
+    else:
+        result = subprocess.run(
+            args, env=env, text=True, capture_output=True,
+            timeout=_MISSING_TEMP_DEADLINE_SECONDS, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
     assert result.returncode == 0, result.stderr
     assert missing.is_dir()
     assert "Verified CPU ceiling:" in result.stdout and "123" in result.stdout
+
+
+def _launcher_created_at(process):
+    from ctypes import POINTER, WinDLL, WinError, byref, c_uint64, get_last_error
+    from ctypes.wintypes import BOOL, HANDLE
+
+    get_times = WinDLL("kernel32", use_last_error=True).GetProcessTimes
+    get_times.argtypes = [HANDLE, *([POINTER(c_uint64)] * 4)]
+    get_times.restype = BOOL
+    times = [c_uint64() for _ in range(4)]
+    if not get_times(int(process._handle), *(byref(value) for value in times)):
+        raise WinError(get_last_error())
+    return times[0].value
+
+
+def _clean_traced_launcher(process, trace_dir, root_created):
+    # Keep the launcher handle open even after exit so its PID cannot be reused.
+    outcome = {
+        "root": "unknown",
+        "descendants": "unknown",
+        "coverage": "One CIM snapshot with verified ancestry, writer exits and final phase receipts. "
+                    "Exited, untraced intermediates can hide descendants.",
+        "errors": [],
+    }
+    errors = outcome["errors"]
+    try:
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                if process.poll() is None:
+                    raise
+                outcome["root"] = "exited_during_cleanup"
+            else:
+                process.wait(timeout=5)
+                outcome["root"] = "exited_after_stop_attempt"
+        else:
+            outcome["root"] = "already_exited"
+    except (OSError, subprocess.TimeoutExpired) as error:
+        errors.append(f"launcher_cleanup:{type(error).__name__}")
+    if root_created is None:
+        errors.append("launcher_identity_unavailable")
+        return outcome
+
+    cleanup = r"""
+$ErrorActionPreference = 'Stop'
+$root = [int]$env:BALOOT_DIAGNOSTIC_LAUNCHER_PID
+$rootCreated = [long]$env:BALOOT_DIAGNOSTIC_LAUNCHER_CREATED
+if ($root -le 0 -or $rootCreated -le 0) { throw 'Expected a verified launcher identity.' }
+. $env:BALOOT_DIAGNOSTIC_TRACE_HELPER
+
+function Write-Cleanup([int]$Id, [string]$State) {
+    @{ pid = $Id; state = $State } | ConvertTo-Json -Compress
+}
+
+$rows = Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, CreationDate
+$children = $rows | Group-Object ParentProcessId -AsHashTable -AsString
+$parents = [Collections.Generic.Queue[object]]::new()
+$parents.Enqueue(@{ Id = $root; Created = $rootCreated })
+$seen = [Collections.Generic.HashSet[int]]::new()
+[void]$seen.Add($root)
+$rootStopped = $env:BALOOT_DIAGNOSTIC_LAUNCHER_STOPPED -ceq 'True'
+$incomplete = -not $rootStopped
+$stopped = @{}
+$handles = [Collections.Generic.List[Diagnostics.Process]]::new()
+try {
+    while ($parents.Count) {
+        $parent = $parents.Dequeue()
+        foreach ($row in $children[[string]$parent.Id]) {
+            $id = [int]$row.ProcessId
+            if ($id -le 0 -or $seen.Contains($id)) { continue }
+            if ($null -eq $row.CreationDate) {
+                Write-Cleanup $id 'creation_time_unavailable'
+                $incomplete = $true
+                continue
+            }
+            $created = $row.CreationDate.ToUniversalTime().ToFileTimeUtc()
+            # CIM reports microseconds. A row in the parent's tick cannot establish order.
+            if ($created -lt ($parent.Created - ($parent.Created % 10))) { continue }
+            if ($created -le $parent.Created) {
+                Write-Cleanup $id 'creation_order_unverified'
+                $incomplete = $true
+                continue
+            }
+            [void]$seen.Add($id)
+            $child = $null
+            $verified = $false
+            try {
+                try { $child = [Diagnostics.Process]::GetProcessById($id) }
+                catch {
+                    if ($_.Exception.GetBaseException() -isnot [ArgumentException]) { throw }
+                    Write-Cleanup $id 'already_exited_ancestry_unverified'
+                    $incomplete = $true
+                    continue
+                }
+                [void]$child.Handle
+                $actual = $child.StartTime.ToUniversalTime().ToFileTimeUtc()
+                if ($actual -lt $created -or $actual -ge $created + 10) {
+                    Write-Cleanup $id 'identity_mismatch_ancestry_unverified'
+                    $incomplete = $true
+                    continue
+                }
+                # Only a creation-verified handle can anchor descendants. Keep it pinned.
+                $handles.Add($child)
+                $verified = $true
+                $parents.Enqueue(@{ Id = $id; Created = $actual })
+                $state = 'already_exited'
+                if (-not $child.HasExited) {
+                    try {
+                        $child.Kill()
+                        $state = 'exited_after_stop_request'
+                    } catch {
+                        if (-not $child.HasExited) { throw }
+                        $state = 'exited_during_cleanup'
+                    }
+                    if (-not $child.WaitForExit(1000)) { throw 'Process exit was not verified.' }
+                }
+                $stopped[$id] = @{ Parent = $parent.Id; Created = $actual }
+                Write-Cleanup $id $state
+            } catch {
+                $state = if ($verified) { 'exit_unverified' } else { 'identity_unverified' }
+                Write-Cleanup $id $state
+                $incomplete = $true
+            } finally {
+                if (-not $verified -and $null -ne $child) { $child.Dispose() }
+            }
+        }
+    }
+    if ($rootStopped) {
+        # Read the final evidence while the verified, exited process identities remain pinned.
+        try {
+            Assert-StoppedLauncherTrace $env:BALOOT_LAUNCHER_TRACE_DIR $env:BALOOT_LAUNCHER_TRACE_ERRORS `
+                $root $rootCreated $stopped
+        } catch {
+            Write-Cleanup $root 'recorded_branch_check_unavailable'
+            $incomplete = $true
+        }
+    } else {
+        Write-Cleanup $root 'root_exit_unverified'
+    }
+} finally {
+    foreach ($child in $handles) { $child.Dispose() }
+}
+if ($incomplete) { exit 2 }
+exit 0
+"""
+    receipt = None
+    try:
+        receipt = (trace_dir / "cleanup.jsonl").open("wb")
+    except (OSError, ValueError) as error:
+        errors.append(f"cleanup_receipt:{type(error).__name__}")
+    try:
+        trace_helper = Path(__file__).resolve().parents[1] / "scripts/windows_launcher_trace.ps1"
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cleanup],
+            env={**os.environ, "BALOOT_DIAGNOSTIC_LAUNCHER_PID": str(process.pid),
+                 "BALOOT_DIAGNOSTIC_LAUNCHER_CREATED": str(root_created),
+                 "BALOOT_DIAGNOSTIC_LAUNCHER_STOPPED": str(outcome["root"] != "unknown"),
+                 "BALOOT_DIAGNOSTIC_TRACE_HELPER": str(trace_helper)},
+            stdout=receipt if receipt is not None else subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        outcome["descendantCheckExitCode"] = result.returncode
+        if result.returncode == 0:
+            outcome["descendants"] = "snapshot_verified"
+        elif result.returncode == 2:
+            outcome["descendants"] = "snapshot_partial"
+            errors.append("descendant_snapshot_partial")
+        else:
+            outcome["descendants"] = "helper_failed"
+            errors.append(f"descendant_check_exit:{result.returncode}")
+    except (OSError, subprocess.TimeoutExpired) as error:
+        outcome["descendants"] = "helper_failed"
+        errors.append(f"descendant_check:{type(error).__name__}")
+    finally:
+        if receipt is not None:
+            try:
+                receipt.close()
+            except OSError as error:
+                errors.append(f"cleanup_receipt_close:{type(error).__name__}")
+    return outcome
+
+
+def _trace_launcher(args, env, trace_dir, *, fixture=None):
+    class TraceProcess(subprocess.Popen):
+        def __init__(self):
+            self.pipe_eof = {"stdout": None, "stderr": None}
+            self.pipe_errors = {"stdout": None, "stderr": None}
+            self.exit_observation = None
+            self.observation_lock = Lock()
+            self.deadline = None
+            self.window_started = None
+            super().__init__(args, env=env, text=True, stdin=subprocess.PIPE if fixture else None,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+
+        def _observe_exit(self):
+            try:
+                state = {"code": self.wait()}
+            except OSError as error:
+                state = {"error": type(error).__name__}
+            with self.observation_lock:
+                self.exit_observation = {"at": monotonic(), **state}
+
+        def _communicate(self, input, endtime, orig_timeout):
+            self.deadline = endtime
+            self.window_started = endtime - orig_timeout
+            Thread(target=self._observe_exit, daemon=True).start()
+            return super()._communicate(input, endtime, orig_timeout)
+
+        def _readerthread(self, pipe, buffer):
+            name = "stdout" if pipe is self.stdout else "stderr"
+            try:
+                buffer.append(pipe.read())
+                with self.observation_lock:
+                    self.pipe_eof[name] = monotonic()
+                pipe.close()
+            except (OSError, ValueError) as error:
+                with self.observation_lock:
+                    self.pipe_errors[name] = {"at": monotonic(), "error": type(error).__name__}
+                raise
+
+    process = TraceProcess()
+    failure = None
+    try:
+        if fixture:
+            fixture.assign(process)
+        stdout, stderr = process.communicate(
+            input="1" if fixture else None, timeout=_MISSING_TEMP_DEADLINE_SECONDS,
+        )
+    except Exception as error:
+        failure = error
+        raise
+    finally:
+        # Preserve the actual observation time, including observations after the deadline.
+        observed = {
+            "utc": datetime.now(timezone.utc).isoformat(),
+            "deadline": process.deadline,
+            "windowStarted": process.window_started,
+            "timedOut": isinstance(failure, subprocess.TimeoutExpired),
+            "launcherPid": process.pid,
+            "launcherCreated": None,
+        }
+        try:
+            observed["sampleStarted"] = monotonic()
+            observed["sampleExitCode"] = process.poll()
+            observed["sampleFinished"] = monotonic()
+        except OSError as error:
+            observed["sampleError"] = type(error).__name__
+        with process.observation_lock:
+            observed["exitObservation"] = process.exit_observation
+            observed["pipeEof"] = process.pipe_eof.copy()
+            observed["pipeErrors"] = process.pipe_errors.copy()
+            observed["capturedAt"] = monotonic()
+        deadline = observed["deadline"]
+        exit_observation = observed["exitObservation"] or {}
+        valid_observer = "code" in exit_observation
+        sample_started = observed.get("sampleStarted")
+        sample_finished = observed.get("sampleFinished")
+        sample_code = observed.get("sampleExitCode")
+        exit_timing = "unknown"
+        if deadline is not None:
+            if valid_observer and exit_observation["at"] <= deadline:
+                exit_timing = "observer_by_deadline"
+            elif sample_code is not None and sample_finished <= deadline:
+                exit_timing = "poll_by_deadline"
+            elif sample_finished is not None and sample_code is None and sample_started >= deadline:
+                exit_timing = "running_at_deadline"
+            elif valid_observer or sample_code is not None:
+                exit_timing = "exit_first_observed_after_deadline"
+        observed["exitTiming"] = exit_timing
+        try:
+            observed["launcherCreated"] = _launcher_created_at(process)
+        except OSError as error:
+            observed["launcherIdentityError"] = type(error).__name__
+        if failure is not None or fixture:
+            if fixture:
+                observed["fixture"] = trace_dir.name
+                cleanup_started = monotonic()
+                cleanup_deadline = cleanup_started + _FIXTURE_CLEANUP_SECONDS
+                cleanup = fixture.stop(process, cleanup_deadline)
+                for reader in (getattr(process, "stdout_thread", None), getattr(process, "stderr_thread", None)):
+                    if reader is not None:
+                        reader.join(max(0, cleanup_deadline - monotonic()))
+                cleanup["startedAt"] = cleanup_started
+                cleanup["finishedAt"] = monotonic()
+            else:
+                cleanup = _clean_traced_launcher(process, trace_dir, observed["launcherCreated"])
+            with process.observation_lock:
+                observed["afterCleanupPipeEof"] = process.pipe_eof.copy()
+                observed["afterCleanupPipeErrors"] = process.pipe_errors.copy()
+            if any(ended is None for ended in observed["afterCleanupPipeEof"].values()):
+                cleanup["errors"].append("both_pipe_eofs_not_observed_after_cleanup")
+            observed["cleanup"] = cleanup
+            if failure is not None and cleanup["errors"]:
+                failure.add_note("Diagnostic cleanup: " + ", ".join(cleanup["errors"]))
+        try:
+            (trace_dir / "parent.json").write_text(json.dumps(observed) + "\n", encoding="utf-8")
+        except (OSError, ValueError) as error:
+            detail = f"Diagnostic parent receipt unavailable: {type(error).__name__}"
+            if failure is not None:
+                failure.add_note(detail)
+            else:
+                print(detail, file=sys.stderr)
+    return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
