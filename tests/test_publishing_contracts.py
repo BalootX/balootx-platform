@@ -1,8 +1,10 @@
 from dataclasses import FrozenInstanceError, replace
 import json
+import tomllib
 
 import pytest
 
+from baloot_platform.publishing import cutoff_guard
 from baloot_platform.publishing.contracts import SlotHandoff, derive_intent_id
 
 
@@ -137,4 +139,33 @@ def test_gate_hold_packet_uses_trusted_schedule_when_intake_refuses(released_slo
         "intent_id": released_slot["intent_id"],
         "status": "NOT_POSTED",
         "reason": "NEVER_POST" if accepted else "INVALID_HANDOFF",
+    }
+
+
+def test_packaged_policy_accessor_reads_the_reviewed_margin(root):
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    package_data = project["tool"]["setuptools"]["package-data"]
+    assert "cutoff_policy.json" in package_data["baloot_platform.publishing"]
+    assert cutoff_guard.guard_admit_margin_ms() == 100
+
+
+def test_shared_wire_fixture_has_valid_and_invalid_cases(root):
+    fixtures = root / "tests/fixtures/publishing_cutoff_handshake"
+    valid = json.loads((fixtures / "valid.json").read_text(encoding="utf-8"))
+
+    assert valid["status"] == "READY"
+    assert valid["version"] == 1
+    assert valid["admit_margin_ms"] == cutoff_guard.guard_admit_margin_ms()
+    assert {path.stem for path in (fixtures / "invalid").glob("*.json")} == {
+        "frame-topology-changed",
+        "frames-unarmed",
+        "margin-over-cap",
+        "margin-zero",
+        "missing-field",
+        "stale-control",
+        "targets-unarmed",
+        "touch-capable",
+        "touch-emulated",
+        "unknown-field",
+        "wrong-deadline-digest",
     }

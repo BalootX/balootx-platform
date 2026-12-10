@@ -1,4 +1,4 @@
-"""Host-side script preparation for a sealed publishing deadline."""
+"""Load the shared publishing cutoff policy and prepare browser scripts."""
 
 import hashlib
 import json
@@ -43,6 +43,6 @@ def render_cutoff_init_script(deadline_utc: str, *, uncertainty_ms: int, authori
 
 
 def cutoff_handshake_script() -> str:
-    """Return the Playwright host's handshake, authorization and outcome functions."""
+    """Return the Playwright host's handshake and authorization functions."""
     script = files(__package__).joinpath("cutoff_handshake.js").read_text(encoding="utf-8")
     return f"{script}({guard_admit_margin_ms()})\n"
