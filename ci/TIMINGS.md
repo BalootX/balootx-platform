@@ -1,5 +1,7 @@
 # Hosted CI timing
 
+## Historical qualification sample
+
 Baseline from [Actions run 44068917758](https://github.com/BalootX/balootx-platform/actions/runs/44068917758), attempt 1. Times use the job API and retained execution receipts. Workflow span from the first job start to the final job completion was 36m 19s. The API run span including setup and finalization was 36m 21s.
 
 | Metric | Baseline | Replacement |
@@ -21,17 +23,19 @@ The previous concurrency cap held late Python shards in the queue. The replaceme
 
 The replacement figures come from [run 44170428047](https://github.com/BalootX/balootx-platform/actions/runs/44170428047) at `951ecbc4`. That run failed qualification. All 22 Python producers started within two seconds, and the slowest job was Python 3.12 fast shard 1.
 
-Use the next exact-head run to recalculate this table. Compare job durations, queue time and per-job CPU use before adding shards. The repository cache budget is 10 GB. Each key has one producer that saves on main pushes, while PR and shard jobs restore.
+## Current CI measurements
 
-Report scoped PR timings by change type. A docs-only run exercises the smoke path, while SDK and Foundry runs exercise their named producers and the Python 3.12 and 3.13 affected-test jobs. Record the full fallback separately because workflow changes select it.
+Use exact-head job timestamps and receipts for current measurements. Compare job durations, queue time and per-job CPU use before adding shards. The repository cache budget is 10 GB. Each key has one producer that saves on main pushes, while PR and shard jobs restore.
 
-Each PR has one CI concurrency group. A new run for that PR supersedes the previous run. Main pushes, workflow dispatches and merge-group runs each use a distinct run-ID group with cancellation disabled. Track cancelled runs and their runner minutes separately from completed PR gate timings.
+Report scoped PR timings by change type. A docs-only run exercises preflight, screening and dependency review. SDK and Foundry changes also select their named producers and affected Python files on 3.12 and 3.13. Record the full fallback separately because workflow changes select it. Full PR runs execute the 3.13 shard inventory and the separate 3.12 compatibility smoke. Main and nightly execute the full Python inventory on both supported interpreters.
+
+Each PR has one CI concurrency group. A new run for that PR supersedes the previous run. Main pushes group by source SHA. Scheduled, workflow-dispatch and legacy merge-group runs group by run ID. Cancellation is disabled for those four event paths. Track cancelled runs and their runner minutes separately from completed PR gate timings.
 
 CI builds the committed Dockerfile's full `video-worker` target on main pushes and on PRs that change worker inputs, including Foundry UI changes copied with `src`. It verifies that the built image's recorded SHA-256 and installed Remotion production dependencies match the checkout's lockfile. Main pushes populate the BuildKit cache, and PRs can restore it.
 
 The worker build uses the digest in [the BuildKit image declaration](Dockerfile.buildkit). The Python base image digest also selects the Debian archive snapshot recorded by that image. Dockerfile Python installs use [the exact constraints](../requirements-docker.txt), and worker parity checks the installed Python versions alongside Remotion. The existing Docker and pip Dependabot updates cover these inputs. When a Python dependency changes its requirements, refresh the affected constraints together so the hosted build can verify the result.
 
-For the main merge queue, GitHub requests checks on the temporary merge-group ref. CI verifies the checkout against the event's head SHA and runs the same full producer and Python shard profile as a main push. The gate reports on that SHA. PRs keep scoped feedback, and main pushes keep the full post-merge run. Merge groups can restore caches. Only main pushes save them.
+Protected main uses squash admission through the PR gate. The workflow retains the legacy merge-group event and verifies its temporary ref against the event head SHA. That event runs the same full profile as a main push. The gate reports on the event SHA. Merge groups can restore caches. Only main pushes save them.
 
 ## Commit screening queues
 

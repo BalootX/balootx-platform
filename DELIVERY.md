@@ -1,4 +1,4 @@
-Follows engineering standard r51.
+Follows engineering standard r53.
 
 # BalootX delivery
 
@@ -6,9 +6,9 @@ Follows engineering standard r51.
 
 [The CI workflow](.github/workflows/ci.yml) runs on GitHub-hosted runners.
 
-### Three-tier migration
+### CI tiers
 
-The current checks and merge queue stay in force during the transition. Verify all three replacement tiers, including PR privacy coverage, before a reviewed repository settings change removes the queue and superseded PR rules. Read back the resulting settings and confirm protected squash merges require the new PR gate.
+Protected `main` accepts squash merges without an up-to-date branch or a merge queue. The CI workflow still accepts merge-group events during the migration.
 
 | Tier | Target checks and timing |
 | --- | --- |
@@ -18,7 +18,15 @@ The current checks and merge queue stay in force during the transition. Verify a
 
 #### DEV promotion and revert-first
 
-For a Tier 2 or Tier 3 failure, identify the breaking commit, revert it through a Tier 1 PR within about 15 minutes, file a Bug naming the failing check and verify the tier passes after the revert. Keep the independent commit screen on every push. The nightly candidate pool keeps its separate schedule and must still match protected `main` at pickup.
+For a failure on `main`, identify the breaking commit, open a revert PR and file a Bug naming the failing check. Delivery targets a revert or fix merged within 15 minutes and verifies the affected checks on the resulting SHA. The nightly candidate pool keeps its separate schedule and must still match protected `main` at pickup.
+
+### PR delivery metrics
+
+BalootX Delivery records the number of pull requests merged to `main`, PR `ci-gate` p50 and p95, and median first-commit-to-merge lead time daily over a 24-hour UTC window. Record the window, sample counts and GitHub evidence in the delivery summary. Measure `ci-gate` from PR workflow creation to the end of the gate in workflow attempt 1, counting completed success, failure or timeout. Report cancelled and unfinished gates separately. Use the first observed PR commit's author timestamp and GitHub's merge timestamp for lead time, and report missing first-commit evidence.
+
+The first window closed on 2026-12-08 at 16:45:47 UTC. Five pull requests merged. First-attempt `ci-gate` p50 was 2h 18m 15s and p95 was 3h 44m 17s across 27 completed gates. Median lead time was 5h 53m 50s across five merges. [Gate p50](https://github.com/BalootX/balootx-platform/actions/runs/48072178521/job/147553527073) · [Gate p95](https://github.com/BalootX/balootx-platform/actions/runs/47871960467/job/146955365130) · [Median lead-time PR](https://github.com/BalootX/balootx-platform/pull/401)
+
+The production DORA metrics are scoped to [v0.3.0](https://github.com/BalootX/balootx-platform/milestone/3). Start weekly measurement with the first authorized production deployment. Daily PR delivery metrics continue throughout.
 
 ### Current checks
 
@@ -37,7 +45,7 @@ The required **ci-gate** check compares the producer results to the plan and fai
 
 The `python-fast-run (3.13, 2)` job adds `coverage.xml` to its existing shard artifact. It reports line and branch coverage from the timed fast files eligible under the [timing profile](.github/python-test-durations.json). Timing-sensitive and higher-cost files run without tracing. The job lists the measured files and applies no percentage threshold. Test-file execution receipts still qualify the full Python inventory across all required shards.
 
-On a PR, `ci-gate` loads the verdict script and policy from the first parent of the checked-out merge commit and requires its second parent to match the event's PR head. In the merge queue, it loads both from the merge group's base SHA.
+On a PR, `ci-gate` loads the verdict script and policy from the first parent of the checked-out merge commit and requires its second parent to match the event's PR head. For a legacy merge-group event, it loads both from the merge group's base SHA.
 
 The [FFmpeg runtime profile](src/baloot_platform/video/remotion/scripts/ffmpeg-runtime.json) caps codec and filter threads for Remotion rendering and Python media verification on every host. The renderer fingerprint includes the profile.
 
@@ -78,7 +86,7 @@ For visual review, download these two artifacts from the same successful `main` 
 
 The main ruleset's CodeQL rule evaluates each PR at admission and blocks new high or critical alerts on lines the PR changes. The main-push scan surfaces alerts that arise only in the combined commit.
 
-The concurrency key uses the PR number to keep same-named branches from different forks in separate groups. A new run supersedes only the same PR's older run. Every other CI run has its own group.
+The concurrency key uses the PR number to keep same-named branches from different forks in separate groups. A new run supersedes only the same PR's older run. Main runs key by source SHA. Dispatch, schedule and merge-group runs key by run ID.
 
 Fix failed checks at the source and link the reproduction, log, trace or measurement that identifies the cause in the issue or PR. Do not rerun failures, widen deadlines or skip tests to get CI green. Keep real defects out of quarantine lists and known-failure entries. Keep authorization, privacy, migration and concurrency tests. Removing a test that only detects change requires two weeks of evidence. Follow the [test data and service rules](AGENTS.md#data-safety). Pin actions by full commit SHA, keep workflow defaults read-only, and grant writes only to jobs that need them. Keep secrets off fork runs and untrusted code off privileged triggers. A new `tests/test_*.py` file needs both `seconds` and `shardSeconds` entries in [.github/python-test-durations.json](.github/python-test-durations.json).
 
@@ -88,7 +96,7 @@ Fix failed checks at the source and link the reproduction, log, trace or measure
 
 ### Nightly full suite
 
-The [CI workflow](.github/workflows/ci.yml) schedules the full profile every six hours on GitHub-hosted runners. The cron starts after the top of each scheduled hour to reduce exposure to peak scheduling load. The plan requires protected `main` and binds the checkout to the scheduled event SHA. It uses both Python versions, the existing platform-specific owners and the same expected skip manifest as main push CI. The `Nightly full suite result` check is outside the merge gate.
+The [CI workflow](.github/workflows/ci.yml) schedules the full profile every six hours on GitHub-hosted runners. The plan requires protected `main` and binds the checkout to the scheduled event SHA. It uses the main test inventory and the existing platform-specific checks. The `Nightly full suite result` check is outside the merge gate.
 
 BalootX QA records the start time from Actions and verifies the attempt, commit and tree using the digest-verified `nightly-full-result-<attempt>` artifact. The artifact retains the rollup result and producer conclusions for seven days, including when required work failed or was incomplete. Use the same run's Python shard receipts and coverage result to reconcile node and phase totals, and the producer logs and artifacts to identify failures. Record absent runs and absent rollup artifacts as missing evidence. Mark incomplete producer evidence as partial and keep unverified totals `UNKNOWN`.
 
@@ -104,7 +112,9 @@ BalootX QA files a Kind Bug issue titled `Nightly full suite red: <date>` the sa
 
 BalootX QA owns tests at every layer, the end-to-end journey catalogue, coverage, red and flaky tests, nightly results, and the pre-release sweep. QA routes pipeline faults to BalootX Delivery.
 
-The Python shards share a deadline derived from each job's timeout. The full matrix requires heavy OR-Tools coverage for every Python version it selects. The Linux file runner rejects skipped collection and unexpected skip or xfail phases. [Expected skip phases](ci/expected-pytest-skips.txt) identify the exact nodes and prerequisites for checks that run outside those file lanes.
+The Python shards share a deadline derived from each job's timeout. Hosted pytest and Foundry Playwright use the [test budgets and deadlines](.github/test-budgets.json). Each slow case records its added date, its first ineligible UTC date and hosted timing evidence. Foundry Vitest keeps its five-second deadline. Preflight validates the schema, checks the expiry and compares the effective deadlines with the PR base. Removing a slow case preserves its test layer. The Linux file runner rejects skipped collection and unexpected skip or xfail phases. [Expected skip phases](ci/expected-pytest-skips.txt) identify the exact nodes and prerequisites for checks that run outside those file lanes.
+
+The SQLite and PostgreSQL configuration startup and recovery cases use separate deadline rows. The initial samples are conservative upper bounds from the start of the successful hosted step through each case's passing result. The configuration job reports the slowest case duration from each invocation for later review. [Baseline job](https://github.com/BalootX/balootx-platform/actions/runs/48411255917/job/148703138787)
 
 The [current archive verifier](scripts/verify_archive.py) requires a fresh pytest phase receipt for every selected file. It compares the collected nodes with the packaged test inventory and requires exactly the two Git-dependent node deselections in its source-only boundary. It accepts only the declared skip phases and reasons, including the [Windows archive policy](ci/expected-archive-windows-pytest-skips.txt). The final audit handoff verifies these receipts against the archive, source manifest, pytest configuration and clean workspace, and the report records the Python and pytest versions. Run the current verifier to produce this evidence for the final handoff. The versioned archive verifiers retain their historical replay formats.
 
@@ -183,19 +193,19 @@ The PostgreSQL migration runner keeps the OIDC policy transition and its filenam
 
 ## Merge
 
-- The `main` merge queue is the only path to trunk and uses squash merges only. Workers push their own short-lived branches without rewriting history and open PRs under the project's App identity. Merge, split or close an open PR within two days of its first push. The ruleset requires zero human approvals.
+- Protected `main` uses squash merges. Workers push their own short-lived branches without rewriting history and open PRs under the project's App identity. Merge, split or close an open PR within two days of its first push. The ruleset requires zero human approvals.
 - Branch from protected `main` and target `main` in every PR. For dependent changes, keep the follow-up unpublished until its prerequisite merges, then apply the follow-up to a fresh branch from protected `main`. Stacked PRs are unsupported because GitHub can omit commits already on another branch from the push payload, while the commit screen requires coverage of all commits outside trusted base history.
 - Changes in the [critical classes](AGENTS.md#critical-paths) require one independent full-diff review in parallel with CI. The reviewer reports all findings together and posts `VERDICT: GO <full SHA>` or `VERDICT: NO_GO <full SHA>` through the configured reviewer route. Fix every finding and its affected cases before pushing again. The same reviewer checks only the delta after a NO_GO or a change to reviewed critical files. Verify repairs with affected tests. When posting a comment verdict, use the scoped App with `pull_requests=write`, retain the publication result and check the live comments before repeating an uncertain write. A reviewer who posts new verdict input re-runs a failed `ci-gate` on that head with `gh run rerun <run-id> --failed`.
 - Include this instruction in the review-delegate brief. “Return the exact-head source verdict as soon as the independent full-diff review is complete. CI runs in parallel. The reviewer or Delivery lead posts the configured NO_GO on a blocking finding, or the configured GO as soon as every other required check passes at that head, then reruns the failed `ci-gate`.”
 - For changes covered by the live verdict gate, enable auto-merge and let the gate control admission. The engineering standard's `VERDICT.md` rule gives only the automated check authority to carry a GO forward. It uses the base-owned verdict logic and [critical path configuration](ci/critical-paths.json) on PRs and merge groups, requires the latest eligible verdict to be a GO, and compares the presence and blob IDs of every changed critical path between the reviewed SHA and the current head.
 - The same verdict evaluator checks test coverage for PRs, merge groups and the reviewer status poster. It checks the provider's file list against the watched changes in the exact PR comparison trees. Test removals, renames and ambiguous changes to tests, fixtures, collection, support or the test toolchain require review. New or appended plain pytest assertions can pass when existing module bytes and declarations are preserved. npm manifest description and keyword edits can pass when all other fields stay the same. Missing or inconsistent comparison evidence blocks admission.
-- For manual admission, including workflow edits until the App-bound cutover, require a configured reviewer's GO naming the current head before enabling auto-merge. Before pushing again, disable auto-merge and remove any queue entry. Require a GO naming the new head before re-enabling auto-merge. Any test deletion, skip or weakening requires independent review, including changes to safety-rule tests and the test-file guard allowlist. Use manual admission when the live gate misses the change.
+- For manual admission, including workflow edits until the App-bound cutover, require a configured reviewer's GO naming the current head before enabling auto-merge. Before pushing again, disable auto-merge. Require a GO naming the new head before re-enabling auto-merge. Any test deletion, skip or weakening requires independent review, including changes to safety-rule tests and the test-file guard allowlist. Use manual admission when the live gate misses the change.
 - The reviewer-only status cutover requires a complete comment snapshot verified across the GitHub APIs. Keep the existing `ci-gate` verdict step until the designated App's `review-verdict` status is required and verified on PRs and merge groups.
 - For the cutover, the authorized reviewer route records `review-verdict-input` on the exact independently reviewed PR head using the designated reviewer App. The poster checks that input alongside the base-owned review policy and emits `review-verdict` on the PR head and its merge-group commit. The writing App and PR jobs have no access to the review input route.
-- For non-critical changes, the thread that made the change opens its own PR and enables auto-merge at once. The PR merges through the queue once the required CI checks are green, with no review.
+- For non-critical changes, the thread that made the change opens its own PR and enables auto-merge at once. The PR merges when the required CI checks are green.
 - Main requires `ci-gate` and the CodeQL ruleset check. At verified reviewer cutover, add `review-verdict` as a required status bound to the designated reviewer App after verifying trusted statuses on PR heads and merge-group commits.
-- Delivery owns the queue, admission gates, pipeline faults, CI health and speed, releases, deploys, rollback and alerts. Workers handle each PR.
-- Act on CI and review results as they arrive. Keep host watches within the project budget and use them for queued pull requests, approved priority jumps awaiting checks, or critical pull requests with a posted verdict and pending required checks. Read other PR states through the App. Queue a green PR at its checked head when the ruleset allows it. Update its branch only for a merge conflict or an explicit up-to-date requirement.
+- Delivery owns admission gates, pipeline faults, CI health and speed, releases, deploys, rollback and alerts. Workers handle each PR.
+- Act on CI and review results as they arrive. Keep host watches within the project budget and use them for approved priority jumps awaiting checks or critical pull requests with a posted verdict and pending required checks. Read other PR states through the App. Squash-merge at the checked head once the required checks and any applicable verdict pass. Update the branch only for a merge conflict or an explicit up-to-date requirement.
 
 ### Pull request format
 
@@ -279,14 +289,14 @@ The hosted `remotion-image-parity` job exercises this preflight with the built i
 
 ## Rollback
 
-- Apply the [revert-first procedure](#dev-promotion-and-revert-first) to Tier 2 and Tier 3 failures. For other failures on `main` or in the merge queue, revert the breaking change if the failure persists for 30 minutes. For a bad code release, start a revert branch at current `main`, run `git revert <squash-merge-sha>` and submit the revert through the [merge queue](#merge).
+- Apply the [revert-first procedure](#dev-promotion-and-revert-first) to a failure on `main`. For a bad code release, start a revert branch at current `main`, run `git revert <squash-merge-sha>`, and open a PR to `main`. Follow [protected squash admission](#merge), including required checks and any applicable independent verdict. Verify the affected checks again on the resulting main SHA.
 - For a media release regression, stop affected releases and restore the last approved release configuration and artifact pins. Reconcile any completed or uncertain publish in the audit ledger before resuming.
 
 ## Deviations
 
 | Rule | BalootX reason | Review date |
 | --- | --- | --- |
-| Protected squash without a merge queue | The current queue remains the protected path during the three-tier migration. Remove it after all three tiers and PR privacy coverage have passed hosted verification. | 2026-12-06 |
+| Production observability under the engineering standard | BalootX has no production environment under the 2026-12-01 owner ruling. | 2027-03-30 or the first production deployment, whichever comes first |
 | `ci-gate` runs without a skip condition | The manual viewer-seat proof and QA journey lanes run their own proof checks. | 2026-12-22 |
 | Measured per-job limits in `.github/ci-timings.json` | BalootX Delivery needs [current per-job p95 samples](https://github.com/BalootX/balootx-platform/issues/156) before setting measured limits. | 2026-12-11 |
 | Release tags and GitHub Releases | The first release awaits the milestone's approved commit. BalootX Delivery tracks the [tag and GitHub Release](https://github.com/BalootX/balootx-platform/issues/102). Clips follow the [media release path](#media-release). | 2026-12-22 |

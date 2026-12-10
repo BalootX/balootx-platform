@@ -2,6 +2,10 @@
   "schemaVersion": 1,
   "reviewerAccountIds": [357558349],
   "testCoveragePaths": [
+    ".github/test-budgets.json",
+    "ci/test-budgets.schema.json",
+    "ci/test_budgets.py",
+    "ci/pytest_budgets.py",
     "tests/**",
     "native/tests/**",
     "native/CMakeLists.txt",

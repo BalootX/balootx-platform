@@ -31,8 +31,10 @@ permissions:
   contents: read
 
 concurrency:
-  # Keep one group per PR and a unique group for every other run.
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name != 'pull_request' && github.run_id || 'pr' }}
+  group: >-
+    ${{ github.event_name == 'push' && format('ci-{0}', github.sha) ||
+        format('ci-{0}-{1}-{2}', github.event_name, github.event.pull_request.number || github.ref,
+          github.event_name == 'pull_request' && 'pr' || github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -41,6 +43,7 @@ env:
   NPM_CONFIG_FETCH_RETRIES: '2'
   NPM_CONFIG_FETCH_TIMEOUT: '40000'
   CMAKE_BUILD_PARALLEL_LEVEL: '4'
+  BALOOT_CI_TEST_BUDGETS: '1'
   PYTHONPATH: src
 
 # Keep four slot positions for protected main and merge groups.
@@ -90,6 +93,7 @@ jobs:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: ${{ github.job == 'preflight' && 2 || 1 }}
           persist-credentials: false
       - name: Check pull request opener
         if: github.event_name == 'pull_request'
@@ -116,7 +120,11 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - run: python -m pip install 'pytest>=8.3' 'PyYAML>=6.0' 'ruff>=0.11' 'jsonschema>=4.23'
+      - run: python -m pip install -c requirements-docker.txt 'pytest>=8.3' pytest-timeout 'PyYAML>=6.0' 'ruff>=0.11' 'jsonschema>=4.23'
+      - name: Validate test deadlines and slow-test expiry
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: python -I ci/test_budgets.py --base "$PR_BASE"
       - run: |
           ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py
           python -m compileall -q src scripts sdk/python
@@ -220,10 +228,10 @@ jobs:
           suite=tests/postgres_configuration_schedule.py
           sqlite_startup="${suite}::test_runtime_boot_and_recovery_across_scheduled_handoff[sqlite]"
           # The isolated SQLite startup proof does not use the PostgreSQL fixture.
-          python -m pytest -q -s "$suite" --deselect "$sqlite_startup" &
+          python -m pytest -q -s --durations=1 "$suite" --deselect "$sqlite_startup" &
           configuration_pid=$!
           status=0
-          python -m pytest -q -s "$sqlite_startup" || status=$?
+          python -m pytest -q -s --durations=1 "$sqlite_startup" || status=$?
           wait "$configuration_pid" || status=$?
           exit "$status"
       - name: Retain the PostgreSQL shard isolation receipt
@@ -517,8 +525,8 @@ jobs:
               raise SystemExit("Go SDK module path differs from the QA journey contract")
           PY
       - run: npx --yes --package typescript@5.8.3 tsc -p sdk/typescript/tsconfig.json --noEmit
-      - run: node --experimental-strip-types --test sdk/typescript/src/client.test.mjs
-      - run: go test ./...
+      - run: node --experimental-strip-types --test --test-timeout=15000 sdk/typescript/src/client.test.mjs
+      - run: go test -timeout=15s ./...
         working-directory: sdk/go
 
   python-wheelhouse:
@@ -553,9 +561,10 @@ jobs:
           "$RUNNER_TEMP/ci-venv/bin/python" -I -m pip install --no-index "$RUNNER_TEMP"/wheelhouse/*.whl
           "$RUNNER_TEMP/ci-venv/bin/python" -I -c 'from importlib.metadata import version; print(version("baloot-platform"))'
           tar -C "$RUNNER_TEMP" -cf - ci-venv | gzip -1 > "$RUNNER_TEMP/python-runtime.tar.gz"
-      - name: Verify OR-Tools in the installed runtime
+      - name: Verify packaged configuration and OR-Tools in the installed runtime
         run: |
           "$RUNNER_TEMP/ci-venv/bin/python" -I -c 'from ortools.sat.python import cp_model; cp_model.CpModel()'
+          "$RUNNER_TEMP/ci-venv/bin/python" -I -c 'from baloot_platform.service.api import require_verified_configuration; require_verified_configuration()'
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: *pip-cache
@@ -1048,7 +1057,9 @@ jobs:
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.remotion-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: *remotion-cache
-      - run: npm run typecheck && npm test
+      - run: |
+          npm run typecheck
+          node --test --test-timeout=60000 tests/*.test.mjs
 
   remotion-image-parity:
     needs: plan
@@ -1507,7 +1518,7 @@ jobs:
       - name: Exercise Go SDK
         if: inputs.qa-journey == 'api-sdk'
         run: |
-          (cd sdk/go && go test -count=1 -json ./...) | tee "$RUNNER_TEMP/qa-journey/go.jsonl"
+          (cd sdk/go && go test -count=1 -json -timeout=15s ./...) | tee "$RUNNER_TEMP/qa-journey/go.jsonl"
           python -P scripts/verify_qa_journey.py go "$RUNNER_TEMP/qa-journey/go.jsonl"
       - name: Exercise Foundry authoring and research on desktop and mobile
         if: inputs.qa-journey == 'foundry'

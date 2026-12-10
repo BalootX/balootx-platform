@@ -1,5 +1,6 @@
 """Hosted workflow policy and its fail-closed producer contract."""
 import ast
+from datetime import date, timedelta
 from hashlib import sha256
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
 from ipaddress import IPv4Address, IPv6Address
@@ -19,7 +20,7 @@ import yaml
 from jsonschema import Draft202012Validator, ValidationError
 
 from ci import commit_screen, critical_review, source_literals
-from ci import review_verdict_poster, tier3
+from ci import review_verdict_poster, test_budgets, tier3
 from scripts import ci_scope
 from scripts import run_required_pytest
 from scripts import verify_qa_journey
@@ -1826,7 +1827,7 @@ def test_qa_journey_dispatch_rejects_unknown_and_conflicting_choices(root, monke
         "${{ github.event_name == 'workflow_dispatch' && inputs.qa-journey && inputs.qa-journey != 'none' }}"
     )
     steps = {step.get("name"): step for step in job["steps"]}
-    assert "go test -count=1 -json ./..." in steps["Exercise Go SDK"]["run"]
+    assert "go test -count=1 -json -timeout=15s ./..." in steps["Exercise Go SDK"]["run"]
     assert 'verify_qa_journey.py go "$RUNNER_TEMP/qa-journey/go.jsonl"' in steps["Exercise Go SDK"]["run"]
     assert all("runner." not in value for value in job["env"].values())
     source = steps["Bind evidence to the dispatched source"]
@@ -2608,7 +2609,7 @@ def test_tier3_inventory_expands_matrix_legs_and_transitive_prerequisites(
 ):
     assert tier3_inventory["python-backend-run"] == [
         f"python-backend-run ({version}, {shard})"
-        for version in ("3.12", "3.13")
+        for version in ci_scope.VERSIONS
         for shard in range(1, 5)
     ]
     assert tier3_inventory["native-sanitizers"] == [
@@ -3085,15 +3086,12 @@ def test_dev_runtime_replaces_packaged_foundry_only_with_a_valid_build(root, tmp
 
 def test_workflow_only_cancels_superseded_runs_of_the_same_pr(root):
     workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
-    # A PR group has its PR number and a stable suffix. Push, dispatch and merge
-    # group events include their unique run ID, protecting pending runs as well.
-    assert workflow["concurrency"] == {
-        "group": (
-            "ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-"
-            "${{ github.event_name != 'pull_request' && github.run_id || 'pr' }}"
-        ),
-        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
-    }
+    concurrency = workflow["concurrency"]
+    group = " ".join(concurrency["group"].split())
+    assert "github.event_name == 'push' && format('ci-{0}', github.sha)" in group
+    assert "github.event.pull_request.number || github.ref" in group
+    assert "github.event_name == 'pull_request' && 'pr' || github.run_id" in group
+    assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
 
 
 def test_main_fast_guard_runs_every_push_without_blocking_pr_slots(root):
@@ -3115,6 +3113,25 @@ def test_main_fast_guard_runs_every_push_without_blocking_pr_slots(root):
     )
     assert "python -I -c" in smoke and "require_verified_configuration()" in smoke
     assert "python -m scripts.run_required_pytest" in smoke
+
+
+def test_main_full_profile_checks_packaged_runtime_and_both_python_versions(root):
+    workflow = yaml.load((root / ".github/workflows/ci.yml").read_bytes(), Loader=yaml.BaseLoader)
+    assert workflow["on"]["push"] == {"branches": ["main"]}
+    jobs = workflow["jobs"]
+    wheelhouse_axis = jobs["python-wheelhouse"]["strategy"]["matrix"]["python"]
+    assert '["3.12","3.13"]' in wheelhouse_axis
+    for name in ("python-fast-run", "python-backend-run", "python-heavy"):
+        assert jobs[name]["strategy"]["matrix"]["python"] == wheelhouse_axis
+        assert name in jobs["ci-gate"]["needs"]
+    smoke = next(
+        step["run"] for step in jobs["python-wheelhouse"]["steps"]
+        if step.get("name") == "Verify packaged configuration and OR-Tools in the installed runtime"
+    )
+    assert '"$RUNNER_TEMP/ci-venv/bin/python" -I -c' in smoke
+    assert "require_verified_configuration()" in smoke
+    assert "foundry" in jobs["ci-gate"]["needs"]
+    assert any(step.get("id") == "foundry-build" for step in jobs["foundry"]["steps"])
 
 
 def test_foundry_requires_checkout_and_installed_bundle_parity_before_browser_tests(root):
@@ -3346,7 +3363,7 @@ def test_remotion_image_parity_builds_and_checks_the_video_worker(root):
     assert "safe.directory" not in checkout_run
     dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
     assert re.fullmatch(r"FROM python:3\.13-slim@sha256:[0-9a-f]{64} AS python-base", dockerfile.splitlines()[0])
-    assert jobs["python-wheelhouse"]["strategy"]["matrix"]["python"] == jobs["python-fast-run"]["strategy"]["matrix"]["python"]
+    assert jobs["python-fast-run"]["strategy"]["matrix"]["python"] == jobs["python-wheelhouse"]["strategy"]["matrix"]["python"]
     assert '"3.13"' in jobs["python-wheelhouse"]["strategy"]["matrix"]["python"]
     assert "sha256sum package-lock.json > .lock-sha256" in dockerfile
     assert "COPY --from=remotion-runtime /remotion/.lock-sha256 /opt/baloot-remotion/.lock-sha256" in dockerfile
@@ -4163,7 +4180,7 @@ def test_python_job_deadline_and_ortools_wheelhouse_follow_the_matrix(root, monk
     assert heavy["strategy"]["matrix"]["python"] == wheelhouse["strategy"]["matrix"]["python"]
     install, verify = [next(step for step in wheelhouse["steps"] if step.get("name") == name)
                        for name in ("Build wheels and install the run-local Python runtime",
-                                    "Verify OR-Tools in the installed runtime")]
+                                    "Verify packaged configuration and OR-Tools in the installed runtime")]
     assert "if" not in install and "if" not in verify
     assert wheelhouse["steps"].index(verify) == wheelhouse["steps"].index(install) + 1
     assert '"$RUNNER_TEMP/ci-venv/bin/python" -I -c' in verify["run"]
@@ -4302,9 +4319,8 @@ def test_ambiguous_or_empty_git_diff_runs_full(monkeypatch, delta):
     assert ci_scope.current_plan("pull_request", base, head) == ci_scope.current_plan()
 
 
-def test_one_run_never_holds_more_than_twenty_hosted_jobs(root):
+def assert_one_run_hosted_capacity(jobs):
     # Shared Actions capacity: the largest set of mutually independent jobs, weighted by matrix width.
-    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     needs = {name: set([job["needs"]] if isinstance(job.get("needs"), str) else job.get("needs", ())) for name, job in jobs.items()}
     def ancestors(name):
         found = set(needs[name])
@@ -4335,6 +4351,59 @@ def test_one_run_never_holds_more_than_twenty_hosted_jobs(root):
     assert peak(0, frozenset(), sorted(full - {"dependency-review", "python-version-smoke"}), False) <= 20
 
 
+def test_one_run_never_holds_more_than_twenty_hosted_jobs(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    assert_one_run_hosted_capacity(jobs)
+
+
+def test_one_run_rejects_twenty_one_simultaneously_eligible_legs():
+    shards = list(range(20))
+    jobs = {"producer": {"strategy": {"matrix": {"shard": shards}}}}
+    assert_one_run_hosted_capacity(jobs)
+
+    shards.append(20)
+    with pytest.raises(AssertionError):
+        assert_one_run_hosted_capacity(jobs)
+
+
+def test_r53_ci_does_not_activate_the_shared_budget_audit(root):
+    assert not (root / ".github/ci-settings.json").exists()
+    assert not (root / "ci/hosted-limits.json").exists()
+
+
+def test_hosted_budget_plugin_preserves_solver_conftest(root, request):
+    assert not (root / "conftest.py").exists(), "The root shadows the solver plugin imported as conftest"
+    enabled = os.environ.get("BALOOT_CI_TEST_BUDGETS") == "1"
+    assert request.config.pluginmanager.has_plugin("ci.pytest_budgets") == enabled
+    if enabled:
+        marker = request.node.get_closest_marker("timeout")
+        assert marker.args == (test_budgets.python_timeout(test_budgets.load(), request.node.nodeid),)
+        assert marker.kwargs == {"method": "thread"}
+
+
+def test_advisory_lane_check_does_not_compete_with_required_producers(root):
+    # A standalone lane job in the numbered queues can displace a required check.
+    path = root / ".github/workflows/pr-hygiene.yml"
+    if path.exists():
+        for job in yaml.safe_load(path.read_bytes())["jobs"].values():
+            group = job.get("concurrency", {}).get("group", "")
+            assert not group.casefold().startswith("balootx-hosted-")
+
+
+def test_r53_ci_does_not_publish_partial_main_test_rankings(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    commands = [step.get("run", "") for step in jobs["python-coverage"]["steps"]]
+    assert any("scripts/ci_scope.py coverage" in command for command in commands)
+    assert all("--summarize" not in command for command in commands)
+
+
+def test_foundry_vitest_preserves_the_five_second_deadline(root):
+    config = root / ci_scope.FOUNDRY.removesuffix("src/") / "vitest.config.mts"
+    match = re.search(r"\btestTimeout:\s*([\d_]+),", config.read_text(encoding="utf-8"))
+    assert match is not None, "Vitest must set an explicit deadline in milliseconds"
+    assert 0 < int(match[1].replace("_", "")) <= 5_000
+
+
 def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
     updates = yaml.safe_load((root / ".github/dependabot.yml").read_bytes())["updates"]
     assert {row["package-ecosystem"] for row in updates} == {"github-actions", "pip", "npm", "gomod", "docker"}
@@ -4342,3 +4411,50 @@ def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
         assert update["schedule"]["interval"] == "weekly"
         group, = update["groups"].values()
         assert group == {"patterns": ["*"], "update-types": ["minor", "patch"]}
+
+
+def test_hosted_test_budgets_expire_and_can_only_shrink():
+    added = date(2026, 1, 1)
+    expires = added + timedelta(days=30)
+    record = {"added": added.isoformat(), "expires": expires.isoformat(),
+              "p95_seconds": 100, "samples": 4, "run": 1, "artifact": 1}
+    component = "tests/test_example.py::test_component"
+    integration = "tests/test_example.py::test_slow"
+    base = {
+        **test_budgets.load(),
+        "python_files": {"tests/test_engine_interest_score.py": "unit"},
+        "python_cases": {component: "component"},
+        "tests": {component: {**record, "p95_seconds": 3}, integration: record},
+    }
+    narrowed = {**base, "tests": {}}
+    test_budgets.validate(narrowed, added, base)
+    test_budgets.validate(base, expires - timedelta(days=1), base)
+    with pytest.raises(ValueError, match="expired"):
+        test_budgets.validate(base, expires)
+    with pytest.raises(ValueError, match="within 30 days"):
+        test_budgets.validate(
+            {**base, "tests": {integration: {**record, "expires": (expires + timedelta(days=1)).isoformat()}}}, added)
+    with pytest.raises(ValueError, match="only shrink"):
+        test_budgets.validate({**base, "tests": {**base["tests"], "tests/test_new.py::test_case": record}}, added, base)
+    with pytest.raises(ValueError, match="longer test deadline"):
+        test_budgets.validate({**base, "python_files": {}}, added, base)
+    with pytest.raises(ValueError, match="longer test deadline"):
+        test_budgets.validate({**narrowed, "python_cases": {}}, added, base)
+    assert test_budgets.python_timeout(base, "tests/test_engine_interest_score.py::test_example") == 10
+    assert test_budgets.python_timeout(base, "tests/test_unclassified.py::test_example") == 60
+    assert test_budgets.python_timeout(base, integration) == 125
+    assert test_budgets.python_timeout(base, component) == test_budgets.python_timeout(narrowed, component) == 15
+
+
+def test_hosted_job_log_times_only_extend_the_measured_case():
+    budget = test_budgets.load()
+    case = "tests/synthetic_integration.py::test_startup[local]"
+    sample = {"added": "2026-01-01", "expires": "2026-01-10", "upper_bound_seconds": 77,
+              "samples": 1, "run": 1, "job": 2}
+    budget["tests"] = {case: sample}
+    test_budgets.validate(budget, date(2026, 1, 2))
+    assert test_budgets.python_timeout(budget, case) == 97
+    other_backend = "tests/synthetic_integration.py::test_startup[remote]"
+    assert test_budgets.python_timeout(budget, other_backend) == 60
+    with pytest.raises(ValidationError):
+        test_budgets.validate({**budget, "tests": {case: {**sample, "artifact": 3}}}, date(2026, 1, 2))

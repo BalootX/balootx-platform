@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "layers", "python_files", "python_cases", "tests"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "layers": {
+      "type": "object",
+      "required": ["unit", "component", "integration", "browser"],
+      "additionalProperties": false,
+      "properties": {
+        "unit": {"$ref": "#/$defs/layer"},
+        "component": {"$ref": "#/$defs/layer"},
+        "integration": {"$ref": "#/$defs/layer"},
+        "browser": {"$ref": "#/$defs/layer"}
+      }
+    },
+    "python_files": {
+      "type": "object",
+      "propertyNames": {"pattern": "^tests/[a-zA-Z0-9_/]+[.]py$"},
+      "additionalProperties": {"$ref": "#/$defs/python_layer"}
+    },
+    "python_cases": {
+      "type": "object",
+      "propertyNames": {"pattern": "^tests/[a-zA-Z0-9_/]+[.]py::.+$"},
+      "additionalProperties": {"$ref": "#/$defs/python_layer"}
+    },
+    "tests": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[^:]+::[^:]+.*$"},
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["added", "expires", "samples", "run"],
+        "oneOf": [
+          {
+            "required": ["p95_seconds", "artifact"],
+            "properties": {"upper_bound_seconds": false, "job": false}
+          },
+          {
+            "required": ["upper_bound_seconds", "job"],
+            "properties": {"p95_seconds": false, "artifact": false}
+          }
+        ],
+        "properties": {
+          "added": {"type": "string", "format": "date"},
+          "expires": {"type": "string", "format": "date"},
+          "p95_seconds": {"type": "number", "exclusiveMinimum": 0},
+          "upper_bound_seconds": {"type": "number", "exclusiveMinimum": 0},
+          "samples": {"type": "integer", "minimum": 1},
+          "run": {"type": "integer", "minimum": 1},
+          "artifact": {"type": "integer", "minimum": 1},
+          "job": {"type": "integer", "minimum": 1}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "python_layer": {"enum": ["unit", "component", "integration"]},
+    "layer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["p95_seconds", "timeout_seconds"],
+      "properties": {
+        "p95_seconds": {"type": "number", "exclusiveMinimum": 0},
+        "timeout_seconds": {"type": "integer", "minimum": 1}
+      }
+    }
+  }
+}
