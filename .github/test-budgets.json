@@ -33,6 +33,8 @@
   },
   "tests": {
     "foundry_scenario_accessibility.spec.ts::keyboard-only operator authors the complete five-variant flagship request": {"added": "2026-12-08", "expires": "2027-01-07", "p95_seconds": 71.508, "samples": 2, "run": 48013000598, "artifact": 16150198845},
+    "tests/postgres_configuration_schedule.py::test_runtime_boot_and_recovery_across_scheduled_handoff[postgres]": {"added": "2026-12-10", "expires": "2027-01-07", "upper_bound_seconds": 198, "samples": 1, "run": 48411255917, "job": 148703138787},
+    "tests/postgres_configuration_schedule.py::test_runtime_boot_and_recovery_across_scheduled_handoff[sqlite]": {"added": "2026-12-10", "expires": "2027-01-07", "upper_bound_seconds": 181, "samples": 1, "run": 48411255917, "job": 148703138787},
     "tests/test_finalist_surrounding_adjudication.py::test_frozen_trace_rebuilds_exact_adaptive_finalist_profile": {"added": "2026-12-08", "expires": "2027-01-07", "p95_seconds": 80.049, "samples": 4, "run": 48013000598, "artifact": 16151186323},
     "tests/test_foundry_admin_v2.py::test_application_openapi_contains_required_v2_resource_roots": {"added": "2026-12-08", "expires": "2027-01-07", "p95_seconds": 18.774, "samples": 4, "run": 48013000598, "artifact": 16152004017},
     "tests/test_openapi_drift.py::test_openapi_check_is_clean_source_checkout_safe": {"added": "2026-12-08", "expires": "2027-01-07", "p95_seconds": 20.422, "samples": 4, "run": 47979099357, "artifact": 16132249995},

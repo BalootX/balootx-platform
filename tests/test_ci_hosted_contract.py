@@ -4371,6 +4371,16 @@ def test_r53_ci_does_not_activate_the_shared_budget_audit(root):
     assert not (root / "ci/hosted-limits.json").exists()
 
 
+def test_hosted_budget_plugin_preserves_solver_conftest(root, request):
+    assert not (root / "conftest.py").exists(), "The root shadows the solver plugin imported as conftest"
+    enabled = os.environ.get("BALOOT_CI_TEST_BUDGETS") == "1"
+    assert request.config.pluginmanager.has_plugin("ci.pytest_budgets") == enabled
+    if enabled:
+        marker = request.node.get_closest_marker("timeout")
+        assert marker.args == (test_budgets.python_timeout(test_budgets.load(), request.node.nodeid),)
+        assert marker.kwargs == {"method": "thread"}
+
+
 def test_advisory_lane_check_does_not_compete_with_required_producers(root):
     # A standalone lane job in the numbered queues can displace a required check.
     path = root / ".github/workflows/pr-hygiene.yml"
@@ -4434,3 +4444,17 @@ def test_hosted_test_budgets_expire_and_can_only_shrink():
     assert test_budgets.python_timeout(base, "tests/test_unclassified.py::test_example") == 60
     assert test_budgets.python_timeout(base, integration) == 125
     assert test_budgets.python_timeout(base, component) == test_budgets.python_timeout(narrowed, component) == 15
+
+
+def test_hosted_job_log_times_only_extend_the_measured_case():
+    budget = test_budgets.load()
+    case = "tests/synthetic_integration.py::test_startup[local]"
+    sample = {"added": "2026-01-01", "expires": "2026-01-10", "upper_bound_seconds": 77,
+              "samples": 1, "run": 1, "job": 2}
+    budget["tests"] = {case: sample}
+    test_budgets.validate(budget, date(2026, 1, 2))
+    assert test_budgets.python_timeout(budget, case) == 97
+    other_backend = "tests/synthetic_integration.py::test_startup[remote]"
+    assert test_budgets.python_timeout(budget, other_backend) == 60
+    with pytest.raises(ValidationError):
+        test_budgets.validate({**budget, "tests": {case: {**sample, "artifact": 3}}}, date(2026, 1, 2))

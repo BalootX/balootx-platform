@@ -41,6 +41,8 @@ _WORK_FILE_STARTED = pytest.StashKey[float]()
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "controlled_clock: test supplies scripted clock readings")
+    if os.environ.get("BALOOT_CI_TEST_BUDGETS") == "1":
+        config.pluginmanager.import_plugin("ci.pytest_budgets")
 
 
 @pytest.hookimpl(wrapper=True)

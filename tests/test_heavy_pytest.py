@@ -307,9 +307,14 @@ def test_full_workflow_requires_coverage_for_all_matrices(root):
     assert 'git fetch --no-tags --depth=1 origin "$MERGE_GROUP_BASE"' in base_step["run"]
     assert all(jobs[name]["steps"][2] is base_step for name in ("python-backend-run", "python-heavy"))
     assert jobs["python-coverage"]["steps"][1] is base_step
-    coverage, timing = jobs["python-coverage"]["steps"][-2:]
-    assert coverage["run"].startswith("python -P scripts/ci_scope.py coverage ")
-    assert timing["if"] == "github.event_name == 'push'"
+    download, coverage = jobs["python-coverage"]["steps"][-2:]
+    assert download["uses"].startswith("actions/download-artifact@")
+    assert download["with"] == {
+        "pattern": "python-{fast-run,backend-run,heavy}-*",
+        "path": "${{ runner.temp }}/python-coverage",
+        "digest-mismatch": "error",
+    }
+    assert coverage == {"run": 'python -P scripts/ci_scope.py coverage "$RUNNER_TEMP/python-coverage"'}
 
 
 @pytest.mark.parametrize("event", ["push", "pull_request", "merge_group"])

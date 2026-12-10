@@ -24,6 +24,12 @@ def layer_for_case(budget: dict, node: str) -> str:
     return "browser"
 
 
+def measured_seconds(record: dict) -> float:
+    if "upper_bound_seconds" in record:
+        return record["upper_bound_seconds"]
+    return record["p95_seconds"]
+
+
 def validate(budget: dict, today: date, base: dict | None = None) -> None:
     from jsonschema import Draft202012Validator, FormatChecker
 
@@ -40,8 +46,8 @@ def validate(budget: dict, today: date, base: dict | None = None) -> None:
             raise ValueError(f"{node} must have an added date and expire within 30 days.")
         if today >= expires:
             raise ValueError(f"{node} expired on {expires}. Remove the exception after fixing the test.")
-        if record["p95_seconds"] <= budget["layers"][layer_for_case(budget, node)]["p95_seconds"]:
-            raise ValueError(f"{node} does not exceed its p95 target.")
+        if measured_seconds(record) <= budget["layers"][layer_for_case(budget, node)]["p95_seconds"]:
+            raise ValueError(f"{node} has no timing evidence above its layer target.")
     if base is not None:
         if budget["layers"] != base["layers"]:
             raise ValueError("Existing layer limits cannot be changed.")
@@ -66,8 +72,10 @@ def base_budget(sha: str) -> dict | None:
 def python_timeout(budget: dict, node: str) -> int:
     standard = budget["layers"][layer_for_case(budget, node)]["timeout_seconds"]
     slow = budget["tests"].get(node)
-    if slow and slow["p95_seconds"] > standard:
-        return math.ceil(slow["p95_seconds"] * 1.25)
+    if slow:
+        seconds = measured_seconds(slow)
+        if seconds > standard:
+            return math.ceil(seconds * 1.25)
     return standard
 
 
