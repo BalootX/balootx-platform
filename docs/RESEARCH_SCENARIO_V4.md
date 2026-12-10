@@ -147,6 +147,8 @@ full file mode. Before installing dependencies or building, each job mounts the
 export and manifest read-only and verifies the exact inventory, bytes and modes.
 The jobs discard the original checkout and object store before building.
 Dependencies, caches, builds and artifacts live outside the verified source.
+Hosted Remotion reads TypeScript settings from the verified export and passes
+them directly to its compiler while keeping the bundle cache writable.
 Generation, sealing and viewer-seat proof verify the same mount and manifest.
 The original commit and tree bind the seal.
 

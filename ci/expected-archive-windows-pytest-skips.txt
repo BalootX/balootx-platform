@@ -4,5 +4,10 @@ call tests/test_config_plugins_ml_native.py::test_native_legal_move_parity_many_
 call tests/test_v20_state_of_art_closure.py::test_v20_native_apply_undo_restores_exact_state # ELF native parity is verified by the WSL release gate on Windows hosts
 setup tests/test_remotion_renderer.py::test_remotion_subprocess_kills_child_that_ignores_termination[timeout] # Windows terminate cannot be ignored
 setup tests/test_remotion_renderer.py::test_remotion_subprocess_kills_child_that_ignores_termination[cancellation] # Windows terminate cannot be ignored
+setup tests/test_repository_structure.py::test_nightly_checkout_projection_preserves_runtime_reads # The nightly export requires full POSIX file modes
+setup tests/test_repository_structure.py::test_nightly_projection_rejects_inventory_drift[missing] # The nightly export requires full POSIX file modes
+setup tests/test_repository_structure.py::test_nightly_projection_rejects_inventory_drift[extra] # The nightly export requires full POSIX file modes
+setup tests/test_repository_structure.py::test_nightly_projection_rejects_inventory_drift[symlink] # The nightly export requires full POSIX file modes
+setup tests/test_repository_structure.py::test_nightly_projection_rejects_inventory_drift[mode] # The nightly export requires full POSIX file modes
 call tests/test_saudi_federation_2023_rules.py::test_certification_catalog_path_is_confined_before_loading[symlink] # Windows symlink privilege is unavailable
 call tests/test_v20_verifier_portability.py::test_workspace_rejects_file_and_symlink # directory symlinks are unavailable for this test user
