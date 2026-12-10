@@ -1,4 +1,4 @@
-Follows engineering standard r51.
+Follows engineering standard r53.
 
 # BalootX delivery
 
@@ -236,6 +236,42 @@ The [viewer-seat workflow](.github/workflows/viewer-seat-proof.yml) can run the 
 - The clip gate keeps its audit rows in a private evidence store. Each row records the gate and ledger hashes.
 - Require independent media QA, [engine-interest and viewer-seat proof](docs/RESEARCH_SCENARIO_V4.md#engine-interest-v1), the [approved clip presentation](DESIGN.md#rendered-clips), caption policy and a current per-platform publication history. Hold a failing or unverified clip and record the reason.
 - The [account-health guard](src/baloot_platform/publishing/account_health.py) reads all required sources at admission and after acknowledgement. Before submit it requires a fresh admission and verifies the current committed upload document. Its runtime needs qualified read-only observations, independent state custody, signature verification and a verified alert receipt route. Witness each checkpoint before reading. A ready pre-submit checkpoint stays open until its verified acknowledgement. Recover unfinished work to a hold before a fresh admission and retry pending alerts from the last witnessed state. A post-acknowledgement hold blocks future slots while preserving the confirmed outcome.
+
+### Scheduled shadow slot preparation
+
+The [UTC schedule](scripts/nightly-shadow-schedule.json) in the deployed Git revision owns each start and deadline. Use the dated sealed pick, its pool, the matching `PASS` shadow day and the SHA-256 digests from their trusted handoffs. Keep the inputs read-only. Preparation verifies the bounded reference, sealed pick, shadow day and pool media outside the custody locks. Seal verification checks the pinned inode is regular before opening it for data. It reads at most the opened file size plus one byte, subject to the [member and manifest size limits](scripts/pick_nightly_candidates.py).
+
+```sh
+python -B -m scripts.build_nightly_shadow_day \
+  --prepare-slot "$SLOT_UTC" \
+  --day-index "$DAY_INDEX" --pick "$PICK" \
+  --shadow-day "$SHADOW_DAY" --shadow-seal-sha "$SHADOW_SEAL_SHA" \
+  --reference "$REFERENCE" --reference-sha "$REFERENCE_SHA" \
+  --ledger "$LEDGER" --caption-pool "$CAPTION_POOL" \
+  --gate "$GATE" --policy "$POLICY" --locations "$LOCATIONS" \
+  --locations-sha "$LOCATIONS_SHA" --output "$SLOT_RECORDS" \
+  --slot-authority "$SLOT_AUTHORITY"
+```
+
+Use the same two private directories across runs. Both `SLOT_RECORDS` and `SLOT_AUTHORITY` must be owned by the effective user of the preparation and acceptance commands and have mode `0700`. They must be separate, non-nested directories outside Git checkouts. Supply paths with no symlinks or `..` components. The custody records must be regular files owned by the same user with mode `0600`.
+
+A clip must pass at least one sealed combination for the exact slot and pass the current canonical history screen. A verified TikTok post with no explicit slot occupies the slot if its verified post time falls between the scheduled start and the deadline, exclusive of the deadline. A range that crosses either boundary leaves occupancy uncertain.
+
+The first invocation for a slot syncs its admission with the deployed schedule digest, the boot ID and the deadline projected onto Linux `CLOCK_BOOTTIME`, which counts suspend time. Live preparation and reuse require both that deadline and a fresh bounded UTC sample to be before the cutoff. Every possible elapsed time within the clock brackets must agree within the schedule's bound. An uncertain clock comparison or a changed boot holds live preparation. Each live check verifies fresh canonical history under the sealed pick's locations identity and resolved locator.
+
+The command syncs the receipt, binding and completion frame before recording a verified result in `SLOT_AUTHORITY`. It links the synced custody file from its open descriptor. Preparation, reuse and acceptance rehash the pinned ledger after closing the custody directories, check the input paths and file versions after releasing the snapshot, then check both cutoffs. A `PREPARED` response includes the complete committed receipt and gives the boot identity, boot deadline and UTC cutoff in `expiry`. Pass the original JSON response to the acceptance command on standard input with the same canonical ledger and pinned gate inputs. Acceptance matches the response to the protected receipt and admission and binds the active gate, policy and caption pool digests to the receipt.
+
+```sh
+python -B -m scripts.build_nightly_shadow_day --accept-prepared \
+  --ledger "$LEDGER" --caption-pool "$CAPTION_POOL" \
+  --gate "$GATE" --policy "$POLICY" --locations "$LOCATIONS" \
+  --locations-sha "$LOCATIONS_SHA" \
+  --output "$SLOT_RECORDS" --slot-authority "$SLOT_AUTHORITY"
+```
+
+`PREPARED` binds the exact clip digest, slot, branch and evidence. `SKIP` records the no-post reason. `UNKNOWN` covers unverified inputs or history and an exceeded live deadline. A repeated invocation validates and reads the existing record for that UTC slot, including an `UNKNOWN`. JSON logs identify the run and slot. `PREPARED` and `SKIP` exit zero. `UNKNOWN` and failures to write a record exit nonzero.
+
+Every record carries `NEVER_POST`, `submissionAttempts: 0` and `gateStatus: STANDING_ADMISSION_AT_HANDOFF`. The operator handoff runs standing admission with the slot-bound release packet, independent media QA approval and fresh Studio predecessor evidence.
 
 ### Manual render kickoff
 

@@ -614,6 +614,47 @@ def test_handoff_link_preserves_concurrent_writer(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == [output]
 
 
+def test_legacy_handoff_is_complete_at_publication(tmp_path, monkeypatch):
+    output = tmp_path / "plan.json"
+    link = os.link
+    fsync = os.fsync
+    synced = False
+
+    def track_sync(fd):
+        nonlocal synced
+        fsync(fd)
+        synced = True
+
+    def inspect_link(source, destination):
+        assert Path(source).read_bytes() == b'{"postingAuthorized": false}\n'
+        assert synced
+        return link(source, destination)
+
+    monkeypatch.setattr(sequencer.os, "fsync", track_sync)
+    monkeypatch.setattr(sequencer.os, "link", inspect_link)
+    sequencer.write_handoff(output, {"postingAuthorized": False})
+    assert output.read_bytes() == b'{"postingAuthorized": false}\n'
+
+
+def test_legacy_handoff_close_failure_leaves_destination_available(tmp_path, monkeypatch):
+    output = tmp_path / "plan.json"
+    temporary = sequencer.NamedTemporaryFile
+
+    @contextmanager
+    def fail_close(*args, **kwargs):
+        with temporary(*args, **kwargs) as file:
+            yield file
+        raise OSError("synthetic close error")
+
+    monkeypatch.setattr(sequencer, "NamedTemporaryFile", fail_close)
+    with pytest.raises(OSError, match="synthetic close error"):
+        sequencer.write_handoff(output, {"postingAuthorized": False})
+    assert not output.exists()
+    monkeypatch.setattr(sequencer, "NamedTemporaryFile", temporary)
+    sequencer.write_handoff(output, {"postingAuthorized": False})
+    assert output.is_file()
+
+
 def test_search_chooses_highest_ranked_primary_that_can_complete_the_day():
     inventory = [
         route(slot, mechanism, f"{i}-{j}")
