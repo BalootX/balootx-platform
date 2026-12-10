@@ -43,6 +43,8 @@ The [FFmpeg runtime profile](src/baloot_platform/video/remotion/scripts/ffmpeg-r
 
 The `docker-constraints` job dry-runs pip with the Python base image, exact constraints and extras shared by the Docker test and verifier stages. It runs when its Docker, dependency or CI inputs change on a PR, when CI cannot resolve the diff, and on main and merge groups.
 
+The [Docker target diagnostic](.github/workflows/docker-test-target.yml) builds the actual `test` target with collection enabled for changes to its inputs. That target shares the installed dependencies and checkout with the verifier image. A regular build of `test` runs the Python and native tests. The Docker and archive paths apply the same Git-dependent test boundary.
+
 The full profile includes `postgres-configuration`. It applies the configuration schedule migration to populated synthetic data in a disposable PostgreSQL service and verifies the store's UTC and local-time round trip and immutability. It then runs the previous revision's PostgreSQL migrator and reads the new rows with both previous stores. The job starts after `identity-postgres`, and the backend shards start after both PostgreSQL checks to stay within shared runner capacity.
 
 The same job migrates two disposable databases and runs concurrent Research shard claims using identical keys. The receipt binds the isolated lease and result proof to the tested commit.
@@ -86,9 +88,11 @@ Fix failed checks at the source and link the reproduction, log, trace or measure
 
 [ci/flaky-quarantine.json](ci/flaky-quarantine.json) is the project’s quarantine file under the [engineering standard’s CI/CD rule](AGENTS.md#links). `ci-gate` requires the file to be empty until trusted receipt verification is in place. Every change to the file requires an independent `VERDICT: GO` naming the current head. The reviewer verifies the flake evidence and a High Bug with an Owner and a Due. Delivery’s daily check rechecks Bug fields and removes or escalates expired entries.
 
-The validator protects the test suites and source paths in the [critical-path policy](ci/critical-paths.json), test files reached by [Project limits](AGENTS.md#project-limits) enforcement links, and files selected by fixed workflow commands. It traces repository imports and source references, and treats unclassified coverage as protected. A test must also declare `@pytest.mark.quarantine_eligible` to qualify. Eligible nodes still run and report. Only the matching call failure can become non-blocking during the 14-day window. The main fast guard, archive and release verifiers require blocking results.
+The validator protects the test suites and source paths in the [critical-path policy](ci/critical-paths.json), test files reached by [Project limits](AGENTS.md#project-limits) enforcement links, and files selected by fixed workflow commands. It traces repository imports, source references and implicit fixture coverage. The existing solver file selection scopes its deterministic-clock fixture to the tests that use it. Unclassified fixture and loader dependencies block eligibility. A test must also declare `@pytest.mark.quarantine_eligible` to qualify. Eligible nodes still run and report.
 
-The source release verifier can run historical comparisons with approved inputs already available on the host. The Docker test target, verifier container and archive verifier report holds for those host-only comparisons. The container launcher keeps those private inputs on the host.
+Only the matching call failure can become non-blocking during the 14-day window. A match includes the clean Git source tree, excluding the quarantine record itself so the evidence survives a record-only update. A changed or unverifiable source tree keeps the failure blocking. The main fast guard, archive and release verifiers require blocking results.
+
+The source release verifiers run historical comparisons with approved inputs on the host. An unset optional input produces a hold. A configured input that cannot be read fails its comparison. The Docker test target, verifier container and archive verifier hold those host-only comparisons. Changes to the selector and release verification entry points require independent review under the critical-path policy.
 
 ### Main fast guard
 

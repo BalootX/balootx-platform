@@ -12,6 +12,7 @@ _ENTRIES = pytest.StashKey[dict]()
 _SELECTED = pytest.StashKey[set[str]]()
 _CALLS = pytest.StashKey[set[str]]()
 _SKIPPED = pytest.StashKey[set[str]]()
+_SOURCE = pytest.StashKey[str | None]()
 
 
 def pytest_configure(config):
@@ -22,6 +23,8 @@ def pytest_configure(config):
             raise pytest.UsageError(str(exc)) from exc
         config.stash[_CALLS] = set()
         config.stash[_SKIPPED] = set()
+        if config.stash[_ENTRIES]:
+            config.stash[_SOURCE] = flaky_quarantine.source_tree_digest(config.rootpath)
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
@@ -46,6 +49,9 @@ def pytest_collection_modifyitems(session, config, items):
             continue
         if item.get_closest_marker(flaky_quarantine.PROTECTED_MARKER):
             raise pytest.UsageError(f"{flaky_quarantine.POLICY} names a protected test: {item.nodeid}")
+        if (item.get_closest_marker("usefixtures")
+                or flaky_quarantine.has_unclassified_fixtures(item.path, getattr(item, "fixturenames", []))):
+            raise pytest.UsageError(f"{flaky_quarantine.POLICY} has an unclassified fixture context: {item.nodeid}")
         if not any(mark.name == flaky_quarantine.ELIGIBLE_MARKER for mark in item.own_markers):
             raise pytest.UsageError(f"{flaky_quarantine.POLICY} test does not declare quarantine eligibility: {item.nodeid}")
     config.stash[_SELECTED] = required
@@ -70,7 +76,9 @@ def pytest_runtest_makereport(item, call):
         item.config.stash[_SKIPPED].add(item.nodeid)
     elif report.when == "call":
         item.config.stash[_CALLS].add(item.nodeid)
-    if flaky_quarantine.covers_signature(row, getattr(report, "failure_signature", None)):
+    signature = getattr(report, "failure_signature", None)
+    if (signature and signature["sourceTreeSha256"] == item.config.stash.get(_SOURCE, None)
+            and flaky_quarantine.covers_signature(row, signature)):
         report.quarantined_failure = True
         # Pytest's session counts failed reports. Preserve the failure separately
         # for the terminal and phase receipts without triggering that counter.

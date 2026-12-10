@@ -8,6 +8,21 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+QUARANTINE_FLAG = "BALOOT_CI_FLAKY_QUARANTINE"
+
+
+def history_hold(variable: str, *, host_inputs: bool) -> str | None:
+    if not isinstance(variable, str) or not re.fullmatch(r"BALOOT[A-Z0-9_]+", variable):
+        raise ValueError("historical comparison requires a named input")
+    if not host_inputs:
+        return "optional history runs only in the host verifier with approved inputs"
+    if variable not in os.environ:
+        return f"optional historical input {variable} is unset"
+    return None
+
+
+def blocking_test_environment() -> dict[str, str]:
+    return {name: value for name, value in os.environ.items() if name != QUARANTINE_FLAG}
 
 
 def historical_holds(root: Path, files: set[str], *, host_inputs: bool = False) -> dict[str, str]:
@@ -23,23 +38,26 @@ def historical_holds(root: Path, files: set[str], *, host_inputs: bool = False) 
                 if not isinstance(mark, ast.Call) or ast.unparse(mark.func) != "pytest.mark.requires_private_inputs":
                     continue
                 node = f"{file}::{test.name}"
-                if (mark.keywords or len(mark.args) != 1 or not isinstance(mark.args[0], ast.Constant)
-                        or not isinstance(mark.args[0].value, str)
-                        or not re.fullmatch(r"BALOOT[A-Z0-9_]+", mark.args[0].value)):
+                if mark.keywords or len(mark.args) != 1 or not isinstance(mark.args[0], ast.Constant):
                     raise ValueError(f"{node}: historical comparison requires a named input")
-                variable = mark.args[0].value
-                supplied = os.environ.get(variable)
-                if not host_inputs:
-                    holds[node] = "optional history runs only in the host verifier with approved inputs"
-                elif not supplied or not Path(supplied).exists():
-                    holds[node] = f"optional historical input {variable} is unavailable"
+                if reason := history_hold(mark.args[0].value, host_inputs=host_inputs):
+                    holds[node] = reason
     return holds
 
 
 if __name__ == "__main__":
+    argv = sys.argv[1:]
+    source_only = []
+    if argv and argv[0] == "--no-git":
+        from scripts.verify_archive import SOURCE_ONLY_FILES, SOURCE_ONLY_NODES
+
+        argv = argv[1:]
+        source_only = [*(f"--ignore={file}" for file in sorted(SOURCE_ONLY_FILES)),
+                       *(f"--deselect={node}" for node in sorted(SOURCE_ONLY_NODES))]
     files = {path.relative_to(ROOT).as_posix() for path in (ROOT / "tests").glob("test_*.py")}
     holds = historical_holds(ROOT, files)
     for node, reason in holds.items():
         print(f"HOLD {node}: {reason}", flush=True)
-    raise SystemExit(subprocess.call([sys.executable, "-m", "pytest", *sys.argv[1:],
-                                     *(f"--deselect={node}" for node in holds)], cwd=ROOT))
+    raise SystemExit(subprocess.call([sys.executable, "-m", "pytest", *argv, *source_only,
+                                     *(f"--deselect={node}" for node in holds)], cwd=ROOT,
+                                    env=blocking_test_environment()))

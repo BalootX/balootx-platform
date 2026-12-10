@@ -23,9 +23,9 @@ if str(SOURCE) not in sys.path:
     sys.path.insert(0, str(SOURCE))
 from baloot_platform.filesystem import acquire_file_lock, atomic_write_text  # noqa: E402
 try:
-    from scripts.pytest_history import historical_holds
+    from scripts.pytest_history import blocking_test_environment, historical_holds
 except ModuleNotFoundError:
-    from pytest_history import historical_holds
+    from pytest_history import blocking_test_environment, historical_holds
 
 VERSION = str(
     tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
@@ -140,7 +140,7 @@ def run(
 ) -> dict[str, Any]:
     started = time.perf_counter()
     environment = {
-        **os.environ,
+        **blocking_test_environment(),
         "PYTHONPATH": str(ROOT / "src"),
         "BALOOT_ROOT": str(ROOT),
         "SOURCE_DATE_EPOCH": "315532800",

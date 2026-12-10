@@ -18,9 +18,9 @@ from baloot_platform.config import build_bundle
 from baloot_platform.service.container import build_container
 from baloot_platform.version import __version__
 try:
-    from scripts.pytest_history import historical_holds
+    from scripts.pytest_history import blocking_test_environment, historical_holds
 except ModuleNotFoundError:
-    from pytest_history import historical_holds
+    from pytest_history import blocking_test_environment, historical_holds
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,7 +66,7 @@ def run(
         command,
         cwd=cwd,
         env={
-            **os.environ,
+            **blocking_test_environment(),
             "PYTHONPATH": str(ROOT / "src"),
             "BALOOT_ROOT": str(ROOT),
         },

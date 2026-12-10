@@ -20,6 +20,7 @@ import pytest
 import yaml
 
 from baloot_platform.core.rules import RuleBook
+from scripts.pytest_history import history_hold
 
 pytest_plugins = ("ci.pytest_quarantine",) if os.environ.get("BALOOT_CI_FLAKY_QUARANTINE") == "1" else ()
 
@@ -45,6 +46,28 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "controlled_clock: test supplies scripted clock readings")
 
 
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    if config.option.collectonly:
+        return
+    held = {}
+    reporter = config.pluginmanager.get_plugin("terminalreporter")
+    for item in items:
+        marker = item.get_closest_marker("requires_private_inputs")
+        if marker is None:
+            continue
+        if marker.kwargs or len(marker.args) != 1:
+            raise pytest.UsageError(f"{item.nodeid}: historical comparison requires a named input")
+        if reason := history_hold(marker.args[0], host_inputs=True):
+            held[item] = reason
+    for item, reason in held.items():
+        if reporter:
+            reporter.write_line(f"HOLD {item.nodeid}: {reason}")
+    if held:
+        config.hook.pytest_deselected(items=list(held))
+        items[:] = [item for item in items if item not in held]
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_make_collect_report(collector):
     from deterministic_work import deterministic_work_clock_v1, solver_test_module
@@ -52,6 +75,7 @@ def pytest_make_collect_report(collector):
     if isinstance(collector, pytest.Module):
         collector.stash[_WORK_FILE_STARTED] = time.monotonic()
         if solver_test_module(collector.path):
+            collector.add_marker(pytest.mark.usefixtures("deterministic_work"))
             with deterministic_work_clock_v1():
                 return (yield)
     return (yield)
@@ -77,14 +101,6 @@ def _work_file_started(request):
     if os.environ.get("BALOOT_PYTEST_FILE_BUDGET") == "1":
         return request.node.stash[_WORK_FILE_STARTED]
     return None
-
-
-@pytest.fixture(autouse=True)
-def _solver_work_default(request):
-    from deterministic_work import solver_test_module
-
-    if solver_test_module(request.path):
-        request.getfixturevalue("deterministic_work")
 
 
 @pytest.fixture

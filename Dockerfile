@@ -102,20 +102,7 @@ EXPOSE 8000
 HEALTHCHECK NONE
 CMD ["baloot-mcp"]
 
-FROM build AS test
-COPY configs ./configs
-COPY schemas ./schemas
-COPY generated ./generated
-COPY release/saudi-baloot-official-source-verification-20260831.json release/saudi-baloot-official-source-verification-20260831-v2.json /app/release/
-COPY proto ./proto
-COPY scripts ./scripts
-COPY assets/fonts ./assets/fonts
-COPY examples ./examples
-COPY tests ./tests
-ENV BALOOT_NATIVE_LIBRARY=/tmp/native/libbaloot_native.so
-RUN --mount=type=cache,target=/root/.cache/pip wheel_path="$(echo /app/dist/baloot_platform-*.whl)" && python -m pip install --no-cache-dir "${wheel_path}[${VERIFIER_EXTRAS}]" && PYTHONPATH=src python -m scripts.pytest_history -q && ctest --test-dir /tmp/native --output-on-failure
-
-FROM python-base AS verifier
+FROM python-base AS verifier-inputs
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked apt-get update && apt-get install -y --no-install-recommends git ffmpeg && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/dist/*.whl /tmp/
 COPY --from=build /tmp/native/libbaloot_native.so /usr/local/lib/libbaloot_native.so
@@ -129,4 +116,14 @@ RUN --mount=type=cache,target=/root/.cache/pip wheel_path="$(echo /tmp/baloot_pl
 COPY . .
 ENV BALOOT_ROOT=/app BALOOT_NATIVE_LIBRARY=/usr/local/lib/libbaloot_native.so LD_LIBRARY_PATH=/usr/local/lib BALOOT_VERIFIER_TEST_TIMEOUT_SECONDS=1800 SOURCE_DATE_EPOCH=315532800
 ENV PATH=/app/src/baloot_platform/video/remotion/node_modules/.bin:$PATH
+
+FROM verifier-inputs AS test
+ARG DOCKER_TEST_MODE=full
+RUN case "$DOCKER_TEST_MODE" in \
+      full) PYTHONPATH=src python -m scripts.pytest_history --no-git -q && baloot_native_tests ;; \
+      collect) PYTHONPATH=src python -m scripts.pytest_history --no-git -q --collect-only ;; \
+      *) exit 2 ;; \
+    esac
+
+FROM verifier-inputs AS verifier
 CMD ["python", "scripts/verifier_preflight.py"]

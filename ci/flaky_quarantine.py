@@ -8,6 +8,7 @@ import inspect
 import json
 from pathlib import Path
 import re
+import subprocess
 from types import TracebackType
 
 from ci.critical_review import POLICY_PATH as CRITICAL_PATHS, PYTEST_MODULE, path_patterns
@@ -71,6 +72,21 @@ def _declares_eligibility(file: Path, node: str) -> bool:
     return f"pytest.mark.{ELIGIBLE_MARKER}" in marks and f"pytest.mark.{PROTECTED_MARKER}" not in marks
 
 
+def has_unclassified_fixtures(file: Path, names: list[str]) -> bool:
+    if not names:
+        return False
+    try:
+        declarations = _source_tree(file.read_bytes()).body
+    except (OSError, SyntaxError):
+        return True
+    local = {
+        item.name for item in declarations if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and any(ast.unparse(mark.func if isinstance(mark, ast.Call) else mark) == "pytest.fixture"
+                for mark in item.decorator_list)
+    }
+    return bool(set(names) - local)
+
+
 def _critical_sources(root: Path):
     config = json.loads((root / CRITICAL_PATHS).read_bytes())
     return [
@@ -104,9 +120,11 @@ def _valid_reason(reason: dict) -> bool:
         and passed and failed and passed["id"] != failed["id"]
         and all(type(reason[key]) is int and reason[key] > 0 for key in ("passedArtifact", "failedArtifact"))
         and reason["passedArtifact"] != reason["failedArtifact"]
-        and isinstance(signature, dict) and set(signature) == {"nodeid", "exception", "messageSha256", "frames"}
+        and isinstance(signature, dict)
+        and set(signature) == {"nodeid", "exception", "messageSha256", "frames", "sourceTreeSha256"}
         and isinstance(signature["exception"], str) and re.fullmatch(r"(?:[\w]+\.)+[\w]+", signature["exception"])
         and isinstance(signature["messageSha256"], str) and re.fullmatch(r"[0-9a-f]{64}", signature["messageSha256"])
+        and isinstance(signature["sourceTreeSha256"], str) and re.fullmatch(r"[0-9a-f]{64}", signature["sourceTreeSha256"])
         and isinstance(signature["frames"], list) and signature["frames"]
         and all(isinstance(frame, str) and re.fullmatch(r"[A-Za-z0-9_.\-/]+\.py::[\w.<>]+#[0-9a-f]{64}", frame)
                 for frame in signature["frames"])
@@ -236,6 +254,29 @@ def _statement_digest(path: Path, frame: TracebackType) -> str | None:
     return sha256(json.dumps(_site_path(scope, site)).encode("utf-8")).hexdigest()
 
 
+def source_tree_digest(root: Path) -> str | None:
+    """Bind the failure to the clean checkout, allowing only the quarantine record to change."""
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", *args], cwd=root, stderr=subprocess.DEVNULL, timeout=10,
+        )
+
+    policy_path = POLICY.encode()
+    try:
+        if Path(git("rev-parse", "--show-toplevel").decode().strip()).resolve() != root.resolve():
+            return None
+        git("diff", "--quiet", "--no-ext-diff", "HEAD", "--", ".", f":(exclude){POLICY}")
+        others = git("ls-files", "--others", "--exclude-standard", "-z")
+        if any(path != policy_path for path in others.split(b"\0") if path):
+            return None
+        records = git("ls-tree", "-r", "-z", "HEAD").split(b"\0")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    source = b"\0".join(record for record in records if record.partition(b"\t")[2] != policy_path)
+    return sha256(source).hexdigest()
+
+
 def failure_signature(error: BaseException, node: str, traceback: TracebackType | None,
                       root: Path) -> dict | None:
     message = " ".join(str(error).split())
@@ -261,12 +302,16 @@ def failure_signature(error: BaseException, node: str, traceback: TracebackType 
         traceback = traceback.tb_next
     if not frames:
         return None
+    source_digest = source_tree_digest(root)
+    if source_digest is None:
+        return None
     kind = type(error)
     return {
         "nodeid": node,
         "exception": f"{kind.__module__}.{kind.__qualname__}",
         "messageSha256": sha256(message.encode("utf-8", errors="surrogatepass")).hexdigest(),
         "frames": frames,
+        "sourceTreeSha256": source_digest,
     }
 
 

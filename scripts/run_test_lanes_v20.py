@@ -12,6 +12,11 @@ import sys
 import time
 from pathlib import Path
 
+try:
+    from scripts.pytest_history import blocking_test_environment, historical_holds
+except ModuleNotFoundError:
+    from pytest_history import blocking_test_environment, historical_holds
+
 ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / "release/pytest-lanes-v20.json"
 LOGS = ROOT / "release/test-lanes-v20"
@@ -43,7 +48,7 @@ def run_file(test_file: Path) -> dict:
     runtime = ROOT / ".release-runtime" / "v20" / test_file.stem
     shutil.rmtree(runtime, ignore_errors=True)
     runtime.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
+    env = blocking_test_environment()
     env.update({
         "PYTHONPATH": str(ROOT / "src"),
         "BALOOT_ROOT": str(ROOT),
@@ -57,7 +62,10 @@ def run_file(test_file: Path) -> dict:
         "FORCE_COLOR": "0",
         "TERM": "dumb",
     })
-    command = [sys.executable, "-m", "pytest", "-vv", "--color=no", "--override-ini=addopts=", str(test_file)]
+    file = test_file.relative_to(ROOT).as_posix()
+    holds = historical_holds(ROOT, {file}, host_inputs=True)
+    command = [sys.executable, "-m", "pytest", "-vv", "--color=no", "--override-ini=addopts=",
+               *(f"--deselect={node}" for node in holds), str(test_file)]
     started = time.perf_counter()
     capture_path = runtime / "pytest-output.log"
     timed_out = False
@@ -97,6 +105,7 @@ def run_file(test_file: Path) -> dict:
         "timedOut": timed_out,
         "durationSeconds": round(time.perf_counter() - started, 3),
         "outputTail": output[-16000:],
+        "prerequisiteHolds": holds,
     }
 
 

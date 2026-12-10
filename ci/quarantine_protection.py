@@ -15,13 +15,13 @@ _DEFINITION = re.compile(rf"^ {{0,3}}\[([^\]\n]+)\]:[ \t]*(?:{_DESTINATION}).*$"
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?^ {0,3}\1[ \t]*$", re.MULTILINE | re.DOTALL)
 _LINK = re.compile(
     rf"(?<!\\)\[([^\]\n]+)\](?:\((?:{_DESTINATION})(?:[ \t]+[^\n)]*)?\)|[ \t]*\[([^\]\n]*)\])?"
-    r"|<(https?://[^>]+)>"
+    r"|<(https?://[^>]+)>|(`+[^`\n]*`+)"
 )
 _DYNAMIC = {
     "eval", "exec", "compile", "__import__", "getattr", "import_module", "importorskip", "run_path",
-    "open", "read_text", "read_bytes",
+    "open", "read_text", "read_bytes", "getfixturevalue", "usefixtures", "globals", "locals", "vars",
 }
-_INDIRECT_MODULES = {"ctypes", "grpc", "httpx", "requests", "runpy", "socket", "subprocess"}
+_INDIRECT_MODULES = {"ctypes", "grpc", "httpx", "importlib", "requests", "runpy", "socket", "subprocess"}
 
 
 def _path_parts(node: ast.AST) -> tuple[str, ...]:
@@ -54,10 +54,12 @@ def _links(text: str, document: str) -> list[str]:
     for definition in _DEFINITION.finditer(_FENCE.sub("", document)):
         label, angle, plain = definition.groups()
         targets.setdefault(key(label), angle or plain)
-    text = _DEFINITION.sub("", re.sub(r"`+[^`\n]*`+", "", _FENCE.sub("", text)))
+    text = _DEFINITION.sub("", _FENCE.sub("", text))
     links = []
     for match in _LINK.finditer(text):
-        label, angle, plain, reference, autolink = match.groups()
+        label, angle, plain, reference, autolink, code = match.groups()
+        if code:
+            continue
         destination = angle or plain or autolink
         if destination:
             links.append(destination)
@@ -177,11 +179,11 @@ class CriticalCoverage:
                     and (node.args.posonlyargs or node.args.args or node.args.kwonlyargs)):
                 # Pytest may inject fixtures from outside the file's import graph.
                 return None
-            if isinstance(node, ast.Call):
-                target = node.func
-                name = target.id if isinstance(target, ast.Name) else getattr(target, "attr", None)
-                if name in _DYNAMIC:
-                    return None
+            if (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in _DYNAMIC
+                    or isinstance(node, ast.Attribute) and node.attr in _DYNAMIC
+                    or isinstance(node, ast.Call) and not isinstance(node.func, (ast.Name, ast.Attribute))):
+                # A dynamic target can be saved under an ordinary alias before it is called.
+                return None
             candidate = "/".join(_path_parts(node))
             if re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", candidate):
                 path = (self.checkout / candidate).resolve()
@@ -189,9 +191,34 @@ class CriticalCoverage:
                     return None
         return dependencies
 
+    def _implicit_contexts(self, test: Path) -> list[Path] | None:
+        """Include pytest context that can execute code without a declared test argument."""
+        contexts = []
+        for directory in (test.parent, *test.parent.parents):
+            if not directory.is_relative_to(self.checkout):
+                break
+            conftest = directory / "conftest.py"
+            if not conftest.is_file():
+                continue
+            try:
+                tree = ast.parse(conftest.read_bytes(), filename=conftest.name)
+            except (OSError, SyntaxError, ValueError):
+                return None
+            if any(isinstance(node, ast.keyword) and node.arg == "autouse"
+                   and not (isinstance(node.value, ast.Constant) and node.value.value is False)
+                   or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   and node.name in {"pytest_fixture_setup", "pytest_runtest_setup"}
+                   for node in ast.walk(tree)):
+                contexts.append(conftest)
+        return contexts
+
     def protects(self, relative: str) -> bool:
         seen = set()
-        pending = [self.checkout / relative]
+        test = self.checkout / relative
+        contexts = self._implicit_contexts(test)
+        if contexts is None:
+            return True
+        pending = [test, *contexts]
         while pending:
             file = pending.pop().resolve()
             if file in seen:

@@ -44,6 +44,7 @@ def quarantine_row(node=FLAKY_NODE):
             "signature": {
                 "nodeid": node, "exception": "builtins.AssertionError",
                 "messageSha256": sha256(b"observed test failure").hexdigest(), "frames": [f"{node.split('[', 1)[0]}#{'a' * 64}"],
+                "sourceTreeSha256": "b" * 64,
             },
         },
     }
@@ -173,10 +174,13 @@ def test_observer_safety_inventory_covers_the_protected_files(root):
     ("[case][boundary]", "[boundary]: tests/test_example.py"),
     ("[case][]", "[case]: tests/test_example.py"),
     ("[case]", "[case]: tests/test_example.py"),
+    ("[`test_example`]", "[`test_example`]: tests/test_example.py"),
+    ("[`test_example`][]", "[`test_example`]: tests/test_example.py"),
     ("[case](https://github.com/BalootX/balootx-platform/blob/main/tests/test_example.py)", ""),
     ("<https://github.com/BalootX/balootx-platform/blob/main/tests/test_example.py>", ""),
     ("[case][unresolved]", None),
     ("[case]", None),
+    ("[`test_example`]", None),
     ("[case](tests/test_missing.py)", None),
 ])
 def test_project_limit_link_forms_veto_an_explicitly_eligible_test(tmp_path, quarantine_config, link, definition):
@@ -212,6 +216,28 @@ def test_critical_coverage_follows_imports_and_protects_unclassified_targets(roo
             flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
 
 
+@pytest.mark.parametrize("implicit", ["autouse", "aliased_call", "aliased_import"])
+def test_quarantine_refuses_implicit_or_aliased_coverage(tmp_path, quarantine_config, implicit):
+    quarantine_config([quarantine_row()])
+    if implicit == "autouse":
+        (tmp_path / "tests/conftest.py").write_text(
+            "import pytest\nfrom baloot_platform.service.grpc_service import guard\n"
+            "@pytest.fixture(autouse=True)\ndef ordinary(): guard()\n", encoding="utf-8",
+        )
+    else:
+        statement = ("loader = __import__" if implicit == "aliased_call"
+                     else "from importlib import import_module as loader")
+        (tmp_path / "tests/dependency.py").write_text(
+            f"{statement}\ndef ordinary(): return loader(target)\n", encoding="utf-8",
+        )
+        (tmp_path / "tests/test_example.py").write_text(
+            "import pytest\nfrom dependency import ordinary\n"
+            "@pytest.mark.quarantine_eligible\ndef test_example(): assert ordinary()\n", encoding="utf-8",
+        )
+    with pytest.raises(ValueError, match="protected critical or unclassified coverage"):
+        flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
+
+
 def test_quarantine_refuses_unclassified_and_transitively_linked_tests(tmp_path, quarantine_config):
     file = tmp_path / "tests/test_example.py"
     quarantine_config([quarantine_row()])
@@ -238,16 +264,64 @@ def test_quarantine_refuses_unclassified_and_transitively_linked_tests(tmp_path,
         flaky_quarantine.load(tmp_path, today=QUARANTINE_DAY)
 
 
-def capture_signature(root, source, *, node=FLAKY_NODE, **globals_):
-    path = root / "tests/test_example.py"
-    path.write_text(source, encoding="utf-8")
-    exec(compile(source, str(path), "exec"), globals_)
+def commit_signature_fixture(root):
+    command = ["git", "-C", str(root), "-c", "user.name=CI Contract", "-c", "user.email=ci@example.invalid",
+               "-c", "commit.gpgSign=false"]
+    if not (root / ".git").exists():
+        subprocess.run([*command, "init", "-q"], check=True, timeout=10)
+        (root / ".git/info/exclude").write_text(
+            "calls\nsummary.md\nexecution.json\nexecution.jsonl\n__pycache__/\n.pytest_cache/\n",
+            encoding="utf-8",
+        )
+    subprocess.run([*command, "add", "."], check=True, timeout=10)
+    subprocess.run([*command, "commit", "-qm", "synthetic test source"], check=True, timeout=10)
+
+
+def capture_signature(root, path, *, node=FLAKY_NODE, **globals_):
+    scope = {}
+    exec(compile(path.read_bytes(), str(path), "exec"), scope)
+    scope.update(globals_)
     with pytest.raises((AssertionError, ValueError)) as failure:
-        globals_[node.split("::")[-1]]()
+        scope[node.split("::")[-1]]()
     error = failure.value
     signature = flaky_quarantine.failure_signature(error, node, error.__traceback__, root)
     assert signature is not None
     return signature
+
+
+def test_quarantine_keeps_same_assertion_failure_blocking_when_provider_changes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    path = tests / "test_example.py"
+    path.write_text(
+        "from provider import value\ndef test_example():\n    if value() != 7: raise AssertionError('unexpected value')\n",
+        encoding="utf-8",
+    )
+    provider = tmp_path / "provider.py"
+    provider.write_text("def value(): return 8 if intermittent else 7\n", encoding="utf-8")
+
+    def signature():
+        namespace = {"intermittent": True}
+        exec(provider.read_text(encoding="utf-8"), namespace)
+        monkeypatch.setitem(sys.modules, "provider", SimpleNamespace(value=namespace["value"]))
+        return capture_signature(tmp_path, path)
+
+    commit_signature_fixture(tmp_path)
+    original = signature()
+    (tmp_path / "ci").mkdir()
+    (tmp_path / flaky_quarantine.POLICY).write_text("{}", encoding="utf-8")
+    commit_signature_fixture(tmp_path)
+    assert signature() == original
+    provider.write_text("def value(): return 8\n", encoding="utf-8")
+    assert flaky_quarantine.source_tree_digest(tmp_path) is None
+    commit_signature_fixture(tmp_path)
+    regression = signature()
+    assert regression["frames"] == original["frames"] and regression["messageSha256"] == original["messageSha256"]
+    row = quarantine_row()
+    row["active"] = True
+    row["reason"]["signature"] = original
+    assert not flaky_quarantine.covers_signature(row, regression)
 
 
 @pytest.mark.parametrize(("day", "mode", "exit_code", "outcome", "summary_status"), [
@@ -269,6 +343,7 @@ def capture_signature(root, source, *, node=FLAKY_NODE, **globals_):
     (14, "observer_protected", 4, None, None),
     (14, "unclassified", 4, None, None),
     (14, "runtime_unclassified", 4, None, None),
+    (14, "plugin_fixture", 4, None, None),
     (14, "missing", 4, None, None),
     (15, "deselected", 4, None, None),
     (14, "invalid", 4, None, None),
@@ -292,19 +367,19 @@ def test_flaky_quarantine_pytest_execution(
         f"root=Path(__file__).parent, today=date(2026, 12, {day}))\n"
         + ("def pytest_collection_modifyitems(items):\n"
            "    for item in items:\n"
-           "        item.own_markers.clear()\n" if mode == "runtime_unclassified" else ""),
+           "        item.own_markers.clear()\n" if mode == "runtime_unclassified" else "")
+        + ("pytest_plugins = ('synthetic_context',)\n" if mode == "plugin_fixture" else ""),
         encoding="utf-8",
     )
+    if mode == "plugin_fixture":
+        (tmp_path / "synthetic_context.py").write_text(
+            "import pytest\n@pytest.fixture(autouse=True)\ndef external_context(): pass\n", encoding="utf-8",
+        )
     source = "from pathlib import Path\nimport pytest\n"
     if mode == "shared_helper":
         helper = "def shared():\n    raise AssertionError('observed test failure')\n"
         sites = "    if original_site:\n        shared()\n    else:\n        shared()\n"
-        row["reason"]["signature"] = capture_signature(tmp_path, helper + "def test_example():\n" + sites, original_site=True)
         source += "original_site = False\n" + helper
-    elif mode in {"fail", "ordinary_failure", "teardown_failure"}:
-        row["reason"]["signature"] = capture_signature(
-            tmp_path, "def test_example():\n    raise AssertionError('observed test failure')\n",
-        )
     if mode == "teardown_failure":
         source += "@pytest.fixture(autouse=True)\ndef cleanup():\n    yield\n    assert False, 'cleanup failure'\n"
     if mode in {"setup_skip", "setup_failure"}:
@@ -327,8 +402,15 @@ def test_flaky_quarantine_pytest_execution(
         source += f"    raise {exception}({message!r})\n"
     if mode in {"ordinary_failure", "deselected"}:
         source += "def test_other():\n    assert False, 'ordinary test failure'\n"
-    quarantine_config([row])
-    (tmp_path / test_file).write_text(source, encoding="utf-8")
+    policy = quarantine_config([row])
+    path = tmp_path / test_file
+    path.write_text(source, encoding="utf-8")
+    commit_signature_fixture(tmp_path)
+    if mode in {"shared_helper", "fail", "ordinary_failure", "teardown_failure"}:
+        monkeypatch.chdir(tmp_path)
+        row["reason"]["signature"] = capture_signature(tmp_path, path, original_site=True)
+        (tmp_path / "calls").unlink()
+        policy.write_text(json.dumps({"schemaVersion": 1, "tests": [row]}), encoding="utf-8")
     summary = tmp_path / "summary.md"
     receipt = tmp_path / "execution.json"
     env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST_")}
@@ -345,6 +427,7 @@ def test_flaky_quarantine_pytest_execution(
     if summary_status is None:
         error = {"protected": "names a protected test", "observer_protected": f"protected test: {node}",
                  "unclassified": "declare quarantine eligibility", "runtime_unclassified": "declare quarantine eligibility",
+                 "plugin_fixture": "unclassified fixture context",
                  "missing": "were not collected",
                  "invalid": "entry 1", "deselected": "were deselected", "collection_failure": "collection failure",
                  "usage_failure": "unrecognized arguments: --quarantine-nonexistent"}
@@ -1544,6 +1627,10 @@ def review_history(tmp_path, monkeypatch, root):
     ("ci/critical-paths.json", None, False, (), False, "needs a VERDICT"),
     ("ci/critical_review.py", None, False, (), False, "needs a VERDICT"),
     ("ci/expected-pytest-skips.txt", None, False, (), False, "needs a VERDICT"),
+    ("scripts/pytest_history.py", None, False, (), False, "needs a VERDICT"),
+    ("scripts/verify_archive.py", None, False, (), False, "needs a VERDICT"),
+    ("scripts/verifier_preflight.py", None, False, (), False, "needs a VERDICT"),
+    ("scripts/run_test_lanes_v20.py", None, False, (), False, "needs a VERDICT"),
     ("ci/flaky-quarantine.json", "README.md", False, ("VERDICT: GO {reviewed}",), False, "naming the current head"),
     ("README.md", None, False, (), False, None),
 ])

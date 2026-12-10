@@ -396,9 +396,10 @@ def test_verifier_delivery_uses_current_version_and_retries_apt() -> None:
     build_stage = dockerfile.split("FROM python-base AS build", 1)[1].split(
         "FROM python-base AS runtime", 1
     )[0]
-    verifier_stage = dockerfile.split("FROM python-base AS verifier", 1)[1]
-    test_stage = dockerfile.split("FROM build AS test", 1)[1].split("FROM python-base AS verifier", 1)[0]
-    assert all('"${wheel_path}[${VERIFIER_EXTRAS}]"' in stage for stage in (test_stage, verifier_stage))
+    verifier_stage = dockerfile.split("FROM python-base AS verifier-inputs", 1)[1].split("FROM verifier-inputs", 1)[0]
+    assert '"${wheel_path}[${VERIFIER_EXTRAS}]"' in verifier_stage
+    assert "FROM verifier-inputs AS test" in dockerfile
+    assert "FROM verifier-inputs AS verifier" in dockerfile
     assert " cmake ninja-build git ffmpeg " in build_stage
     assert (
         "apt-get install -y --no-install-recommends git ffmpeg "

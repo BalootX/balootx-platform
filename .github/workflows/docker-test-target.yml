@@ -1,0 +1,27 @@
+name: Docker test target collection
+
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/docker-test-target.yml
+      - requirements-docker.txt
+      - pyproject.toml
+      - ci/**
+      - scripts/pytest_history.py
+      - tests/conftest.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --progress=plain --target test --build-arg DOCKER_TEST_MODE=collect .

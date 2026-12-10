@@ -185,9 +185,9 @@ def test_release_verifier_has_a_measured_source_suite_budget_and_node_progress(
     assert 'timeout=PYTHON_SUITE_TIMEOUT_SECONDS' in source
 
 
-@pytest.mark.parametrize("available", [False, True])
-def test_release_history_is_host_only_and_docker_uses_the_prerequisite_selector(root, tmp_path, monkeypatch, available):
-    from scripts import verifier_preflight, verify_release, pytest_history
+@pytest.mark.parametrize("input_state", ["unset", "present", "missing", "empty"])
+def test_release_history_is_host_only_and_requested_inputs_still_run(root, tmp_path, monkeypatch, input_state):
+    from scripts import pytest_history, run_test_lanes_v20, verifier_preflight, verify_release
 
     (tmp_path / "tests").mkdir()
     file = "tests/test_history_example.py"
@@ -200,21 +200,55 @@ def test_release_history_is_host_only_and_docker_uses_the_prerequisite_selector(
     )
     monkeypatch.setattr(verify_release, "ROOT", tmp_path)
     monkeypatch.setattr(verifier_preflight, "ROOT", tmp_path)
+    monkeypatch.setattr(run_test_lanes_v20, "ROOT", tmp_path)
+    monkeypatch.setenv(pytest_history.QUARANTINE_FLAG, "1")
     monkeypatch.delenv("BALOOT_SYNTHETIC_HISTORY", raising=False)
-    if available:
-        monkeypatch.setenv("BALOOT_SYNTHETIC_HISTORY", str(tmp_path))
+    if input_state != "unset":
+        configured = {"present": str(tmp_path), "missing": str(tmp_path / "missing"), "empty": ""}
+        monkeypatch.setenv("BALOOT_SYNTHETIC_HISTORY", configured[input_state])
+    held = input_state == "unset"
     source, host_holds = verify_release.source_python_suite()
     holds = {}
     container = next(command for command in verifier_preflight.container_suite_commands(holds) if file in command)
-    assert (f"--deselect={node}" in source) is not available
+    assert (f"--deselect={node}" in source) is held
     assert f"--deselect={node}" in container
     assert f"--deselect={file}::test_ordinary" not in source + container
     assert holds == pytest_history.historical_holds(tmp_path, {file}) == {
         node: "optional history runs only in the host verifier with approved inputs",
     }
-    assert host_holds == ({} if available else {node: "optional historical input BALOOT_SYNTHETIC_HISTORY is unavailable"})
-    test_target = (root / "Dockerfile").read_text().split("FROM build AS test", 1)[1].split("FROM ", 1)[0]
-    assert "python -m scripts.pytest_history -q" in test_target
+    assert host_holds == ({node: "optional historical input BALOOT_SYNTHETIC_HISTORY is unset"} if held else {})
+    assert pytest_history.QUARANTINE_FLAG not in pytest_history.blocking_test_environment()
+
+    def run(command, *, cwd, env, text, stdout, stderr, timeout, check):
+        assert (f"--deselect={node}" in command) is held
+        assert pytest_history.QUARANTINE_FLAG not in env
+        stdout.write("1 passed in 0.1s\n")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(run_test_lanes_v20.subprocess, "run", run)
+    assert run_test_lanes_v20.run_file(tmp_path / file)["prerequisiteHolds"] == host_holds
+
+
+def test_docker_collection_builds_the_test_target_with_shared_verifier_inputs(root):
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    inputs, test = dockerfile.split("FROM verifier-inputs AS test\n", 1)
+    inputs = inputs.split("FROM python-base AS verifier-inputs\n", 1)[1]
+    test = test.split("FROM verifier-inputs AS verifier\n", 1)[0]
+    assert "COPY . ." in inputs and "$(echo /tmp/baloot_platform-*.whl)" in inputs
+    assert (root / "ci/critical_review.py").is_file()
+    assert "ARG DOCKER_TEST_MODE=full" in test
+    assert "python -m scripts.pytest_history --no-git -q --collect-only" in test
+    workflow = (root / ".github/workflows/docker-test-target.yml").read_text(encoding="utf-8")
+    assert "docker build --progress=plain --target test --build-arg DOCKER_TEST_MODE=collect ." in workflow
+
+
+def test_source_release_child_cannot_inherit_quarantine(root, tmp_path, monkeypatch):
+    from scripts import pytest_history, verify_release
+
+    monkeypatch.setenv(pytest_history.QUARANTINE_FLAG, "1")
+    command = [sys.executable, "-I", "-B", "-c",
+               f"import os; assert {pytest_history.QUARANTINE_FLAG!r} not in os.environ"]
+    assert verify_release.run("synthetic-release-check", command, cwd=tmp_path)["returnCode"] == 0
 
 
 def test_release_verifier_preserves_structured_failure_tail(
