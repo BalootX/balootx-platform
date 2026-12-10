@@ -8,6 +8,7 @@ from dataclasses import InitVar, asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
+from math import isfinite
 import re
 from typing import Literal, Protocol
 
@@ -88,36 +89,55 @@ def _matches_release(decision: dict | None, committed_audit: bytes | None) -> bo
 
 
 @dataclass(frozen=True, slots=True)
-class GateChildTiming:
+class GateTiming:
+    """Original Studio/PC observation and Tower's monotonic arrival-to-response microseconds."""
+
+    observed_at_utc: datetime
     arrived_at_utc: datetime
+    responded_at_utc: datetime
+    elapsed_us: int
+
+
+@dataclass(frozen=True, slots=True)
+class GateChildTiming(GateTiming):
     reserved_at_utc: datetime
     launched_at_utc: datetime
     exited_at_utc: datetime
     audit_read_at_utc: datetime
-    responded_at_utc: datetime
-    observed_at_utc: datetime
-    elapsed_us: int
 
 
-def _verify_child_sequence(timing: dict, stamp: str | None = None) -> GateChildTiming:
-    arrival, reservation, launch, child_exit, audit_read, response = (
+def _verify_original_timing(timing: dict, tolerance_seconds: float) -> GateTiming:
+    observed, arrival, response = (
+        observed_time(timing[key])
+        for key in ("studio_observed_at_utc", "tower_arrived_utc", "tower_response_utc")
+    )
+    elapsed = timing.get("tower_elapsed_us")
+    if (
+        not observed <= arrival <= response <= observed + _GATE_OBSERVATION_LIMIT
+        or type(elapsed) is not int or not 0 <= elapsed <= _GATE_OBSERVATION_LIMIT // timedelta(microseconds=1)
+        or abs((response - arrival).total_seconds() - elapsed / 1_000_000) > tolerance_seconds
+    ):
+        raise ValueError("standing gate original observation or Tower elapsed time is outside its qualified window")
+    return GateTiming(observed, arrival, response, elapsed)
+
+
+def _verify_child_sequence(timing: dict, original: GateTiming, stamp: str | None = None) -> GateChildTiming:
+    reservation, launch, child_exit, audit_read = (
         observed_time(timing[key]) for key in (
-            "tower_arrived_utc", "tower_reserved_utc", "tower_launch_utc",
-            "tower_child_exit_utc", "tower_audit_read_utc", "tower_response_utc",
+            "tower_reserved_utc", "tower_launch_utc", "tower_child_exit_utc", "tower_audit_read_utc",
         )
     )
-    if not arrival <= reservation <= launch <= child_exit <= audit_read <= response:
+    if not original.arrived_at_utc <= reservation <= launch <= child_exit <= audit_read <= original.responded_at_utc:
         raise ValueError("standing gate child timing is out of order")
     if stamp is not None:
         stamped, truncation = _audit_stamp(stamp)
         # The child stamps the row inside its execution. Tower reads it after the child returns.
         if not launch - truncation <= stamped <= child_exit:
             raise ValueError("standing gate audit stamp is outside child execution")
-    elapsed = timing.get("tower_elapsed_us")
-    if type(elapsed) is not int or not 0 <= elapsed <= _GATE_OBSERVATION_LIMIT // timedelta(microseconds=1):
-        raise ValueError("standing gate child elapsed time is unavailable")
-    observed = observed_time(timing["studio_observed_at_utc"])
-    return GateChildTiming(arrival, reservation, launch, child_exit, audit_read, response, observed, elapsed)
+    return GateChildTiming(
+        original.observed_at_utc, original.arrived_at_utc, original.responded_at_utc, original.elapsed_us,
+        reservation, launch, child_exit, audit_read,
+    )
 
 
 def _prechild_refusal_reason(reason: str | None) -> bool:
@@ -252,6 +272,7 @@ class GateCommandResult:
     verified_at_pc_utc: str | None = None
     child_timing: GateChildTiming | None = None
     tower_arrived_utc: str | None = None
+    timing: GateTiming | None = None
 
     @property
     def invocation_conflict(self) -> bool:
@@ -360,11 +381,16 @@ def _verified_audit(value: dict) -> bytes | None:
 
 @dataclass(frozen=True, slots=True)
 class CommandStandingGate:
-    """Map the protected version 1 standing gate commands without replay."""
+    """Map protected v1 commands with the receiver's qualified UTC/monotonic tolerance.
+
+    Use the same tolerance in seconds for release and refusal, including historical
+    evidence. Historic replies carry the original observation and elapsed window.
+    """
 
     exchange: InitVar[Callable[[bytes, float], CommandReply]]
     schema: GateReplySchema
     timing_witness: InitVar[Callable[[GateRequest], GateClockWitness]]
+    clock_tolerance_seconds: float = field(kw_only=True)
     _witness: Callable[[GateRequest], GateClockWitness] = field(init=False, repr=False)
     _transport: Callable[[bytes, float], CommandReply] = field(init=False, repr=False)
 
@@ -372,6 +398,9 @@ class CommandStandingGate:
         self, exchange: Callable[[bytes, float], CommandReply],
         timing_witness: Callable[[GateRequest], GateClockWitness],
     ) -> None:
+        tolerance = self.clock_tolerance_seconds
+        if type(tolerance) not in (float, int) or not isfinite(tolerance) or tolerance < 0:
+            raise ValueError("invalid qualified Tower clock tolerance")
         object.__setattr__(self, "_transport", exchange)
         object.__setattr__(self, "_witness", timing_witness)
 
@@ -486,13 +515,19 @@ class CommandStandingGate:
             if status == "ADMITTED" and not released:
                 raise ValueError("gate command did not prove original admission")
             child_timing = None
+            original_timing = (
+                _verify_original_timing(timing, self.clock_tolerance_seconds)
+                if status in ("ADMITTED", "REFUSED", "EVIDENCE_ONLY") else None
+            )
             if raw is not None:
-                if not released:
+                if not released or original_timing is None:
                     raise ValueError("committed audit does not prove a standing release")
                 stamp = decision["auditRow"]["stampUtc"]
                 if type(stamp) is not str:
                     raise ValueError("standing gate audit stamp missing")
-                child_timing = _verify_child_sequence(timing, stamp)
+                if observed_time(decision["auditRow"]["studioObservedAtUtc"]) != original_timing.observed_at_utc:
+                    raise ValueError("standing gate audit observation mismatch")
+                child_timing = _verify_child_sequence(timing, original_timing, stamp)
             prechild_refusal = (
                 exit_status is None and decision is None and audit_receipt is None and response_utc is not None
                 and _prechild_refusal_reason(hold_reason)
@@ -508,8 +543,8 @@ class CommandStandingGate:
                 exit_status == 0 and decision is None and hold_reason is not None and response_utc is not None
                 and audit_receipt is not None and raw is None and audit_receipt["pending_count"] == 0
             )
-            if child_refusal or custody_refusal:
-                child_timing = _verify_child_sequence(timing)
+            if original_timing is not None and (child_refusal or custody_refusal):
+                child_timing = _verify_child_sequence(timing, original_timing)
             if status == "REFUSED" and custody_refusal and not readback:
                 # The gate child ran. The custody fence must be checked before the account can proceed.
                 return GateCommandResult("UNCERTAIN", invocation, exit_status, hold_reason=hold_reason)
@@ -525,7 +560,7 @@ class CommandStandingGate:
             return GateCommandResult(
                 status, expected_invocation, exit_status, decision, raw, hold_reason, response_utc,
                 child_timing=child_timing,
-                tower_arrived_utc=None if timing is None else timing["tower_arrived_utc"],
+                tower_arrived_utc=None if timing is None else timing["tower_arrived_utc"], timing=original_timing,
             )
         except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
             raise GateUncertain("invalid standing gate command response") from exc
