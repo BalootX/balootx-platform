@@ -274,7 +274,7 @@ try {
         Write-LauncherPhase 'child-start'
         $command = [Diagnostics.Process]::Start($start)
         if ($env:BALOOT_LAUNCHER_TRACE_DIR) {
-            # Record Start returning before the trace queries the child's creation time.
+            # See "Known instrumentation limits" in tests/windows_launcher_timeout_diagnostic.py.
             Write-LauncherPhase 'child-start-return'
             Write-LauncherPhase 'child-started' -ObservedProcess $command
         }

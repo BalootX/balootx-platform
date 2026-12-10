@@ -1,4 +1,23 @@
-"""Controlled timeout cases selected by the hosted Windows launcher diagnostic."""
+"""Controlled timeout cases selected by the hosted Windows launcher diagnostic.
+
+Known instrumentation limits
+----------------------------
+
+- scripts/run_local_capped.ps1:13-26,38. With no `shell-entry` record for the
+  launcher or fallback, `GetCurrentProcess()`, `StartTime` or the initial trace
+  append may still be pending.
+- scripts/run_local_capped.ps1:24,274-279. A last record of `child-start` can
+  mean `Process.Start()` is pending or the `child-start-return` append stalled.
+- scripts/windows_launcher_timeout_fixture.py:203-259. `snapshotStatus=timed-out`
+  with empty `snapshotErrors` can reflect a pending accounting, member-list or
+  identity query, or the worker's final handle close.
+- tests/test_local_cpu_launcher.py:340-348,392-393. With no controlled `parent.json`
+  checkpoint, `Popen()` or fixture job assignment may still be pending. The
+  fixture waits for the input sent by `communicate()`.
+
+tests/test_local_cpu_launcher.py:279-286 documents how a second stall can leave
+a late pipe EOF out of the final checkpoint.
+"""
 
 import json
 import os
