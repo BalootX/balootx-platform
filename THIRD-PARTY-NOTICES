@@ -537,7 +537,7 @@ watchpack | 2.5.2 | MIT | src/baloot_platform/video/remotion/package-lock.json
 webpack | 5.105.0 | MIT | src/baloot_platform/video/remotion/package-lock.json
 webpack-sources | 3.5.1 | MIT | src/baloot_platform/video/remotion/package-lock.json
 which | 2.0.2 | ISC | src/baloot_platform/video/remotion/package-lock.json
-ws | 8.21.0 | MIT | src/baloot_platform/video/remotion/package-lock.json
+ws | 8.23.2 | MIT | src/baloot_platform/video/remotion/package-lock.json
 yallist | 4.0.0 | ISC | src/baloot_platform/video/remotion/package-lock.json
 zod | 4.6.6 | MIT | src/baloot_platform/video/remotion/package-lock.json
 
