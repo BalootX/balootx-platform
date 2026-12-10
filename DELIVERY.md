@@ -1,4 +1,4 @@
-Follows engineering standard r51.
+Follows engineering standard r53.
 
 # BalootX delivery
 
@@ -133,6 +133,7 @@ Use the [CI-only PC rule](#ci-only-pc-rule) and [hosted profiles](#ci) for check
 | --- | --- |
 | Python setup (3.12 or 3.13) | `python -m pip install -e ".[dev,grpc,security]"` |
 | Foundry and Remotion setup | `npm ci --ignore-scripts --no-audit --no-fund` |
+| npm notices | Run `python scripts/generate_supply_chain.py --notices --refresh-frontend-notices` from the repository root to verify the locked tarballs and regenerate the notices. Foundry's build checks its bundled modules against the [notice manifest](src/baloot_platform/service/foundry_dashboard/frontend-notices.json) and checks the public notice bytes against the digest in the generated attribution report. |
 | Python lint | `python -m ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py` |
 | Format edited Python files | `python -m ruff format <edited-python-files>` |
 | Typecheck | Foundry `npm run check`. Remotion `npm run typecheck`. |
@@ -140,6 +141,10 @@ Use the [CI-only PC rule](#ci-only-pc-rule) and [hosted profiles](#ci) for check
 | Full test | Use the [hosted full profile](#ci). |
 | Build | Python `python -m pip wheel --no-deps .`. Foundry `npm run build`. |
 | Run on a development host | After building the dashboard, set `BALOOT_HOST=127.0.0.1`, run `baloot-api` and open `/foundry`. For browser checks, use the [Foundry verification guide](docs/UI_VERIFICATION.md). |
+
+The Foundry generator includes every `LICENSE*`, `LICENCE*`, `COPYING*`, `NOTICE*` and `THIRD-PARTY*` file from each package version in the npm lock, including nested and platform-specific dependencies. When an archive ships without a licence file, the attribution rules identify an integrity-verified upstream archive that supplies the text. This preserves attributions for code inlined by upstream packages, including helpers that have no separate module ID in the Foundry build. The [OpenAPI generator provenance](src/baloot_platform/service/foundry_dashboard/openapi-ts.provenance.json) supplies the output directory and template package to the client generator, bundle check and notice generator. Hosted preflight reconstructs the notices and their digests from the integrity-verified archives in the npm lock.
+
+The same check scans the source and source maps of the packages in the notice manifest for attribution markers and compares the [generated findings](src/baloot_platform/service/foundry_dashboard/frontend-attribution.json) with the checked-in report. Resolve new findings in the [attribution rules](src/baloot_platform/service/foundry_dashboard/frontend-attribution-rules.json) and regenerate the notices. The build also rejects a file classified as outside the served output if it enters the bundle. The OpenAPI drift check scans all Foundry source files for generator or copying markers and rejects unmapped directories. Remotion generates video and still images through a temporary renderer bundle. The Foundry source audit covers JavaScript served to viewers.
 
 ### Commit identity policy
 

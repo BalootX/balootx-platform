@@ -120,6 +120,7 @@ jobs:
       - run: |
           ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py
           python -m compileall -q src scripts sdk/python
+          python -B scripts/generate_supply_chain.py --notices --check
           python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py \
             tests/test_package_resources.py::test_generated_package_resources_match_authoritative_files
       - name: Resolve scheduled provider job names
