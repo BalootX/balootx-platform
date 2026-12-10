@@ -57,7 +57,7 @@ def test_fixture_skips_accounting_after_checkpoint_failure():
     job._counts.assert_not_called()
 
 
-def _assert_snapshot_members(snapshot, roles):
+def _assert_snapshot_members(snapshot, roles, launcher_pid):
     from scripts.windows_launcher_timeout_fixture import EXECUTABLE_LABELS
 
     member_pids = snapshot["memberPidsBeforeStop"]
@@ -68,6 +68,7 @@ def _assert_snapshot_members(snapshot, roles):
     for name, identity in roles.items():
         assert identity["role"] == name and identity["pid"] > 0 and identity["parentPid"] > 0
         assert identity["executable"] in EXECUTABLE_LABELS
+    assert roles["launcher"]["pid"] == launcher_pid, "Launcher role PID does not match the parent receipt"
     if "descendant" in roles:
         launcher, descendant = roles["launcher"], roles["descendant"]
         spawned_pid = launcher["spawnedPid"]
@@ -86,6 +87,7 @@ def _assert_snapshot_members(snapshot, roles):
         assert row["executable"] in EXECUTABLE_LABELS, row
         if role in roles:
             assert row["parentPid"] == roles[role]["parentPid"], row
+            assert row["executable"] == roles[role]["executable"], f"Conflicting executable labels: {row}"
     return set(member_pids)
 
 
@@ -101,7 +103,7 @@ def test_snapshot_members_reject_partial_resolution():
     }
     roles = {"launcher": {"role": "launcher", "pid": 100, "parentPid": 99, "executable": "python.exe"}}
     with pytest.raises(AssertionError, match="access-denied"):
-        _assert_snapshot_members(snapshot, roles)
+        _assert_snapshot_members(snapshot, roles, launcher_pid=100)
 
 
 def test_snapshot_members_reject_conflicting_descendant_pids():
@@ -120,7 +122,28 @@ def test_snapshot_members_reject_conflicting_descendant_pids():
         "descendant": {"role": "descendant", "pid": 102, "parentPid": 100, "executable": "python.exe"},
     }
     with pytest.raises(AssertionError, match="Conflicting spawned and descendant PIDs"):
-        _assert_snapshot_members(snapshot, roles)
+        _assert_snapshot_members(snapshot, roles, launcher_pid=100)
+
+
+@pytest.mark.parametrize(("launcher_pid", "executable", "message"), [
+    pytest.param(100, "python.exe", "Launcher role PID does not match", id="launcher-pid"),
+    pytest.param(200, "other", "Conflicting executable labels", id="executable-label"),
+])
+def test_snapshot_members_reject_conflicting_receipt_identities(launcher_pid, executable, message):
+    snapshot = {
+        "assignedProcessesBeforeStop": 1,
+        "memberPidsBeforeStop": [201],
+        "memberIdentitiesBeforeStop": [
+            {"pid": 201, "role": "descendant", "status": "resolved", "parentPid": 200,
+             "created": 124, "executable": executable},
+        ],
+    }
+    roles = {
+        "launcher": {"role": "launcher", "pid": 200, "parentPid": 99, "executable": "python.exe", "spawnedPid": 201},
+        "descendant": {"role": "descendant", "pid": 201, "parentPid": 200, "executable": "python.exe"},
+    }
+    with pytest.raises(AssertionError, match=message):
+        _assert_snapshot_members(snapshot, roles, launcher_pid)
 
 
 @pytest.mark.skipif(
@@ -162,11 +185,11 @@ def test_trace_launcher_distinguishes_timeout_states(case):
     assert cleanup["after"]["active"] == 0
     role_names = ("launcher",) if case == "launcher-running" else ("launcher", "descendant")
     roles = {name: json.loads((trace_dir / f"role-{name}.json").read_bytes()) for name in role_names}
-    member_pids = _assert_snapshot_members(cleanup, roles)
+    member_pids = _assert_snapshot_members(cleanup, roles, evidence["launcherPid"])
     if case == "launcher-running":
         assert evidence["exitTiming"] == "running_at_deadline" and evidence["sampleExitCode"] is None
         assert evidence["exitObservation"] is None and evidence["pipeEof"]["stderr"] is None
-        assert {evidence["launcherPid"], roles["launcher"]["pid"]} <= member_pids
+        assert evidence["launcherPid"] in member_pids
         assert cleanup["rootExitCode"] == 1
     else:
         assert evidence["exitTiming"] == "observer_by_deadline" and evidence["sampleExitCode"] == 0
