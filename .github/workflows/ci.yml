@@ -43,13 +43,14 @@ env:
   CMAKE_BUILD_PARALLEL_LEVEL: '4'
   PYTHONPATH: src
 
-# Give protected main and merge groups their own four slot positions.
+# Keep four slot positions for protected main and merge groups.
 jobs:
   plan:
     if: ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
-    concurrency: &hosted-slot-1
-      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}1
+    # Keep planning outside the numbered producer queues.
+    concurrency:
+      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}plan
       queue: max
     timeout-minutes: 5
     outputs:
@@ -60,6 +61,8 @@ jobs:
       video_worker: ${{ steps.plan.outputs.video_worker }}
       docker_constraints: ${{ steps.plan.outputs.docker_constraints }}
       tests: ${{ steps.plan.outputs.tests }}
+      hosted-group-prefix: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}
+      hosted-job-slots: ${{ steps.plan.outputs.hosted-job-slots }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,13 +72,16 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          # Standing PR budget is 5. Restore it when pending PR jobs stay under 20 for 2 h or by 2026-12-11T10:00Z.
+          # Restore it immediately if the release-cut CI queues.
+          PR_HOSTED_SLOT_COUNT: '10'
         run: python3 -P scripts/ci_scope.py plan
 
   preflight:
     if: ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
-    concurrency: &hosted-slot-2
-      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}2
+    concurrency: &hosted-gate
+      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}gate
       queue: max
     timeout-minutes: 8
     outputs:
@@ -145,8 +151,8 @@ jobs:
       github.event_name == 'pull_request' &&
       (needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]')
     runs-on: ubuntu-24.04
-    concurrency: &hosted-slot-4
-      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}4
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['python-version-smoke'] }}
       queue: max
     timeout-minutes: 10
     steps:
@@ -164,7 +170,9 @@ jobs:
     needs: [plan, commit-screen]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.docker_constraints == 'true' }}
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-2
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['docker-constraints'] }}
+      queue: max
     timeout-minutes: 3
     steps:
       - *checkout
@@ -175,7 +183,9 @@ jobs:
     needs: [plan, identity-postgres]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-4
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['postgres-configuration'] }}
+      queue: max
     timeout-minutes: 5
     services:
       postgres:
@@ -228,7 +238,9 @@ jobs:
     needs: [plan, preflight]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-4
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['identity-postgres'] }}
+      queue: max
     timeout-minutes: 5
     steps:
       - *checkout
@@ -259,7 +271,9 @@ jobs:
       (needs.python-wheelhouse.result == 'success' ||
        (needs.plan.outputs.full == 'false' && needs.python-wheelhouse.result == 'skipped'))
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-3
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['foundry'] }}
+      queue: max
     timeout-minutes: 10
     defaults:
       run:
@@ -480,7 +494,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.sdk == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-3
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['sdks'] }}
+      queue: max
     timeout-minutes: 8
     steps:
       - *checkout
@@ -510,7 +526,7 @@ jobs:
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
     concurrency: &hosted-matrix
-      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).producer[strategy.job-index] }}
       queue: max
     timeout-minutes: 10
     strategy:
@@ -555,7 +571,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-3
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['ffmpeg-packages'] }}
+      queue: max
     timeout-minutes: 6
     steps:
       - *checkout
@@ -598,7 +616,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-4
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['native-build'] }}
+      queue: max
     timeout-minutes: 10
     steps:
       - *checkout
@@ -671,7 +691,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.full == 'true'
     runs-on: windows-latest
-    concurrency: *hosted-slot-1
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['python-windows'] }}
+      queue: max
     timeout-minutes: 10
     steps:
       - *checkout
@@ -957,7 +979,9 @@ jobs:
     needs: [plan, python-fast-run, python-backend-run, python-heavy]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-3
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['python-coverage'] }}
+      queue: max
     timeout-minutes: 8
     steps:
       - *checkout
@@ -974,7 +998,9 @@ jobs:
     needs: [plan, python-wheelhouse, ffmpeg-packages]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-2
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['media-inputs'] }}
+      queue: max
     timeout-minutes: 10
     steps:
       - *checkout
@@ -1007,7 +1033,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.remotion == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-4
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['remotion-checks'] }}
+      queue: max
     timeout-minutes: 10
     defaults:
       run:
@@ -1026,7 +1054,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.video_worker == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-4
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['remotion-image-parity'] }}
+      queue: max
     timeout-minutes: 20
     steps:
       - *checkout
@@ -1163,7 +1193,9 @@ jobs:
     needs: [plan, media-inputs, remotion-image-parity]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-matrix
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).media[strategy.job-index] }}
+      queue: max
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -1356,7 +1388,9 @@ jobs:
     needs: [plan, media-render]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-1
+    concurrency:
+      group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['media-release-smoke'] }}
+      queue: max
     timeout-minutes: 25
     env:
       SOURCE_DATE_EPOCH: '315532800'
@@ -1525,7 +1559,7 @@ jobs:
     needs: [plan, preflight, commit-screen, dependency-review, python-version-smoke, docker-constraints, identity-postgres, postgres-configuration, foundry, sdks, python-affected, python-wheelhouse, ffmpeg-packages, native-build, native-sanitizers, python-windows, python-fast-run, python-backend-run, python-heavy, python-coverage, media-inputs, remotion-checks, remotion-image-parity, media-render, media-release-smoke]
     if: ${{ always() && !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-2
+    concurrency: *hosted-gate
     timeout-minutes: 5
     permissions:
       contents: read
@@ -1573,7 +1607,9 @@ jobs:
       !cancelled() && github.ref == 'refs/heads/main' && needs.ci-gate.result == 'success' &&
       (github.event_name == 'push' || (github.event_name == 'schedule' && github.ref_protected))
     runs-on: ubuntu-24.04
-    concurrency: *hosted-slot-4
+    concurrency:
+      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}4
+      queue: max
     timeout-minutes: 15
     permissions:
       contents: read

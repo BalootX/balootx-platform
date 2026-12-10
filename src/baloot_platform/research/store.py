@@ -2205,8 +2205,6 @@ class SQLiteResearchStoreV1:
             fencing_token=fencing_token,
             worker_id=normalized_worker_id,
         )
-        if fenced is None:  # pragma: no cover - guarded by the supplied shard
-            raise ValueError("sequential search receipts require a shard")
         bundle = build_sequential_search_receipt_bundle(receipt, seed=normalized_seed)
         occurrence = build_fenced_occurrence(
             kind="sequential_search_receipt",
