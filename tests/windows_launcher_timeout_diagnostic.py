@@ -151,6 +151,44 @@ def test_snapshot_members_reject_conflicting_receipt_identities(launcher_pid, la
         _assert_snapshot_members(snapshot, roles, launcher_pid, launcher_created)
 
 
+def _assert_timeout_pipe_eofs(evidence, case):
+    before = evidence["pipeEof"]
+    after = evidence["afterCleanupPipeEof"]
+    cleanup = evidence["cleanup"]
+    assert set(before) == {"stdout", "stderr"} and after.keys() <= before.keys()
+    assert before["stdout"] is None
+    assert cleanup["startedAt"] <= after["stdout"] <= cleanup["finishedAt"]
+
+    stderr = before["stderr"]
+    if stderr is None:
+        assert case == "launcher-running"
+        stderr = after.get("stderr")
+        assert stderr is not None, "Missing stderr EOF"
+        assert evidence["capturedAt"] <= stderr <= cleanup["finishedAt"]
+    else:
+        latest = evidence["deadline"] if case == "descendant-holds-stdout" else evidence["capturedAt"]
+        assert evidence["windowStarted"] <= stderr <= latest
+        assert after.get("stderr", stderr) == stderr, "Conflicting stderr EOF observations"
+
+
+def test_running_launcher_requires_stderr_eof():
+    evidence = {
+        "windowStarted": 100,
+        "deadline": 145,
+        "capturedAt": 145.1,
+        "cleanup": {"startedAt": 146, "finishedAt": 147},
+        "pipeEof": {"stdout": None, "stderr": None},
+        "afterCleanupPipeEof": {"stdout": 146.2},
+    }
+    with pytest.raises(AssertionError, match="Missing stderr EOF"):
+        _assert_timeout_pipe_eofs(evidence, "launcher-running")
+    evidence["pipeEof"]["stderr"] = 144
+    _assert_timeout_pipe_eofs(evidence, "launcher-running")
+    evidence["pipeEof"]["stderr"] = None
+    evidence["afterCleanupPipeEof"]["stderr"] = 146.1
+    _assert_timeout_pipe_eofs(evidence, "launcher-running")
+
+
 @pytest.mark.skipif(
     os.name != "nt" or not os.environ.get("BALOOT_LAUNCHER_TRACE_DIR"), reason="Hosted Windows launcher diagnostic",
 )
@@ -176,7 +214,6 @@ def test_trace_launcher_distinguishes_timeout_states(case):
     assert evidence["fixture"] == case and evidence["timedOut"]
     launcher_created = evidence["launcherCreated"]
     assert type(launcher_created) is int and launcher_created > 0 and "launcherIdentityError" not in evidence
-    assert evidence["pipeEof"]["stdout"] is None
     assert evidence["pipeErrors"] == evidence["afterCleanupPipeErrors"] == {"stdout": None, "stderr": None}
     cleanup = evidence["cleanup"]
     assert not cleanup["errors"], cleanup
@@ -184,8 +221,7 @@ def test_trace_launcher_distinguishes_timeout_states(case):
     assert cleanup["terminationSucceeded"] is True, cleanup
     assert deadline <= cleanup["startedAt"] <= cleanup["finishedAt"]
     assert cleanup["finishedAt"] - cleanup["startedAt"] <= _FIXTURE_CLEANUP_SECONDS
-    assert all(start <= eof <= cleanup["finishedAt"] for eof in evidence["afterCleanupPipeEof"].values())
-    assert cleanup["startedAt"] <= evidence["afterCleanupPipeEof"]["stdout"]
+    _assert_timeout_pipe_eofs(evidence, case)
     assert cleanup["snapshotStatus"] == "completed", cleanup
     assert not cleanup["snapshotErrors"], cleanup
     assert cleanup["after"]["active"] == 0
@@ -194,13 +230,12 @@ def test_trace_launcher_distinguishes_timeout_states(case):
     member_pids = _assert_snapshot_members(cleanup, roles, evidence["launcherPid"], launcher_created)
     if case == "launcher-running":
         assert evidence["exitTiming"] == "running_at_deadline" and evidence["sampleExitCode"] is None
-        assert evidence["exitObservation"] is None and evidence["pipeEof"]["stderr"] is None
+        assert evidence["exitObservation"] is None
         assert evidence["launcherPid"] in member_pids
         assert cleanup["rootExitCode"] == 1
     else:
         assert evidence["exitTiming"] == "observer_by_deadline" and evidence["sampleExitCode"] == 0
         assert start <= evidence["exitObservation"]["at"] <= deadline and evidence["exitObservation"]["code"] == 0
-        assert start <= evidence["pipeEof"]["stderr"] <= deadline
         assert cleanup["rootExitCode"] == 0
 
     snapshot_started = cleanup["snapshotStartedAt"]
