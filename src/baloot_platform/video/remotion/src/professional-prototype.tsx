@@ -1043,14 +1043,10 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
 
       {(["north", "west", "east"] as const).map((visualSeat) => {
         const actualSeat = actualAtVisual(visualSeat);
-<<<<<<< HEAD
-        return <SeatDock key={visualSeat} actualSeat={actualSeat} seat={visualSeat} count={counts[actualSeat]} active={!showOutcome && currentPlayer === actualSeat} name={playerNames[actualSeat]} />;
-=======
         return <SeatDock key={visualSeat} actualSeat={actualSeat} seat={visualSeat} count={counts[actualSeat]} active={!showOutcome && currentPlayer === actualSeat} name={playerNames[actualSeat]}>
           {visualSeat !== "north" ? tagsFor(visualSeat) : null}
           {visualSeat !== "north" ? projectsFor(visualSeat) : null}
         </SeatDock>;
->>>>>>> 59273c06 (Separate replay calls from project tray layout)
       })}
       {(["west", "east"] as const).map((visualSeat) => <React.Fragment key={visualSeat}>{tagsFor(visualSeat)}</React.Fragment>)}
 
@@ -1107,20 +1103,11 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
       {setupAction ? <section className="call-layer" data-setup-action-index={setupActionIndex} data-setup-action-kind={String(setupAction.kind)} data-setup-actor={String(setupAction.seat)}>
         {setupCalls.filter((item) => item.visual !== "north").map((item) => item.node)}
       </section> : null}
-<<<<<<< HEAD
-<<<<<<< HEAD
-      {playCallouts.filter((item) => item.visual !== "north").map((item) => item.node)}
-=======
-      {southCallouts.length > 0 ? <div className="south-callouts" dir="ltr">
-        {southCallouts.map(({node}) => node)}
-=======
       {(["north", "west", "east"] as const).map(seat => <React.Fragment key={seat}>{callsFor(seat)}</React.Fragment>)}
       {southCalls || southProjects ? <div className="south-callouts" dir="ltr">
         {southCalls}
         {southProjects}
->>>>>>> 59273c06 (Separate replay calls from project tray layout)
       </div> : null}
->>>>>>> 932f8c4a (Give replay project callouts separate seat space)
 
       <div className="seat-lane lane-north" dir="ltr">
         <div className="lane-side lane-start" dir="rtl">{tagsFor("north")}</div>
