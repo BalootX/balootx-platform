@@ -282,6 +282,7 @@ exit 0
             outcome["launcherHandleRetained"] = True
         checkpoint()
         if anchor is not None:
+            # A stalled close can leave EOF observed during CIM cleanup out of the last checkpoint.
             anchor.Close()
         if receipt is not None:
             try:

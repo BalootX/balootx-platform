@@ -273,6 +273,7 @@ try {
         }
         Write-LauncherPhase 'child-start'
         $command = [Diagnostics.Process]::Start($start)
+        # A stalled StartTime query can leave child-start as the last recorded phase.
         Write-LauncherPhase 'child-started' -ObservedProcess $command
         try {
             $stdoutTask = $command.StandardOutput.BaseStream.CopyToAsync([Console]::OpenStandardOutput())
