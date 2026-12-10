@@ -3964,9 +3964,6 @@ def test_file_receipts_reject_unexpected_skip_xfail_and_xpass(phase):
 PR_ATTEMPT_PREFIX = (
     "${{ github.event_name == 'pull_request' && format('pr-{0}-{1}-', github.run_id, github.run_attempt) || '' }}"
 )
-PR_PRODUCER_PREFIX = (
-    "${{ github.event_name == 'pull_request' && format('pr-{0}-', github.event.pull_request.number) || '' }}"
-)
 HOSTED_GROUP_PREFIX = (
     "balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || "
     "github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}"
@@ -3976,8 +3973,8 @@ PLANNED_HOSTED_SLOT = "${{ fromJSON(needs.plan.outputs.hosted-job-slots)"
 CI_GATING_GROUPS = {"plan": "plan", "preflight": "gate", "ci-gate": "gate"}
 FIXED_HOSTED_GROUPS = {
     **{job_id: f"{PR_ATTEMPT_PREFIX}{HOSTED_GROUP_PREFIX}{slot}" for job_id, slot in CI_GATING_GROUPS.items()},
-    "dependency-review": f"{PR_PRODUCER_PREFIX}balootx-hosted-1",
-    "qa-journey": "balootx-hosted-3",
+    "dependency-review": f"{HOSTED_GROUP_PREFIX}3",
+    "qa-journey": f"{HOSTED_GROUP_PREFIX}3",
     "dev-runtime": f"{HOSTED_GROUP_PREFIX}4",
 }
 
@@ -4014,7 +4011,7 @@ def test_hosted_workflows_give_main_and_merge_groups_four_separate_heavy_slots(r
             continue
         jobs = yaml.safe_load(workflow.read_bytes())["jobs"]
         if workflow.name == "ci.yml":
-            assert jobs["plan"]["outputs"]["hosted-group-prefix"] == PR_PRODUCER_PREFIX + HOSTED_GROUP_PREFIX
+            assert jobs["plan"]["outputs"]["hosted-group-prefix"] == HOSTED_GROUP_PREFIX
         for job_id, job in jobs.items():
             if "uses" in job:
                 assert job["uses"] in local_workflows
@@ -4055,7 +4052,7 @@ def test_ci_gating_jobs_have_disjoint_hosted_groups(root):
         family = {"push": "main-", "merge_group": "merge-"}.get(event, "")
         attempt = "pr-123-1-" if event == "pull_request" else ""
         prefix = f"{attempt}balootx-hosted-{family}"
-        producer_prefix = "pr-42-balootx-hosted-" if event == "pull_request" else prefix
+        producer_prefix = f"balootx-hosted-{family}"
         groups = {
             job_id: group.replace(PR_ATTEMPT_PREFIX + HOSTED_GROUP_PREFIX, prefix)
             for job_id, group in gates.items()
@@ -4088,39 +4085,25 @@ def test_pr_hosted_groups_use_the_current_attempt_even_when_plan_is_reused(root)
     assert "format('pr-{0}-{1}', github.run_id, github.run_attempt)" in screen["concurrency"]["group"]
 
 
-def test_pr_producer_slots_are_shared_across_revisions_and_attempts(root):
+def test_pr_producers_use_the_ten_shared_keys_from_the_hosted_pool(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
-    prefix = jobs["plan"]["outputs"]["hosted-group-prefix"]
-    assert prefix.startswith(PR_PRODUCER_PREFIX)
-    assert "github.run_id" not in prefix and "github.run_attempt" not in prefix
+    assert jobs["plan"]["outputs"]["hosted-group-prefix"] == HOSTED_GROUP_PREFIX
     for job_id, job in jobs.items():
         if "uses" in job or job_id in {*CI_GATING_GROUPS, "qa-journey", "dev-runtime"}:
             continue
         rule = job["concurrency"]
         group = rule["group"]
-        expected_prefix = PR_PRODUCER_PREFIX if job_id == "dependency-review" else PLANNED_HOSTED_PREFIX
-        assert group.startswith(expected_prefix), job_id
-        assert "github.run_id" not in group and "github.run_attempt" not in group, job_id
+        planned_hosted_slot(job_id, job)
+        assert not any(identity in group for identity in (
+            "github.event.pull_request", "github.sha", "github.run_id", "github.run_attempt",
+        )), job_id
         assert rule["queue"] == "max" and not rule.get("cancel-in-progress"), job_id
 
-
-@pytest.mark.parametrize("producer_result", ["cancelled", "failure", "skipped"])
-def test_gate_fails_when_current_head_cannot_run_a_required_producer(root, monkeypatch, producer_result):
-    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
-    gate = jobs["ci-gate"]
-    assert gate["if"] == "${{ always() && !inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}"
-    assert "native-build" in gate["needs"]
-    assert next(step for step in gate["steps"] if step.get("id") == "validate-results")["run"] == (
-        "python3 -P scripts/ci_scope.py gate"
-    )
-    results = full_gate_results("pull_request")
-    # Queue overflow cancels the newcomer. A rejected live-head probe fails its producer.
-    results["native-build"]["result"] = producer_result
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
-    monkeypatch.setenv("CI_RESULTS", json.dumps(results))
-    monkeypatch.setattr(ci_scope.sys, "argv", ["ci_scope.py", "gate"])
-    with pytest.raises(ValueError, match="CI producers differ from the plan"):
-        ci_scope.main()
+    for setting, expected_count in ((str(ci_scope.MAX_PR_HOSTED_SLOTS), 10), (None, 4)):
+        slots = ci_scope.hosted_job_slots(setting)
+        slot_numbers = set(slots["single"].values()) | set(slots["producer"]) | set(slots["media"])
+        keys = {f"balootx-hosted-{slot}" for slot in slot_numbers}
+        assert keys == {f"balootx-hosted-{slot}" for slot in range(1, expected_count + 1)}
 
 
 @pytest.mark.parametrize("job_id", sorted(ci_scope.FULL | ci_scope.SCOPED.keys() | {
@@ -4141,18 +4124,23 @@ def test_pr_producer_commands_and_uploads_require_a_passed_head_probe(root, job_
             )), step.get("name", step.get("uses"))
 
 
-@pytest.mark.parametrize(("case", "error"), [
-    ("current", None), ("superseded", "revision superseded this run"),
-    ("unavailable", "head could not be verified"),
+@pytest.mark.parametrize("producer_id", ["python-fast-run", "media-render"])
+@pytest.mark.parametrize(("case", "expected_outcome", "error"), [
+    ("current", "success", None),
+    ("superseded", "failure", "revision superseded this run"),
+    ("unavailable", "failure", "head could not be verified"),
+    ("cancelled", "cancelled", None),
 ])
-def test_pr_producer_rechecks_live_head_when_a_rerun_reuses_the_plan(root, monkeypatch, case, error):
+def test_pr_gate_uses_outcomes_from_the_producer_head_check(root, monkeypatch, producer_id, case, expected_outcome, error):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
-    gate = jobs["plan"]["steps"][0]
-    assert gate["name"] == "Require the current pull request head"
-    assert gate["if"] == "github.event_name == 'pull_request'"
-    assert gate["shell"] == "python -I {0}"
-    assert not gate.get("continue-on-error")
-    assert gate["env"]["PR_HEAD"] == "${{ github.event.pull_request.head.sha }}"
+    # A partial rerun can reuse a successful plan. Exercise the guard on the producer itself.
+    guard = jobs[producer_id]["steps"][0]
+    assert guard is jobs["plan"]["steps"][0]
+    assert guard["id"] == "current-pr-head"
+    assert guard["if"] == "github.event_name == 'pull_request'"
+    assert guard["shell"] == "python -I {0}"
+    assert not guard.get("continue-on-error")
+    assert guard["env"]["PR_HEAD"] == "${{ github.event.pull_request.head.sha }}"
     live_head = "a" * 40
     event_head = "b" * 40 if case == "superseded" else live_head
     monkeypatch.setenv("PR_HEAD", event_head)
@@ -4166,14 +4154,43 @@ def test_pr_producer_rechecks_live_head_when_a_rerun_reuses_the_plan(root, monke
         assert check and capture_output and text and timeout == 10
         if case == "unavailable":
             raise subprocess.TimeoutExpired(command, timeout)
+        if case == "cancelled":
+            raise KeyboardInterrupt
         return SimpleNamespace(stdout=f"{live_head}\trefs/pull/42/head\n")
 
-    monkeypatch.setattr(subprocess, "run", ls_remote)
-    if error is None:
-        exec(gate["run"], {})
-    else:
-        with pytest.raises(SystemExit, match=error):
-            exec(gate["run"], {})
+    # Model the provider's job conclusion from the producer step, including an interruption.
+    with monkeypatch.context() as producer:
+        producer.setattr(subprocess, "run", ls_remote)
+        try:
+            exec(guard["run"], {})
+        except SystemExit as exc:
+            assert error and error in str(exc)
+            outcome = "failure"
+        except KeyboardInterrupt:
+            outcome = "cancelled"
+        else:
+            outcome = "success"
+    assert outcome == expected_outcome
+
+    gate = jobs["ci-gate"]
+    assert gate["if"] == "${{ always() && !inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}"
+    validate = next(step for step in gate["steps"] if step.get("id") == "validate-results")
+    assert "if" not in validate and not validate.get("continue-on-error")
+    assert validate["env"]["CI_RESULTS"] == "${{ toJSON(needs) }}"
+    results = full_gate_results("pull_request")
+    assert set(results) == set(gate["needs"])
+    results[producer_id]["result"] = outcome
+    command = shlex.split(validate["run"])
+    assert command == ["python3", "-P", "scripts/ci_scope.py", "gate"]
+    completed = subprocess.run(
+        [sys.executable, *command[1:]],
+        cwd=root,
+        env={**os.environ, "GITHUB_EVENT_NAME": "pull_request", "CI_RESULTS": json.dumps(results)},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert completed.returncode == (0 if case == "current" else 1), completed.stderr
+    if case != "current":
+        assert "CI producers differ from the plan" in completed.stderr
 
 
 @pytest.mark.parametrize("count", [1, 5, 10])
@@ -4202,11 +4219,9 @@ def test_pr_heavy_jobs_use_exactly_the_configured_slots(root, tmp_path, monkeypa
         if "uses" in job:
             continue
         family = planned_hosted_slot(job_id, job)
-        if job_id == "dependency-review":
-            slots = [1]
-        elif family == "fixed":
+        if family == "fixed":
             continue
-        elif family == "single":
+        if family == "single":
             slots = [mapping[family][job_id]]
         else:
             matrix = job["strategy"]["matrix"]

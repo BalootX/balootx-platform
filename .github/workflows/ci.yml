@@ -38,7 +38,7 @@ env:
   CMAKE_BUILD_PARALLEL_LEVEL: '4'
   PYTHONPATH: src
 
-# Keep gating queues specific to the current attempt and producer slots shared within each PR.
+# Keep PR gating queues specific to the current attempt and share the numbered producer slots.
 jobs:
   plan:
     if: ${{ !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
@@ -56,7 +56,7 @@ jobs:
       video_worker: ${{ steps.plan.outputs.video_worker }}
       docker_constraints: ${{ steps.plan.outputs.docker_constraints }}
       tests: ${{ steps.plan.outputs.tests }}
-      hosted-group-prefix: ${{ github.event_name == 'pull_request' && format('pr-{0}-', github.event.pull_request.number) || '' }}balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}
+      hosted-group-prefix: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}
       hosted-job-slots: ${{ steps.plan.outputs.hosted-job-slots }}
     steps:
       - &current-pr-head
@@ -94,7 +94,7 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          # Standing per-PR budget is 5. Restore it when pending PR jobs stay under 20 for 2 h or by 2026-12-11T10:00Z.
+          # Standing shared PR budget is 5. Restore it when pending PR jobs stay under 20 for 2 h or by 2026-12-11T10:00Z.
           # Restore it immediately if the release-cut CI queues.
           PR_HOSTED_SLOT_COUNT: '10'
         run: python3 -P scripts/ci_scope.py plan
@@ -156,8 +156,8 @@ jobs:
   dependency-review:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    concurrency:
-      group: ${{ github.event_name == 'pull_request' && format('pr-{0}-', github.event.pull_request.number) || '' }}balootx-hosted-1
+    concurrency: &hosted-slot-3
+      group: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}3
       queue: max
     timeout-minutes: 5
     steps:
@@ -1476,9 +1476,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.qa-journey && inputs.qa-journey != 'none' }}
     name: QA journey (${{ inputs.qa-journey }})
     runs-on: ubuntu-24.04
-    concurrency:
-      group: balootx-hosted-3
-      queue: max
+    concurrency: *hosted-slot-3
     timeout-minutes: 10
     defaults:
       run:

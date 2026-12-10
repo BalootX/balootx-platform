@@ -41,7 +41,7 @@ Topic pushes, main pushes and merge groups each have a screening queue on GitHub
 
 ## PR hosted job slots
 
-All revisions and attempts of one PR share its producer slots. If superseded runs reach GitHub's limit of 100 waiting jobs in a slot, a producer for the current head can be cancelled and `ci-gate` fails. Once the queue has room, rerun CI for the current head. Main pushes and merge groups each use four producer keys. Scheduled and diagnostic CI use the standard producer keys. [Configured workflow](../.github/workflows/ci.yml) · [CI routing and overflow recovery](../DELIVERY.md#current-checks)
+All PRs share one numbered producer pool. Scheduled and diagnostic CI share its first four keys. Superseded runs from any PR can fill one slot's queue of 100 waiting jobs. A cancelled current-head producer makes `ci-gate` fail. Once the queue has room, rerun CI for the current head. Main pushes and merge groups each use four separate producer keys. [Configured workflow](../.github/workflows/ci.yml) · [CI routing and overflow recovery](../DELIVERY.md#current-checks)
 
 ## CI gating queues
 
