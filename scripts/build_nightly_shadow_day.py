@@ -874,20 +874,27 @@ def ledger_locator_sha(inputs):
     return sha256(os.fsencode(inputs.ledger_path)).hexdigest()
 
 
-def read_reuse_ledger(args, trusted_locations, trusted_locator, expected_ledger):
+@contextmanager
+def open_slot_history(args, record):
+    evidence = record["evidence"]
     require(not args.extra_arguments and all(getattr(args, key) for key in SLOT_LEDGER_INPUTS),
             "MISSING_OR_INVALID_SLOT_EVIDENCE_ARGUMENTS")
-    require(args.locations_sha == trusted_locations, "SLOT_LOCATIONS_BINDING_MISMATCH")
-    files, gate, bound_inputs = bind_slot_ledger(args)
-    inputs, _, binding = bound_inputs
-    require(binding["locationsSha256"] == trusted_locations and ledger_locator_sha(inputs) == trusted_locator,
-            "SLOT_LOCATIONS_BINDING_MISMATCH")
-    raw = inputs.read(inputs.ledger_path)
-    digest = sha256(raw).hexdigest()
-    if digest != expected_ledger:
-        return digest
-    with files.verify(args, gate, bound_inputs, {"canonicalLedgerSha256": digest}) as verify_snapshot:
-        return verify_snapshot(rehash_ledger=True)
+    require(args.locations_sha == evidence["locationsSha256"], "SLOT_LOCATIONS_BINDING_MISMATCH")
+    try:
+        files, gate, bound_inputs = bind_slot_ledger(args)
+        inputs, _, binding = bound_inputs
+        require(binding["locationsSha256"] == evidence["locationsSha256"]
+                and ledger_locator_sha(inputs) == evidence["ledgerLocatorSha256"],
+                "SLOT_LOCATIONS_BINDING_MISMATCH")
+        require(binding["gateSha256"] == evidence["gateSha256"], "SLOT_GATE_BINDING_MISMATCH")
+        require(binding["policySha256"] == evidence["policySha256"], "SLOT_POLICY_BINDING_MISMATCH")
+        files.pin(args.caption_pool, evidence["captionPoolSha256"])
+        digest = sha256(inputs.read(inputs.ledger_path)).hexdigest()
+        check_slot_inputs(record, binding["locationsSha256"], digest)
+        with files.verify(args, gate, bound_inputs, {"canonicalLedgerSha256": digest}) as verify_snapshot:
+            yield verify_snapshot
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError) as error:
+        raise PlanError("SLOT_REUSE_HISTORY_UNVERIFIED") from error
 
 
 def check_slot_inputs(record, locations_identity, ledger_digest):
@@ -906,10 +913,10 @@ def verify_prepared(record, admission, *, locations_identity, read_ledger, previ
     return admission.sample(recorded, before)
 
 
-def recheck_slot_history(args, commit, admission, verified):
+def recheck_slot_history(args, commit, admission, verified, verify_snapshot):
     return verify_prepared(
         commit.record, admission, locations_identity=args.locations_sha,
-        read_ledger=lambda *pins: read_reuse_ledger(args, *pins),
+        read_ledger=lambda *_pins: verify_snapshot(rehash_ledger=True),
         previous_samples=(commit.sample, verified),
     )
 
@@ -963,11 +970,12 @@ def write_slot_record(args, destination, directory, custody_path, custody, admis
                 commit = committed_slot_record(destination, directory, source, record, admission)
                 verified = verified_slot_sample(verification, custody, commit, admission)
                 os.fsync(custody)
-                # Sync a surviving frame only after its checks pass, then verify again before reuse.
-                verified = recheck_slot_history(args, commit, admission, verified)
-                os.fsync(source.fileno())
-                os.fsync(directory)
-                verified = recheck_slot_history(args, commit, admission, verified)
+                with open_slot_history(args, commit.record) as verify_snapshot:
+                    # Sync a surviving frame only after its checks pass, then verify again before reuse.
+                    verified = recheck_slot_history(args, commit, admission, verified, verify_snapshot)
+                    os.fsync(source.fileno())
+                    os.fsync(directory)
+                    verified = recheck_slot_history(args, commit, admission, verified, verify_snapshot)
         except PlanError as error:
             if error.reason == "SLOT_PREPARATION_DEADLINE_EXCEEDED":
                 raise
@@ -1086,7 +1094,7 @@ def received_preparation():
     return value
 
 
-def accept_slot_response(args, received, destination, directory, custody_path, custody, admission):
+def accept_slot_response(received, destination, directory, custody_path, custody, admission):
     expiry = received.get("expiry")
     expected = admission.expiry()
     require(isinstance(expiry, dict) and expiry.keys() == expected.keys()
@@ -1104,11 +1112,7 @@ def accept_slot_response(args, received, destination, directory, custody_path, c
     expected_response = prepared_slot_response(commit.record, admission)
     require(json.dumps(received, sort_keys=True) == json.dumps(expected_response, sort_keys=True),
             "INVALID_PREPARED_RESPONSE")
-    try:
-        sample = recheck_slot_history(args, commit, admission, sample)
-    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError) as error:
-        raise PlanError("SLOT_REUSE_HISTORY_UNVERIFIED") from error
-    return commit.record, True, sample
+    return commit, sample
 
 
 def run_slot(args):
@@ -1130,28 +1134,34 @@ def run_slot(args):
         require(not args.override_deadline, "CALLER_SLOT_DEADLINE_UNSUPPORTED")
         record_directory_reason = "PRIVATE_SLOT_RECORD_DIRECTORY_REQUIRED"
         authority_reason = "PRIVATE_SLOT_AUTHORITY_DIRECTORY_REQUIRED"
-        with (
-            open_private_slot_directory(args.output, record_directory_reason) as (directory, record_path, records),
-            open_private_slot_directory(args.slot_authority, authority_reason) as (custody, custody_path, authority),
-        ):
-            require(records[-1] not in authority and authority[-1] not in records, authority_reason)
-            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(custody, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            destination = record_path / f"{slot.replace(':', '')}.json"
-            admission, args.scheduled_slots = load_slot_admission(
-                custody_path / destination.with_suffix(".admission.json").name, custody, stamp,
-                create=received is None,
-            )
-            if received is None:
-                record, reused, verified = write_slot_record(
-                    args, destination, directory, custody_path, custody, admission, run_id,
+        with ExitStack() as history:
+            with (
+                open_private_slot_directory(args.output, record_directory_reason) as (directory, record_path, records),
+                open_private_slot_directory(args.slot_authority, authority_reason) as (custody, custody_path, authority),
+            ):
+                require(records[-1] not in authority and authority[-1] not in records, authority_reason)
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(custody, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                destination = record_path / f"{slot.replace(':', '')}.json"
+                admission, args.scheduled_slots = load_slot_admission(
+                    custody_path / destination.with_suffix(".admission.json").name, custody, stamp,
+                    create=received is None,
                 )
-            else:
-                record, reused, verified = accept_slot_response(
-                    args, received, destination, directory, custody_path, custody, admission,
-                )
-        if verified is not None:
-            admission.sample(verified.utc, verified)
+                if received is None:
+                    record, reused, verified = write_slot_record(
+                        args, destination, directory, custody_path, custody, admission, run_id,
+                    )
+                else:
+                    commit, verified = accept_slot_response(
+                        received, destination, directory, custody_path, custody, admission,
+                    )
+                    record, reused = commit.record, True
+                    verify_snapshot = history.enter_context(open_slot_history(args, record))
+            if received is not None:
+                # Rehash with the original ledger descriptor after custody teardown.
+                recheck_slot_history(args, commit, admission, verified, verify_snapshot)
+            elif verified is not None:
+                admission.sample(verified.utc, verified)
         if record["outcome"] == "PREPARED":
             event = prepared_slot_response(record, admission)
         else:

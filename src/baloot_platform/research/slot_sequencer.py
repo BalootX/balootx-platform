@@ -197,6 +197,7 @@ class PlanningFiles:
             args.gate: "GATE_SCRIPT_DIGEST_MISMATCH",
             args.policy: "GATE_POLICY_DIGEST_MISMATCH",
             args.locations: "GATE_LOCATIONS_CHANGED_DURING_PLANNING",
+            args.caption_pool: "GATE_CAPTION_POOL_DIGEST_MISMATCH",
             ledger: "CANONICAL_LEDGER_CHANGED_DURING_PLANNING",
         }
         with ExitStack() as stack:
@@ -785,11 +786,14 @@ def write_handoff(path, handoff, *, validation=None, directory_fd=None):
                 with validation():
                     temporary.seek(0)
                     require(temporary.read() == payload, "HANDOFF_READBACK_MISMATCH")
-        # This is the only operation on the destination. A competing writer's
-        # handoff makes the link fail without changing either file.
-        os.link(scratch, path)
-        if directory_fd is not None:
-            os.fsync(directory_fd)
+            if directory_fd is None:
+                os.link(scratch, path)
+            else:
+                # Link the synced inode even if its staging name changed. The
+                # destination is exclusive and relative to the held directory.
+                os.link(f"/proc/self/fd/{temporary.fileno()}", path.name,
+                        dst_dir_fd=directory_fd, follow_symlinks=True)
+                os.fsync(directory_fd)
     return sha256(payload).hexdigest()
 
 

@@ -1919,9 +1919,10 @@ def test_scheduled_slot_handoff(tmp_path, monkeypatch, capsys, nightly_pick, cas
     if case in ("ledger-at-link", "interrupted", "deadline-at-completion", "commit-time"):
         link = os.link
 
-        def link_receipt(source, target):
+        def link_receipt(source, target, *, dst_dir_fd=None, follow_symlinks=True):
             nonlocal now, tick
-            link(source, target)
+            link(source, target, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
+            target = Path(f"/proc/self/fd/{dst_dir_fd}", target) if dst_dir_fd is not None else Path(target)
             if target.parent.resolve() == output and target.name == slot.replace(":", "") + ".json":
                 if case in ("ledger-at-link", "interrupted"):
                     job.ledger.write_bytes(b"{}")
@@ -2116,9 +2117,13 @@ def slot_commit_job(tmp_path, monkeypatch, capsys):
             load_locations=lambda *_: {}, ledger_location=lambda *_: canonical,
         )
         tracked = SimpleNamespace(ledger_path=canonical, locations={}, read=read)
-        return gate, (tracked, None, {"locationsSha256": manifest_digest})
+        binding = {"locationsSha256": manifest_digest,
+                   "gateSha256": sha256(read(args.gate)).hexdigest(),
+                   "policySha256": sha256(read(args.policy)).hexdigest()}
+        return gate, (tracked, None, binding)
 
-    def decide(_args, _slot, _deadline, _gate, _bound_inputs, observe_history):
+    def decide(args, _slot, _deadline, _gate, bound_inputs, observe_history):
+        tracked, _, binding = bound_inputs
         choice = (
             {"outcome": "PREPARED", "branch": "PRIMARY", "clipId": "candidate-0123456789abcdef-1",
              "clipSha256": "a" * 64, "captionSha256": "b" * 64}
@@ -2128,7 +2133,8 @@ def slot_commit_job(tmp_path, monkeypatch, capsys):
         return {
             **choice,
             "evidence": {**dict.fromkeys(shadow.SLOT_EVIDENCE_DIGESTS, ledger_digest),
-                         "locationsSha256": location_digest,
+                         **binding,
+                         "captionPoolSha256": sha256(tracked.read(args.caption_pool)).hexdigest(),
                          "ledgerLocatorSha256": shadow.ledger_locator_sha(SimpleNamespace(ledger_path=ledger))},
             "historyObservedAtUtc": shadow.utc_text(observe_history()),
         }
@@ -2159,7 +2165,8 @@ def slot_commit_job(tmp_path, monkeypatch, capsys):
 
     return SimpleNamespace(execute=execute, expire=expire, clock=clock, start=start, deadline=deadline, receipt=receipt,
                            authority=authority, admission=authority / receipt.with_suffix(".admission.json").name,
-                           ledger=ledger, locations=inputs["locations"], commit=receipt.with_suffix(".commit"),
+                           ledger=ledger, locations=inputs["locations"], gate=inputs["gate"], policy=inputs["policy"],
+                           caption_pool=inputs["caption-pool"], commit=receipt.with_suffix(".commit"),
                            verification=authority / receipt.with_suffix(".verified.json").name,
                            recovery=receipt.with_suffix(".unknown.json"))
 
@@ -2256,9 +2263,9 @@ def test_scheduled_slot_commit_boundary(slot_commit_job, monkeypatch, artifact, 
         fsync(descriptor)
         inject(step, "after")
 
-    def tracked_link(source, destination):
+    def tracked_link(source, destination, **kwargs):
         inject("link", "before")
-        link(source, destination)
+        link(source, destination, **kwargs)
         inject("link", "after")
 
     monkeypatch.setattr(shadow, "write_handoff", track)
@@ -2346,16 +2353,17 @@ def test_scheduled_slot_restart_after_commit_link_fault(slot_commit_job, monkeyp
     job = slot_commit_job
     link = os.link
 
-    def link_then_interrupt(source, target):
-        if target.resolve() != job.commit:
-            return link(source, target)
+    def link_then_interrupt(source, target, *, dst_dir_fd=None, follow_symlinks=True):
+        destination = Path(f"/proc/self/fd/{dst_dir_fd}", target) if dst_dir_fd is not None else Path(target)
+        if destination.resolve() != job.commit:
+            return link(source, target, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
         if fault == "ledger":
             job.ledger.write_bytes(b"new canonical history")
         elif fault == "backward":
             job.clock.now -= timedelta(seconds=1)
         else:
             job.clock.tick += 30 * 60 * 1_000_000_000
-        link(source, target)
+        link(source, target, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
         raise KeyboardInterrupt
 
     monkeypatch.setattr(os, "link", link_then_interrupt)
@@ -2500,11 +2508,13 @@ def test_scheduled_slot_admits_normal_clock_brackets_and_holds_wide_ones(width_u
             admission.verify_sample(second, slot)
 
 
-@pytest.mark.parametrize("reused", [False, True], ids=["new", "reuse"])
-def test_scheduled_slot_rejects_response_after_custody_close_crosses_deadlines(slot_commit_job, monkeypatch, reused):
+@pytest.mark.parametrize("mode", ["new", "reuse", "accept"])
+def test_scheduled_slot_rejects_response_after_custody_close_crosses_deadlines(slot_commit_job, monkeypatch, mode):
     job = slot_commit_job
-    if reused:
-        assert job.execute()[0] == 0
+    prepared = None
+    if mode != "new":
+        code, prepared = job.execute()
+        assert code == 0
     close = os.close
     directory = job.authority.stat()
     paused = False
@@ -2519,7 +2529,7 @@ def test_scheduled_slot_rejects_response_after_custody_close_crosses_deadlines(s
         close(fd)
 
     monkeypatch.setattr(os, "close", close_with_pause)
-    code, result = job.execute()
+    code, result = job.execute("accept" if mode == "accept" else "prepare", received=prepared)
     assert paused
     assert (code, result["outcome"], result["reason"], result["submissionAttempts"]) == (
         1, "UNKNOWN", "SLOT_PREPARATION_DEADLINE_EXCEEDED", 0,
@@ -2562,6 +2572,71 @@ def test_scheduled_slot_receiver_rechecks_canonical_history(slot_commit_job):
         1, "UNKNOWN", "CANONICAL_LEDGER_CHANGED_SINCE_PREPARATION", 0,
     )
     assert {path: path.read_bytes() for directory in directories for path in directory.iterdir()} == original
+
+
+@pytest.mark.parametrize(("member", "reason"), [
+    ("gate", "SLOT_GATE_BINDING_MISMATCH"),
+    ("policy", "SLOT_POLICY_BINDING_MISMATCH"),
+    ("caption_pool", "GATE_CAPTION_POOL_DIGEST_MISMATCH"),
+])
+def test_scheduled_slot_receiver_checks_pinned_inputs_with_unchanged_ledger(slot_commit_job, member, reason):
+    job = slot_commit_job
+    code, prepared = job.execute()
+    assert (code, prepared["outcome"]) == (0, "PREPARED")
+    ledger = job.ledger.read_bytes()
+    getattr(job, member).write_bytes(b"different synthetic input")
+
+    code, rejected = job.execute("accept", received=prepared)
+    assert (code, rejected["outcome"], rejected["reason"], rejected["submissionAttempts"]) == (
+        1, "UNKNOWN", reason, 0,
+    )
+    assert job.ledger.read_bytes() == ledger
+    assert not job.recovery.exists()
+
+
+@pytest.mark.parametrize("boundary", ["custody-close", "final-clock"])
+def test_scheduled_slot_receiver_rejects_ledger_change_at_return(slot_commit_job, monkeypatch, boundary):
+    job = slot_commit_job
+    code, prepared = job.execute()
+    assert (code, prepared["outcome"]) == (0, "PREPARED")
+    advanced = False
+
+    def advance_history():
+        nonlocal advanced
+        advanced = True
+        job.ledger.write_text(json.dumps({"records": [{"slotUtc": prepared["slotUtc"]}]}), encoding="utf-8")
+
+    if boundary == "custody-close":
+        authority = job.authority.stat()
+        close = os.close
+
+        def advance_on_close(fd):
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) == (authority.st_dev, authority.st_ino):
+                advance_history()
+            close(fd)
+
+        monkeypatch.setattr(os, "close", advance_on_close)
+    else:
+        clock_sample = shadow.clock_sample
+        samples = 0
+
+        def advance_after_final_sample(bound_ns):
+            nonlocal samples
+            sample = clock_sample(bound_ns)
+            samples += 1
+            if samples == 2:
+                advance_history()
+            return sample
+
+        monkeypatch.setattr(shadow, "clock_sample", advance_after_final_sample)
+
+    code, rejected = job.execute("accept", received=prepared)
+    assert advanced
+    assert (code, rejected["outcome"], rejected["reason"], rejected["submissionAttempts"]) == (
+        1, "UNKNOWN", "CANONICAL_LEDGER_CHANGED_DURING_PLANNING", 0,
+    )
+    assert not job.recovery.exists()
 
 
 def test_scheduled_slot_receiver_requires_ledger_inputs(slot_commit_job):
@@ -2751,6 +2826,42 @@ def test_scheduled_slot_refuses_unsafe_custody_file(slot_commit_job, monkeypatch
     assert (code, rejected["outcome"], rejected["reason"], rejected["submissionAttempts"]) == (
         1, "UNKNOWN", "INVALID_EXISTING_SLOT_RECORD", 0,
     )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="slot custody uses Linux descriptor links")
+def test_private_handoff_links_validated_inode_after_staging_name_changes(tmp_path, monkeypatch):
+    target = tmp_path / "handoff.json"
+    handoff = {"status": "NEVER_POST", "submissionAttempts": 0}
+    link = os.link
+    linked_inode = None
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+
+    def replace_staged_name(source, destination, *, dst_dir_fd=None, follow_symlinks=True):
+        nonlocal linked_inode
+        assert dst_dir_fd == directory and destination == target.name
+        descriptor_path = Path(source)
+        assert descriptor_path.parent == Path("/proc/self/fd") and follow_symlinks
+        validated = descriptor_path.stat()
+        linked_inode = (validated.st_dev, validated.st_ino)
+        staged = descriptor_path.resolve(strict=True)
+        staged.rename(staged.with_name("validated.json"))
+        staged.write_bytes(b"other synthetic handoff")
+        link(source, destination, dst_dir_fd=dst_dir_fd, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "link", replace_staged_name)
+
+    @contextmanager
+    def validate():
+        yield
+
+    try:
+        digest = slot_sequencer.write_handoff(target, handoff, validation=validate, directory_fd=directory)
+    finally:
+        os.close(directory)
+    published = target.stat()
+    assert (published.st_dev, published.st_ino) == linked_inode
+    assert sha256(target.read_bytes()).hexdigest() == digest
+    assert json.loads(target.read_bytes()) == handoff
 
 
 @pytest.mark.parametrize("relationship", ["same", "nested-records", "nested-authority"])
