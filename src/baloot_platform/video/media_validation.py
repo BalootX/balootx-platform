@@ -30,10 +30,12 @@ from baloot_platform.video.media_probe import (
 )
 
 
-REMOTION_RENDERER_VERSION = "21.10.7"
+REMOTION_RENDERER_VERSION = "21.10.8"
 APPROVED_LAYOUT_TABLE = "scripts/approved-layout-adjacencies.json"
 APPROVED_LAYOUT_PIN = "scripts/approved-layout-pin.json"
 _APPROVED_LAYOUT_PIN_PATH = Path(__file__).with_name("remotion") / APPROVED_LAYOUT_PIN
+_RENDERER_SOURCE_PREFIX = Path("src/baloot_platform")
+_RENDERER_FINGERPRINTS = Path(__file__).with_name("renderer-fingerprints")
 RELEASE_TARGET_LUFS = -19.4
 MAXIMUM_LOUDNESS_DEVIATION_LUFS = 1.5
 MAXIMUM_TRUE_PEAK_DBTP = -1.5
@@ -42,6 +44,14 @@ _AAC_SAMPLE_RATE = 48_000
 _PEAK_SAMPLE_RATE = 192_000
 MINIMUM_SOURCE_COMPARISON_PSNR_DB = 28.0
 MAXIMUM_SOURCE_COMPARISON_MAE = 6.0
+
+
+@dataclass(frozen=True)
+class HistoricalRendererSource:
+    source_commit: str
+    source_sha256: str
+    shared_files: Mapping[str, str]
+    retained_files: Mapping[str, str]
 
 
 class EncodedLoudnessError(ValueError):
@@ -75,16 +85,23 @@ def approved_layout_table_sha256() -> str:
     return pin
 
 
-def renderer_source_files(root: Path) -> tuple[Path, ...]:
-    package = root / "src/baloot_platform/video/remotion"
+def _renderer_package_root(root: Path | None) -> Path:
+    if root is None:
+        return Path(__file__).resolve().parents[1]
+    return root / _RENDERER_SOURCE_PREFIX
+
+
+def _renderer_source_files(package_root: Path) -> tuple[Path, ...]:
+    video = package_root / "video"
+    package = video / "remotion"
     values = [
-        root / "src/baloot_platform/filesystem.py",
-        root / "src/baloot_platform/video/media_validation.py",
-        root / "src/baloot_platform/video/media_probe.py",
-        root / "src/baloot_platform/video/encoded_audio_diagnostics.py",
-        root / "src/baloot_platform/video/audio_postprocess.py",
-        root / "src/baloot_platform/video/remotion_renderer.py",
-        root / "src/baloot_platform/video/render_bundle.py",
+        package_root / "filesystem.py",
+        video / "media_validation.py",
+        video / "media_probe.py",
+        video / "encoded_audio_diagnostics.py",
+        video / "audio_postprocess.py",
+        video / "remotion_renderer.py",
+        video / "render_bundle.py",
         package / "package.json",
         package / "package-lock.json",
         package / "tsconfig.json",
@@ -100,30 +117,88 @@ def renderer_source_files(root: Path) -> tuple[Path, ...]:
     missing = [path for path in values if not path.is_file()]
     if missing:
         raise RuntimeError(f"renderer source is incomplete: {missing}")
-    return tuple(
-        sorted(set(values), key=lambda item: item.relative_to(root).as_posix())
-    )
+    return tuple(sorted(set(values), key=lambda item: item.as_posix()))
 
 
-def renderer_source_sha256(root: Path) -> str:
+def renderer_source_files(root: Path | None = None) -> tuple[Path, ...]:
+    return _renderer_source_files(_renderer_package_root(root))
+
+
+def _renderer_source_sha256(sources: Mapping[str, bytes]) -> str:
     digest = hashlib.sha256()
-    for path in renderer_source_files(root):
-        relative = path.relative_to(root).as_posix().encode("utf-8")
-        digest.update(relative)
+    for path, payload in sorted(sources.items()):
+        # Keep repository-relative labels in the v1 fingerprint after installation.
+        relative = (_RENDERER_SOURCE_PREFIX / path).as_posix()
+        digest.update(relative.encode("utf-8"))
         digest.update(b"\0")
-        digest.update(path.read_bytes())
+        digest.update(payload)
         digest.update(b"\0")
     return digest.hexdigest()
 
 
-def validate_renderer_identity(renderer: Mapping[str, Any], *, root: Path) -> None:
+def renderer_source_sha256(root: Path | None = None) -> str:
+    package_root = _renderer_package_root(root)
+    sources = {
+        path.relative_to(package_root).as_posix(): path.read_bytes()
+        for path in _renderer_source_files(package_root)
+    }
+    return _renderer_source_sha256(sources)
+
+
+def _unique_source_entries(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    entries = dict(pairs)
+    if len(entries) != len(pairs):
+        raise ValueError("duplicate historical renderer source path")
+    return entries
+
+
+def read_historical_renderer_sources(
+    version: str, pin: HistoricalRendererSource, *, root: Path | None = None,
+) -> dict[str, bytes]:
+    path = _RENDERER_FINGERPRINTS / f"{version}.json"
+    archived = json.loads(path.read_bytes(), object_pairs_hook=_unique_source_entries)
+    if (
+        not isinstance(archived, dict)
+        or archived.keys() != pin.retained_files.keys()
+        or any(not isinstance(payload, str) for payload in archived.values())
+    ):
+        raise ValueError("invalid historical renderer source inventory")
+    package_root = _renderer_package_root(root)
+    sources = {name: (package_root / name).read_bytes() for name in pin.shared_files}
+    sources.update({name: payload.encode("utf-8") for name, payload in archived.items()})
+    for name, expected in {**pin.shared_files, **pin.retained_files}.items():
+        if hashlib.sha256(sources[name]).hexdigest() != expected:
+            raise ValueError(f"historical renderer source SHA-256 mismatch: {name}")
+    return sources
+
+
+def validate_renderer_identity(
+    renderer: Mapping[str, Any], *, root: Path | None = None,
+    historical_pins: Mapping[str, HistoricalRendererSource] | None = None,
+) -> None:
+    identity = dict(renderer)
+    version = identity.get("version")
+    if historical_pins is not None:
+        expected_archives = {f"{revision}.json" for revision in historical_pins}
+        if {path.name for path in _RENDERER_FINGERPRINTS.iterdir()} != expected_archives:
+            raise ValueError("packaged historical renderer revisions do not match the shadow policy")
+    if version == REMOTION_RENDERER_VERSION:
+        source_sha256 = renderer_source_sha256(root)
+    elif historical_pins is not None and isinstance(version, str) and version in historical_pins:
+        pin = historical_pins[version]
+        sources = read_historical_renderer_sources(version, pin, root=root)
+        source_sha256 = _renderer_source_sha256(sources)
+        if source_sha256 != pin.source_sha256:
+            raise ValueError("historical renderer source does not match its pinned fingerprint")
+    else:
+        raise ValueError("render bundle does not pin the current renderer source")
     expected = {
         "plugin": "remotion_professional",
         "contractVersion": 1,
-        "version": REMOTION_RENDERER_VERSION,
-        "sourceSha256": renderer_source_sha256(root),
+        "version": version,
+        "sourceSha256": source_sha256,
     }
-    if dict(renderer) != expected:
+    if identity != expected:
         raise ValueError("render bundle does not pin the current renderer source")
 
 
