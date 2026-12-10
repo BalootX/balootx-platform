@@ -150,5 +150,19 @@ workflow test targets remain available. Manual render and manual pool source
 verification use the separate `excludedPaths` policy.
 [Projection policy](../scripts/render-kickoff.json)
 
-For a successful scheduled run or an approved dispatch, pickup still requires
-the producing commit to equal the observed protected `main` head.
+#### Public pool pickup
+
+Pickup observes protected `main` after downloading the selected successful
+scheduled run or approved dispatch. If the producing SHA differs, the trusted
+checkout must contain the complete linear history from the producing commit
+through observed `main`. Pickup checks each parent-to-child diff. An addition,
+rename, checkout attribute change or other change outside the reviewed
+exclusions holds the pool with `PUBLIC_POOL_NOT_CURRENT_MAIN`. Reverting a
+producer change in a later commit still holds the pool.
+
+For an admitted pool from an earlier commit, `public-source.json` version 2
+records the original producer commit and tree separately from the observed
+main commit and tree. The offline picker binds the pool seal to the original
+producer commit, tree and selected run ID. It also accepts the existing record
+format for pools produced on the observed main head. The source record
+freshness and 36-hour pool limits apply to both formats.
