@@ -1916,6 +1916,28 @@ def test_scheduled_slot_handoff(tmp_path, monkeypatch, capsys, nightly_pick, cas
         (shadow_dir / shadow.COMBINATIONS).write_bytes(b"{}")
     output = tmp_path / "slot-records"
     output.mkdir(mode=0o700)
+    authority = private_slot_authority(tmp_path)
+    static_checks = set()
+    if case == "primary":
+        def checked_outside_custody(check, label):
+            def checked(*args, **kwargs):
+                for directory in (output, authority):
+                    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            pytest.fail(f"{label} ran while custody was locked")
+                    finally:
+                        os.close(fd)
+                static_checks.add(label)
+                return check(*args, **kwargs)
+
+            return checked
+
+        monkeypatch.setattr(shadow, "read_slots", checked_outside_custody(shadow.read_slots, "reference"))
+        monkeypatch.setattr(shadow, "verified_shadow", checked_outside_custody(shadow.verified_shadow, "shadow"))
+        monkeypatch.setattr(shadow, "verify_handoff", checked_outside_custody(shadow.verify_handoff, "pick and pool"))
     if case in ("ledger-at-link", "interrupted", "deadline-at-completion", "commit-time"):
         link = os.link
 
@@ -1941,7 +1963,7 @@ def test_scheduled_slot_handoff(tmp_path, monkeypatch, capsys, nightly_pick, cas
         "reference-sha": job.reference_sha, "caption-pool": job.caption_pool,
         "gate": script, "policy": policy,
         "locations": locations, "locations-sha": pins["locationsSha256"],
-        "output": output, "prepare-slot": slot, "slot-authority": private_slot_authority(tmp_path),
+        "output": output, "prepare-slot": slot, "slot-authority": authority,
         "shadow-day": shadow_dir, "shadow-seal-sha": nightly.file_receipt(shadow_dir / picker.SEAL)["sha256"],
     }
     monkeypatch.setattr(sys, "argv", ["shadow", *(str(arg) for key, value in flags.items() for arg in (f"--{key}", value))])
@@ -1961,6 +1983,8 @@ def test_scheduled_slot_handoff(tmp_path, monkeypatch, capsys, nightly_pick, cas
         finally:
             os.close(locked)
     assert shadow.main() == int(outcome == "UNKNOWN")
+    if case == "primary":
+        assert static_checks == {"reference", "shadow", "pick and pool"}
     first_log = json.loads(capsys.readouterr().out)
     path = output / (slot.replace(":", "") + (".unknown.json" if outcome == "UNKNOWN" else ".json"))
     raw = path.read_bytes()
@@ -2122,7 +2146,7 @@ def slot_commit_job(tmp_path, monkeypatch, capsys):
                    "policySha256": sha256(read(args.policy)).hexdigest()}
         return gate, (tracked, None, binding)
 
-    def decide(args, _slot, _deadline, _gate, bound_inputs, observe_history):
+    def decide(args, _slot, _deadline, _gate, bound_inputs, observe_history, _static=None):
         tracked, _, binding = bound_inputs
         choice = (
             {"outcome": "PREPARED", "branch": "PRIMARY", "clipId": "candidate-0123456789abcdef-1",
@@ -2140,6 +2164,7 @@ def slot_commit_job(tmp_path, monkeypatch, capsys):
         }
 
     monkeypatch.setattr(shadow, "load_nightly_gate", load_gate)
+    monkeypatch.setattr(shadow, "verify_static_slot", lambda *_: None, raising=False)
     monkeypatch.setattr(shadow, "slot_decision", decide)
 
     def execute(mode="prepare", *, received=None, **overrides):
@@ -2621,7 +2646,7 @@ def test_scheduled_slot_receiver_checks_pinned_inputs_with_unchanged_ledger(slot
 
 @pytest.mark.parametrize(("mode", "boundary"), [
     ("new", "custody-close"), ("reuse", "custody-close"),
-    ("accept", "custody-close"), ("accept", "final-clock"),
+    ("accept", "custody-close"), ("accept", "final-clock"), ("accept", "snapshot-close"),
 ])
 def test_scheduled_slot_rejects_ledger_change_at_return(slot_commit_job, monkeypatch, mode, boundary):
     job = slot_commit_job
@@ -2647,6 +2672,17 @@ def test_scheduled_slot_rejects_ledger_change_at_return(slot_commit_job, monkeyp
             close(fd)
 
         monkeypatch.setattr(os, "close", advance_on_close)
+    elif boundary == "snapshot-close":
+        open_canonical = slot_sequencer.open_canonical
+
+        @contextmanager
+        def advance_on_ledger_close(path, **kwargs):
+            with open_canonical(path, **kwargs) as source:
+                yield source
+            if path == job.ledger:
+                advance_history()
+
+        monkeypatch.setattr(slot_sequencer, "open_canonical", advance_on_ledger_close)
     else:
         clock_sample = shadow.clock_sample
         samples = 0
@@ -2911,6 +2947,28 @@ def test_nightly_seal_rejects_unsafe_members_before_read(tmp_path, monkeypatch, 
     monkeypatch.setattr(picker.notice, "_sha256", reject_unchecked_hash)
     with pytest.raises(picker.PlanError, match="POOL_HASH_MISMATCH"):
         picker.verified_seal(tmp_path, seal)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="O_PATH is a Linux inode inspection flag")
+def test_nightly_seal_inspects_special_inode_without_io_open(tmp_path, monkeypatch):
+    member = tmp_path / "synthetic.bin"
+    os.mkfifo(member)
+    seal = f"{'a' * 64}  {member.name}\n".encode("ascii")
+    open_file = os.open
+    inspected = False
+
+    def checked_open(path, flags, *args, **kwargs):
+        nonlocal inspected
+        if path == member.name:
+            assert flags & os.O_PATH, "special inode reached an ordinary I/O open"
+            inspected = True
+        return open_file(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", checked_open)
+    monkeypatch.setattr(os, "supports_dir_fd", os.supports_dir_fd | {checked_open})
+    with pytest.raises(picker.PlanError, match="POOL_HASH_MISMATCH"):
+        picker.verified_seal(tmp_path, seal)
+    assert inspected
 
 
 @pytest.mark.parametrize("relationship", ["same", "nested-records", "nested-authority"])

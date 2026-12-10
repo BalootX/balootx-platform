@@ -22,7 +22,6 @@ from baloot_platform.research.slot_sequencer import (
     PlanningFiles,
     PRIVATE_HANDOFF_MODE,
     SLOT_COUNT,
-    pinned_bytes,
     require,
     simulated_post,
     write_handoff,
@@ -132,7 +131,7 @@ def checked_slots(reference):
 
 
 def read_slots(reference, digest):
-    raw = pinned_bytes(reference, digest, "REFERENCE_SLOT_DIGEST_MISMATCH")
+    raw = read_sealed_manifest(reference.parent, reference.name, "REFERENCE_SLOT_DIGEST_MISMATCH", digest)
     return checked_slots(json.loads(raw))
 
 
@@ -444,16 +443,25 @@ def verified_shadow(directory, seal_sha):
     return day, checks, paths
 
 
-def slot_decision(args, slot, deadline, gate, bound_inputs, observe_history):
+@dataclass(frozen=True)
+class StaticSlotEvidence:
+    primary: dict
+    reserves: list
+    candidates: dict
+    captions: set
+    eligible: set
+    digests: dict
+
+
+def verify_static_slot(args, slot, gate, bound_inputs):
     slots = read_slots(args.reference, args.reference_sha)
     require(tuple(slots) == args.scheduled_slots, "REFERENCE_SLOT_SCHEDULE_MISMATCH")
     slot_index = slots.index(slot)
-    stamp = datetime.fromisoformat(slot)
     day, checks, paths = verified_shadow(args.shadow_day, args.shadow_seal_sha)
     pick = json.loads(
-        pinned_bytes(args.pick, day["pickSha256"], "SHADOW_PICK_DIGEST_MISMATCH")
+        read_sealed_manifest(args.pick.parent, args.pick.name, "SHADOW_PICK_DIGEST_MISMATCH", day["pickSha256"])
     )
-    inputs, private_path, gate_binding = bound_inputs
+    _, _, gate_binding = bound_inputs
     _, index, candidates = verify_handoff(
         args.pick, pick, day["ledgerSha256"], gate.CAPTION_POOL_SHA,
         day_indices=(args.day_index,), gate_binding=gate_binding,
@@ -475,24 +483,17 @@ def slot_decision(args, slot, deadline, gate, bound_inputs, observe_history):
         "SHADOW_SLOT_BINDING_MISMATCH",
     )
 
-    observed = observe_history()
-    ledger_bytes = inputs.read(inputs.ledger_path)
-    ledger_sha = sha256(ledger_bytes).hexdigest()
-    ledger = gate.parse(ledger_bytes)
-    live = history(gate, ledger, observed, inputs)
-    require(not live[-1], "LEDGER_HISTORY_UNRESOLVED")
-    evidence = {
+    digests = {
         "pickSha256": day["pickSha256"],
         "poolSealSha256": pick["poolSealSha256"],
         "referenceSha256": args.reference_sha,
         "shadowSealSha256": args.shadow_seal_sha,
         "shadowDaySha256": paths[SHADOW_DAY],
         "slotCombinationChecksSha256": paths[COMBINATIONS],
-        "ledgerSha256": ledger_sha,
-        "ledgerLocatorSha256": ledger_locator_sha(inputs),
         "captionPoolSha256": gate.CAPTION_POOL_SHA,
         **pick["gateBinding"],
     }
+    inputs, private_path, _ = bound_inputs
     captions = approved_captions(gate, inputs, args.caption_pool, private_path)
     primary = primaries[slot_index]
     slot_checks = [
@@ -504,9 +505,24 @@ def slot_decision(args, slot, deadline, gate, bound_inputs, observe_history):
         key for outcomes in slot_checks for key, outcome in outcomes.items()
         if outcome["status"] == "PASS" and outcome["captionSha256"] == primary["captionSha256"]
     }
+    return StaticSlotEvidence(primary, reserves, candidates, captions, eligible, digests)
+
+
+def slot_decision(_args, slot, deadline, gate, bound_inputs, observe_history, static):
+    inputs, _, _ = bound_inputs
+    observed = observe_history()
+    ledger_bytes = inputs.read(inputs.ledger_path)
+    ledger = gate.parse(ledger_bytes)
+    live = history(gate, ledger, observed, inputs)
+    require(not live[-1], "LEDGER_HISTORY_UNRESOLVED")
+    evidence = {
+        **static.digests,
+        "ledgerSha256": sha256(ledger_bytes).hexdigest(),
+        "ledgerLocatorSha256": ledger_locator_sha(inputs),
+    }
     clip = select_live_clip(
-        gate, live, ledger["records"], candidates, captions, stamp, deadline,
-        primary, reserves, eligible,
+        gate, live, ledger["records"], static.candidates, static.captions, datetime.fromisoformat(slot), deadline,
+        static.primary, static.reserves, static.eligible,
     )
     return {**clip, "evidence": evidence, "historyObservedAtUtc": utc_text(observed)}
 
@@ -938,7 +954,29 @@ def slot_record_fields(admission):
     }
 
 
-def write_slot_record(args, destination, directory, custody_path, custody, admission, run_id, history):
+def slot_record_present(destination, directory, custody_path, custody):
+    return (slot_entry_exists(destination, directory)
+            or slot_entry_exists(destination.with_suffix(".commit"), directory)
+            or slot_entry_exists(destination.with_suffix(".unknown.json"), directory)
+            or slot_entry_exists(custody_path / destination.with_suffix(".verified.json").name, custody))
+
+
+def prepare_static_slot(args, admission):
+    previous = admission.sample(admission.slot)
+    require(
+        not args.extra_arguments and all(getattr(args, key) for key in SLOT_INPUTS)
+        and all(matches(SHA256, value) for value in (
+            args.reference_sha, args.shadow_seal_sha, args.locations_sha,
+        )),
+        "MISSING_OR_INVALID_SLOT_EVIDENCE_ARGUMENTS",
+    )
+    args.day_index = checked_day_index(args.day_index)
+    files, gate, bound_inputs = bind_slot_ledger(args)
+    static = verify_static_slot(args, utc_text(admission.slot), gate, bound_inputs)
+    return previous, files, gate, bound_inputs, static
+
+
+def write_slot_record(args, destination, directory, custody_path, custody, admission, run_id, history, preflight):
     slot, deadline = utc_text(admission.slot), admission.deadline
     require(boot_clock_identity() == admission.boot, "SLOT_CLOCK_BOOT_CHANGED")
     require(boottime_ns() >= admission.start_ns, "SLOT_NOT_DUE")
@@ -964,8 +1002,7 @@ def write_slot_record(args, destination, directory, custody_path, custody, admis
         write_handoff(recovery, handoff, directory_fd=directory)
         return handoff, False, None, None
 
-    if (slot_entry_exists(destination, directory) or slot_entry_exists(journal, directory)
-            or slot_entry_exists(verification, custody)):
+    if slot_record_present(destination, directory, custody_path, custody):
         try:
             with ExitStack() as snapshot:
                 with open_slot_file(journal, directory, "SLOT_COMMIT_UNVERIFIED") as source:
@@ -988,23 +1025,17 @@ def write_slot_record(args, destination, directory, custody_path, custody, admis
         return commit.record, True, verified, verify_snapshot
 
     try:
-        previous = admission.sample(admission.slot)
-        require(
-            not args.extra_arguments and all(getattr(args, key) for key in SLOT_INPUTS)
-            and all(matches(SHA256, value) for value in (
-                args.reference_sha, args.shadow_seal_sha, args.locations_sha,
-            )),
-            "MISSING_OR_INVALID_SLOT_EVIDENCE_ARGUMENTS",
-        )
-        args.day_index = checked_day_index(args.day_index)
-        files, gate, bound_inputs = bind_slot_ledger(args)
+        require(preflight is not None, "SLOT_STATIC_EVIDENCE_UNVERIFIED")
+        if isinstance(preflight, Exception):
+            raise preflight
+        previous, files, gate, bound_inputs, static = preflight
 
         def observe_history():
             nonlocal previous
             previous = admission.sample(admission.slot, previous)
             return previous.utc
 
-        decision = slot_decision(args, slot, deadline, gate, bound_inputs, observe_history)
+        decision = slot_decision(args, slot, deadline, gate, bound_inputs, observe_history, static)
         ledger_pin = {"canonicalLedgerSha256": decision["evidence"]["ledgerSha256"]}
         inputs, _, gate_binding = bound_inputs
 
@@ -1120,9 +1151,22 @@ def accept_slot_response(received, destination, directory, custody_path, custody
     return commit, sample
 
 
-def run_slot(args):
+@contextmanager
+def locked_slot_custody(directory, custody):
     import fcntl
 
+    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        fcntl.flock(custody, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            yield
+        finally:
+            fcntl.flock(custody, fcntl.LOCK_UN)
+    finally:
+        fcntl.flock(directory, fcntl.LOCK_UN)
+
+
+def run_slot(args):
     run_id = uuid4().hex
     event = {
         "event": "nightly_slot_preparation",
@@ -1143,18 +1187,31 @@ def run_slot(args):
             with (
                 open_private_slot_directory(args.output, record_directory_reason) as (directory, record_path, records),
                 open_private_slot_directory(args.slot_authority, authority_reason) as (custody, custody_path, authority),
+                ExitStack() as locks,
             ):
                 require(records[-1] not in authority and authority[-1] not in records, authority_reason)
-                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(custody, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locks.enter_context(locked_slot_custody(directory, custody))
                 destination = record_path / f"{slot.replace(':', '')}.json"
+                admission_path = custody_path / destination.with_suffix(".admission.json").name
                 admission, args.scheduled_slots = load_slot_admission(
-                    custody_path / destination.with_suffix(".admission.json").name, custody, stamp,
-                    create=received is None,
+                    admission_path, custody, stamp, create=received is None,
                 )
                 if received is None:
+                    preflight = None
+                    if not slot_record_present(destination, directory, custody_path, custody):
+                        require(boottime_ns() >= admission.start_ns, "SLOT_NOT_DUE")
+                        # Other slots can proceed while this slot verifies its sealed inputs.
+                        locks.close()
+                        try:
+                            preflight = prepare_static_slot(args, admission)
+                        except (PlanError, ValueError, OSError, KeyError, IndexError, TypeError,
+                                AttributeError, RuntimeError) as error:
+                            preflight = error
+                        locks.enter_context(locked_slot_custody(directory, custody))
+                        current, args.scheduled_slots = load_slot_admission(admission_path, custody, stamp, create=False)
+                        require(current == admission, "SLOT_ADMISSION_UNVERIFIED")
                     record, reused, verified, verify_snapshot = write_slot_record(
-                        args, destination, directory, custody_path, custody, admission, run_id, history,
+                        args, destination, directory, custody_path, custody, admission, run_id, history, preflight,
                     )
                 else:
                     commit, verified = accept_slot_response(
