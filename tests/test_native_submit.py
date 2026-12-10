@@ -1349,6 +1349,125 @@ def test_stalled_hold_keeps_original_late_receipt_in_journal(handoff, tmp_path, 
     assert hold_done.wait(timeout=2)
 
 
+@pytest.mark.parametrize("failure", ["write-error", "timeout"])
+def test_verified_late_hold_does_not_claim_failed_journal_write(handoff, tmp_path, monkeypatch, failure):
+    monkeypatch.setattr(native_submit, "_SHUTDOWN_TIMEOUT_SECONDS", 0.1)
+    resume = Event()
+    journal_finished = Event()
+
+    class FailedLateJournal(FakeTransport):
+        def record_evidence(self, intent_id, evidence):
+            try:
+                if failure == "timeout":
+                    assert resume.wait(timeout=3)
+                raise OSError("synthetic intent journal readback unavailable")
+            finally:
+                journal_finished.set()
+
+        def dispatch(self, handoff, target, authorize, observe):
+            return NativeEventState.LATE_POSSIBLE
+
+    transport = FailedLateJournal()
+    transport.clock = FakeClock()
+    try:
+        outcome = dispatch_attempt(
+            handoff, target=TARGET, claim_intent=SyntheticIntentStore(tmp_path),
+            clock=transport.clock, transport=transport, read_admit_margin_ms=lambda: MARGIN_MS,
+        )
+        assert (outcome.state, outcome.reason) == ("UNKNOWN", "JOURNAL_UNRESOLVED")
+        assert outcome.hold_day is True and outcome.notify_master is True
+        assert outcome.events == () and transport.evidence == []
+        assert transport.day_state.notifications == [(SLOT.date(), handoff.intent_id, "LATE_POSSIBLE")]
+    finally:
+        resume.set()
+    assert journal_finished.wait(timeout=2)
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "stale", "journal", "late", "resolution"])
+def test_terminal_evidence_resolves_only_the_current_day_commit(handoff, tmp_path, fault):
+    clock = FakeClock()
+    store = SyntheticIntentStore(tmp_path)
+
+    class OnTimePair(FakeTransport):
+        resolved = False
+        resolution_calls = 0
+
+        def record_evidence(self, intent_id, evidence):
+            if fault == "journal" and evidence.state == "STUDIO_OBSERVED":
+                raise OSError("synthetic Studio journal readback unavailable")
+            super().record_evidence(intent_id, evidence)
+
+        def dispatch(self, handoff, target, authorize, observe):
+            assert super().dispatch(handoff, target, authorize, observe) is NativeEventState.PAIR
+            self.day_state.uncertain_days.add(SLOT.date())
+            self.release_id = self.evidence[-1][1].commit_id
+            self.observe = observe
+            for state in ("POST_HANDLER", "NETWORK_SUBMIT", "STUDIO_OBSERVED"):
+                if fault == "missing" and state == "STUDIO_OBSERVED":
+                    continue
+                clock.advance_to(clock.utc + timedelta(milliseconds=1))
+                commit_id = "0" * 32 if fault == "stale" and state == "STUDIO_OBSERVED" else self.release_id
+                receipt = NativeEventEvidence(
+                    "release", state, clock.utc, clock.monotonic,
+                    POST_FRAME, "synthetic-terminal-log", commit_id,
+                )
+                if fault == "journal" and state == "STUDIO_OBSERVED":
+                    with pytest.raises(ValueError, match="native event evidence readback uncertain"):
+                        observe(receipt)
+                else:
+                    observe(receipt)
+            return NativeEventState.PAIR
+
+        def resolve_day_commit(self, day, intent_id, release_commit_id, completion, can_resolve, deadline):
+            self.resolution_calls += 1
+            assert (day, intent_id, release_commit_id) == (SLOT.date(), handoff.intent_id, self.release_id)
+            assert {receipt.state for receipt in completion} == {"POST_HANDLER", "NETWORK_SUBMIT", "STUDIO_OBSERVED"}
+            assert all((intent_id, receipt) in self.evidence for receipt in completion)
+            if fault == "late":
+                clock.advance_to(CLOSE)
+                self.observe(NativeEventEvidence(
+                    "release", "STUDIO_OBSERVED", clock.utc, clock.monotonic,
+                    POST_FRAME, "synthetic-late-studio-log", release_commit_id,
+                ))
+            if not can_resolve() or fault == "resolution":
+                raise OSError("synthetic commit resolution unavailable")
+            self.day_state.uncertain_days.remove(day)
+            self.resolved = True
+
+    transport = OnTimePair()
+    transport.clock = clock
+    outcome = dispatch_attempt(
+        handoff, target=TARGET, claim_intent=store, clock=clock, transport=transport,
+        read_admit_margin_ms=lambda: MARGIN_MS,
+    )
+    assert outcome.state == "UNKNOWN" and outcome.replay is False
+    assert transport.resolution_calls == (1 if fault in {None, "late", "resolution"} else 0)
+    assert transport.resolved is (fault is None)
+    if fault is not None:
+        assert outcome.hold_day is True and outcome.notify_master is True
+        assert not FakeTransport(day_state=transport.day_state).day_is_open(SLOT.date())
+        if fault == "journal":
+            assert outcome.reason == "JOURNAL_UNRESOLVED"
+        elif fault == "late":
+            assert outcome.reason == "LATE_POSSIBLE"
+        elif fault == "resolution":
+            assert outcome.reason == "DAY_RESOLUTION_UNRESOLVED"
+        return
+
+    assert outcome.reason == "ON_TIME_COMPLETION_VERIFIED"
+    assert outcome.hold_day is False and outcome.notify_master is False
+    assert transport.day_state.notifications == []
+    assert transport.day_state.holds == {}
+    later_slot = "2031-01-01T13:00:00Z"
+    next_handoff = replace(
+        handoff, slot_utc=later_slot, deadline_utc="2031-01-01T13:02:00Z",
+        intent_id=derive_intent_id(handoff.account_binding_sha256, later_slot),
+    )
+    later = FakeTransport(day_state=transport.day_state)
+    assert invoke(next_handoff, store, FakeClock(parse_utc(later_slot)), later) == "UNKNOWN"
+    assert later.requests == [(next_handoff, TARGET)]
+
+
 def test_committed_pair_without_completion_holds_day(handoff, tmp_path):
     transport = FakeTransport()
     transport.clock = FakeClock()
