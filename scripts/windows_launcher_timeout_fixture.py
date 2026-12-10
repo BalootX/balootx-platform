@@ -279,37 +279,44 @@ class LauncherFixtureJob:
             if row["status"] != "budget-exceeded":
                 row["role"] = roles.get(row["pid"], "unexpected")
 
-    def stop(self, process, deadline, *, record_termination):
-        # The hosted job timeout bounds the Win32 cleanup calls. The caller saves the trace first.
-        outcome = {"method": "fixture_job", "errors": []}
+    def stop(self, process, deadline, *, outcome, checkpoint):
+        # The diagnostic step timeout bounds synchronous cleanup. Save each result before the next call.
+        outcome.update(method="fixture_job", errors=[])
+        checkpoint()
         try:
             if self._assigned:
                 # Both handles refer to the same job. Explicit termination works
                 # while both are open. The close backstop needs the last handle closed.
-                terminated = False
+                outcome["terminationSucceeded"] = False
                 try:
                     self._terminate(self._handle, 1)
-                    terminated = True
+                    outcome["terminationSucceeded"] = True
                 finally:
-                    record_termination(terminated)
+                    checkpoint()
             elif process.poll() is None:
                 # An assignment failure leaves only the launcher at the unopened stdin gate.
                 process.kill()
             outcome["rootExitCode"] = process.wait(timeout=max(0, deadline - monotonic()))
+            checkpoint()
             if self._assigned:
-                outcome["after"] = self._counts(self._handle)
-                while outcome["after"]["active"] and monotonic() < deadline:
-                    sleep(min(0.01, max(0, deadline - monotonic())))
+                while True:
                     outcome["after"] = self._counts(self._handle)
+                    checkpoint()
+                    remaining = deadline - monotonic()
+                    if not outcome["after"]["active"] or remaining <= 0:
+                        break
+                    sleep(min(0.01, remaining))
                 if outcome["after"]["active"]:
                     outcome["errors"].append("fixture_job_still_active")
+                    checkpoint()
         except (OSError, subprocess.TimeoutExpired) as error:
             outcome["errors"].append(f"fixture_job_cleanup:{type(error).__name__}")
+            checkpoint()
         try:
             process.stdin.close()
         except OSError as error:
             outcome["errors"].append(f"fixture_stdin_close:{type(error).__name__}")
-        return outcome
+            checkpoint()
 
 
 def _record_role(directory, role, *, spawned_pid=None):

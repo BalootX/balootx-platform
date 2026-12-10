@@ -348,9 +348,12 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
                 exit_timing = "exit_first_observed_after_deadline"
         observed["exitTiming"] = exit_timing
 
-        def record_termination(succeeded):
-            cleanup["terminationSucceeded"] = succeeded
-            write_parent()
+        def capture_cleanup_pipes():
+            with process.observation_lock:
+                observed["afterCleanupPipeEof"] = process.pipe_eof.copy()
+                observed["afterCleanupPipeErrors"] = process.pipe_errors.copy()
+            if any(ended is None for ended in observed["afterCleanupPipeEof"].values()):
+                cleanup["errors"].append("both_pipe_eofs_not_observed_after_cleanup")
 
         try:
             write_parent()
@@ -365,14 +368,16 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
                 if fixture:
                     cleanup["startedAt"] = monotonic()
                     cleanup_deadline = cleanup["startedAt"] + _FIXTURE_CLEANUP_SECONDS
-                    write_parent()
-                    cleanup.update(fixture.stop(process, cleanup_deadline, record_termination=record_termination))
+                    fixture.stop(process, cleanup_deadline, outcome=cleanup, checkpoint=write_parent)
                     for reader in (getattr(process, "stdout_thread", None), getattr(process, "stderr_thread", None)):
                         if reader is not None:
                             reader.join(max(0, cleanup_deadline - monotonic()))
                     cleanup["finishedAt"] = monotonic()
+                    capture_cleanup_pipes()
+                    write_parent()
                     if cleanup.get("snapshotStatus") == "completed":
                         fixture.label_member_roles(cleanup, trace_dir)
+                        write_parent()
                 elif failure is not None:
                     cleanup = _stop_traced_launcher(process)
                     observed["cleanup"] = cleanup
@@ -382,19 +387,14 @@ def _trace_launcher(args, env, trace_dir, *, fixture=None):
                     observed["launcherCreated"] = _launcher_created_at(process)
                 except OSError as error:
                     observed["launcherIdentityError"] = type(error).__name__
-                if failure is not None or fixture:
-                    if not fixture:
-                        write_parent()
-                        _clean_traced_descendants(
-                            process, trace_dir, observed["launcherCreated"], cleanup, write_parent,
-                        )
-                    with process.observation_lock:
-                        observed["afterCleanupPipeEof"] = process.pipe_eof.copy()
-                        observed["afterCleanupPipeErrors"] = process.pipe_errors.copy()
-                    if any(ended is None for ended in observed["afterCleanupPipeEof"].values()):
-                        cleanup["errors"].append("both_pipe_eofs_not_observed_after_cleanup")
-                    if failure is not None and cleanup["errors"]:
-                        failure.add_note("Diagnostic cleanup: " + ", ".join(cleanup["errors"]))
+                if failure is not None and not fixture:
+                    write_parent()
+                    _clean_traced_descendants(
+                        process, trace_dir, observed["launcherCreated"], cleanup, write_parent,
+                    )
+                    capture_cleanup_pipes()
+                if failure is not None and cleanup["errors"]:
+                    failure.add_note("Diagnostic cleanup: " + ", ".join(cleanup["errors"]))
             finally:
                 write_parent()
     return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
