@@ -3486,3 +3486,87 @@ def test_picker_excludes_day2_unviable_reserve_and_preserves_two_viable_mechanis
         gate, day2_live, [], candidates, set(captions), day2_slots, days[1], fallbacks
     )
     assert shadow.day_qa_blockers(combo2, policy2) == []
+
+
+def test_nightly_slot_receiver_contract(root, monkeypatch):
+    from jsonschema import Draft202012Validator
+
+    spec = json.loads((root / "scripts/nightly-slot-receiver.json").read_bytes())
+    schema = json.loads((root / "scripts/nightly-slot-receiver.schema.json").read_bytes())
+    Draft202012Validator.check_schema(schema)
+    Draft202012Validator(schema).validate(spec)
+
+    image = spec["image"]
+    assert image["archive"] == image["attestationSubject"]
+    mounts = {role: Path(mount["target"]) for role, mount in spec["mounts"].items()}
+    assert len(set(mounts.values())) == len(mounts)
+
+    schedule = spec["schedule"]
+    schedule_path = root / schedule["source"]
+    assert schedule_path.is_file(), "Scheduled-slot preparation from PR A is required"
+    assert schedule_path == shadow.TIMER_SCHEDULE
+    raw = schedule_path.read_bytes()
+    source = json.loads(raw)
+    day = datetime(2030, 1, 1, tzinfo=UTC)
+    utc_date = day.date().isoformat()
+    windows = {
+        schedule["slotKeyUtc"].format(utcDate=utc_date, **row): datetime.fromisoformat(
+            schedule["deadlineUtc"].format(utcDate=utc_date, **row)
+        )
+        for row in source["windows"]
+    }
+    assert len(windows) == schedule["slotsPerDay"]
+    assert schedule["timeZone"] == source["timeZone"]
+    assert shadow.scheduled_windows(day, raw)[0] == windows
+
+    slot = next(iter(windows))
+    assert schedule["deduplicationKey"].format(slotUtc=slot) == slot
+    evidence = {
+        "pick": "pick.json",
+        "shadowDay": "shadow",
+        "reference": "reference.json",
+        "ledger": "ledger.json",
+        "captionPool": "captions.json",
+        "gate": "gate.py",
+        "policy": "policy.md",
+        "locations": "locations.json",
+    }
+    values = {
+        **mounts, **evidence, "slotUtc": slot, "dayIndex": "1",
+        "shadowSealSha": "a" * 64, "referenceSha": "b" * 64, "locationsSha": "c" * 64,
+    }
+    command = spec["command"]
+    prefix = ["python", "-B", "-m", shadow.__name__]
+    shared = ["--output", "{records}", "--slot-authority", "{authority}"]
+    assert command["prepareArgv"][:4] == prefix
+    assert command["prepareArgv"][-4:] == shared
+    assert command["acceptArgv"] == [*prefix, "--accept-prepared", *shared]
+
+    def check_slot_args(args):
+        assert args.prepare_slot == slot and args.day_index == "1"
+        assert not args.extra_arguments and not args.override_deadline
+        assert args.output == mounts["records"] and args.slot_authority == mounts["authority"]
+        assert (args.shadow_seal_sha, args.reference_sha, args.locations_sha) == (
+            values["shadowSealSha"], values["referenceSha"], values["locationsSha"],
+        )
+        paths = (
+            args.pick, args.shadow_day, args.reference, args.ledger, args.caption_pool,
+            args.gate, args.policy, args.locations,
+        )
+        assert paths == tuple(mounts["inputs"] / path for path in evidence.values())
+        return 0
+
+    monkeypatch.setattr(shadow, "run_slot", check_slot_args)
+    argv = [prefix[-1], *(arg.format_map(values) for arg in command["prepareArgv"][4:])]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert shadow.main() == 0
+
+
+def test_nightly_slot_receiver_requires_pr_a_acceptance(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", [shadow.__name__, "--help"])
+    with pytest.raises(SystemExit) as exit_info:
+        shadow.main()
+    assert exit_info.value.code == 0
+    assert "--accept-prepared" in capsys.readouterr().out, (
+        "The receiving contract depends on PR A's acceptance parser"
+    )

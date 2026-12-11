@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "image": {
+    "sourceEvent": "push",
+    "sourceRef": "refs/heads/main",
+    "sourceRunConclusion": "success",
+    "signerWorkflow": ".github/workflows/ci.yml",
+    "artifactName": "dev-runtime-{sourceSha}-{runAttempt}",
+    "archive": "dev-runtime.tar.gz",
+    "attestationBundle": "dev-runtime.intoto.jsonl",
+    "attestationSubject": "dev-runtime.tar.gz",
+    "attestationIdentity": ["repository", "sourceEvent", "sourceRef", "sourceSha", "signerWorkflow", "signerSha", "runId", "runAttempt"],
+    "imageTag": "balootx-dev:{sourceSha}",
+    "archiveConfig": "manifest.json[].Config",
+    "localImageId": "sha256:{archiveConfigSha256}",
+    "pullPolicy": "never"
+  },
+  "command": {
+    "workingDirectory": "/app",
+    "prepareArgv": [
+      "python", "-B", "-m", "scripts.build_nightly_shadow_day",
+      "--prepare-slot", "{slotUtc}",
+      "--day-index", "{dayIndex}",
+      "--pick", "{inputs}/{pick}",
+      "--shadow-day", "{inputs}/{shadowDay}",
+      "--shadow-seal-sha", "{shadowSealSha}",
+      "--reference", "{inputs}/{reference}",
+      "--reference-sha", "{referenceSha}",
+      "--ledger", "{inputs}/{ledger}",
+      "--caption-pool", "{inputs}/{captionPool}",
+      "--gate", "{inputs}/{gate}",
+      "--policy", "{inputs}/{policy}",
+      "--locations", "{inputs}/{locations}",
+      "--locations-sha", "{locationsSha}",
+      "--output", "{records}",
+      "--slot-authority", "{authority}"
+    ],
+    "acceptArgv": [
+      "python", "-B", "-m", "scripts.build_nightly_shadow_day",
+      "--accept-prepared", "--output", "{records}", "--slot-authority", "{authority}"
+    ],
+    "acceptStdin": "prepare.stdout",
+    "acceptInputMode": "verbatim",
+    "acceptanceRequired": true
+  },
+  "schedule": {
+    "source": "scripts/nightly-shadow-schedule.json",
+    "timeZone": "UTC",
+    "slotsPerDay": 4,
+    "slotKeyUtc": "{utcDate}T{start}:00Z",
+    "deadlineUtc": "{utcDate}T{deadline}:00Z",
+    "deadlineExclusive": true,
+    "deduplicationKey": "{slotUtc}"
+  },
+  "mounts": {
+    "inputs": {"target": "/run/slot-inputs", "access": "ro", "owner": "input-custodian"},
+    "records": {"target": "/var/lib/slot-records", "access": "rw", "owner": "service", "mode": "0700", "persistent": true},
+    "authority": {"target": "/var/lib/slot-authority", "access": "rw", "owner": "service", "mode": "0700", "persistent": true}
+  }
+}

@@ -51,6 +51,10 @@
     "scripts/verify_remotion_plugin_parity.py"
   ],
   "classes": {
+    "hosts-holding-real-data": [
+      "scripts/nightly-slot-receiver.json",
+      "scripts/nightly-slot-receiver.schema.json"
+    ],
     "production": [
       "Dockerfile",
       ".dockerignore",
