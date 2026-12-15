@@ -12,8 +12,9 @@ const selectors = {
   broadcastHud: ".broadcast-hud",
 };
 
-function visibleBounds(element: Element, root: Element) {
-  const rects = [element, ...Array.from(element.querySelectorAll("*"))].filter(node => {
+export function visibleBounds(element: Element, root: Element, includeDescendants = true) {
+  const nodes = includeDescendants ? [element, ...Array.from(element.querySelectorAll("*"))] : [element];
+  const rects = nodes.filter(node => {
     const visibility = getComputedStyle(node).visibility;
     if (visibility === "hidden" || visibility === "collapse") return false;
     for (let ancestor: Element | null = node; ancestor; ancestor = ancestor.parentElement) {

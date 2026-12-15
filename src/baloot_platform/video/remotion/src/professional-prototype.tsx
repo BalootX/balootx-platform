@@ -264,9 +264,9 @@ const MajlisFloor: React.FC = () => (
   </>
 );
 
-// Rug x 150-930, y 540-1230: fringe, triangle band, stripes, lattice field, vignette.
+// Rug artwork fits the space between the north seat and viewer controls.
 const MajlisRug: React.FC = () => (
-  <svg className="rug" width="780" height="690" viewBox="0 0 780 690" aria-hidden="true">
+  <svg className="rug" viewBox="0 0 780 690" preserveAspectRatio="none" aria-hidden="true">
     <rect x="24" y="0" width="732" height="22" fill="url(#mj-fringe)" /><rect x="24" y="668" width="732" height="22" fill="url(#mj-fringe)" />
     <rect x="0" y="20" width="780" height="650" rx="6" style={fill("ink")} />
     <rect x="10" y="30" width="760" height="630" style={fill("cream")} />
@@ -311,7 +311,8 @@ const SeatDock: React.FC<{
   count: number;
   active: boolean;
   name: string;
-}> = ({actualSeat, seat, count, active, name}) => (
+  children?: React.ReactNode;
+}> = ({actualSeat, seat, count, active, name, children}) => (
   <section
     className={`seat-dock dock-${seat} ${active ? "is-active" : ""}`}
     data-seat={actualSeat}
@@ -319,7 +320,10 @@ const SeatDock: React.FC<{
     data-card-back-count={Math.min(6, Math.max(0, count))}
   >
     <BackStack count={count} seat={seat} />
-    <div className={`seat-row row-${seat}`}><SeatPill count={count} name={name} active={active} /></div>
+    <div className={`seat-row row-${seat}`}>
+      <SeatPill count={count} name={name} active={active} />
+      {children}
+    </div>
   </section>
 );
 
@@ -360,23 +364,19 @@ const CupIcon: React.FC = () => (
   <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><path d="M6 9 H24 L21 24 H9Z" style={fill("escalation_red")} /><rect x="6" y="8" width="18" height="3" style={fill("team_us")} /></svg>
 );
 
-const destinationTransform: Record<Seat, string> = {
-  north: "translate(-50%, -92%) rotate(-2deg)",
-  west: "translate(-119%, -49%) rotate(-7deg)",
-  east: "translate(19%, -49%) rotate(7deg)",
-  south: "translate(-50%, -7%) rotate(1deg)",
+// Coordinates are percentages of the card, followed by its rotation in degrees.
+const playedCardPosition: Record<Seat, [number, number, number]> = {
+  north: [-50, -82, -2],
+  west: [-119, -49, -7],
+  east: [19, -49, 7],
+  south: [-50, -9, 1],
 };
+// Preserve the rug inset and the clearance from the seat lanes throughout entry.
 const entryOffset: Record<Seat, [number, number]> = {
-  north: [0, -430],
-  west: [-440, 0],
-  east: [440, 0],
-  south: [0, 560],
-};
-const collectionOffset: Record<Seat, [number, number]> = {
-  north: [0, -650],
-  west: [-650, 0],
-  east: [650, 0],
-  south: [0, 720],
+  north: [0, -54],
+  west: [-40, 0],
+  east: [40, 0],
+  south: [0, 52],
 };
 
 export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionFrame: number}> = ({
@@ -735,6 +735,8 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
     ? trickCollectionProgress(lastPlayAge, playbackTiming)
     : 0;
   const collectionEase = Easing.bezier(0.4, 0, 0.2, 1)(collectionProgress);
+  const collectionTravel = reducedMotion ? 0 : collectionEase;
+  const collectionTarget = winner ? playedCardPosition[visualOfActual(winner)] : null;
   const tableOpacity = collectionOpacity(collectionProgress);
   const showProjects = Boolean(layout.show_projects ?? true);
   const projectAnnouncementTrick = Number(layout.project_announcement_trick ?? 1);
@@ -781,7 +783,14 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
 
   const majlis = asRecord(bundle.presentation.majlis);
   const palette = asRecord(majlis.palette);
-  const paletteStyle = majlisPaletteStyle(palette);
+  const safe = asRecord(bundle.presentation.safe_areas);
+  const compositionStyle: React.CSSProperties = {
+    ...majlisPaletteStyle(palette),
+    ...Object.fromEntries(Object.entries({top: safe.top_px, right: safe.right_px, bottom: safe.bottom_px, left: safe.left_px})
+      .filter(([, inset]) => typeof inset === "number")
+      .map(([edge, inset]) => [`--safe-${edge}`, `${inset}px`])),
+    ...({"--canvas-width": `${bundle.render.width}px`} as React.CSSProperties),
+  };
   const hudStyle = governedChoice(majlis.hud, ["plaque", "slim", "cushions"] as const, "hud");
   const idBox = governedChoice(majlis.id_box, ["qr", "number"] as const, "id_box");
   // Publishable research notice: the design's red header band and a red code box, without audit marks.
@@ -872,41 +881,73 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
     const visual = visualOfActual(seat);
     return {visual, node: <CallBubble key={`setup-${seat}`} seat={visual} kind={kind} placement="setup" opacity={fade(call.current ? currentActionAge : fadeInFrames, setupRemaining)}>{body}</CallBubble>};
   });
-  const playCallouts: Placed[] = projects.flatMap((project, index) => {
-    const visual = visualOfActual(project.owner);
-    const key = `${project.owner}-${project.kind}-${index}`;
-    const announcementAge = frame - projectTurnStart(project, projectAnnouncementTrick);
-    const revealAge = frame - projectTurnStart(project, projectRevealTrick);
-    const cards = asCards(project.cards);
-    const placed: Placed[] = [];
-    if (showProjectAnnouncement(project)) placed.push({visual, node: (
-      <CallBubble key={`call-${key}`} seat={visual} kind="proj" placement="play" opacity={fade(announcementAge, announcementFrames - announcementAge)}>
-        <small>{localized("video.project.call_label")}</small><b>{projectLabel(project)}</b>
-      </CallBubble>
-    )});
-    if (showProjectReveal(project)) placed.push({visual, node: (
-      <div key={`tray-${key}`} className={`ptray tray-at-${visual} ${cards.length > 3 ? "is-dense" : ""}`} style={{opacity: fade(revealAge, projectRevealFrames - revealAge)}}>
-        <span className="ptray-label"><small>{localized("video.project.call_label")}</small><b>{projectLabel(project)}</b></span>
-        <span className="ptray-cards">{cards.map((card) => <Card key={card.id} size="small" card={card} className="tray-card" />)}</span>
-      </div>
-    )});
-    if (showProjectBadge(project)) placed.push({visual, node: (
-      <div key={`badge-${key}`} className={`project-badge tray-at-${visual}`}>
-        <span>{projectLabel(project)}</span>
-        <b className={cards[0] && redSuit(cards[0].suit) ? "red" : undefined}>{cards[0] ? suitSymbol[cards[0].suit] : ""}</b>
-      </div>
-    )});
-    return placed;
-  });
+  const playCalls: Placed[] = [];
+  const playProjects: Placed[] = [];
+  for (const owner of seatRing) {
+    const visual = visualOfActual(owner);
+    const owned = projects.filter(project => project.owner === owner);
+    const announcements = owned.filter(showProjectAnnouncement);
+    const reveals = owned.filter(showProjectReveal).map(project => ({project, cards: asCards(project.cards)}));
+    if (announcements.length) {
+      const age = frame - projectTurnStart(announcements[0], projectAnnouncementTrick);
+      playCalls.push({visual, node: (
+        <CallBubble key={`call-${owner}`} seat={visual} kind="proj" placement="play" opacity={fade(age, announcementFrames - age)}>
+          <small>{localized("video.project.call_label")}</small>
+          {announcements.length === 1 ? <b>{projectLabel(announcements[0])}</b> :
+            <span className="project-call-labels">{announcements.map((project, index) => <b key={index}>{projectLabel(project)}</b>)}</span>}
+        </CallBubble>
+      )});
+    }
+    if (reveals.length) {
+      const age = frame - projectTurnStart(reveals[0].project, projectRevealTrick);
+      const cardCount = reveals.reduce((total, {cards}) => total + cards.length, 0);
+      playProjects.push({visual, node: (
+        <div key={`tray-${owner}`} className={`ptray tray-at-${visual}`} aria-label={localized("video.project.call_label")}
+          style={{opacity: fade(age, projectRevealFrames - age), "--tray-cards": cardCount, "--tray-groups": reveals.length} as React.CSSProperties}>
+          {reveals.map(({project, cards}) => (
+            <div key={cards.map(card => card.id).join("-")} className="ptray-group"
+              style={{"--tray-steps": cards.length - 1} as React.CSSProperties}>
+              <span className="ptray-label"><b>{projectLabel(project)}</b></span>
+              <span className="ptray-cards">{cards.map(card => <Card key={card.id} size="small" card={card} className="tray-card" />)}</span>
+            </div>
+          ))}
+        </div>
+      )});
+    }
+    for (const [index, project] of owned.entries()) {
+      if (!showProjectBadge(project)) continue;
+      const cards = asCards(project.cards);
+      playProjects.push({visual, node: (
+        <div key={`badge-${owner}-${index}`} className={`project-badge tray-at-${visual}`}>
+          <span>{projectLabel(project)}</span>
+          <b className={cards[0] && redSuit(cards[0].suit) ? "red" : undefined}>{cards[0] ? suitSymbol[cards[0].suit] : ""}</b>
+        </div>
+      )});
+    }
+  }
   if (showBaloot && lastTablePlay) {
     const visual = visualOfActual(lastTablePlay.seat);
-    playCallouts.push({visual, node: (
+    playCalls.push({visual, node: (
       <CallBubble key="baloot" seat={visual} kind="baloot" placement="play" opacity={fade(lastPlayAge, balootFrames - lastPlayAge)}>
         <b>{localized("video.call.baloot")}</b>
         <span className="minis"><Card size="small" card={{rank: "king", suit: balootSuit}} className="pcard" /><Card size="small" card={{rank: "queen", suit: balootSuit}} className="pcard" /></span>
       </CallBubble>
     )});
   }
+  const callsFor = (seat: Seat): React.ReactNode => {
+    const calls = playCalls.filter(({visual}) => visual === seat);
+    return calls.length > 0 && <div className={`replay-call-stack replay-calls-${seat}`} dir="rtl">
+      {calls.map(({node}) => node)}
+    </div>;
+  };
+  const projectsFor = (seat: Seat): React.ReactNode => {
+    const projects = playProjects.filter(({visual}) => visual === seat);
+    return projects.length > 0 && <div className="replay-project-stack" dir="rtl">
+      {projects.map(({node}) => node)}
+    </div>;
+  };
+  const southCalls = callsFor("south");
+  const southProjects = projectsFor("south");
   const tagsFor = (visualSeat: Seat): React.ReactNode => {
     const actualSeat = actualAtVisual(visualSeat);
     return <SeatTags seat={visualSeat} dealer={dealer === actualSeat} buyer={buyer === actualSeat} dealerLabel={localized("video.role.dealer")} buyerText={`${localized("video.role.buyer")} · ${bidType}`} purchaseLabel={purchaseLabel} purchaseCard={purchaseCard} />;
@@ -950,7 +991,7 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
   ) : null;
 
   return (
-    <AbsoluteFill className={`canvas majlis ${rewinding || activeTimelineSegment?.stage === "rewind" ? "is-rewinding" : ""}`} dir="rtl" style={paletteStyle}>
+    <AbsoluteFill className={`canvas majlis${researchNotice ? " has-research-notice" : ""}${rewinding || activeTimelineSegment?.stage === "rewind" ? " is-rewinding" : ""}`} dir="rtl" style={compositionStyle}>
       <style>{`
         @font-face{font-family:NotoSansArabic;src:url('${staticFile("fonts/NotoSansArabic-Regular.ttf")}')}
         @font-face{font-family:NotoSansArabic;src:url('${staticFile("fonts/NotoSansArabic-Bold.ttf")}');font-weight:700}
@@ -1007,14 +1048,16 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
 
       {(["north", "west", "east"] as const).map((visualSeat) => {
         const actualSeat = actualAtVisual(visualSeat);
-        return <SeatDock key={visualSeat} actualSeat={actualSeat} seat={visualSeat} count={counts[actualSeat]} active={!showOutcome && currentPlayer === actualSeat} name={playerNames[actualSeat]} />;
+        return <SeatDock key={visualSeat} actualSeat={actualSeat} seat={visualSeat} count={counts[actualSeat]} active={!showOutcome && currentPlayer === actualSeat} name={playerNames[actualSeat]}>
+          {visualSeat !== "north" ? tagsFor(visualSeat) : null}
+          {visualSeat !== "north" ? projectsFor(visualSeat) : null}
+        </SeatDock>;
       })}
-      {(["west", "east"] as const).map((visualSeat) => <React.Fragment key={visualSeat}>{tagsFor(visualSeat)}</React.Fragment>)}
 
       <main className="play-table">
         {capturePlaybackDom ? <PlaybackDomArtifact frame={frame} /> : null}
         <MajlisRug />
-        {auditMedia ? <svg className="watermark" width="616" height="486" aria-hidden="true"><rect width="616" height="486" fill="url(#mj-wm)" /></svg> : null}
+        {auditMedia ? <svg className="watermark" aria-hidden="true"><rect width="100%" height="100%" fill="url(#mj-wm)" /></svg> : null}
         {biddingOpen ? <div className="setup-deck" aria-hidden="true">
           {[0, 1, 2].map((index) => (
             <svg key={index} className="deck" width="140" height="196" viewBox="0 0 84 118" style={{left: 246 + index * 4, top: 256 - index * 4}}><use href="#mj-cb" /></svg>
@@ -1026,6 +1069,7 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
           data-completed-play-count={completedPlayCount}
           data-current-trick-count={currentTrickCount}
           data-table-play-count={plays.length}
+          data-play-progress={capturePlaybackDom ? playProgress : undefined}
           data-collection-progress={collectionProgress}
           data-table-opacity={tableOpacity}
           data-visible-table-card-ids={JSON.stringify(tableOpacity > 0 ? plays.map(play => play.card.id) : [])}
@@ -1035,14 +1079,16 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
           {plays.map((play, index) => {
             const entering = isFlagship && index === plays.length - 1 && playProgress < 1;
             const visualSeat = visualOfActual(play.seat);
-            const offset = entryOffset[visualSeat];
-            const collected = collectionOffset[visualOfActual(winner ?? play.seat)];
-            const baseTransform = entering
-              ? `${destinationTransform[visualSeat]} translate(${offset[0] * (1 - playProgress)}px, ${offset[1] * (1 - playProgress)}px) scale(${0.82 + 0.18 * playProgress})`
-              : destinationTransform[visualSeat];
-            const transform = collectionProgress > 0
-              ? `${baseTransform} translate(${reducedMotion ? 0 : collected[0] * collectionEase}px, ${reducedMotion ? 0 : collected[1] * collectionEase}px) scale(${1 - 0.24 * collectionEase})`
-              : baseTransform;
+            const [x, y, angle] = playedCardPosition[visualSeat];
+            const [winnerX, winnerY] = collectionTarget ?? playedCardPosition[visualSeat];
+            const [entryX, entryY] = entryOffset[visualSeat];
+            // Gather into the winner's spot on the rug so cards never sweep through a seat lane.
+            const tableTransform = `translate(${x + (winnerX - x) * collectionTravel}%, ${y + (winnerY - y) * collectionTravel}%) rotate(${angle}deg)`;
+            const flightTransform = entering
+              ? ` translate(${entryX * (1 - playProgress)}px, ${entryY * (1 - playProgress)}px) scale(${0.82 + 0.18 * playProgress})`
+              : "";
+            const shrinkTransform = collectionProgress > 0 ? ` scale(${1 - 0.24 * collectionEase})` : "";
+            const transform = `${tableTransform}${flightTransform}${shrinkTransform}`;
             const winning = winner === play.seat && completedPlayCount % 4 === 0 && collectionProgress < 0.12;
             const answer = replaysFromDeal && ["hold", "continuation"].includes(String(activeTimelineSegment?.stage)) && play.card.id === recommended?.id;
             return <Card key={`${play.seat}-${play.card.id}`} card={play.card} className={`played ${winning ? "is-trick-winner" : ""}${answer ? " is-answer" : ""}`} style={{zIndex: index + 1, transform, opacity: tableOpacity}} />;
@@ -1061,12 +1107,19 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
       {setupAction ? <section className="call-layer" data-setup-action-index={setupActionIndex} data-setup-action-kind={String(setupAction.kind)} data-setup-actor={String(setupAction.seat)}>
         {setupCalls.filter((item) => item.visual !== "north").map((item) => item.node)}
       </section> : null}
-      {playCallouts.filter((item) => item.visual !== "north").map((item) => item.node)}
+      {(["north", "west", "east"] as const).map(seat => <React.Fragment key={seat}>{callsFor(seat)}</React.Fragment>)}
+      {southCalls || southProjects ? <div className="south-callouts" dir="ltr">
+        {southCalls}
+        {southProjects}
+      </div> : null}
 
       <div className="seat-lane lane-north" dir="ltr">
         <div className="lane-side lane-start" dir="rtl">{tagsFor("north")}</div>
         <div className="lane-spacer" aria-hidden="true"><SeatPill count={counts[northActual]} name={playerNames[northActual]} active={false} /></div>
-        <div className="lane-side lane-end" dir="rtl">{[...setupCalls, ...playCallouts].filter((item) => item.visual === "north").map((item) => item.node)}</div>
+        <div className="lane-side lane-end" dir="rtl">
+          {setupCalls.filter((item) => item.visual === "north").map((item) => item.node)}
+          {projectsFor("north")}
+        </div>
       </div>
       <div className={`seat-lane lane-south${southLaneState}`} dir="ltr">
         <div className="lane-side lane-start" dir="rtl">{tagsFor("south")}</div>
@@ -1125,10 +1178,10 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
           if (!isFlagship && frame > 0 && index === 0) return null;
           const middle = (hand.length - 1) / 2;
           const offset = index - middle;
-          const spacing = Math.min(102, 720 / Math.max(1, hand.length - 1));
+          const spacing = `calc(${offset} * min(102px, var(--hand-fan-span) / ${Math.max(1, hand.length - 1)}))`;
           const isRecommended = isActorChallenge && recommended?.id === card.id && showReveal;
           return <Card key={card.id} card={card} className={isRecommended ? "is-recommended" : ""} style={{
-            transform: `translateX(${offset * spacing}px) rotate(${offset * 1.8}deg) translateY(${isRecommended ? -34 : Math.abs(offset) * 4}px)`,
+            transform: `translateX(${spacing}) rotate(${offset * 1.8}deg) translateY(${isRecommended ? -34 : Math.abs(offset) * 4}px)`,
             zIndex: index + 1,
           }} />;
         })}
