@@ -1865,7 +1865,7 @@ def test_nightly_renderer_binds_the_finisher_receipt(
         "audioFinishing": audio, "mediaProbe": {"audio": audio["loudness"]["audioStream"]},
         "qrValidation": {"passed": True}, "playbackEvidence": [],
     })
-    bundle = SimpleNamespace(bundle_sha256="synthetic")
+    bundle = SimpleNamespace(bundle_sha256="synthetic", value={"bundleSha256": "synthetic"})
     renderer = SimpleNamespace(execute=lambda *_args, **_kwargs: SimpleNamespace(video=video, manifest=manifest))
     monkeypatch.setattr(nightly.notice, "_release_layout", lambda *_args: ({"videoSha256": digest}, []))
     def decode(command, **_kwargs):
