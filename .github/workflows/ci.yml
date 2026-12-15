@@ -1232,6 +1232,36 @@ jobs:
           node tests/hook-layout.integration.mjs ../../../../outputs/professional-video-prototypes/render-bundle-decision.json "$HOOK_FRAMES_DIR"
         env:
           HOOK_FRAMES_DIR: ${{ runner.temp }}/notice-on-hook-frames
+          BALOOT_HOOK_LAYOUT_EVIDENCE_DIR: ${{ runner.temp }}/media-stage-logs/hook-layout
+      - name: Check layout table cutover and rollback
+        if: matrix.shard == 'decision' && github.event_name == 'pull_request'
+        working-directory: .
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          layout=src/baloot_platform/video/remotion/scripts
+          if ! git cat-file -e "${BASE_SHA}^{commit}"; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          fi
+          if git diff --quiet "$BASE_SHA" HEAD -- "$layout/approved-layout-adjacencies.json" "$layout/approved-layout-pin.json"; then
+            exit 0
+          fi
+          export BALOOT_LAYOUT_BASE_DIR="$RUNNER_TEMP/layout-base"
+          mkdir "$BALOOT_LAYOUT_BASE_DIR"
+          for file in approved-layout-adjacencies.json approved-layout-pin.json; do
+            git show "$BASE_SHA:$layout/$file" > "$BALOOT_LAYOUT_BASE_DIR/$file"
+          done
+          evidence="$RUNNER_TEMP/media-stage-logs"
+          printf 'base=%s\nbaseTree=%s\nhead=%s\ncheckout=%s\ncheckoutTree=%s\n' \
+            "$BASE_SHA" "$(git rev-parse "${BASE_SHA}^{tree}")" "$HEAD_SHA" \
+            "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" > "$evidence/layout-cutover.log"
+          python -m pytest -vv -rP -o junit_logging=system-out \
+            --junitxml="$evidence/layout-cutover.xml" \
+            tests/test_research_notice.py::test_release_layout_cutover_and_rollback \
+            2>&1 | tee -a "$evidence/layout-cutover.log"
       - name: Render the governed media shard
         id: render-shard
         working-directory: .
