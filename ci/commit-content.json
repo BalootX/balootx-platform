@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "rules": [
+    {
+      "class": "private-path",
+      "surface": "path",
+      "pattern": "(?:^|/)(?:\\.env(?:\\.(?!(?:example|sample|template)\\Z)[^/]+)?|id_(?:rsa|ed25519)|[^/]+\\.(?:p12|pfx))\\Z"
+    },
+    {
+      "class": "credential",
+      "surface": "text",
+      "pattern": "-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|\\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{82}|AKIA[A-Z0-9]{16})\\b"
+    }
+  ],
+  "deniedBlobSha256": []
+}

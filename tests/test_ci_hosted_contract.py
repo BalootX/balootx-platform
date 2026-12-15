@@ -1,18 +1,22 @@
 """Hosted workflow policy and its fail-closed producer contract."""
 import ast
+from contextlib import contextmanager
 from hashlib import sha256
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
+from io import BytesIO
 from ipaddress import IPv4Address, IPv6Address
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tomllib
 from types import SimpleNamespace
 from xml.etree import ElementTree
+from zipfile import ZipFile
 
 import pytest
 import yaml
@@ -453,6 +457,8 @@ SCREEN_IDENTITY = f"{SCREEN_NAME} <{SCREEN_ADDRESS}>"
 OTHER_ADDRESS = f"unlisted@{SCREEN_DOMAIN}"
 DEPENDABOT_NAME = "dependabot[bot]"
 SCREEN_OPENER_ID = 10001
+SCREEN_BINARY = b"\0fixture-confidential\xff"
+SCREEN_CREDENTIAL = "-----BEGIN " + "PRIVATE KEY-----"
 
 
 @pytest.fixture
@@ -485,13 +491,25 @@ def screen_history(tmp_path, monkeypatch, root, commit_identity_policy):
     policy.write_text(json.dumps({
         "schemaVersion": 1, "pullRequestOpenerIds": [SCREEN_OPENER_ID], "identities": [row, *provider_rows],
     }), encoding="utf-8")
+    content_policy = tmp_path / commit_screen.CONTENT_POLICY_PATH
+    content = json.loads((root / commit_screen.CONTENT_POLICY_PATH).read_bytes())
+    content["deniedBlobSha256"] = [sha256(SCREEN_BINARY).hexdigest()]
+    content_policy.write_text(json.dumps(content), encoding="utf-8")
+    content_schema = tmp_path / commit_screen.CONTENT_SCHEMA_PATH
+    content_schema.write_bytes((root / commit_screen.CONTENT_SCHEMA_PATH).read_bytes())
     git("add", ".")
     base = commit("Install identity policy")
     git("update-ref", "refs/remotes/origin/main", base)
     git("switch", "-qc", "topic")
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(commit_screen, "git", git)
+    live_pr = {}
+    fetch_pr = commit_screen.github_pull_request
+    monkeypatch.setenv("GITHUB_REPOSITORY", "fixture-org/fixture-repo")
+    monkeypatch.setattr(commit_screen, "github_pull_request", lambda repo, number: live_pr)
     return SimpleNamespace(git=git, commit=commit, base=base, legacy=legacy, policy=policy, schema=schema, row=row,
-                           provider_addresses=provider_addresses)
+                           provider_addresses=provider_addresses, live_pr=live_pr, fetch_pr=fetch_pr,
+                           content_policy=content_policy, content_schema=content_schema)
 
 
 def screen_push(before, head, *, branch="topic", commits=(), forced=False):
@@ -508,10 +526,13 @@ def screen_pull_request(history, head, opener):
     history.git("switch", "-q", "main")
     history.git("merge", "--no-ff", "topic", "-m", "PR merge checkout")
     candidate = history.git("rev-parse", "HEAD").decode("ascii").strip()
-    pr = {"base": {"sha": history.base}, "head": {"sha": head}}
+    pr = {"base": {"ref": "main", "sha": history.base,
+                   "repo": {"full_name": "fixture-org/fixture-repo", "default_branch": "main"}}, "head": {"sha": head},
+          "title": "Original title", "body": "Original body"}
+    history.live_pr.update({**pr, "number": 17, "state": "open", "title": "Live title", "body": None})
     if opener is not None:
         pr["user"] = opener
-    return candidate, {"pull_request": pr}
+    return candidate, {"number": 17, "pull_request": pr}
 
 
 @pytest.mark.parametrize(("message", "overrides", "field"), [
@@ -832,23 +853,527 @@ def test_commit_screen_requires_a_valid_base_policy(screen_history):
 
 
 
+@pytest.mark.parametrize("event_name", ["push", "pull_request"])
+@pytest.mark.parametrize(("surface", "match_class"), [
+    ("path", "private-path"), ("added-text", "credential"), ("binary-name", "private-path"),
+    ("binary-hash", "blob-hash"),
+])
+@pytest.mark.parametrize("denied", [False, True])
+def test_content_screen_checks_changed_files(screen_history, tmp_path, capsys, event_name, surface, match_class, denied):
+    history = screen_history
+    marker_path = ".env" if surface == "path" else "fixture.p12"
+    path = marker_path if denied and surface in {"path", "binary-name"} else "fixture.dat"
+    payload = b"Clean fixture\n"
+    if surface == "binary-name":
+        payload = b"\0Clean binary fixture"
+    elif surface == "binary-hash":
+        payload = SCREEN_BINARY if denied else b"\0Clean binary fixture"
+    elif surface == "added-text":
+        # The leading plus is file content, and this line has no final newline.
+        (tmp_path / path).write_bytes(payload)
+        history.git("add", "--", path)
+        history.commit("Add clean fixture")
+        payload += b"+" + (SCREEN_CREDENTIAL.encode() if denied else b"Clean addition")
+
+    (tmp_path / path).write_bytes(payload)
+    history.git("add", "-f", "--", path)
+    head = history.commit("Update fixture")
+    if event_name == "pull_request":
+        candidate, event = screen_pull_request(history, head, {"id": SCREEN_OPENER_ID, "type": "Bot"})
+    else:
+        candidate, event = head, screen_push(history.base, head)
+    if denied:
+        with pytest.raises(commit_screen.ScreenError, match=rf"\b{match_class}=[1-9][0-9]*") as error:
+            commit_screen.screen(event_name, event, candidate)
+        captured = capsys.readouterr()
+        diagnostic = str(error.value) + captured.out + captured.err
+        assert SCREEN_CREDENTIAL not in diagnostic
+        assert marker_path not in diagnostic
+        assert sha256(SCREEN_BINARY).hexdigest() not in diagnostic
+    else:
+        commit_screen.screen(event_name, event, candidate)
+        assert "zero content matches" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("field", ["title", "body"])
+@pytest.mark.parametrize("denied", [False, True])
+def test_content_screen_uses_live_pr_text(screen_history, capsys, field, denied):
+    history = screen_history
+    head = history.commit("Clean change")
+    candidate, event = screen_pull_request(history, head, {"id": SCREEN_OPENER_ID, "type": "Bot"})
+    event["pull_request"][field] = "Original text" if denied else SCREEN_CREDENTIAL
+    history.live_pr[field] = SCREEN_CREDENTIAL if denied else "Clean live text"
+    if denied:
+        with pytest.raises(commit_screen.ScreenError, match="credential=1") as error:
+            commit_screen.screen("pull_request", event, candidate)
+        captured = capsys.readouterr()
+        assert SCREEN_CREDENTIAL not in str(error.value) + captured.out + captured.err
+    else:
+        commit_screen.screen("pull_request", event, candidate)
+        assert "zero content matches" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("problem", ["api-error", "non-json", "missing-body", "stale-head", "wrong-base", "closed"])
+def test_content_screen_refuses_unverified_pr_text(screen_history, monkeypatch, problem):
+    history = screen_history
+    head = history.commit("Clean change")
+    candidate, event = screen_pull_request(history, head, {"id": SCREEN_OPENER_ID, "type": "Bot"})
+    if problem in {"api-error", "non-json"}:
+        run = subprocess.run
+
+        def broken_api(args, **kwargs):
+            if args[0] == "gh":
+                assert args == ["gh", "api", "repos/fixture-org/fixture-repo/pulls/17"]
+                if problem == "api-error":
+                    raise subprocess.CalledProcessError(1, args, stderr=SCREEN_CREDENTIAL.encode())
+                return SimpleNamespace(stdout=b"{")
+            return run(args, **kwargs)
+
+        monkeypatch.setattr(commit_screen, "github_pull_request", history.fetch_pr)
+        monkeypatch.setattr(commit_screen.subprocess, "run", broken_api)
+    elif problem == "missing-body":
+        history.live_pr.pop("body")
+    elif problem == "stale-head":
+        history.live_pr["head"] = {"sha": history.base}
+    elif problem == "wrong-base":
+        history.live_pr["base"] = {"sha": history.base, "ref": "other"}
+    else:
+        history.live_pr["state"] = "closed"
+    with pytest.raises(commit_screen.ScreenError, match="did not return live pull request text") as error:
+        commit_screen.screen("pull_request", event, candidate)
+    assert SCREEN_CREDENTIAL not in str(error.value)
+
+
+@pytest.mark.parametrize("git_command", ["diff-tree", "diff"])
+def test_content_screen_refuses_truncated_diffs(screen_history, tmp_path, monkeypatch, git_command):
+    history = screen_history
+    path = tmp_path / "fixture.txt"
+    path.write_text("First line\n", encoding="utf-8")
+    history.git("add", path.name)
+    before = history.commit("Add fixture")
+    path.write_text("First line\nSecond line\n", encoding="utf-8")
+    history.git("add", path.name)
+    head = history.commit("Change fixture")
+
+    def truncated(*args):
+        result = history.git(*args)
+        if args[0] == git_command == "diff-tree":
+            return result[:-1]
+        if args[0] == git_command == "diff":
+            patch = Path(next(arg.removeprefix("--output=") for arg in args if arg.startswith("--output=")))
+            patch.write_bytes(patch.read_bytes().rsplit(b"\n", 2)[0] + b"\n")
+        return result
+
+    monkeypatch.setattr(commit_screen, "git", truncated)
+    with pytest.raises(commit_screen.ScreenError, match="complete .*diff"):
+        commit_screen.screen("push", screen_push(before, head), head)
+
+
+@pytest.mark.parametrize("filename", ["content_policy", "content_schema"])
+def test_content_screen_requires_both_trusted_base_files(screen_history, filename):
+    history = screen_history
+    path = getattr(history, filename)
+    data = path.read_bytes()
+    history.git("rm", str(path))
+    base = history.commit("Remove trusted file")
+    path.write_bytes(data)
+    history.git("add", str(path))
+    head = history.commit("Add candidate file")
+    with pytest.raises(commit_screen.ScreenError, match="trusted base needs a valid content screening policy"):
+        commit_screen.screen("push", screen_push(base, head, branch="main"), head)
+
+
+def test_content_screen_uses_base_rules_and_scans_content_removed_in_a_later_commit(screen_history, tmp_path):
+    history = screen_history
+    policy = json.loads(history.content_policy.read_bytes())
+    for rule in policy["rules"]:
+        rule["pattern"] = "different-fixture"
+    history.content_policy.write_text(json.dumps(policy), encoding="utf-8")
+    path = tmp_path / "fixture.txt"
+    path.write_text(SCREEN_CREDENTIAL, encoding="utf-8")
+    history.git("add", ".")
+    history.commit("Introduce fixture with candidate policy")
+    history.git("rm", path.name)
+    head = history.commit("Remove fixture")
+    candidate, event = screen_pull_request(history, head, {"id": SCREEN_OPENER_ID, "type": "Bot"})
+    with pytest.raises(commit_screen.ScreenError, match="credential=1"):
+        commit_screen.screen("pull_request", event, candidate)
+
+
+def test_content_screen_checks_only_added_lines_in_a_modified_blob(screen_history, tmp_path, capsys):
+    history = screen_history
+    path = tmp_path / "fixture.txt"
+    path.write_text(f"{SCREEN_CREDENTIAL}\nOriginal line\n", encoding="utf-8")
+    history.git("add", path.name)
+    before = history.commit("Existing fixture")
+    path.write_text(f"{SCREEN_CREDENTIAL}\nReplacement line\n", encoding="utf-8")
+    history.git("add", path.name)
+    head = history.commit("Change an unrelated line")
+    commit_screen.screen("push", screen_push(before, head), head)
+    assert "zero content matches" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("denied", [False, True])
+def test_content_screen_checks_the_squash_message_on_a_main_push(screen_history, capsys, denied):
+    history = screen_history
+    text = SCREEN_CREDENTIAL if denied else "Clean fixture"
+    head = history.commit(f"Squash fixture\n\n{text}")
+    event = screen_push(history.base, head, branch="main")
+    if denied:
+        with pytest.raises(commit_screen.ScreenError, match="credential=1") as error:
+            commit_screen.screen("push", event, head)
+        assert SCREEN_CREDENTIAL not in str(error.value) + capsys.readouterr().out
+    else:
+        commit_screen.screen("push", event, head)
+        assert "zero content matches" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("change", ["delete", "rename-from", "rename-to"])
+def test_content_screen_checks_both_paths_of_renames_and_deletions(screen_history, tmp_path, change):
+    history = screen_history
+    before_name, after_name = ("fixture.txt", ".env") if change == "rename-to" else (".env", "fixture.txt")
+    (tmp_path / before_name).write_text("Synthetic fixture\n", encoding="utf-8")
+    history.git("add", "-f", "--", before_name)
+    before = history.commit("Existing path")
+    if change == "delete":
+        history.git("rm", "--", before_name)
+    else:
+        history.git("mv", "--", before_name, after_name)
+    head = history.commit("Change path")
+    with pytest.raises(commit_screen.ScreenError, match="private-path=1"):
+        commit_screen.screen("push", screen_push(before, head), head)
+
+
+def test_content_screen_reaches_added_lines_in_large_git_diffs(screen_history, tmp_path):
+    history = screen_history
+    path = tmp_path / "fixture.txt"
+    path.write_text("Original line\n", encoding="utf-8")
+    history.git("add", path.name)
+    before = history.commit("Existing file")
+    with path.open("a", encoding="utf-8") as output:
+        for index in range(25_000):
+            output.write(f"Synthetic changed line {index}\n")
+        output.write(SCREEN_CREDENTIAL)
+    history.git("add", path.name)
+    head = history.commit("Large fixture delta")
+    with pytest.raises(commit_screen.ScreenError, match="credential=1"):
+        commit_screen.screen("push", screen_push(before, head), head)
+
+
+@pytest.mark.parametrize("changed", [
+    None, "title", "body", "head", "base", "base-ref", "event", "workflow", "run-head", "attempt", "loose-rule",
+])
+@pytest.mark.parametrize("route", ["gate", "workflow-edit"])
+def test_privacy_receipt_binds_the_trusted_run_and_exact_squash_text(screen_history, tmp_path, monkeypatch, changed, route):
+    history = screen_history
+    head = history.commit("Clean change")
+    screen_pull_request(history, head, {"id": SCREEN_OPENER_ID, "type": "Bot"})
+    repo = "fixture-org/fixture-repo"
+    run_id = 19
+    event_name, workflow = ("pull_request", commit_screen.CI_WORKFLOW) if route == "gate" else (
+        "pull_request_target", commit_screen.PR_WORKFLOW,
+    )
+    run = {
+        "id": run_id, "event": event_name, "path": workflow,
+        "status": "completed", "conclusion": "success", "head_sha": head,
+        "repository": {"full_name": repo}, "run_attempt": 3,
+    }
+    live = history.live_pr
+    live.update({"draft": False, "mergeable": True, "auto_merge": None, "body": "First line\nSecond line"})
+    binding = commit_screen.privacy_binding(repo, 17, "main", history.base, head, live["title"], live["body"])
+    archive = BytesIO()
+    with ZipFile(archive, "w") as zipped:
+        zipped.writestr("privacy-binding.json", json.dumps({"binding": binding}))
+    artifact = {"id": 20, "name": "privacy-binding-3", "expired": False, "size_in_bytes": len(archive.getvalue())}
+    if changed in {"title", "body"}:
+        live[changed] = "Edited text"
+    elif changed in {"head", "base"}:
+        live[changed] = {**live[changed], "sha": "1" * 40}
+    elif changed == "base-ref":
+        live["base"] = {**live["base"], "ref": "other"}
+    elif changed == "event":
+        run["event"] = "push"
+    elif changed == "workflow":
+        run["path"] = ".github/workflows/other.yml"
+    elif changed == "run-head":
+        run["head_sha"] = history.base
+    elif changed == "attempt":
+        artifact["name"] = "privacy-binding-2"
+    responses = {
+        f"repos/{repo}/actions/runs/{run_id}": json.dumps(run).encode(),
+        f"repos/{repo}/actions/runs/{run_id}/attempts/3/jobs?per_page=100": json.dumps({
+            "total_count": 1, "jobs": [{"name": "ci-gate", "status": "completed", "conclusion": "success"}],
+        }).encode(),
+        f"repos/{repo}/actions/runs/{run_id}/artifacts?name=privacy-binding-3": json.dumps({
+            "total_count": 1, "artifacts": [artifact],
+        }).encode(),
+        f"repos/{repo}/actions/artifacts/20/zip": archive.getvalue(),
+        f"repos/{repo}/rules/branches/main": json.dumps([
+            {"type": "required_status_checks", "parameters": {
+                "strict_required_status_checks_policy": changed != "loose-rule",
+                "required_status_checks": [{"context": "ci-gate"}],
+            }},
+        ]).encode(),
+    }
+    for ref, github_tree, workflows in ((history.base, "2", "4"), (head, "3", "5" if route == "workflow-edit" else "4")):
+        for parent, path, sha in ((ref, ".github", github_tree), (github_tree * 40, "workflows", workflows)):
+            responses[f"repos/{repo}/git/trees/{parent}"] = json.dumps({
+                "truncated": False, "tree": [{"path": path, "type": "tree", "sha": sha * 40}],
+            }).encode()
+    responses[f"repos/{repo}/git/trees/{'1' * 40}"] = responses[f"repos/{repo}/git/trees/{history.base}"]
+    monkeypatch.setattr(commit_screen, "github_bytes", responses.__getitem__)
+    checks = []
+    reviews = []
+    monkeypatch.setattr(commit_screen, "require_green_checks", lambda *args: checks.append(args))
+
+    def review(*args):
+        reviews.append(args)
+        return route == "workflow-edit"
+
+    monkeypatch.setattr(commit_screen, "require_live_review", review)
+    if changed:
+        with pytest.raises(commit_screen.ScreenError,
+                           match="(workflow and PR head|trusted privacy receipt|reviewed head|protected default branch"
+                                 "|up-to-date branch)"):
+            commit_screen.prepare_squash(repo, 17, head, run_id, tmp_path)
+        assert not (checks or reviews)
+    else:
+        assert commit_screen.prepare_squash(repo, 17, head, run_id, tmp_path) == {
+            "squash": {"sha": head, "merge_method": "squash", "commit_title": "Live title",
+                       "commit_message": "First line\nSecond line"},
+            "workflows_changed": route == "workflow-edit",
+        }
+        assert checks == [(repo, 17)] and reviews == [(repo, 17, live, tmp_path)]
+
+
+@pytest.mark.parametrize(("case", "diagnostic"), [
+    ("armed", "existing native auto-merge"), ("edited-title", "text changed before squash"),
+    ("edited-body", "text changed before squash"),
+    ("no-go", "review denied"), ("red-check", "required check failed"),
+])
+def test_immediate_squash_refuses_changes_after_receipt_verification(monkeypatch, tmp_path, case, diagnostic):
+    head = "1" * 40
+    repo = "fixture-org/fixture-repo"
+    pr = {"title": "Screened title", "body": "Screened body", "draft": False, "mergeable": True, "auto_merge": None}
+    monkeypatch.setattr(commit_screen, "verify_binding", lambda *args: (pr, (pr["title"], pr["body"])))
+    live = dict(pr)
+    if case == "armed":
+        live["auto_merge"] = {"merge_method": "squash", "commit_message": "Custom body"}
+    elif case in {"edited-title", "edited-body"}:
+        live[case.removeprefix("edited-")] = "Changed after screening"
+    monkeypatch.setattr(commit_screen, "read_live_pr", lambda *args, **kwargs: live)
+
+    def check(*args):
+        if case == "red-check":
+            raise commit_screen.ScreenError("A required check failed")
+
+    def review(*args):
+        if case == "no-go":
+            raise commit_screen.ScreenError("The independent review denied admission")
+
+    monkeypatch.setattr(commit_screen, "require_green_checks", check)
+    monkeypatch.setattr(commit_screen, "require_live_review", review)
+    with pytest.raises(commit_screen.ScreenError, match=diagnostic) as error:
+        commit_screen.prepare_squash(repo, 17, head, 19, tmp_path)
+    assert "Custom body" not in str(error.value)
+
+
+@pytest.mark.parametrize("case", ["clean", "workflow-edit", "read-denied", "new-head"])
+def test_squash_dispatch_limits_the_write_token_to_the_expected_head_put(tmp_path, monkeypatch, case):
+    @contextmanager
+    def protected():
+        yield tmp_path
+
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    helper = tmp_path / "app-run.py"
+    helper.touch()
+    monkeypatch.setenv("BALOOTX_APP_HELPER", str(helper))
+    monkeypatch.setattr(commit_screen, "protected_admission_source", protected)
+    head = "1" * 40
+    payload = {"sha": head, "commit_title": "Screened title", "commit_message": "Screened body", "merge_method": "squash"}
+    commands = []
+
+    def run(args, **kwargs):
+        commands.append(args)
+        assert kwargs["cwd"] == tmp_path and kwargs["capture_output"] is True
+        prefix = [sys.executable, "-I", str(helper), "--org", "BalootX", "--repo", "balootx-platform", "--permissions"]
+        if len(commands) == 1:
+            assert args == [*prefix, "actions=read,checks=read,contents=read,pull_requests=read", sys.executable,
+                            "-I", str(tmp_path / "commit_screen.py"), "--prepare-squash", "17", head, "19"]
+            if case == "read-denied":
+                return SimpleNamespace(returncode=1, stderr=b"The earlier reviewed commit is unavailable.")
+            result = {"squash": payload, "workflows_changed": case == "workflow-edit"}
+            return SimpleNamespace(returncode=0, stdout=json.dumps(result).encode())
+        permissions = "contents=write,workflows=write" if case == "workflow-edit" else "contents=write"
+        assert args == [*prefix, permissions, "gh", "api", "--hostname", "github.com", "--method", "PUT",
+                        "repos/BalootX/balootx-platform/pulls/17/merge", "--input", "-"]
+        assert json.loads(kwargs["input"]) == payload
+        if case == "new-head":
+            raise subprocess.CalledProcessError(1, args, stderr=b"HTTP 409: head branch was modified")
+        return SimpleNamespace(stdout=json.dumps({"merged": True, "sha": "9" * 40}).encode())
+
+    monkeypatch.setattr(commit_screen.subprocess, "run", run)
+    if case in {"read-denied", "new-head"}:
+        diagnostic = "earlier reviewed commit" if case == "read-denied" else "expected-head squash"
+        with pytest.raises(commit_screen.ScreenError, match=diagnostic):
+            commit_screen.merge_screened_pr(17, head, 19)
+    else:
+        assert commit_screen.merge_screened_pr(17, head, 19) == "9" * 40
+    assert len(commands) == (1 if case == "read-denied" else 2)
+
+
+def test_squash_dispatch_refuses_an_inherited_app_token(monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "synthetic-inherited-token")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("An inherited token must be rejected before Git or the App helper is called")
+
+    monkeypatch.setattr(commit_screen.subprocess, "run", unexpected)
+    with pytest.raises(commit_screen.ScreenError, match="without a GitHub token"):
+        commit_screen.merge_screened_pr(17, "1" * 40, 19)
+
+
+@pytest.mark.parametrize("case", ["carried", "unreachable", "tampered-admission", "tampered-verdict"])
+def test_admission_reuses_the_protected_verdict_with_shallow_history(root, screen_history, tmp_path, monkeypatch, case):
+    history = screen_history
+    history.git("switch", "-q", "main")
+    for name in ("ci/commit_screen.py", commit_screen.VERDICT_PATH, critical_review.POLICY_PATH):
+        (tmp_path / name).write_bytes((root / name).read_bytes())
+    workflow = tmp_path / ".github/workflows/fixture.yml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("name: Synthetic workflow\n", encoding="utf-8")
+    critical = tmp_path / "scripts/render_kickoff.py"
+    critical.parent.mkdir()
+    critical.write_text("base fixture\n", encoding="utf-8")
+    history.git("add", ".")
+    history.base = history.commit("Install protected screening programs")
+    history.git("switch", "-qC", "topic", history.base)
+    critical.write_text("reviewed fixture\n", encoding="utf-8")
+    history.git("add", str(critical))
+    reviewed = history.commit("Review critical fixture")
+    head = history.commit("Follow up without changing the reviewed paths")
+    candidate, event = screen_pull_request(history, head, {"id": SCREEN_OPENER_ID, "type": "Bot"})
+    history.git("switch", "--detach", "-q", candidate)
+    history.git("update-ref", "refs/heads/main", history.base)
+    history.git("update-ref", "refs/heads/reviewed-fixture", reviewed)
+    history.git("update-ref", "refs/pull/17/merge", candidate)
+    monkeypatch.setattr(commit_screen, "ADMISSION_ORIGIN", tmp_path.as_uri())
+    pr = {**event["pull_request"], "number": 17, "state": "open", "changed_files": 1}
+    repo = commit_screen.ADMISSION_REPO
+    endpoint = f"repos/{repo}/pulls/17"
+    reviewer = json.loads((tmp_path / critical_review.POLICY_PATH).read_bytes())["reviewerAccountIds"][0]
+    verdict_sha = "a" * 40 if case == "unreachable" else reviewed
+    responses = {
+        (endpoint,): pr,
+        ("--paginate", "--slurp", f"{endpoint}/files?per_page=100"): [[
+            {"filename": "scripts/render_kickoff.py", "status": "modified"},
+        ]],
+        ("--paginate", "--slurp", f"repos/{repo}/issues/17/comments?per_page=100"): [[
+            {"id": 1, "user": {"id": reviewer}, "body": f"VERDICT: GO {verdict_sha}"},
+        ]],
+        (f"repos/{repo}/compare/{history.base}...{head}?per_page=1",): {
+            "base_commit": {"sha": history.base}, "merge_base_commit": {"sha": history.base},
+        },
+    }
+    monkeypatch.setattr(commit_screen, "github_bytes", lambda *args: json.dumps(responses[args]).encode())
+    if case == "tampered-admission":
+        candidate_evaluator = tmp_path / "candidate.py"
+        candidate_evaluator.write_text("raise SystemExit('candidate program ran')\n", encoding="utf-8")
+        monkeypatch.setattr(commit_screen, "__file__", str(candidate_evaluator))
+        for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+            monkeypatch.delenv(name, raising=False)
+        execute = subprocess.run
+
+        def git_only(args, **kwargs):
+            assert args[0] == "git", "Refusing the candidate must precede all App token requests"
+            return execute(args, **kwargs)
+
+        monkeypatch.setattr(commit_screen.subprocess, "run", git_only)
+        with pytest.raises(commit_screen.ScreenError, match="admission program differs from protected main"):
+            commit_screen.merge_screened_pr(17, head, 19)
+        return
+
+    git = commit_screen.admission_git
+    fetched = []
+
+    def observe_fetch(directory, *args):
+        if args[:1] == ("fetch",) and args[-1] == verdict_sha:
+            assert args[-3:] == ("--depth=1", "origin", verdict_sha)
+            with pytest.raises(subprocess.CalledProcessError):
+                git(directory, "cat-file", "-t", verdict_sha)
+            fetched.append(verdict_sha)
+        return git(directory, *args)
+
+    monkeypatch.setattr(commit_screen, "admission_git", observe_fetch)
+    with commit_screen.protected_admission_source() as protected:
+        if case == "tampered-verdict":
+            (protected / "critical_review.py").write_text("raise SystemExit('candidate evaluator ran')\n", encoding="utf-8")
+            with pytest.raises(commit_screen.ScreenError, match="evaluator differs from protected main"):
+                commit_screen.require_live_review(repo, 17, pr, protected)
+        elif case == "unreachable":
+            with pytest.raises(commit_screen.ScreenError, match="earlier reviewed commit is unavailable"):
+                commit_screen.require_live_review(repo, 17, pr, protected)
+        else:
+            assert commit_screen.require_live_review(repo, 17, pr, protected) is False
+        assert fetched == ([] if case == "tampered-verdict" else [verdict_sha])
+
+
+def test_list_armed_prs_reads_every_open_page_and_reports_numbers_only(monkeypatch):
+    def listing(*args):
+        assert args == ("--paginate", "--slurp", "repos/fixture-org/fixture-repo/pulls?state=open&per_page=100")
+        return json.dumps([
+            [{"number": 21, "auto_merge": {"commit_title": "Synthetic title"}}],
+            [{"number": 18, "auto_merge": {"commit_message": "Synthetic message"}}, {"number": 17, "auto_merge": None}],
+        ]).encode()
+
+    monkeypatch.setattr(commit_screen, "github_bytes", listing)
+    assert commit_screen.list_armed_prs("fixture-org/fixture-repo") == [18, 21]
+
+
+def test_trusted_privacy_receipt_requires_a_stable_live_read(screen_history, monkeypatch, tmp_path):
+    history = screen_history
+    head = history.commit("Clean change")
+    candidate, event = screen_pull_request(history, head, {"id": SCREEN_OPENER_ID, "type": "Bot"})
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    live = iter([history.live_pr, {**history.live_pr, "body": "Edited during screening"}])
+    monkeypatch.setattr(commit_screen, "github_pull_request", lambda repo, number: next(live))
+    with pytest.raises(commit_screen.ScreenError, match="text changed during privacy screening"):
+        commit_screen.screen("pull_request_target", event, candidate)
+    assert not (tmp_path / "privacy-binding.json").exists()
+
+
+@pytest.mark.parametrize("changed", ["base", "head", "title", "body"])
+def test_required_privacy_holds_admission_when_the_screened_tuple_moves(screen_history, monkeypatch, changed):
+    history = screen_history
+    head = history.commit("Clean change")
+    candidate, event = screen_pull_request(history, head, {"id": SCREEN_OPENER_ID, "type": "Bot"})
+    live = history.live_pr
+    replacement = {**live[changed], "sha": "1" * 40} if changed in {"base", "head"} else "Updated text"
+    reads = iter([live, {**live, changed: replacement}])
+    monkeypatch.setattr(commit_screen, "github_pull_request", lambda repo, number: next(reads))
+    with pytest.raises(commit_screen.ScreenError, match="(checked head and base|text changed during privacy screening)"):
+        commit_screen.screen("pull_request", event, candidate, admission=True)
+
+
 def test_commit_screen_workflow_contract(root):
     caller = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
     shared = yaml.safe_load((root / ".github/workflows/commit-screen.yml").read_bytes())
     assert "pull_request_target" not in caller[True]
+    assert shared["run-name"] == "Commit privacy screen"
     assert shared[True] == {"push": {"branches": ["**", "!main"]}, "workflow_call": None}
     assert shared["concurrency"] == {
-        "group": "${{ github.workflow }}-${{ github.run_id }}", "cancel-in-progress": False,
+        "group": "${{ github.workflow }}-${{ github.run_id }}-screen", "cancel-in-progress": False,
     }
     jobs = caller["jobs"]
     assert jobs["commit-screen"] == {
         "if": "github.event_name != 'workflow_dispatch' && github.event_name != 'schedule'",
+        "permissions": {"contents": "read", "pull-requests": "read"},
         "uses": "./.github/workflows/commit-screen.yml",
     }
     assert "commit-screen" in jobs["ci-gate"]["needs"]
     assert "secrets" not in json.dumps(shared).lower()
-    assert "github.token" not in json.dumps(shared).lower()
-    assert shared["permissions"] == {"contents": "read"}
+    assert shared["permissions"] == jobs["commit-screen"]["permissions"]
     assert set(shared["jobs"]) == {"screen"}
     job = shared["jobs"]["screen"]
     assert job["concurrency"] == {
@@ -858,15 +1383,21 @@ def test_commit_screen_workflow_contract(root):
     }
     assert "permissions" not in job and job["timeout-minutes"] > 0
     assert not job.get("continue-on-error")
-    assert job["steps"][0]["with"] == {"fetch-depth": 0, "persist-credentials": False}
-    assert job["steps"][-2]["run"] == "python -I -m pip install 'jsonschema>=4.23'"
-    assert job["steps"][-1]["shell"] == "bash"
-    assert job["steps"][-1]["env"] == {
+    setup, install, evaluate, receipt = job["steps"]
+    assert setup["uses"].startswith("actions/setup-python@")
+    assert install["run"] == "python -I -m pip install 'jsonschema>=4.23'"
+    assert evaluate["shell"] == "bash"
+    assert evaluate["env"] == {
         "GROUP_BASE": "${{ github.event.merge_group.base_sha }}",
         "PUSH_BEFORE": "${{ github.event.before }}",
-        "PUSH_REF": "${{ github.event.ref }}",
         "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
+        "PR_NUMBER": "${{ github.event.number }}",
+        "GH_TOKEN": "${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')"
+                    " && github.token || '' }}",
     }
+    assert receipt["if"] == "github.event_name == 'pull_request_target'"
+    assert receipt["with"]["if-no-files-found"] == "error"
+    assert receipt["with"]["path"] == "${{ runner.temp }}/privacy-binding.json"
     for step in job["steps"]:
         assert not step.get("continue-on-error")
         if "uses" in step:
@@ -877,8 +1408,19 @@ def test_commit_screen_workflow_contract(root):
     )
 
 
+def test_trusted_pr_privacy_workflow_contract(root):
+    trusted = yaml.safe_load((root / commit_screen.PR_WORKFLOW).read_bytes())
+    assert trusted["run-name"] == "Trusted pull request privacy screen"
+    assert trusted[True] == {"pull_request_target": {
+        "branches": ["main"], "types": ["opened", "synchronize", "reopened", "edited"],
+    }}
+    assert trusted["permissions"] == {"contents": "read", "pull-requests": "read"}
+    assert trusted["jobs"] == {"screen": {"uses": "./.github/workflows/commit-screen.yml"}}
+
+
 @pytest.mark.parametrize(("event_name", "ref", "present"), [
     ("pull_request", "", True),
+    ("pull_request_target", "", True),
     ("merge_group", "", True),
     ("push", "refs/heads/main", True),
     ("push", "refs/heads/topic", True),
@@ -886,47 +1428,165 @@ def test_commit_screen_workflow_contract(root):
 ])
 def test_commit_screen_workflow_loads_only_trusted_evaluator(root, tmp_path, screen_history, event_name, ref, present):
     shared = yaml.safe_load((root / ".github/workflows/commit-screen.yml").read_bytes())
-    script = shared["jobs"]["screen"]["steps"][-1]["run"]
+    script = shared["jobs"]["screen"]["steps"][-2]["run"]
     history = screen_history
     history.git("switch", "-qc", "review-base")
     evaluator = tmp_path / "ci/commit_screen.py"
     if present:
-        evaluator.write_text("print('trusted evaluator')\n", encoding="utf-8")
+        evaluator.write_text(
+            "import subprocess\n"
+            "assert subprocess.check_output(['git', 'rev-parse', '--is-bare-repository']).strip() == b'true'\n"
+            "print('trusted evaluator')\n", encoding="utf-8",
+        )
         history.git("add", "ci/commit_screen.py")
     base = history.commit("Trusted base")
     history.git("update-ref", "refs/remotes/origin/main", base)
     history.git("switch", "-qc", "candidate")
     evaluator.write_text("print('candidate evaluator')\n", encoding="utf-8")
     history.git("add", "ci/commit_screen.py")
-    history.commit("Candidate evaluator fixture")
-    if event_name == "pull_request":
+    head = history.commit("Candidate evaluator fixture")
+    if event_name in {"pull_request", "pull_request_target"}:
         history.git("switch", "-q", "review-base")
         history.git("merge", "--no-ff", "-m", "Synthetic PR merge", "candidate")
+        head = history.git("rev-parse", "HEAD").decode("ascii").strip()
+    server = tmp_path / "server"
+    remote = server / "owner" / "project.git"
+    remote.parent.mkdir(parents=True)
+    history.git("init", "--bare", str(remote))
+    history.git("push", str(remote), f"{base}:refs/heads/main", f"{head}:refs/pull/17/merge")
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"ref": ref}), encoding="utf-8")
     runner_temp = tmp_path / "runner"
     runner_temp.mkdir()
     result = subprocess.run(
         ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
         cwd=tmp_path, capture_output=True, text=True, timeout=10,
         env={**os.environ, "RUNNER_TEMP": str(runner_temp), "GITHUB_EVENT_NAME": event_name,
-             "GROUP_BASE": base, "PUSH_BEFORE": base, "PUSH_REF": ref, "DEFAULT_BRANCH": "main"},
+             "GITHUB_SHA": base if event_name == "pull_request_target" else head, "PR_NUMBER": "17",
+             "GITHUB_SERVER_URL": server.as_uri(), "GITHUB_REPOSITORY": "owner/project",
+             "GITHUB_EVENT_PATH": str(event), "GROUP_BASE": base, "PUSH_BEFORE": base, "DEFAULT_BRANCH": "main"},
     )
     if present:
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "trusted evaluator"
     else:
         assert result.returncode != 0
-        assert not result.stdout
+        assert result.stdout.strip() == "::error::Privacy screening could not prepare the required Git objects."
+    assert not result.stderr
+
+
+@pytest.mark.parametrize(("route", "scenario"), [
+    ("trusted", "clean"), ("trusted", "deny-path"), ("trusted", "fetch-error"), ("trusted", "api-error"),
+    ("gate", "clean"), ("gate", "deny-path"), ("gate", "fetch-error"), ("gate", "api-error"),
+    ("gate", "behind-base"), ("gate", "post-screen-base"),
+])
+def test_pr_privacy_runner_keeps_synthetic_values_out_of_diagnostics(root, tmp_path, screen_history, route, scenario):
+    history = screen_history
+    history.git("switch", "-q", "main")
+    evaluator = "ci/commit_screen.py"
+    (tmp_path / evaluator).write_bytes((root / evaluator).read_bytes())
+    history.git("add", evaluator)
+    history.base = history.commit("Install trusted evaluator")
+    history.git("switch", "-qC", "topic", history.base)
+    (tmp_path / evaluator).write_text("raise SystemExit('Candidate fixture ran')\n", encoding="utf-8")
+    history.git("add", evaluator)
+    marker_path = f"fixture-{SCREEN_CREDENTIAL}.txt"
+    if scenario == "deny-path":
+        (tmp_path / marker_path).write_text("Synthetic content\n", encoding="utf-8")
+        history.git("add", "--", marker_path)
+    head = history.commit("Synthetic PR head")
+    if scenario == "behind-base":
+        history.git("switch", "-q", "main")
+        history.base = history.commit("Advance trusted base")
+    candidate, event = screen_pull_request(history, head, {"id": SCREEN_OPENER_ID, "type": "Bot"})
+    server = tmp_path / "server"
+    remote = server / "owner" / "project.git"
+    remote.parent.mkdir(parents=True)
+    history.git("init", "--bare", str(remote))
+    history.git("push", str(remote), f"{history.base}:refs/heads/main", f"{candidate}:refs/pull/17/merge")
+
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    event_path = runner / "event.json"
+    event_path.write_text(json.dumps(event), encoding="utf-8")
+    live = runner / "pr.json"
+    live.write_text(json.dumps(history.live_pr), encoding="utf-8")
+    bin_dir = runner / "bin"
+    bin_dir.mkdir()
+    python = bin_dir / "python"
+    python.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n")
+    python.chmod(0o755)
+    gh = bin_dir / "gh"
+    if scenario == "api-error":
+        gh.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote('::error::' + marker_path)} >&2\nexit 1\n")
+    else:
+        live_file = shlex.quote(str(live))
+        commit_read = f"jq -r \"$4\" {live_file}"
+        if scenario == "post-screen-base":
+            commit_read = f"printf '%s %s\\n' {'1' * 40} {head}"
+        gh.write_text(f"#!/bin/sh\nif [ \"$3\" = --jq ]; then\n"
+                      f"  {commit_read}\n  exit $?\nfi\ncat {live_file}\n")
+    gh.chmod(0o755)
+    if scenario == "fetch-error":
+        git = bin_dir / "git"
+        command = shlex.quote(shutil.which("git"))
+        git.write_text(
+            "#!/bin/sh\nif [ \"$1\" = fetch ]; then\n"
+            f"  printf '%s\\n' {shlex.quote('::error::' + marker_path)} >&2\n  exit 1\nfi\nexec {command} \"$@\"\n",
+        )
+        git.chmod(0o755)
+    trusted = route == "trusted"
+    if trusted:
+        workflow = yaml.safe_load((root / ".github/workflows/commit-screen.yml").read_bytes())
+        script = workflow["jobs"]["screen"]["steps"][-2]["run"]
+    else:
+        workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
+        script = next(step["run"] for step in workflow["jobs"]["ci-gate"]["steps"]
+                      if step.get("name") == "Enforce PR privacy from the verified base")
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-ex", "-o", "pipefail", "-c", script], cwd=runner,
+        capture_output=True, text=True, timeout=15, env={
+            **os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(runner),
+            "GITHUB_EVENT_NAME": "pull_request_target" if trusted else "pull_request",
+            "GITHUB_SHA": history.base if trusted else candidate,
+            "PR_NUMBER": "17", "PR_BASE": history.base, "PR_HEAD": head,
+            "GITHUB_SERVER_URL": server.as_uri(), "GITHUB_REPOSITORY": "owner/project",
+            "GITHUB_EVENT_PATH": str(event_path), "GITHUB_OUTPUT": str(runner / "output"), "RUNNER_DEBUG": "1",
+        },
+    )
+    diagnostics = result.stdout + result.stderr
+    assert marker_path not in diagnostics and SCREEN_CREDENTIAL not in diagnostics
+    assert "Live title" not in diagnostics
+    if scenario == "clean":
+        assert result.returncode == 0, diagnostics
+        binding = commit_screen.privacy_binding("owner/project", 17, "main", history.base, head, "Live title", None)
+        assert json.loads((runner / "privacy-binding.json").read_bytes()) == {"binding": binding}
+        if not trusted:
+            assert (runner / "output").read_text(encoding="utf-8") == "binding-ready=true\n"
+    else:
+        assert result.returncode != 0
+        assert not (runner / "privacy-binding.json").exists()
+        expected = {
+            "deny-path": "Content screening refused changes. Match counts credential=1.",
+            "fetch-error": ("::error::Privacy screening could not prepare the required Git objects." if trusted else
+                            "::error::PR privacy could not read the exact merge preview or its base evaluator."),
+            "api-error": "GitHub did not return live pull request text for the checked head and base.",
+            "behind-base": "::error::Update the PR branch with the current base and run CI again.",
+            "post-screen-base": "::error::The live PR head or base differs from the screened merge preview.",
+        }
+        assert diagnostics.splitlines().count(expected[scenario]) == 1
 
 
 def test_hosted_ci_contract(root):
     workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
+    assert workflow["run-name"] == "CI"
     triggers = workflow[True]  # PyYAML's YAML 1.1 spelling of on.
     assert triggers["schedule"] == [{"cron": "7 2,8,14,20 * * *"}]
     assert triggers["push"] == {"branches": ["main"]}
     assert triggers["merge_group"] == {"types": ["checks_requested"], "branches": ["main"]}
     assert "pull_request_target" not in triggers
     assert not {"paths", "paths-ignore"} & triggers["pull_request"].keys()
-    assert triggers["pull_request"]["types"] == ["opened", "synchronize", "reopened"]
+    assert triggers["pull_request"]["types"] == ["opened", "synchronize", "reopened", "edited"]
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
     main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main' && "
@@ -996,7 +1656,19 @@ def test_hosted_ci_contract(root):
     }
     assert jobs["ci-gate"]["if"] == "${{ always() && !inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}"
     assert jobs["ci-gate"]["permissions"] == {"contents": "read", "pull-requests": "read"}
-    review_step = next(step for step in jobs["ci-gate"]["steps"] if "GH_TOKEN" in step.get("env", {}))
+    gate_steps = jobs["ci-gate"]["steps"]
+    privacy = next(step for step in gate_steps if step.get("name") == "Enforce PR privacy from the verified base")
+    checkout = next(step for step in gate_steps if step.get("uses", "").startswith("actions/checkout@"))
+    assert gate_steps.index(privacy) < gate_steps.index(checkout)
+    assert privacy["if"] == "github.event_name == 'pull_request'"
+    assert not privacy.get("continue-on-error")
+    assert 'git show "$PR_BASE:ci/commit_screen.py"' in privacy["run"]
+    assert 'PRIVACY_ADMISSION=1 python -I "$object_dir/evaluator.py"' in privacy["run"]
+    receipt = next(step for step in gate_steps if step.get("name") == "Retain the screened PR binding")
+    assert gate_steps.index(privacy) < gate_steps.index(receipt) < gate_steps.index(checkout)
+    assert receipt["with"]["if-no-files-found"] == "error"
+    assert receipt["with"]["name"] == "privacy-binding-${{ github.run_attempt }}"
+    review_step = next(step for step in gate_steps if "REVIEW_BASE" in step.get("env", {}))
     assert review_step["if"] == (
         "github.event_name == 'pull_request' || github.event_name == 'merge_group'"
     )
@@ -3098,6 +3770,7 @@ def test_workflow_only_cancels_superseded_runs_of_the_same_pr(root):
 
 def test_main_fast_guard_runs_every_push_without_blocking_pr_slots(root):
     workflow = yaml.load((root / ".github/workflows/main-fast.yml").read_bytes(), Loader=yaml.BaseLoader)
+    assert workflow["run-name"] == "Main fast guard"
     assert workflow["on"] == {"push": {"branches": ["main"]}}
     assert workflow["concurrency"] == {
         "group": "main-fast-guard",
