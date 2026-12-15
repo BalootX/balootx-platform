@@ -22,6 +22,10 @@ SOURCE = ROOT / "src"
 if str(SOURCE) not in sys.path:
     sys.path.insert(0, str(SOURCE))
 from baloot_platform.filesystem import acquire_file_lock, atomic_write_text  # noqa: E402
+try:
+    from scripts.run_isolated_pytest import release_prerequisites
+except ModuleNotFoundError:
+    from run_isolated_pytest import release_prerequisites
 
 VERSION = str(
     tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
@@ -32,6 +36,13 @@ REPORT = ROOT / "release/verification-report.json"
 REMOTION = ROOT / "src/baloot_platform/video/remotion"
 LOCK = ROOT / ".release-runtime/release/verify-release.lock"
 PYTHON_SUITE_TIMEOUT_SECONDS = 7200
+
+
+def source_python_suite() -> tuple[list[str], dict[str, str]]:
+    files = {path.relative_to(ROOT).as_posix() for path in (ROOT / "tests").glob("test_*.py")}
+    prerequisites = release_prerequisites(ROOT, files, os.name)
+    command = [sys.executable, "-m", "pytest", "-vv", "-r", "fE", "--color=no", "--override-ini=addopts="]
+    return [*command, *(f"--deselect={node}" for node in prerequisites)], prerequisites
 
 
 def sha256(path: Path) -> str:
@@ -487,21 +498,15 @@ def main() -> None:
             )
         )
         if not args.skip_python_suite:
+            command, prerequisites = source_python_suite()
+            for node, reason in prerequisites.items():
+                print(f"[verify] HOLD {node}: {reason}", flush=True)
             checks.append(
                 run(
                     "python-suite",
-                    [
-                        sys.executable,
-                        "-m",
-                        "pytest",
-                        "-vv",
-                        "-r",
-                        "fE",
-                        "--color=no",
-                        "--override-ini=addopts=",
-                    ],
+                    command,
                     timeout=PYTHON_SUITE_TIMEOUT_SECONDS,
-                )
+                ) | {"prerequisiteHolds": prerequisites}
             )
         checks.append(
             run(

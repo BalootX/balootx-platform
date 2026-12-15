@@ -679,10 +679,7 @@ def test_cli_preserves_gate_rejection_reason(cli, capsys):
 @pytest.fixture(scope="module")
 def r7():
     path = os.environ.get("BALOOT_R7_GATE_TEST")
-    if not path:
-        pytest.skip(
-            "approved external gate installation is required for the r7 compatibility tests"
-        )
+    assert path, "approved external gate installation is required for the r7 compatibility tests"
     script = Path(path)
     return sequencer.load_gate(script, script.parents[1] / "RELEASE-GATE-POLICY.md")
 
@@ -846,6 +843,7 @@ def test_synthetic_caption_window_gate_contract(
 
 
 @caption_window_cases
+@pytest.mark.requires_private_inputs("BALOOT_R7_GATE_TEST")
 def test_r7_caption_window(r7, r7_history, tmp_path, index, latest_tiktok, eligible):
     rows = r7_history
     inputs = r7.Inputs()
@@ -858,6 +856,7 @@ def test_r7_caption_window(r7, r7_history, tmp_path, index, latest_tiktok, eligi
     assert (rank is not None) is eligible
 
 
+@pytest.mark.requires_private_inputs("BALOOT_R7_GATE_TEST")
 def test_r7_builds_four_slots_with_valid_primary_and_fallback(
     r7, r7_history, monkeypatch, tmp_path
 ):
@@ -984,10 +983,7 @@ def test_r7_builds_four_slots_with_valid_primary_and_fallback(
 @pytest.fixture
 def r2_source():
     path = os.environ.get("BALOOT_R2_GATE_TEST")
-    if not path:
-        pytest.skip(
-            "approved code-only gate source is required for the R2 integration test"
-        )
+    assert path, "approved code-only gate source is required for the R2 integration test"
     return Path(path)
 
 
@@ -1434,6 +1430,7 @@ def native_portable_plan(r2_source, tmp_path, monkeypatch, capsys):
     )
 
 
+@pytest.mark.requires_private_inputs("BALOOT_R2_GATE_TEST")
 def test_verified_r2_portable_plan_fails_closed(native_portable_plan, monkeypatch):
     fixture = native_portable_plan
 

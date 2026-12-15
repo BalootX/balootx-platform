@@ -180,6 +180,8 @@ def test_versioned_backend_parent_uses_weighted_nodes_and_unchanged_3600s_cap(tm
                "nodeSeconds": {python: weights}}
     (tmp_path / ".github").mkdir()
     (tmp_path / ".github/python-test-durations.json").write_text(json.dumps(history))
+    (tmp_path / BACKEND).parent.mkdir()
+    (tmp_path / BACKEND).touch()
     monkeypatch.setattr(heavy, "ROOT", tmp_path)
     monkeypatch.setattr(heavy.platform, "python_version", lambda: f"{python}.9")
     monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(16)), raising=False)

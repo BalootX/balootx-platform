@@ -21,6 +21,8 @@ import yaml
 
 from baloot_platform.core.rules import RuleBook
 
+pytest_plugins = ("ci.pytest_quarantine",) if os.environ.get("BALOOT_CI_FLAKY_QUARANTINE") == "1" else ()
+
 # The minimal CI preflight does not install the dev extra or run property tests.
 try:
     from hypothesis import settings

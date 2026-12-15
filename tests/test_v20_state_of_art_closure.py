@@ -1095,6 +1095,7 @@ def test_v20_external_plugin_manifest_verifies_hash_and_signature(tmp_path: Path
     with pytest.raises(PermissionError): PluginRegistry(policy=policy).register_manifest(manifest)
 
 
+@pytest.mark.requires_posix
 def test_v20_native_apply_undo_restores_exact_state():
     if os.name == "nt":
         pytest.skip("ELF native parity is verified by the WSL release gate on Windows hosts")

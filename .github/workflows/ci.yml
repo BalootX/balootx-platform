@@ -117,8 +117,12 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m pip install 'pytest>=8.3' 'PyYAML>=6.0' 'ruff>=0.11' 'jsonschema>=4.23'
+      - name: Enforce a single CI failure list
+        run: python -c 'from scripts.run_isolated_pytest import ROOT, reject_failure_lists; reject_failure_lists(ROOT)'
+      - name: Check required pytest routing
+        run: python -c 'from scripts.run_isolated_pytest import ROOT, validate_test_routing; validate_test_routing(ROOT)'
       - run: |
-          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py
+          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py ci/flaky_quarantine.py ci/flaky_quarantine_evidence.py ci/pytest_quarantine.py
           python -m compileall -q src scripts sdk/python
           python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py \
             tests/test_package_resources.py::test_generated_package_resources_match_authoritative_files
@@ -705,30 +709,13 @@ jobs:
         run: Copy-Item -LiteralPath ci/windows-ci-local-cpu.json -Destination configs/runtime/local_cpu.json
       - name: Run Windows-only pytest nodes
         shell: powershell
-        env:
-          WINDOWS_PYTEST_NODES: |
-            tests/test_combined_finalist_policy_pilot.py::test_taskkill_failure_still_kills_and_waits_for_the_owned_root[timeout]
-            tests/test_combined_finalist_policy_pilot.py::test_taskkill_failure_still_kills_and_waits_for_the_owned_root[nonzero]
-            tests/test_combined_finalist_policy_pilot.py::test_atomic_checkpoint_retries_while_a_real_reader_denies_delete
-            tests/test_combined_finalist_policy_pilot.py::test_exhausted_checkpoint_retry_removes_the_owned_temporary_file
-            tests/test_local_cpu_launcher.py::test_launcher_restores_missing_add_type_temp_directory
-            tests/test_local_cpu_launcher.py::test_direct_python_runtime_enforces_cap_once_and_fails_closed[False]
-            tests/test_local_cpu_launcher.py::test_direct_python_runtime_enforces_cap_once_and_fails_closed[True]
-            tests/test_local_cpu_launcher.py::test_verified_inherited_cpu_ceiling_skips_nested_launcher
-            tests/test_local_cpu_launcher.py::test_local_cpu_cap_rejects_invalid_config_and_is_inherited
-            tests/test_v18_hitl_governance.py::test_media_command_uses_extended_executable_with_short_argv_zero
-            tests/test_verifier_preflight.py::test_archive_node_checks_use_a_bounded_runtime_path
-        run: |
-          $nodes = @(($env:WINDOWS_PYTEST_NODES -split '\r?\n').Where({ $_ }))
-          python -m scripts.run_required_pytest @nodes
+        run: python -m scripts.run_required_pytest --platform windows
       - name: Verify inherited Windows CPU limits through the capped launcher
         if: '!cancelled() && steps.cpu-fixture.outcome == ''success'''
         shell: powershell
-        env:
-          CAPPED_PYTEST_NODE: tests/test_local_cpu_launcher.py::test_current_capped_process_has_verified_inherited_limits
         run: |
           & ./scripts/run_local_capped.ps1 -Executable (Get-Command python).Source `
-            -CommandArguments @('-m', 'scripts.run_required_pytest', $env:CAPPED_PYTEST_NODE)
+            -CommandArguments @('-m', 'scripts.run_required_pytest', '--platform', 'capped-windows')
 
   python-fast-run:
     needs: [plan, python-wheelhouse, native-build, ffmpeg-packages]
@@ -856,6 +843,7 @@ jobs:
       - name: Run isolated Python shard
         if: '!cancelled()'
         env:
+          BALOOT_CI_FLAKY_QUARANTINE: '1'
           SHARD: ${{ matrix.shard }}
           REPORT_CODE_COVERAGE: ${{ github.job == 'python-fast-run' && matrix.python == '3.13' && matrix.shard == 2 }}
         run: |
@@ -894,7 +882,7 @@ jobs:
           name: ${{ github.job }}-${{ matrix.python }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/python-receipts/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
 
   python-affected:
     needs: [plan, native-build, ffmpeg-packages]
@@ -927,6 +915,7 @@ jobs:
       - run: python -m pip install -e '.[dev,grpc,security]'
       - env:
           AFFECTED_TESTS: ${{ needs.plan.outputs.tests }}
+          BALOOT_CI_FLAKY_QUARANTINE: '1'
         run: |
           python - <<'PY'
           import json, os
@@ -940,7 +929,7 @@ jobs:
           name: python-affected-results-${{ matrix.python }}
           path: ${{ runner.temp }}/affected/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
 
   python-backend-run:
     # Let the short producers clear capacity before the widest matrix starts.
@@ -992,7 +981,9 @@ jobs:
           pattern: python-{fast-run,backend-run,heavy}-*
           path: ${{ runner.temp }}/python-coverage
           digest-mismatch: error
-      - run: python -P scripts/ci_scope.py coverage "$RUNNER_TEMP/python-coverage"
+      - env:
+          BALOOT_CI_VERIFY_QUARANTINE: '1'
+        run: python -P scripts/ci_scope.py coverage "$RUNNER_TEMP/python-coverage"
 
   media-inputs:
     needs: [plan, python-wheelhouse, ffmpeg-packages]
@@ -1564,6 +1555,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1587,6 +1579,37 @@ jobs:
           test "$base_files" = $'ci/critical-paths.json\nci/critical_review.py'
           git show "$REVIEW_BASE:ci/critical_review.py" > "$RUNNER_TEMP/critical-review.py"
           python3 -I "$RUNNER_TEMP/critical-review.py"
+      - name: Verify quarantine run links with protected policy
+        if: '!cancelled()'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POLICY_BASE: ${{ github.event.pull_request.base.ref == 'main' && github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          if [[ -z "$POLICY_BASE" ]]; then
+            if [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true ]]; then
+              POLICY_BASE="$GITHUB_SHA"
+            else
+              git fetch --no-tags --depth=1 origin refs/heads/main
+              POLICY_BASE=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+            fi
+          fi
+          [[ "$POLICY_BASE" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          trusted=$(mktemp -d "$RUNNER_TEMP/quarantine.XXXXXX")
+          mkdir -p "$trusted/ci" "$trusted/.github/workflows"
+          git cat-file blob "$GITHUB_SHA:ci/flaky-quarantine.json" > "$trusted/ci/flaky-quarantine.json"
+          checker=ci/flaky_quarantine_evidence.py
+          base_checker=$(git ls-tree --name-only "$POLICY_BASE" -- "$checker")
+          if [[ -z "$base_checker" ]]; then
+            # Bootstrap requires an empty list until the checker lands on main.
+            printf '{\n  "schemaVersion": 1,\n  "tests": []\n}\n' | cmp - "$trusted/ci/flaky-quarantine.json"
+          else
+            git archive "$POLICY_BASE" -- '*.md' .github/workflows "$checker" \
+              ci/flaky_quarantine.py ci/critical_review.py ci/critical-paths.json |
+              tar -xf - -C "$trusted"
+            git cat-file blob "$POLICY_BASE:ci/flaky-quarantine.json" > "$trusted/base-policy.json"
+            python3 -I -S -B "$trusted/$checker" "$GITHUB_WORKSPACE" "$trusted/base-policy.json"
+          fi
       - id: validate-results
         env:
           CI_RESULTS: ${{ toJSON(needs) }}

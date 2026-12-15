@@ -85,6 +85,7 @@ def test_environment_completes_round_legally(rules):
     assert steps==32 and env.state.round_score is not None
 
 
+@pytest.mark.requires_posix
 def test_native_legal_move_parity_many_states(rules):
     if os.name == "nt":
         pytest.skip("ELF native parity is verified by the WSL release gate on Windows hosts")

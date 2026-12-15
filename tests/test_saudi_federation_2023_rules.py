@@ -320,8 +320,17 @@ def test_certification_catalog_and_profile_substitution_fail_closed(root: Path):
         validate_certification_rules_identity(stale_profile, rules)
 
 
-@pytest.mark.parametrize("escape", ("traversal", "absolute", "symlink"))
+@pytest.mark.parametrize("escape", ("traversal", "absolute"))
 def test_certification_catalog_path_is_confined_before_loading(root, tmp_path, monkeypatch, escape):
+    _assert_catalog_path_confinement(root, tmp_path, monkeypatch, escape)
+
+
+@pytest.mark.requires_posix
+def test_certification_catalog_symlink_is_confined_before_loading(root, tmp_path, monkeypatch):
+    _assert_catalog_path_confinement(root, tmp_path, monkeypatch, "symlink")
+
+
+def _assert_catalog_path_confinement(root, tmp_path, monkeypatch, escape):
     rules = RuleBook.load(root / "configs/rules/saudi_federation_2023.yaml")
     certification = yaml.safe_load(
         (root / "configs/certification/rules_saudi_federation_2023.yaml").read_text(encoding="utf-8"))
@@ -332,12 +341,7 @@ def test_certification_catalog_path_is_confined_before_loading(root, tmp_path, m
     outside.write_bytes((root / "configs" / certification["rule_source_catalog"]["path"]).read_bytes())
     if escape == "symlink":
         link = configs / "linked.yaml"
-        try:
-            link.symlink_to(outside)
-        except OSError as exc:
-            if getattr(exc, "winerror", None) != 1314:
-                raise
-            pytest.skip("Windows symlink privilege is unavailable")
+        link.symlink_to(outside)
         target = "linked.yaml"
     else:
         target = "../outside.yaml" if escape == "traversal" else str(outside)

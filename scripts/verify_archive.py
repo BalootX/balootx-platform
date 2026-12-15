@@ -21,9 +21,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 try:
-    from scripts.run_isolated_pytest import expected_skip_phases, validate_execution
+    from scripts.run_isolated_pytest import lane_deselections, planned_deselections, validate_execution
 except ModuleNotFoundError:
-    from run_isolated_pytest import expected_skip_phases, validate_execution
+    from run_isolated_pytest import lane_deselections, planned_deselections, validate_execution
 
 
 MAX_UNCOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
@@ -363,26 +363,16 @@ def archive_python_binding(manifest: dict, manifest_sha: str, archive_sha: str) 
     }
 
 
-def _archive_skip_phases(root: Path, files: set[str], system: str) -> dict:
-    available = files | SOURCE_ONLY_FILES
-    allowed = expected_skip_phases(available, policy=root / "ci/expected-pytest-skips.txt")
-    if system == "nt":
-        allowed.update(expected_skip_phases(
-            available, policy=root / "ci/expected-archive-windows-pytest-skips.txt",
-        ))
-    return allowed
-
-
-def _validate_archive_file(result: dict, nodes: list[str], allowed: dict) -> None:
+def _validate_archive_file(result: dict, nodes: list[str], selectors: set[str]) -> None:
     if result.get("returnCode") != 0:
         raise ValueError("archive pytest process did not exit successfully")
     execution = result["execution"]
-    deselected = SOURCE_ONLY_NODES.intersection(nodes)
+    deselected = planned_deselections(nodes, selectors)
     selected = set(nodes) - deselected
     if (execution["exitstatus"] != 0 or not selected
             or sorted(execution["collected"]) != sorted(selected)):
         raise ValueError("archive pytest collection differs from the packaged inventory")
-    validate_execution(execution, allowed, expected_deselections=deselected)
+    validate_execution(execution, expected_deselections=deselected)
 
 
 def validate_archive_python_check(
@@ -406,11 +396,12 @@ def validate_archive_python_check(
     results = check["results"]
     if [result["path"] for result in results] != list(plan):
         raise ValueError("archive Python phase receipts do not cover the selected files")
-    allowed = _archive_skip_phases(root, set(plan), tools["os"])
     for result in results:
         if result.get("status") != "passed":
             raise ValueError(f"archive Python file did not pass: {result['path']}")
-        _validate_archive_file(result, plan[result["path"]], allowed)
+        path = result["path"]
+        selectors = SOURCE_ONLY_NODES | lane_deselections(root, path, tools["os"])
+        _validate_archive_file(result, plan[path], selectors)
 
 
 def _run_archive_python_files(
@@ -422,8 +413,8 @@ def _run_archive_python_files(
 ) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     started = time.perf_counter()
-    allowed = _archive_skip_phases(clean_root, set(plan), os.name)
     for index, (relative_test, nodes) in enumerate(plan.items()):
+        selectors = SOURCE_ONLY_NODES.intersection(nodes) | lane_deselections(clean_root, relative_test, os.name)
         test_file = Path(relative_test)
         runtime = parent / "python-file-runtimes" / f"{index:03d}-{test_file.stem}"
         runtime.mkdir(parents=True, exist_ok=False)
@@ -449,7 +440,7 @@ def _run_archive_python_files(
             "-p",
             "no:cacheprovider",
             relative_test,
-            *(f"--deselect={node}" for node in sorted(SOURCE_ONLY_NODES.intersection(nodes))),
+            *(f"--deselect={node}" for node in sorted(selectors)),
         ]
         environment = {
             "PYTHONPATH": os.pathsep.join(
@@ -486,7 +477,7 @@ def _run_archive_python_files(
         if result["status"] == "passed":
             try:
                 result["execution"] = json.loads(receipt.read_bytes())
-                _validate_archive_file(result, nodes, allowed)
+                _validate_archive_file(result, nodes, selectors)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 result.update(status="failed", receiptError=str(exc))
         results.append(result)

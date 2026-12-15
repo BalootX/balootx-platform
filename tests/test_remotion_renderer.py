@@ -835,6 +835,7 @@ def test_remotion_subprocess_prefers_stderr_diagnostics(
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows terminate cannot be ignored")
 @pytest.mark.parametrize("cancelled", [False, True], ids=["timeout", "cancellation"])
+@pytest.mark.requires_posix
 def test_remotion_subprocess_kills_child_that_ignores_termination(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancelled: bool
 ) -> None:

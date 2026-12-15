@@ -185,6 +185,36 @@ def test_release_verifier_has_a_measured_source_suite_budget_and_node_progress(
     assert 'timeout=PYTHON_SUITE_TIMEOUT_SECONDS' in source
 
 
+@pytest.mark.parametrize("available", [False, True])
+def test_source_and_container_hold_only_unavailable_historical_comparisons(tmp_path, monkeypatch, available):
+    from scripts import verifier_preflight, verify_release
+
+    (tmp_path / "tests").mkdir()
+    file = "tests/test_release_history_example.py"
+    node = f"{file}::test_historical"
+    (tmp_path / file).write_text(
+        "import pytest\n"
+        "@pytest.mark.requires_private_inputs('BALOOT_SYNTHETIC_HISTORY')\n"
+        "def test_historical(): pass\n"
+        "def test_ordinary(): pass\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(verify_release, "ROOT", tmp_path)
+    monkeypatch.setattr(verifier_preflight, "ROOT", tmp_path)
+    monkeypatch.delenv("BALOOT_SYNTHETIC_HISTORY", raising=False)
+    if available:
+        monkeypatch.setenv("BALOOT_SYNTHETIC_HISTORY", str(tmp_path))
+    source, source_holds = verify_release.source_python_suite()
+    container_holds = {}
+    container = next(command for command in verifier_preflight.container_suite_commands(container_holds) if file in command)
+    assert (f"--deselect={node}" in source) is not available
+    assert (f"--deselect={node}" in container) is not available
+    assert f"--deselect={file}::test_ordinary" not in source + container
+    assert source_holds == container_holds == (
+        {} if available else {node: "optional historical input BALOOT_SYNTHETIC_HISTORY is unavailable"}
+    )
+
+
 def test_release_verifier_preserves_structured_failure_tail(
     root: Path, tmp_path: Path
 ):
@@ -684,27 +714,24 @@ def test_archive_verifier_rebuilds_and_requires_native_backend(root: Path):
 
 
 @pytest.mark.parametrize(
-    ("skip_reason", "status"),
-    [(None, "passed"), ("declared compatibility", "passed"), ("unexpected skip", "failed")],
+    ("marker", "status"),
+    [("", "passed"), ("@pytest.mark.requires_private_inputs('BALOOT_SYNTHETIC_HISTORY')\n", "passed"),
+     ("@pytest.mark.skip(reason='unexpected skip')\n", "failed")],
 )
 def test_archive_file_requires_fresh_expected_node_phases(
-    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip_reason: str | None, status: str,
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker: str, status: str,
 ) -> None:
     clean_root = tmp_path / "extracted"
     (clean_root / "tests").mkdir(parents=True)
     (clean_root / "scripts").mkdir()
-    (clean_root / "ci").mkdir()
-    for name in ("run_archive_pytest_file", "run_heavy_pytest", "run_isolated_pytest", "ci_known_failures"):
+    for name in ("run_archive_pytest_file", "run_heavy_pytest", "run_isolated_pytest"):
         relative = f"scripts/{name}.py"
         shutil.copyfile(root / relative, clean_root / relative)
-    (clean_root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+    (clean_root / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\nmarkers = ["requires_private_inputs"]\n', encoding="utf-8",
+    )
     relative = "tests/test_repository_structure.py"
     node = f"{relative}::test_other"
-    (clean_root / "ci/expected-pytest-skips.txt").write_text(
-        f"setup {node} # declared compatibility\n", encoding="utf-8",
-    )
-    (clean_root / "ci/expected-archive-windows-pytest-skips.txt").write_text("", encoding="utf-8")
-    marker = f"@pytest.mark.skip(reason={skip_reason!r})\n" if skip_reason else ""
     (clean_root / relative).write_text(
         "import pytest\n"
         "def test_pass(): pass\n"
@@ -723,7 +750,10 @@ def test_archive_file_requires_fresh_expected_node_phases(
     assert check["status"] == status
     result, = check["results"]
     assert result["returnCode"] == 0
-    assert sorted(result["execution"]["deselected"]) == sorted(verify_archive.SOURCE_ONLY_NODES)
+    expected_deselected = verify_archive.SOURCE_ONLY_NODES | (
+        {node} if "requires_private_inputs" in marker else set()
+    )
+    assert set(result["execution"]["deselected"]) == expected_deselected
     if status == "passed":
         verify_archive.validate_archive_python_check(check, plan, binding, clean_root, str(clean_root))
     else:
@@ -731,7 +761,7 @@ def test_archive_file_requires_fresh_expected_node_phases(
 
 
 def test_archive_file_cannot_pass_without_a_new_execution_receipt(tmp_path, monkeypatch):
-    monkeypatch.setattr(verify_archive, "_archive_skip_phases", lambda *_args: {})
+    monkeypatch.setattr(verify_archive, "lane_deselections", lambda *_args: set())
     monkeypatch.setattr(verify_archive, "_run_complete", lambda *_args, **_kwargs: {
         "status": "passed", "returnCode": 0,
     })
