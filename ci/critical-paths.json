@@ -83,6 +83,7 @@
     "making-anything-public": [
       "scripts/pick_nightly_candidates.py",
       "scripts/build_nightly_shadow_day.py",
+      "scripts/nightly-shadow-schedule.json",
       "scripts/render_research_notice.py",
       "scripts/render_kickoff.py",
       "scripts/render-kickoff.json",
