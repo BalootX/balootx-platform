@@ -15,6 +15,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.ci_known_failures import is_known
+from scripts.windows_pytest import windows_inventory, windows_routes
 FILE_SAFETY_SECONDS = 840.0
 FAST_SHARDS = 3
 
@@ -33,7 +34,8 @@ def fast_files(history: dict) -> list[str]:
     excluded = legacy | versioned
     if not excluded <= inventory:
         raise ValueError("node-sharded files are missing from the test inventory")
-    return sorted(inventory - excluded)
+    _, dedicated = windows_inventory(ROOT)
+    return sorted(inventory - excluded - dedicated)
 
 
 def isolated_environment(runtime: str) -> dict[str, str]:
@@ -210,6 +212,9 @@ def run(
         raise ValueError("serial files must be unique repository test files")
     serial = set(serial)
     allowed = expected_skip_phases(available)
+    _, dedicated = windows_inventory(ROOT)
+    if set(files) & dedicated:
+        raise ValueError("Windows-only files must run in the required Windows job")
     planned = schedule(files, history)
     resources = {"beforeAffinity": resource_snapshot()}
     # Descendants inherit this affinity even if a native library ignores thread caps.
@@ -250,6 +255,7 @@ def run(
         clear_outputs(execution, execution.with_suffix(".jsonl"), log)
         evidence = {"callCount": 0, "allSkipped": False}
         error = None
+        windows, _ = windows_routes(ROOT, path)
         with tempfile.TemporaryDirectory(prefix="baloot-ci-", dir=os.environ.get("RUNNER_TEMP")) as runtime:
             env = isolated_environment(runtime)
             env["BALOOT_CI_NODE_RECEIPT"] = str(execution)
@@ -266,14 +272,17 @@ def run(
                         ["timeout", "--signal=TERM", "--kill-after=10s", str(file_timeout),
                          sys.executable, *python_args, "-q", "--override-ini=addopts=",
                          f"--override-ini=cache_dir={runtime}/pytest-cache", "--basetemp", f"{runtime}/tmp",
-                         "-p", "scripts.run_heavy_pytest", path],
+                         "-p", "scripts.run_heavy_pytest", *(f"--deselect={node}" for node in sorted(windows)), path],
                         cwd=ROOT, env=env, stdout=capture, stderr=subprocess.STDOUT, check=False,
                         start_new_session=True,
                     )
                     code = result.returncode
                     if code in (0, 1):
                         try:
-                            evidence = validate_execution(json.loads(execution.read_text(encoding="utf-8")), allowed)
+                            receipt = json.loads(execution.read_text(encoding="utf-8"))
+                            inventory = receipt["collected"] + receipt["deselected"]
+                            routed = {node for node in inventory if node.split("[", 1)[0] in windows}
+                            evidence = validate_execution(receipt, allowed, expected_deselections=routed)
                             if evidence["callCount"] == 0 and not evidence.get("knownFailures"):
                                 raise ValueError("zero call phases: no tests executed in file")
                         except (OSError, ValueError, KeyError, TypeError) as exc:

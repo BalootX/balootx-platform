@@ -22,8 +22,10 @@ from typing import Any
 
 try:
     from scripts.run_isolated_pytest import expected_skip_phases, validate_execution
+    from scripts.windows_pytest import windows_inventory, windows_routes
 except ModuleNotFoundError:
     from run_isolated_pytest import expected_skip_phases, validate_execution
+    from windows_pytest import windows_inventory, windows_routes
 
 
 MAX_UNCOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
@@ -373,11 +375,28 @@ def _archive_skip_phases(root: Path, files: set[str], system: str) -> dict:
     return allowed
 
 
-def _validate_archive_file(result: dict, nodes: list[str], allowed: dict) -> None:
+def _windows_archive_plan(root: Path, plan: dict[str, list[str]], system: str) -> dict[str, list[str]]:
+    _, dedicated = windows_inventory(root)
+    if system != "nt":
+        return {file: nodes for file, nodes in plan.items() if file not in dedicated}
+    capped_only = set()
+    for file in plan.keys() & dedicated:
+        selectors = _windows_archive_selectors(root, file, system)
+        if all(node.split("[", 1)[0] in selectors for node in plan[file]):
+            capped_only.add(file)
+    return {file: nodes for file, nodes in plan.items() if file not in capped_only}
+
+
+def _windows_archive_selectors(root: Path, file: str, system: str) -> set[str]:
+    routes, _ = windows_routes(root, file)
+    return {node for node, profile in routes.items() if system != "nt" or profile == "capped-windows"}
+
+
+def _validate_archive_file(result: dict, nodes: list[str], allowed: dict, routes=()) -> None:
     if result.get("returnCode") != 0:
         raise ValueError("archive pytest process did not exit successfully")
     execution = result["execution"]
-    deselected = SOURCE_ONLY_NODES.intersection(nodes)
+    deselected = SOURCE_ONLY_NODES.intersection(nodes) | {node for node in nodes if node.split("[", 1)[0] in routes}
     selected = set(nodes) - deselected
     if (execution["exitstatus"] != 0 or not selected
             or sorted(execution["collected"]) != sorted(selected)):
@@ -404,13 +423,16 @@ def validate_archive_python_check(
     ):
         raise ValueError("archive Python tool versions are missing")
     results = check["results"]
+    available = set(plan)
+    plan = _windows_archive_plan(root, plan, tools["os"])
     if [result["path"] for result in results] != list(plan):
         raise ValueError("archive Python phase receipts do not cover the selected files")
-    allowed = _archive_skip_phases(root, set(plan), tools["os"])
+    allowed = _archive_skip_phases(root, available, tools["os"])
     for result in results:
         if result.get("status") != "passed":
             raise ValueError(f"archive Python file did not pass: {result['path']}")
-        _validate_archive_file(result, plan[result["path"]], allowed)
+        path = result["path"]
+        _validate_archive_file(result, plan[path], allowed, _windows_archive_selectors(root, path, tools["os"]))
 
 
 def _run_archive_python_files(
@@ -423,7 +445,9 @@ def _run_archive_python_files(
     results: list[dict[str, Any]] = []
     started = time.perf_counter()
     allowed = _archive_skip_phases(clean_root, set(plan), os.name)
+    plan = _windows_archive_plan(clean_root, plan, os.name)
     for index, (relative_test, nodes) in enumerate(plan.items()):
+        routes = _windows_archive_selectors(clean_root, relative_test, os.name)
         test_file = Path(relative_test)
         runtime = parent / "python-file-runtimes" / f"{index:03d}-{test_file.stem}"
         runtime.mkdir(parents=True, exist_ok=False)
@@ -450,6 +474,7 @@ def _run_archive_python_files(
             "no:cacheprovider",
             relative_test,
             *(f"--deselect={node}" for node in sorted(SOURCE_ONLY_NODES.intersection(nodes))),
+            *(f"--deselect={node}" for node in sorted(routes)),
         ]
         environment = {
             "PYTHONPATH": os.pathsep.join(
@@ -486,7 +511,7 @@ def _run_archive_python_files(
         if result["status"] == "passed":
             try:
                 result["execution"] = json.loads(receipt.read_bytes())
-                _validate_archive_file(result, nodes, allowed)
+                _validate_archive_file(result, nodes, allowed, routes)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 result.update(status="failed", receiptError=str(exc))
         results.append(result)

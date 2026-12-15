@@ -1,5 +1,4 @@
 # Windows archive overrides and additional platform-specific skips.
-call tests/test_local_cpu_launcher.py::test_current_capped_process_has_verified_inherited_limits # Requires the capped launcher
 call tests/test_config_plugins_ml_native.py::test_native_legal_move_parity_many_states # ELF native parity is verified by the WSL release gate on Windows hosts
 call tests/test_v20_state_of_art_closure.py::test_v20_native_apply_undo_restores_exact_state # ELF native parity is verified by the WSL release gate on Windows hosts
 setup tests/test_remotion_renderer.py::test_remotion_subprocess_kills_child_that_ignores_termination[timeout] # Windows terminate cannot be ignored
