@@ -10,6 +10,8 @@ import re
 import shlex
 import subprocess
 import sys
+import time
+import timeit
 import tomllib
 from types import SimpleNamespace
 from xml.etree import ElementTree
@@ -18,7 +20,7 @@ import pytest
 import yaml
 from jsonschema import Draft202012Validator, ValidationError
 
-from ci import commit_screen, critical_review, source_literals
+from ci import commit_screen, critical_review, pr_format_check, source_literals
 from ci import review_verdict_poster, tier3
 from scripts import ci_scope
 from scripts import run_required_pytest
@@ -926,7 +928,7 @@ def test_hosted_ci_contract(root):
     assert triggers["merge_group"] == {"types": ["checks_requested"], "branches": ["main"]}
     assert "pull_request_target" not in triggers
     assert not {"paths", "paths-ignore"} & triggers["pull_request"].keys()
-    assert triggers["pull_request"]["types"] == ["opened", "synchronize", "reopened"]
+    assert triggers["pull_request"]["types"] == ["opened", "synchronize", "reopened", "edited"]
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
     main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main' && "
@@ -972,7 +974,7 @@ def test_hosted_ci_contract(root):
         if job in ci_scope.TEST_SETUP:
             predicate += " || needs.plan.outputs.tests != '[]'"
         assert jobs[job]["if"] == predicate
-    gate_step, nightly_receipt = jobs["ci-gate"]["steps"][-2:]
+    gate_step, nightly_receipt, pr_format_step = jobs["ci-gate"]["steps"][-3:]
     assert gate_step["id"] == "validate-results"
     assert gate_step["env"] == {"CI_RESULTS": "${{ toJSON(needs) }}"}
     assert gate_step["run"] == "python3 -P scripts/ci_scope.py gate"
@@ -985,6 +987,11 @@ def test_hosted_ci_contract(root):
         "path": "${{ runner.temp }}/nightly-full-result.json",
         "if-no-files-found": "error",
         "retention-days": 7,
+    }
+    assert pr_format_step == {
+        "name": "Check PR title and body format",
+        "if": "${{ !cancelled() && github.event_name == 'pull_request' }}",
+        "run": 'python3 -I -B ci/pr_format_check.py --event "$GITHUB_EVENT_PATH"',
     }
     expected_producers = ci_scope.FULL | ci_scope.SCOPED.keys() | {
         "plan", "preflight", "commit-screen", "dependency-review", "python-version-smoke", "python-affected",
@@ -1016,6 +1023,275 @@ def test_hosted_ci_contract(root):
         commands = "\n".join(step.get("run", "") for step in jobs[name]["steps"])
         flags = re.findall(r"\bpython3? ([^;\n]*?)scripts/[\w.]+\.py\b", commands)
         assert flags and all("-P" in options.split() for options in flags), name
+
+
+PR_TITLE = "Keep the review evidence current"
+PR_BODY = "Refs #42\nWhat: Update the record.\nWhy: Preserve evidence.\nTest: pytest\nChangelog: none"
+
+
+def pr_event(**values):
+    return {"pull_request": {"title": PR_TITLE, "body": PR_BODY, "user": {"login": "tree-publisher[bot]"}, **values}}
+
+
+def run_pr_format(root, tmp_path, *, event=None, raw=None):
+    path = tmp_path / "event.json"
+    if raw is not None:
+        path.write_bytes(raw)
+    elif event is not None:
+        path.write_text(json.dumps(event), encoding="utf-8")
+    return subprocess.run(
+        [sys.executable, "-I", "-B", str(root / "ci/pr_format_check.py"), "--event", str(path)],
+        capture_output=True, text=True, check=False,
+    )
+
+
+def test_pull_request_template_requires_filled_values(root, tmp_path):
+    template = (root / ".github/pull_request_template.md").read_text(encoding="utf-8")
+    empty = run_pr_format(root, tmp_path, event=pr_event(body=template))
+    assert empty.returncode == 1
+    for field in ("Closes #n", "What:", "Why:", "Test:", "Changelog:"):
+        assert field in empty.stderr
+    filled = (
+        template
+        .replace("<!-- issue number, or Refs #n, or No issue: <reason> -->", "42")
+        .replace("<!-- one or two sentences describing the change -->", "Record the checks.")
+        .replace("<!-- the reason or who asked -->", "Preserve evidence.")
+        .replace("<!-- the test added or check that proves it -->", "pytest")
+        .replace("<!-- one user-facing line for release notes, or none -->", "none")
+    )
+    assert "<!--" not in filled
+    assert run_pr_format(root, tmp_path, event=pr_event(body=filled)).returncode == 0
+
+
+@pytest.mark.parametrize("link", [
+    "Closes #42", "> **Refs example/project#42**", "- **No issue:** Update format",
+    "1. _**Closes example/project#42.**_", "Refs #42; Refs #43", "Closes #42. Record the evidence.",
+    "**Closes #42, Closes #43**", "****Closes #42****", "***_Closes #42_***",
+    "__**Refs #42.**__", "*__Closes #42__*",
+])
+def test_pull_request_format_accepts_markdown(root, tmp_path, link):
+    body = f"""<!-- lead comment -->
+---
+{link}
+### What:
+
+#42 preserves `**kwargs`.
+*Why:* Check Arabic and **Markdown**.
+> - **Test:** pytest
+_Changelog_:
+- Add a synthetic note.
+"""
+    assert run_pr_format(root, tmp_path, event=pr_event(title="a" * 70, body=body)).returncode == 0
+
+
+@pytest.mark.parametrize("example", [
+    "> ~~~markdown\n> Changelog: Example only.\n> ~~~",
+    "1. ```text\n   Changelog: Example only. <!-- unclosed inside the fence\n   ```",
+    "-\t~~~\n        Changelog: Example only.\n\t~~~",
+    "<!--\n```\nChangelog: Example only.\n--> ",
+    "``<!-- hidden -->`\nChangelog: Example only.\n`<!-- hidden -->``",
+])
+def test_pull_request_format_uses_real_changelog_after_fenced_example(root, tmp_path, example):
+    body = PR_BODY.replace(
+        "Changelog: none",
+        f"{example}\nChangelog: Add the new check.\nChangelog: Later note.",
+    )
+    assert run_pr_format(root, tmp_path, event=pr_event(body=body)).returncode == 0
+    assert pr_format_check.body_metadata(body)[1]["Changelog"] == "Add the new check."
+
+
+@pytest.mark.parametrize("example", [
+    "- ~~~\n  Changelog: Example only.\n\n",
+    "1. Example\n\n   ~~~\n   Changelog: Example only.\n\n",
+    "> - ~~~\n>   Changelog: Example only.\n>\n",
+])
+def test_pull_request_format_resumes_after_list_fence_outdent(root, tmp_path, example):
+    body = PR_BODY.replace("Changelog: none", f"{example}Changelog: Add the new check.")
+    assert run_pr_format(root, tmp_path, event=pr_event(body=body)).returncode == 0
+    assert pr_format_check.body_metadata(body)[1]["Changelog"] == "Add the new check."
+
+
+@pytest.mark.parametrize("example", [
+    "\n    Changelog: Example only.",
+    "\n\tChangelog: Example only.",
+    ">\n>     Changelog: Example only.",
+    "- item\n\n      Changelog: Example only.",
+    "-     Changelog: Example only.",
+    "\nUse `sample\nChangelog: Example only.\nend` in help.",
+    "> Use `sample\n> Changelog: Example only.\n> end` in help.",
+    "> Use `sample\nChangelog: Example only.\n> end` in help.",
+    "- Use `sample\nChangelog: Example only.\n  end` in help.",
+    "\nUse ``<!-- sample\nChangelog: Example only.`` in help.",
+])
+def test_pull_request_format_ignores_labels_inside_code(root, tmp_path, example):
+    body = PR_BODY.replace("Changelog: none", example)
+    result = run_pr_format(root, tmp_path, event=pr_event(body=body))
+    assert result.returncode == 1
+    assert "Fill in Changelog:" in result.stderr
+    assert "Changelog" not in pr_format_check.body_metadata(body)[1]
+
+    body += "\nChangelog: Add the new check."
+    assert run_pr_format(root, tmp_path, event=pr_event(body=body)).returncode == 0
+    assert pr_format_check.body_metadata(body)[1]["Changelog"] == "Add the new check."
+
+
+@pytest.mark.parametrize(("value", "selected"), [
+    ("Add the check. <!-- unfinished", "Add the check."),
+    ("Explain \\(syntax\\) and `<!--` markers.", "Explain \\(syntax\\) and `<!--` markers."),
+    ("`<!-- hidden -->` stays visible.", "`<!-- hidden -->` stays visible."),
+    ("Write \\`<!-- omitted -->\\` in docs.", "Write \\`\\` in docs."),
+    ("Explain `<!--\nmarker` in the guide.", "Explain `<!-- marker` in the guide."),
+    ("``\nWhy: example\n``", "`` Why: example ``"),
+    ("<a/x>", "<a/x>"),
+    ("[![Badge](https://example.com/badge.svg)](https://example.com)", "[![Badge](https://example.com/badge.svg)](https://example.com)"),
+    ("[#42](https://example.com/issues/42_(test))", "[#42](https://example.com/issues/42_(test))"),
+    ("\n    Record the test.", "Record the test."),
+    ("\n[](/example)\n1. Record the test.", "Record the test."),
+])
+def test_pull_request_format_keeps_active_field_text(value, selected):
+    body = PR_BODY.replace("Changelog: none", f"Changelog: {value}")
+    assert list(pr_format_check.body_errors(body)) == []
+    assert pr_format_check.body_metadata(body)[1]["Changelog"] == selected
+
+
+@pytest.mark.parametrize(("title", "message"), [
+    (" ", "empty"), ("Update\nchecks", "single line"), ("a" * 71, "70 characters"),
+    ("[WIP] Update checks", "status tag"), ("Draft: Update checks", "status tag"),
+    ("Update checks (do not merge)", "status tag"), ("Update checks 2026-01-01", "YYYY-MM-DD"),
+    ("Update checks DRAFT:", "status tag"), ("Update checks —WIP:", "status tag"),
+    ("Update checks [WIP].", "status tag"), ("Update checks (Draft)!", "status tag"),
+    ("Update checks | draft.", "status tag"), ("[ WIP ] Update checks", "status tag"),
+    ("Update checks - WIP:", "status tag"), ("Update checks do not merge:", "status tag"),
+    ("draft", "status tag"), ("\nUpdate checks", "single line"),
+    ("Draft — update checks", "status tag"), ("Update checks | DNM", "status tag"),
+    ("Update checks: draft", "status tag"), ("Update\u2028checks", "single line"),
+])
+def test_pull_request_format_rejects_invalid_titles(root, tmp_path, title, message):
+    result = run_pr_format(root, tmp_path, event=pr_event(title=title))
+    assert result.returncode == 1
+    assert message in result.stderr
+
+
+@pytest.mark.parametrize("title", [
+    "Draft release notes", "Save message as draft", "Support -draft", "Add /draft",
+    "Handle todo: items in the parser", "Parse status:draft labels", "Add api/draft:",
+    "Track work in progress limits",
+])
+def test_pull_request_format_allows_status_words_used_as_prose(title):
+    assert list(pr_format_check.title_errors(title)) == []
+
+
+@pytest.mark.parametrize(("old", "new", "message"), [
+    ("Refs #42", "No issue: <!-- no reason -->", "Closes #n"),
+    ("Refs #42", "Background\nRefs #42", "Closes #n"),
+    ("Refs #42", "Closes #42oops", "Closes #n"),
+    ("Refs #42", "Closes #0", "Closes #n"),
+    ("Refs #42", "Closes #42-typo", "Closes #n"),
+    ("Refs #42", "Closes #42_typo", "Closes #n"),
+    ("Refs #42", "Closes #042", "Closes #n"),
+    ("Refs #42", "Closes #42.3", "Closes #n"),
+    ("Refs #42", "Closes #42/43", "Closes #n"),
+    ("Refs #42", "**Closes #42*", "Closes #n"),
+    ("Refs #42", "****Closes #42**", "Closes #n"),
+    ("Refs #42", "**Closes #42_**", "Closes #n"),
+    ("Refs #42", "`Closes #42`", "Closes #n"),
+    ("Refs #42", "\\**Closes #42**", "Closes #n"),
+    ("Refs #42", "~~~\n~~~\nCloses #42", "Closes #n"),
+    ("What: Update the record.", "What: **", "What:"),
+    ("What: Update the record.", "What: <br>", "What:"),
+    ("What: Update the record.", "What: <br/>", "What:"),
+    ("What: Update the record.", "What: <br />", "What:"),
+    ("What: Update the record.", "What: <div></div>", "What:"),
+    ("What: Update the record.", 'What: <a href="x"></a>', "What:"),
+    ("What: Update the record.", "What: <a   /  >", "What:"),
+    ("What: Update the record.", "What: &nbsp;", "What:"),
+    ("What: Update the record.", "What: [](/example)", "What:"),
+    ("What: Update the record.", "What: [![](https://example.com/pic.png)](https://example.com)", "What:"),
+    ("What: Update the record.", "What: 1.", "What:"),
+    ("What: Update the record.", "What: |", "What:"),
+    ("What: Update the record.", "What:\n## Notes\nOther detail.", "What:"),
+    ("What: Update the record.", "What:\n> 1. ## Notes\nOther detail.", "What:"),
+    ("Why: Preserve evidence.", "**Why:** <!--\nfill me\n-->", "Why:"),
+    ("Changelog: none", "Changelog: <!-- unfinished comment", "Changelog:"),
+    ("Changelog: none", "Changelog: <!<!-- hidden -->-- unfinished", "Changelog:"),
+    ("Changelog: none", "Changelog:\nRefs #42", "Changelog:"),
+    ("Changelog: none", "Changelog:\n> ---", "Changelog:"),
+    ("Changelog: none", "Changelog:\n```markdown\nExample text.\n```", "Changelog:"),
+    ("Changelog: none", "~~~markdown\nChangelog: Example text.\n~~~", "Changelog:"),
+])
+def test_pull_request_format_rejects_missing_values(root, tmp_path, old, new, message):
+    result = run_pr_format(root, tmp_path, event=pr_event(body=PR_BODY.replace(old, new)))
+    assert result.returncode == 1
+    assert message in result.stderr
+
+
+@pytest.mark.parametrize(("login", "code"), [
+    ("dependabot[bot]", 0), ("APP/Dependabot", 0), ("Renovate[bot]", 0), ("app/renovate", 0),
+    ("tree-publisher[bot]", 1), ("app/tree-publisher", 1), ("unrelated[bot]", 1), ("dependabot", 1),
+])
+def test_pull_request_format_exempts_only_dependency_bots(root, tmp_path, login, code):
+    result = run_pr_format(root, tmp_path, event=pr_event(body=None, user={"login": login}))
+    assert result.returncode == code
+    assert login not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("raw", [
+    None, b"private-fixture", b"\xff", b"[]", b"{}", b'{"pull_request":null}',
+    json.dumps(pr_event(title=None)).encode(),
+    json.dumps(pr_event(body=["private-fixture"])).encode(),
+    json.dumps(pr_event(user="private-fixture")).encode(),
+    json.dumps(pr_event(user={"login": 10})).encode(),
+    json.dumps(pr_event(user={"login": ""})).encode(),
+    json.dumps({"pull_request": {"body": PR_BODY, "user": {"login": "dependabot[bot]"}}}).encode(),
+    json.dumps({"pull_request": {"title": PR_TITLE, "user": {"login": "dependabot[bot]"}}}).encode(),
+    json.dumps({"pull_request": {"title": PR_TITLE, "body": PR_BODY}}).encode(),
+])
+def test_pull_request_format_fails_closed_without_logging_invalid_event(root, tmp_path, raw):
+    result = run_pr_format(root, tmp_path, raw=raw)
+    assert result.returncode == 2
+    assert "PR format error:" in result.stderr
+    assert "private-fixture" not in result.stdout + result.stderr
+
+
+@pytest.mark.real_clock
+def test_pull_request_format_stays_linear_on_nested_containers_and_long_titles():
+    def cpu_seconds(fn):
+        return min(timeit.repeat(fn, number=1, repeat=3, timer=time.process_time))
+
+    for body in (
+        ("* " * 4000) + "x",
+        ("- " * 4000) + "x",
+        ("* " * 10000) + "**Closes #42**",
+        "".join("  " * i + "- a\n" for i in range(150)),
+        ("- " * 4000) + "a\n" + "\n" * 4000,
+        ("> " + "- " * 2000) + "a\n" + ">\n" * 2000,
+    ):
+        assert cpu_seconds(lambda: list(pr_format_check.body_errors(body))) < 0.5
+
+    def deep_indent(scale):
+        return ("- " * (125 * scale)) + "a\n" + (" " * (250 * scale) + "a\n") * (50 * scale)
+
+    def deep_quote(scale):
+        return ("> " * (125 * scale) + "a\n") * (50 * scale)
+
+    for build in (deep_indent, deep_quote):
+        small, large = build(2), build(4)
+        small_cpu = cpu_seconds(lambda: list(pr_format_check.body_errors(small)))
+        large_cpu = cpu_seconds(lambda: list(pr_format_check.body_errors(large)))
+        assert large_cpu < 0.5
+        assert large_cpu < 8 * max(small_cpu, 0.005)
+
+    long_title = "Update docs " + " " * 4000 + "draft" + " .!" * 500
+    assert cpu_seconds(lambda: list(pr_format_check.title_errors(long_title))) < 0.1
+
+    for adversarial in (
+        "Closes #12\nWhat: [a](" + "x" * 20000,
+        "Closes #12\nWhat: " + "[" * 10000 + "a](" + "x" * 10000,
+        "Closes #12\nWhat: <a" + " " * 20000 + "!",
+        "Closes #12\nWhat: " + "[a](()" * 5000,
+        "Closes #12\nWhat: " + "<a " * 10000 + "!",
+    ):
+        assert cpu_seconds(lambda: list(pr_format_check.body_errors(adversarial))) < 0.1
 
 
 def test_preflight_requires_an_approved_pull_request_opener(root, commit_identity_policy):
