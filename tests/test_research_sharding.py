@@ -923,3 +923,38 @@ def test_real_research_is_identical_with_one_two_four_workers_and_reverse_comple
         assert one[0] == two[0] == four[0]
     finally:
         container.shutdown()
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_candidate_effect_writes_keep_order_and_payloads(staged):
+    from unittest.mock import Mock, call
+
+    from baloot_platform.research.service import _StagedCandidateEffect
+
+    backend = Mock()
+    pending = [] if staged else None
+    disagreement = {"category": "runtime_transition_defect", "evidence": ["first"]}
+    result = {"resultCode": "LAF-FIXTURE", "evidence": ["second"]}
+    _StagedCandidateEffect.write_or_stage(
+        pending, backend.put_disagreement, disagreement, fencing_token=7
+    )
+    _StagedCandidateEffect.write_or_stage(
+        pending, backend.put_result, result, fencing_token=7
+    )
+    _StagedCandidateEffect.write_or_stage(
+        pending, backend.finalize, "audit-hash", disposition="rejected"
+    )
+
+    if pending is not None:
+        assert backend.mock_calls == []
+        disagreement["evidence"].append("later")
+        result["evidence"].append("later")
+        _StagedCandidateEffect.commit(pending)
+
+    assert backend.mock_calls == [
+        call.put_disagreement(
+            {"category": "runtime_transition_defect", "evidence": ["first"]}, fencing_token=7
+        ),
+        call.put_result({"resultCode": "LAF-FIXTURE", "evidence": ["second"]}, fencing_token=7),
+        call.finalize("audit-hash", disposition="rejected"),
+    ]
