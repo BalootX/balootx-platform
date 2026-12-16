@@ -883,7 +883,7 @@ def test_dashboard_connects_operator_workflow_and_governed_configuration(root):
         in research_audit_compact
     )
     assert (
-        "constdecisionTruth=String(actorView?item.truthLabel:perspectiveRow?.truthLabel||'')"
+        "constdecisionTruth=String((actorView?item.truthLabel:perspectiveRow?.truthLabel)??'')"
         in research_audit_compact
     )
     assert (
