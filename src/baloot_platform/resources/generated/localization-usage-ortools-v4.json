@@ -37117,7 +37117,7 @@
       "templateFields": []
     }
   ],
-  "sha256": "15f071ca42729ca6154019dc0fc89c96e34bf72a7f246127480c25d60b016d11",
+  "sha256": "1c530dc7ff50c7a723262fa37240e6c289edf92c0d2d149b4c7bf58fda88c1bb",
   "sources": {
     "configs/product/foundry_settings_copy_v1.yaml": "dd83c97ac247b1a61f1bfd4b70e639e7219280502db50c89cfc345b245c3e467",
     "schemas/profiles/challenge.schema.json": "5f1c300a375345eea30be2c7bf239903326b0d39edba030be4a195aebd594b46",
@@ -37127,7 +37127,7 @@
     "src/baloot_platform/research/scenario_predicate_manifest_v2.py": "3ea605601a92d3884b6a5d6f52abc19042024a748dd8de510a8744944c78b616",
     "src/baloot_platform/research/scenario_registry.py": "86262d9a3f74f3da17936e7689401d0f7f46f34d429736dc6447bbc9e234aa62",
     "src/baloot_platform/research/scenario_registry_v2.py": "22168718feabe7374931eeea4132659af13663e8ff3c755d449a1894854c4d04",
-    "src/baloot_platform/research/service.py": "6564891dbf25d27f11200d3c65927d760ba43afad55a7f0d7f7ef5c504b310d0",
+    "src/baloot_platform/research/service.py": "7c2e93bda007b0ce851492d2787ea17f0e97b67d09f155a64f44ecb00748ee76",
     "src/baloot_platform/service/foundry_dashboard/scripts/extract-copy-usage.mjs": "4f656aebeaa7cc559778b818472c9b613eabbd8ae75ffea4a39bc6cef8f57562",
     "src/baloot_platform/service/foundry_dashboard/src/api/research.ts": "abb6c2244d12c438301765ecd3522aeeccce5a89ad1834bd3966863fa1acbfed",
     "src/baloot_platform/service/foundry_dashboard/src/features/configuration/model.ts": "cbb26597057d16abc10c0825e9e9d1ad592ea3ac44d7643e292c17b4ba3757b2",
