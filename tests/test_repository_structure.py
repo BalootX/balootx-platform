@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import ast
+from importlib.util import resolve_name
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -15,6 +18,7 @@ import pytest
 from packaging.version import Version
 
 from baloot_platform.version import __version__
+from scripts import render_kickoff
 
 
 FOUNDRY_NPM = "service/foundry_dashboard"
@@ -112,14 +116,20 @@ def test_npm_lockfiles_keep_security_fixes(root, package_dir, dependency, first_
     )
 
 
-def test_runtime_and_build_directories_are_not_tracked(root: Path) -> None:
-    tracked = subprocess.run(
-        ["git", "ls-files"],
+def _tracked_files(root):
+    return set(subprocess.run(
+        ["git", "ls-files", "-z"],
         cwd=root,
         check=True,
         capture_output=True,
         text=True,
-    ).stdout.splitlines()
+        encoding="utf-8",
+        timeout=10,
+    ).stdout.rstrip("\0").split("\0"))
+
+
+def test_runtime_and_build_directories_are_not_tracked(root: Path) -> None:
+    tracked = _tracked_files(root)
     forbidden = (
         ".release-runtime/",
         ".pytest_cache/",
@@ -129,6 +139,199 @@ def test_runtime_and_build_directories_are_not_tracked(root: Path) -> None:
     )
 
     assert not [path for path in tracked if path.startswith(forbidden)]
+
+
+def _checkout_imports(root, tracked, entries):
+    modules = {
+        path.removeprefix("src/").removesuffix(".py").removesuffix("/__init__").replace("/", "."): path
+        for path in tracked if path.endswith(".py")
+    }
+    pending = set(entries)
+    visited = set()
+    while pending:
+        path = pending.pop()
+        if path in visited:
+            continue
+        visited.add(path)
+        module = path.removeprefix("src/").removesuffix(".py").replace("/", ".")
+        package = module.removesuffix(".__init__") if path.endswith("/__init__.py") else module.rpartition(".")[0]
+        imports = set()
+        for node in ast.walk(ast.parse((root / path).read_bytes(), filename=path)):
+            if isinstance(node, ast.Import):
+                imports.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                name = node.module or ""
+                if node.level:
+                    name = resolve_name("." * node.level + name, package)
+                imports.add(name)
+                imports.update(f"{name}.{alias.name}" for alias in node.names)
+            elif isinstance(node, ast.Call) and node.args:
+                function = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+                argument = node.args[0]
+                if function in {"__import__", "import_module"} and isinstance(argument, ast.Constant):
+                    if isinstance(argument.value, str):
+                        imports.add(resolve_name(argument.value, package))
+        for name in imports:
+            while name:
+                if name in modules:
+                    pending.add(modules[name])
+                name = name.rpartition(".")[0]
+    return visited
+
+
+def test_nightly_pickup_retains_the_renderer_picker_and_gate_imports(root):
+    tracked = _tracked_files(root)
+    entries = {
+        "scripts/build_nightly_shadow_day.py",
+        "scripts/nightly_candidates.py",
+        "scripts/pick_nightly_candidates.py",
+        "scripts/render_kickoff.py",
+        "scripts/render_research_notice.py",
+        "scripts/viewer_seat_proof.py",
+        "src/baloot_platform/research/slot_sequencer.py",
+    }
+    imports = _checkout_imports(root, tracked, entries)
+    # The Remotion working tree, public assets, and the native configure tree
+    # participate independently of the Python import graph.
+    inputs = imports | {
+        path for path in tracked
+        if path.startswith(("assets/", "native/", "src/baloot_platform/video/remotion/"))
+    }
+    inputs.update({"scripts/render-kickoff.json", "scripts/render-kickoff.schema.json"})
+    exclusions = render_kickoff.load_policy()["nightlyExcludedPaths"]
+    blocked = sorted(path for path in inputs if render_kickoff.source_path_is_excluded(path, exclusions))
+    assert not blocked, f"nightlyExcludedPaths removes producing inputs: {blocked}"
+
+
+def test_nightly_workflow_retains_executed_paths_and_projects_producers(root):
+    exclusions = render_kickoff.load_policy()["nightlyExcludedPaths"]
+    pending = {".github/workflows/nightly-candidates.yml"}
+    workflows = set()
+    while pending:
+        workflow = pending.pop()
+        if workflow in workflows:
+            continue
+        workflows.add(workflow)
+        jobs = yaml.safe_load((root / workflow).read_bytes())["jobs"]
+        for name, job in jobs.items():
+            if "uses" in job:
+                pending.add(job["uses"].removeprefix("./"))
+                continue
+            steps = job["steps"]
+            projection = next(
+                index for index, step in enumerate(steps)
+                if "project_nightly_checkout(" in step.get("run", "")
+            )
+            checkout, = [
+                index for index, step in enumerate(steps)
+                if step.get("uses", "").startswith("actions/checkout@")
+            ]
+            assert checkout < projection
+            assert 'os.environ["GITHUB_SHA"]' in steps[projection]["run"]
+            for index, step in enumerate(steps):
+                run = step.get("run", "")
+                working_directory = step.get("working-directory", ".").removeprefix("./")
+                paths = re.findall(r"(?<![\w./-])(?:\./)?(?:native/)?tests/[\w./-]+", run)
+                modules = re.findall(r"(?<![\w-])-m\s+((?:tests|native\.tests)\.[\w.]+)", run)
+                paths.extend(module.replace(".", "/") + ".py" for module in modules)
+                if re.search(r"\b(?:pytest|unittest|tox)\b", run):
+                    assert paths, f"Declare test targets literally in {workflow}:{name}"
+                if paths or any(command in run for command in ("pip install .", "npm ci", "cmake ", "scripts/")):
+                    assert index >= projection, f"Project the checkout before {workflow}:{name} consumes it"
+                if "scripts/nightly_candidates.py" in run:
+                    assert '--source "$GITHUB_SHA" --source-tree "$' in run
+                if "scripts/viewer_seat_proof.py" in run:
+                    assert '--projected-source "$GITHUB_SHA"' in run
+                assert not [
+                    path for path in (working_directory, *(path.removeprefix("./") for path in paths))
+                    if render_kickoff.source_path_is_excluded(path, exclusions)
+                ], (workflow, name)
+
+
+@pytest.mark.parametrize(("path", "excluded"), [
+    ("DESIGN.md", True),
+    ("src/baloot_platform/service/foundry_dashboard/e2e/foundry_ortools_operator.spec.ts", True),
+    ("tests/test_research_scenario_v4.py", True),
+    ("src/baloot_platform/service/foundry_dashboard/.gitattributes", False),
+    (".gitattributes", False),
+    ("src/.gitattributes", False),
+    ("tests/.gitattributes", False),
+    ("native/tests/native_tests.cpp", False),
+    ("assets/audio/voice_packs/ar_sa_baloot_v2_smooth/manifest.json", False),
+    ("docs/nightly_defaults.json", False),
+    ("tests/fixtures/nightly-input.json", False),
+    ("scripts/render-kickoff.json", False),
+    ("new-producer-input.json", False),
+])
+def test_nightly_projection_exclusions_are_explicit(path, excluded):
+    paths = render_kickoff.load_policy()["nightlyExcludedPaths"]
+    assert render_kickoff.source_path_is_excluded(path, paths) is excluded
+
+
+def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypatch):
+    files = {
+        "DESIGN.md": "design documentation",
+        "docs/ENGINE_GUIDE_AR.md": "engine documentation",
+        "docs/nightly_defaults.json": "{}",
+        "tests/test_unit.py": "# repository test",
+        "tests/.gitattributes": "*.txt text",
+        "tests/fixtures/nightly-input.json": "{}",
+        "src/baloot_platform/service/foundry_dashboard/e2e/example.spec.ts": "// dashboard test",
+        "native/tests/example.cpp": "// configured by the native build",
+        "src/baloot_platform/resources/assets/audio/example/README.md": "packaged documentation",
+    }
+    for relative, contents in files.items():
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(contents, encoding="utf-8")
+
+    def git(*args):
+        return render_kickoff.git(tmp_path, *args, timeout=10)
+
+    git("init", "--quiet", "--template=")
+    git("add", "--", ".")
+    git("-c", "user.name=Test Bot", "-c", "user.email=test@example.invalid", "commit", "-qm", "Synthetic checkout")
+    source, tree = git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
+    assert git("show", "HEAD:docs/ENGINE_GUIDE_AR.md") == files["docs/ENGINE_GUIDE_AR.md"]
+    assert render_kickoff.project_nightly_checkout(source, tmp_path) == tree
+    with pytest.raises(ValueError, match="cannot verify render source with git show"):
+        git("show", "HEAD:docs/ENGINE_GUIDE_AR.md")
+    assert not (tmp_path / ".git").exists()
+    with pytest.raises(ValueError, match="cannot verify render source with git"):
+        git("--git-dir", str(tmp_path / ".git"), "show", "HEAD:docs/ENGINE_GUIDE_AR.md")
+
+    # Exercise the actual read operations after applying the same projection
+    # used by the producing workflow.
+    monkeypatch.chdir(tmp_path)
+    exclusions = render_kickoff.load_policy()["nightlyExcludedPaths"]
+    for stem, extension, readable in (("nightly", "_defaults.json", True), ("ENGINE", "_GUIDE_AR.md", False)):
+        targets = (
+            Path(os.path.join("docs", f"{stem}{extension}")),
+            Path("docs") / f"{stem}{extension}",
+            Path("docs", f"{stem}{extension}"),
+        )
+        for target in targets:
+            if readable:
+                assert target.read_text(encoding="utf-8") == "{}"
+                assert not render_kickoff.source_path_is_excluded(target.as_posix(), exclusions)
+            else:
+                with pytest.raises(FileNotFoundError):
+                    target.read_text(encoding="utf-8")
+    for name in ("DESIGN.md", "tests/test_unit.py", "src/baloot_platform/service/foundry_dashboard/e2e/example.spec.ts"):
+        assert not Path(name).exists()
+    for name in (
+        "tests/.gitattributes", "tests/fixtures/nightly-input.json",
+        "native/tests/example.cpp", "src/baloot_platform/resources/assets/audio/example/README.md",
+    ):
+        assert Path(name).read_text(encoding="utf-8") == files[name]
+
+
+def test_nightly_first_post_cutoff_is_a_pickup_deadline(root: Path) -> None:
+    runbook = (root / "DELIVERY.md").read_text(encoding="utf-8")
+    rule, = (line for line in runbook.splitlines() if line.startswith("- At the first-post freeze,"))
+    assert "on D-2 only" in rule
+    assert "If no eligible pool has been picked up by 18:00 UTC on D-2" in rule
+    assert "drop that first-post date and notify the Master that turn" in rule
 
 
 def test_workspace_root_is_the_repository_root(root: Path) -> None:

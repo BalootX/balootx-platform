@@ -136,3 +136,33 @@ When the private picker cannot alternate mechanisms or keep distinct reserves,
 `NIGHTLY_PICK_HOLD_COUNTS` reports aggregate input, history, score and eligible
 counts. Its one-based stop slot is null when all picks completed and the
 reserve check failed. Only recognized public mechanism labels appear by name.
+
+#### Hosted producer checkout
+
+The nightly jobs capture the verified commit and tree, then remove the reviewed
+`nightlyExcludedPaths` and the Git object store before running builds and
+producers. The exclusions match literal files, directory contents or a
+single-directory filename pattern. Checkout attributes stay available at every
+depth. The original commit and tree bind the seal.
+
+Hosted preflight checks that producer entry points, their imports and literal
+workflow test targets remain available. Manual render and manual pool source
+verification use the separate `excludedPaths` policy.
+[Projection policy](../scripts/render-kickoff.json)
+
+#### Public pool pickup
+
+Pickup observes protected `main` after downloading the selected successful
+scheduled run or approved dispatch. If the producing SHA differs, the trusted
+checkout must contain the complete linear history from the producing commit
+through observed `main`. Pickup checks each parent-to-child diff. An addition,
+rename, checkout attribute change or other change outside the reviewed
+exclusions holds the pool with `PUBLIC_POOL_NOT_CURRENT_MAIN`. Reverting a
+producer change in a later commit still holds the pool.
+
+For an admitted pool from an earlier commit, `public-source.json` version 2
+records the original producer commit and tree separately from the observed
+main commit and tree. The offline picker binds the pool seal to the original
+producer commit, tree and selected run ID. It also accepts the existing record
+format for pools produced on the observed main head. The source record
+freshness and 36-hour pool limits apply to both formats.

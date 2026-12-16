@@ -60,6 +60,7 @@ from baloot_platform.video.media_validation import (
 )
 from baloot_platform.video.render_bundle import RenderBundleV1
 
+from scripts import render_kickoff
 from scripts import render_research_notice as notice
 from scripts import viewer_seat_proof as viewer
 from scripts.remotion_image_parity import check_parity
@@ -1277,26 +1278,27 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--source", required=True)
+    parser.add_argument("--source-tree", help="Verified tree ID captured before hosted source projection")
     parser.add_argument("--native-library", type=Path)
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--target", type=int)
     parser.add_argument("--shard", type=int, default=0)
     parser.add_argument("--seal-shards", type=Path)
     args = parser.parse_args()
-    source, tree = subprocess.check_output(
-        ["git", "rev-parse", "HEAD", "HEAD^{tree}"],
-        cwd=notice.ROOT,
-        text=True,
-        timeout=10,
-    ).splitlines()
-    if source != args.source or args.run_id <= 0:
+    if args.run_id <= 0:
         parser.error("the checkout or batch inputs do not match the workflow run")
-    subprocess.run(
-        ["git", "diff", "--quiet", "HEAD", "--"],
-        cwd=notice.ROOT,
-        check=True,
-        timeout=10,
-    )
+    source = args.source
+    if args.source_tree is not None:
+        tree = args.source_tree
+        try:
+            render_kickoff.verify_projected_source(notice.ROOT, source, tree)
+        except ValueError as error:
+            parser.error(str(error))
+    else:
+        head, tree = render_kickoff.git(notice.ROOT, "rev-parse", "HEAD", "HEAD^{tree}", timeout=10).splitlines()
+        if head != source:
+            parser.error("the checkout or batch inputs do not match the workflow run")
+        render_kickoff.git(notice.ROOT, "diff", "--quiet", "HEAD", "--", timeout=10)
     if args.seal_shards is not None:
         try:
             seal_pool(
