@@ -1,0 +1,258 @@
+name: Windows launcher timeout diagnostic
+
+on:
+  push:
+    branches: ['qa/windows-launcher-timeout-trace']
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    if: github.repository == 'BalootX/balootx-platform' && github.run_attempt == 1
+    runs-on: windows-latest
+    concurrency:
+      group: balootx-hosted-1
+      queue: max
+    timeout-minutes: 10
+    env:
+      PYTHONPATH: src
+      PIP_RETRIES: '2'
+      PIP_TIMEOUT: '30'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record checkout and run
+        env: &trace-env
+          BALOOT_LAUNCHER_TRACE_DIR: ${{ runner.temp }}/windows-launcher-trace
+          BALOOT_LAUNCHER_TRACE_ERRORS: ${{ runner.temp }}/windows-launcher-trace-errors.txt
+        shell: powershell
+        run: |
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Checkout differs from the push SHA.' }
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0) { throw 'Checkout tree unavailable.' }
+          $parentLine = @(git cat-file -p HEAD | Select-String '^parent [a-f0-9]{40}$')
+          if ($LASTEXITCODE -ne 0 -or $parentLine.Count -ne 1) { throw 'Expected one checkout parent.' }
+          [void][IO.Directory]::CreateDirectory($env:BALOOT_LAUNCHER_TRACE_DIR)
+          @{
+            head = $head
+            tree = $tree
+            parent = $parentLine[0].Line.Substring(7)
+            ref = $env:GITHUB_REF
+            event = $env:GITHUB_EVENT_NAME
+            run = $env:GITHUB_RUN_ID
+            attempt = $env:GITHUB_RUN_ATTEMPT
+          } | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath "$env:BALOOT_LAUNCHER_TRACE_DIR/source.json"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install '.[dev,grpc,security]'
+      - name: Configure CPU fixture for the hosted checkout
+        shell: powershell
+        run: Copy-Item -LiteralPath ci/windows-ci-local-cpu.json -Destination configs/runtime/local_cpu.json
+      - name: Verify launcher receipt validation with synthetic phases
+        id: synthetic
+        shell: powershell
+        run: |
+          . ./scripts/windows_launcher_trace.ps1
+          $sampleJson = @'
+          {
+            "launcherPid": 100,
+            "launcherCreated": 134000000000000000,
+            "windowStarted": 100.125,
+            "deadline": 145.125,
+            "capturedAt": 103.086,
+            "timedOut": false,
+            "exitTiming": "poll_by_deadline",
+            "exitObservation": null,
+            "sampleStarted": 103.081,
+            "sampleFinished": 103.083,
+            "sampleExitCode": 0,
+            "pipeEof": {"stdout": 103.075, "stderr": 103.079},
+            "pipeErrors": {"stdout": null, "stderr": null}
+          }
+          '@
+          $sample = $sampleJson | ConvertFrom-Json
+          Write-Host ("PowerShell {0} JSON timestamp types: windowStarted={1}, sampleFinished={2}, stdout={3}" -f
+              $PSVersionTable.PSVersion, $sample.windowStarted.GetType().Name, $sample.sampleFinished.GetType().Name,
+              $sample.pipeEof.stdout.GetType().Name)
+          Assert-PassingLauncherParentTrace $sample
+          $quotedTimestamp = $sampleJson.Replace('"windowStarted": 100.125', '"windowStarted": "100.125"') | ConvertFrom-Json
+          try {
+            Assert-PassingLauncherParentTrace $quotedTimestamp
+            throw 'Expected a quoted timestamp to fail validation.'
+          } catch {
+            if ($_.Exception.Message -cne 'Trace timestamp windowStarted must be a JSON number. Received String.') {
+              throw
+            }
+          }
+
+          $root = 'shell-entry attach=False target=0 pid=100 created=200'
+          if (-not (Test-TracePhases @($root) @((Get-LauncherRootPhase 100 200))) -or
+              (Test-TracePhases @($root) @((Get-LauncherRootPhase 100 201)))) {
+            throw 'Root trace validation must require the handle creation time.'
+          }
+          $patterns = @(Get-FallbackTracePatterns 101)
+          $complete = @('shell-entry attach=True target=101 pid=102 created=203',
+              'cpu-cim-start', 'cpu-cim-return', 'temp-create-start', 'temp-create-return',
+              'add-type-start', 'add-type-return', 'fallback-attach-start', 'fallback-attach-return', 'launcher-return')
+          $interrupted = $complete[0..7]
+          $outOfOrder = $complete[0..6] + $complete[8,7,9]
+          if (-not (Test-TracePhases $complete $patterns) -or
+              -not (Test-TracePhases $interrupted $patterns -AllowPrefix) -or
+              (Test-TracePhases $interrupted $patterns) -or
+              (Test-TracePhases $outOfOrder $patterns) -or
+              (Test-TracePhases $outOfOrder $patterns -AllowPrefix) -or
+              (Test-TracePhases @() $patterns -AllowPrefix)) {
+            throw 'Fallback validation must require a complete sequence or an ordered interrupted prefix.'
+          }
+
+          $fixture = Join-Path $env:RUNNER_TEMP 'launcher-final-trace-fixture'
+          [void](New-Item -ItemType Directory -Path $fixture)
+          $fallbackPath = Join-Path $fixture 'launcher-102.txt'
+          $errorsPath = Join-Path $fixture 'trace-errors.txt'
+          $at = '2026-01-01T00:00:00.0000000Z'
+          Set-Content -Encoding Ascii -LiteralPath (Join-Path $fixture 'launcher-100.txt') -Value @(
+              "$at $root", "$at child-start", "$at child-started pid=101 created=202")
+          Set-Content -Encoding Ascii -LiteralPath (Join-Path $fixture 'child-101.txt') -Value @(
+              "$at inherited-cap-check-start", "$at fallback-attach-request")
+          $prefixLines = @($interrupted | ForEach-Object { "$at $_" })
+          Set-Content -Encoding Ascii -LiteralPath $fallbackPath -Value $prefixLines
+          $stopped = @{}
+          $stopped[101] = @{ Parent = 100; Created = 202 }
+          function Assert-RejectedCleanup([string]$ExpectedError) {
+            try {
+              Assert-StoppedLauncherTrace $fixture $errorsPath 100 200 $stopped
+            } catch {
+              if ($_.Exception.Message -cne $ExpectedError) { throw }
+              return
+            }
+            throw "Expected cleanup rejection: $ExpectedError"
+          }
+          Assert-RejectedCleanup 'Fallback trace identity or exit is unverified.'
+          $stopped[102] = @{ Parent = 101; Created = 203 }
+          Assert-StoppedLauncherTrace $fixture $errorsPath 100 200 $stopped
+          Add-Content -Encoding Ascii -LiteralPath $fallbackPath -Value "$at launcher-return"
+          Assert-RejectedCleanup 'Fallback launcher phases are incomplete or out of order.'
+          Set-Content -Encoding Ascii -LiteralPath $fallbackPath -Value $prefixLines
+          Set-Content -Encoding Ascii -LiteralPath $errorsPath -Value 'late fallback phase write failed'
+          Assert-RejectedCleanup 'Trace writer evidence is incomplete.'
+      - name: Run the instrumented missing-temp test once
+        id: test
+        env: *trace-env
+        shell: powershell
+        run: python -m scripts.run_required_pytest tests/test_local_cpu_launcher.py::test_launcher_restores_missing_add_type_temp_directory
+      - name: Record runner and volume facts
+        env: *trace-env
+        if: always()
+        shell: powershell
+        run: |
+          [void][IO.Directory]::CreateDirectory($env:BALOOT_LAUNCHER_TRACE_DIR)
+          $missing = [Collections.Generic.List[string]]::new()
+          $volumes = [ordered]@{}
+          foreach ($letter in @('C', 'D')) {
+            $volumes[$letter] = $null
+            try {
+              $volume = Get-Volume -DriveLetter $letter -ErrorAction Stop
+              if ($volume.FileSystem) { $volumes[$letter] = [string]$volume.FileSystem }
+            } catch {
+              Write-Host "Could not read volume ${letter}: $($_.Exception.GetType().Name)"
+            }
+            if (-not $volumes[$letter]) { $missing.Add("volume-${letter}") }
+          }
+          $python = $null
+          try {
+            $version = & python --version
+            if ($LASTEXITCODE -eq 0) { $python = $version }
+          } catch {
+            Write-Host "Could not read Python version: $($_.Exception.GetType().Name)"
+          }
+          if (-not $python) { $missing.Add('python') }
+          if (-not $env:ImageVersion) { $missing.Add('imageVersion') }
+          if (-not $env:ImageOS) { $missing.Add('image') }
+          @{
+            image = $env:ImageOS
+            imageVersion = $env:ImageVersion
+            python = $python
+            volumes = $volumes
+            missing = $missing.ToArray()
+          } | ConvertTo-Json -Depth 3 | Set-Content -Encoding UTF8 -LiteralPath "$env:BALOOT_LAUNCHER_TRACE_DIR/runner.json"
+          if ($missing.Count) { throw "Missing runner facts: $($missing -join ', ')" }
+      - name: Verify trace evidence from a passing test
+        if: always() && steps.test.outcome == 'success'
+        env: *trace-env
+        shell: powershell
+        run: |
+          . ./scripts/windows_launcher_trace.ps1
+          $trace = $env:BALOOT_LAUNCHER_TRACE_DIR
+          $parent = Get-Content -Raw -LiteralPath "$trace/parent.json" | ConvertFrom-Json
+          if (Test-Path -LiteralPath $env:BALOOT_LAUNCHER_TRACE_ERRORS) { throw 'Trace writer reported an error.' }
+          Assert-PassingLauncherParentTrace $parent
+
+          $launcherFile = "launcher-$($parent.launcherPid).txt"
+          $launcherPath = Join-Path $trace $launcherFile
+          $launcherStages = @(Read-TracePayloads $launcherPath)
+          $rootEntry = Get-LauncherRootPhase $parent.launcherPid $parent.launcherCreated
+          $childStart = 'child-started pid=([1-9]\d{0,9}) created=([1-9]\d{0,17})'
+          $launcherPattern = @($rootEntry, 'cpu-cim-start', 'cpu-cim-return',
+              'temp-create-start', 'temp-create-return', 'add-type-start', 'add-type-return',
+              'child-start', $childStart, 'child-exit-wait', 'child-exit code=0',
+              'stdout-drain-start', 'stdout-drain-return', 'stderr-drain-start', 'stderr-drain-return', 'launcher-return')
+          if (-not (Test-TracePhases $launcherStages $launcherPattern)) {
+            throw 'Passing test did not retain exact launcher phases and zero child exit.'
+          }
+          $childStage = @($launcherStages -cmatch '^child-started ')[0]
+          $childEntry = [regex]::Match($childStage, $childStart)
+          $childPid = $childEntry.Groups[1].Value
+          $childCreated = [long]$childEntry.Groups[2].Value
+          if ($childPid -eq [string]$parent.launcherPid -or $childCreated -le $parent.launcherCreated) {
+            throw 'Launcher evidence did not identify its process and child.'
+          }
+          $children = @(Get-ChildItem -LiteralPath $trace -Filter 'child-*.txt' -File)
+          if ($children.Count -ne 1 -or $children[0].Name -cne "child-$childPid.txt") {
+            throw 'Expected the phase receipt for the launcher child PID.'
+          }
+          $childStages = @(Read-TracePayloads $children[0].FullName)
+          $attach = @(Get-ChildItem -LiteralPath $trace -Filter 'launcher-*.txt' -File |
+              Where-Object { $_.Name -cne $launcherFile })
+          $fallbackPattern = @('inherited-cap-check-start', 'fallback-attach-request', 'fallback-attach-completed')
+          if (Test-TracePhases $childStages $fallbackPattern) {
+            $attachPattern = @(Get-FallbackTracePatterns $childPid)
+            if ($attach.Count -ne 1) { throw 'Expected one fallback attachment receipt.' }
+            $attachStages = @(Read-TracePayloads $attach[0].FullName)
+            if (-not (Test-TracePhases $attachStages $attachPattern)) {
+              throw 'Passing test did not retain the exact fallback attachment phases.'
+            }
+            $fallback = [regex]::Match($attachStages[0], $attachPattern[0])
+            $attachPid = $fallback.Groups[1].Value
+            if ($attach[0].Name -cne "launcher-$attachPid.txt" -or
+                $attachPid -in @([string]$parent.launcherPid, $childPid) -or
+                [long]$fallback.Groups[2].Value -le $childCreated) {
+              throw 'Fallback receipt did not bind to the launcher child.'
+            }
+          } else {
+            $inheritedPattern = @('inherited-cap-check-start', 'inherited-cap-verified')
+            if ($attach.Count -ne 0 -or -not (Test-TracePhases $childStages $inheritedPattern)) {
+              throw 'Passing test did not retain the exact inherited-cap phases.'
+            }
+          }
+      - name: Distinguish controlled launcher timeout states
+        if: ${{ !cancelled() && steps.synthetic.outcome == 'success' }}
+        env: *trace-env
+        shell: powershell
+        run: >-
+          python -m scripts.run_required_pytest
+          'tests/windows_launcher_timeout_diagnostic.py::test_trace_launcher_distinguishes_timeout_states[launcher-running]'
+          'tests/windows_launcher_timeout_diagnostic.py::test_trace_launcher_distinguishes_timeout_states[descendant-holds-stdout]'
+      - name: Retain diagnostic receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-launcher-trace-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/windows-launcher-trace/
+            ${{ runner.temp }}/windows-launcher-trace-errors.txt
+          if-no-files-found: error
+          retention-days: 7
