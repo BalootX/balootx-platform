@@ -2090,7 +2090,11 @@ function App() {
       setDrawer({
         kind:'research-result',
         title:`${t("workflow.research_audit_title")} · ${item.resultCode}`,
-        subtitle:`${truthLabel[item.truthLabel] || item.truthLabel}${item.classification==='scenario_v4'?'':` · ${number.format(Math.round(item.score))}`}${recipe?.configuration?` · ${t("workflow.research_review_configuration")} ${recipe.configuration.bundleVersion}`:''}`,
+        subtitle:[
+          item.truthLabel ? truthLabel[item.truthLabel] || item.truthLabel : '',
+          item.classification !== 'scenario_v4' && Number.isFinite(item.score) ? number.format(Math.round(item.score)) : '',
+          recipe?.configuration?.bundleVersion ? `${t("workflow.research_review_configuration")} ${recipe.configuration.bundleVersion}` : '',
+        ].filter(Boolean).join(' · '),
         content:<ResearchDecisionAudit
           key={detail.resultCode}
           result={detail}

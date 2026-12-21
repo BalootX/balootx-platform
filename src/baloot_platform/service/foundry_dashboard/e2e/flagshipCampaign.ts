@@ -20,6 +20,7 @@ export async function useFlagshipCampaign(
     runCode,
     schemaVersion: 2,
     classification: 'scenario_v4',
+    truthLabel: 'exact_optimal',
     researchBackend: 'ortools_cp_sat_v3',
     qualificationAuthority: 'cp_sat',
     disposition: 'qualified',

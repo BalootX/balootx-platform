@@ -405,6 +405,11 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
     const runEvidenceText = await runEvidence.locator('pre').innerText();
     const runEvidenceDocument = object(JSON.parse(runEvidenceText));
     const run = object(runEvidenceDocument.run ?? runEvidenceDocument);
+    const recipeResponse = await page.request.get(`/api/v2/research-recipes/${run.recipeCode}`);
+    await expect(recipeResponse).toBeOK();
+    const configuration = object(object(await recipeResponse.json()).configuration);
+    expect(configuration.bundleVersion).toEqual(expect.any(String));
+    const configurationSubtitle = `نسخة الإعدادات ${configuration.bundleVersion}`;
     await test.info().attach('alternate-first-result-run-receipt.json', {
       body: runEvidenceText,
       contentType: 'application/json',
@@ -533,6 +538,8 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
     const operatorAudit = object(await (await operatorAuditResponse).json());
     const resultDialog = page.getByRole('dialog');
     await expect(resultDialog.locator('.research-scenario-authority')).toBeVisible();
+    const resultSubtitle = resultDialog.locator('aside > header > div > span');
+    await expect(resultSubtitle).toHaveText(`مثبت بدقة · ${configurationSubtitle}`);
     const resultEvidence = resultDialog.locator('.drawer-body > details.audit-details').last();
     await resultEvidence.locator('summary').click();
     const resultEvidenceText = await resultEvidence.locator('pre').innerText();
@@ -576,6 +583,18 @@ test.describe('ACC-19 exact request and disclosed alternative', () => {
     ).toBeVisible();
     expect(statisticsStatuses.length).toBeGreaterThan(0);
     expect(new Set(statisticsStatuses)).toEqual(new Set([200]));
+
+    await test.step('a result without a truth label shows only its configuration version', async () => {
+      const {resultCode} = detail;
+      const resultWithoutTruthLabel = {...detail};
+      delete resultWithoutTruthLabel.truthLabel;
+      await page.route((url) => url.pathname === `/api/v2/research-results/${resultCode}`, (route) =>
+        route.fulfill({json: resultWithoutTruthLabel}));
+      await page.goto(`/foundry?section=laffat&result=${resultCode}`);
+      await expect(resultSubtitle).toBeVisible();
+      await expect(resultSubtitle).toHaveText(configurationSubtitle);
+      await expect(resultSubtitle).not.toContainText(/undefined|null|^\s*·/);
+    });
     expect(pageErrors).toEqual([]);
   });
 
