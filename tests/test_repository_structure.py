@@ -429,6 +429,33 @@ def _make_nightly_source_fixture(checkout, files):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the nightly export requires full POSIX file modes")
+def test_nightly_export_uses_raw_blobs_for_attributed_files(tmp_path):
+    checkout = tmp_path / "checkout"
+    relative = "run.ps1"
+    text = "Write-Output 'synthetic fixture'\n"
+    git = _make_nightly_source_fixture(checkout, {
+        ".gitattributes": "*.ps1 text eol=crlf\n",
+        relative: text,
+    })
+    head = git("rev-parse", "HEAD")
+    tree_blob = git("rev-parse", f"HEAD:{relative}")
+    projected = tmp_path / "source"
+    manifest = tmp_path / "manifest.json"
+    render_kickoff.project_nightly_checkout(head, manifest, checkout, projected)
+    assert (projected / relative).read_bytes() == text.encode("utf-8")
+    assert json.loads(manifest.read_bytes())["files"][relative] == ["100644", tree_blob]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the nightly export requires full POSIX file modes")
+def test_nightly_export_matches_the_current_git_tree(root, tmp_path):
+    head, tree = render_kickoff.git(root, "rev-parse", "HEAD", "HEAD^{tree}", timeout=10).splitlines()
+    manifest = tmp_path / "manifest.json"
+    projected = tmp_path / "source"
+    digest = render_kickoff.project_nightly_checkout(head, manifest, root, projected)
+    assert render_kickoff.verify_projected_source(projected, head, manifest, digest) == tree
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the nightly export requires full POSIX file modes")
 def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypatch):
     checkout = tmp_path / "checkout"
     projected = tmp_path / "source"
