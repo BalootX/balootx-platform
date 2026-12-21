@@ -199,7 +199,7 @@ try {
                         throw 'Process exit was not verified.'
                     }
                 }
-                $stopped[$id] = @{ Parent = $parent.Id; Created = $actual }
+                $stopped[$id] = @{ Parent = $parent.Id; Created = $actual; State = $state }
                 Write-Cleanup $id $state
             } catch {
                 $state = if ($verified) { 'exit_unverified' } else { 'identity_unverified' }

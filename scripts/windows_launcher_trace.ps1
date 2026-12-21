@@ -1,13 +1,18 @@
 # Read and validate the phase receipts shared by the hosted launcher diagnostic and its cleanup.
-function Read-TracePayloads([string]$Path) {
+function Test-UtcTimestamp($Value) {
+    if ($Value -isnot [string]) { return $false }
     $formats = [string[]]@("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", "yyyy-MM-dd'T'HH:mm:ss.ffffffzzz",
         "yyyy-MM-dd'T'HH:mm:sszzz")
+    $utc = [DateTimeOffset]::MinValue
+    return [DateTimeOffset]::TryParseExact($Value, $formats,
+        [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$utc) -and
+        $utc.Offset -eq [TimeSpan]::Zero
+}
+
+function Read-TracePayloads([string]$Path) {
     foreach ($line in Get-Content -LiteralPath $Path) {
         $parts = $line -split ' ', 2
-        $utc = [DateTimeOffset]::MinValue
-        if ($parts.Count -ne 2 -or -not [DateTimeOffset]::TryParseExact($parts[0], $formats,
-            [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$utc) -or
-            $utc.Offset -ne [TimeSpan]::Zero) {
+        if ($parts.Count -ne 2 -or -not (Test-UtcTimestamp $parts[0])) {
             throw 'Invalid UTC timestamp in phase receipt.'
         }
         $parts[1]
@@ -68,7 +73,12 @@ function Read-LauncherRootTrace([string]$Path, [int]$RootId, [long]$RootCreated,
     if ($childId -eq $RootId -or $childCreated -le $RootCreated) {
         throw 'Launcher trace did not identify a distinct child created after the launcher.'
     }
-    @{ Id = $childId; Created = $childCreated; ExitedSuccessfully = $childExitedSuccessfully }
+    @{
+        Id = $childId
+        Created = $childCreated
+        ChildExitReturned = ('child-exit-return' -cin $stages)
+        ExitedSuccessfully = $childExitedSuccessfully
+    }
 }
 
 function Get-ChildTraceBranch([string[]]$Phases, [switch]$AllowPendingFallback) {
@@ -86,9 +96,14 @@ function Assert-StoppedLauncherTrace(
     $launch = Read-LauncherRootTrace (Join-Path $TraceDir $rootFile) $RootId $RootCreated -AllowPrefix
     $childId = $launch.Id
     $childCreated = $launch.Created
+    $validCleanupStates = @('already_exited', 'exited_during_cleanup', 'exited_after_stop_request')
     $child = $Stopped[$childId]
-    if ($null -eq $child -or $child.Parent -ne $RootId -or $child.Created -ne $childCreated) {
+    if ($null -eq $child -or $child.Parent -ne $RootId -or $child.Created -ne $childCreated -or
+        $child.State -cnotin $validCleanupStates) {
         throw 'Child trace identity or exit is unverified.'
+    }
+    if ($launch.ChildExitReturned -and $child.State -cne 'already_exited') {
+        throw 'Launcher trace attested child-exit-return for a child found alive during cleanup.'
     }
     $childFiles = @(Get-ChildItem -LiteralPath $TraceDir -Filter 'child-*.txt' -File)
     if ($childFiles.Count -ne 1 -or $childFiles[0].Name -cne "child-$childId.txt") {
@@ -107,8 +122,12 @@ function Assert-StoppedLauncherTrace(
         $attachId = [int]($attachFiles[0].BaseName -creplace '^launcher-', '')
         $attach = $Stopped[$attachId]
         if ($attachId -in @($RootId, $childId) -or $null -eq $attach -or $attach.Parent -ne $childId -or
-            $attach.Created -le $childCreated -or $attachFiles[0].Name -cne "launcher-$attachId.txt") {
+            $attach.Created -le $childCreated -or $attachFiles[0].Name -cne "launcher-$attachId.txt" -or
+            $attach.State -cnotin $validCleanupStates) {
             throw 'Fallback trace identity or exit is unverified.'
+        }
+        if ($branch -ceq 'fallback-completed' -and $attach.State -cne 'already_exited') {
+            throw 'Child trace attested fallback-attach-completed for a fallback launcher found alive during cleanup.'
         }
         $attachStages = @(Read-TracePayloads $attachFiles[0].FullName)
         $patterns = @(Get-FallbackTracePatterns $childId)
@@ -139,11 +158,16 @@ function Test-ZeroExitCode($Value) {
 }
 
 function Assert-PassingLauncherParentTrace($Parent) {
-    foreach ($field in @('launcherPid', 'launcherCreated', 'windowStarted', 'deadline', 'capturedAt', 'timedOut',
+    $expectedFields = @('utc', 'launcherPid', 'launcherCreated', 'windowStarted', 'deadline', 'capturedAt', 'timedOut',
         'exitTiming', 'exitObservation', 'sampleSource', 'sampleStarted', 'sampleFinished', 'sampleExitCode',
-        'pipeEof', 'pipeErrors')) {
+        'pipeEof', 'pipeErrors')
+    foreach ($field in $expectedFields) {
         if ($null -eq $Parent.PSObject.Properties[$field]) { throw "Missing parent receipt field $field." }
     }
+    foreach ($prop in $Parent.PSObject.Properties) {
+        if ($prop.Name -cnotin $expectedFields) { throw "Unexpected parent receipt field $($prop.Name)." }
+    }
+    if (-not (Test-UtcTimestamp $Parent.utc)) { throw 'Invalid UTC timestamp in parent receipt.' }
     foreach ($field in @('windowStarted', 'deadline', 'capturedAt', 'sampleStarted', 'sampleFinished')) {
         Assert-TraceTimestamp $Parent.$field $field
     }
@@ -154,16 +178,24 @@ function Assert-PassingLauncherParentTrace($Parent) {
         ($Parent.launcherPid -isnot [int] -and $Parent.launcherPid -isnot [long]) -or $Parent.launcherPid -le 0 -or
         $Parent.launcherPid -gt [int]::MaxValue -or
         ($Parent.launcherCreated -isnot [long] -and $Parent.launcherCreated -isnot [int]) -or
-        $Parent.launcherCreated -le 0 -or $null -ne $Parent.launcherIdentityError -or
+        $Parent.launcherCreated -le 0 -or
         [Math]::Abs(($deadline - $windowStart) - 45) -gt 0.000001 -or
         $Parent.sampleSource -cnotin @('communicate', 'poll') -or
         $Parent.sampleStarted -lt $windowStart -or $Parent.sampleStarted -gt $Parent.sampleFinished -or
         ($Parent.sampleSource -ceq 'communicate' -and $Parent.sampleStarted -ne $Parent.sampleFinished) -or
         $Parent.sampleFinished -gt $capturedAt -or
-        $null -ne $Parent.sampleError -or -not (Test-ZeroExitCode $Parent.sampleExitCode)) {
+        -not (Test-ZeroExitCode $Parent.sampleExitCode)) {
         throw 'Invalid parent exit sample in a passing test.'
     }
-    if ($null -eq $Parent.pipeErrors -or $null -eq $Parent.pipeEof) { throw 'Missing parent pipe evidence.' }
+    if ($Parent.pipeErrors -isnot [pscustomobject] -or $Parent.pipeEof -isnot [pscustomobject]) {
+        throw 'Missing parent pipe evidence.'
+    }
+    foreach ($prop in $Parent.pipeErrors.PSObject.Properties) {
+        if ($prop.Name -cnotin @('stdout', 'stderr')) { throw "Unexpected pipe error field $($prop.Name)." }
+    }
+    foreach ($prop in $Parent.pipeEof.PSObject.Properties) {
+        if ($prop.Name -cnotin @('stdout', 'stderr')) { throw "Unexpected pipe EOF field $($prop.Name)." }
+    }
     foreach ($stream in @('stdout', 'stderr')) {
         $errorField = $Parent.pipeErrors.PSObject.Properties[$stream]
         $eofField = $Parent.pipeEof.PSObject.Properties[$stream]
@@ -178,17 +210,21 @@ function Assert-PassingLauncherParentTrace($Parent) {
     }
     $exit = $Parent.exitObservation
     if ($null -ne $exit) {
-        Assert-TraceTimestamp $exit.at 'exitObservation.at'
+        if ($exit -isnot [pscustomobject]) { throw 'Invalid launcher exit observer evidence.' }
+        $exitProps = @($exit.PSObject.Properties.Name)
         $hasCode = $null -ne $exit.PSObject.Properties['code']
         $hasError = $null -ne $exit.PSObject.Properties['error']
-        if ($exit -isnot [pscustomobject] -or $hasCode -eq $hasError -or
-            $exit.at -lt $windowStart -or $exit.at -gt $capturedAt -or
+        if ($null -eq $exit.PSObject.Properties['at'] -or $hasCode -eq $hasError -or $exitProps.Count -ne 2) {
+            throw 'Invalid launcher exit observer evidence.'
+        }
+        Assert-TraceTimestamp $exit.at 'exitObservation.at'
+        if ($exit.at -lt $windowStart -or $exit.at -gt $capturedAt -or
             ($hasCode -and -not (Test-ZeroExitCode $exit.code)) -or
             ($hasError -and ($exit.error -isnot [string] -or [string]::IsNullOrWhiteSpace($exit.error)))) {
             throw 'Invalid launcher exit observer evidence.'
         }
     }
-    $exitTiming = if ($null -ne $exit.code -and $exit.at -le $deadline) {
+    $exitTiming = if ($null -ne $exit -and $null -ne $exit.PSObject.Properties['code'] -and $exit.at -le $deadline) {
         'observer_by_deadline'
     } elseif ($Parent.sampleFinished -le $deadline) {
         "$($Parent.sampleSource)_by_deadline"
