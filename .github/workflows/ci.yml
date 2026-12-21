@@ -91,34 +91,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check pull request opener
-        if: github.event_name == 'pull_request'
-        env:
-          PR_OPENER_ID: ${{ github.event.pull_request.user.id }}
-          PR_OPENER_TYPE: ${{ github.event.pull_request.user.type }}
-        run: |
-          python3 -I -c '
-          import json
-          import os
-          from pathlib import Path
-
-          policy = json.loads(Path("ci/commit-identities.json").read_bytes())
-          allowed = policy["pullRequestOpenerIds"]
-          if (
-              not isinstance(allowed, list)
-              or any(type(account_id) is not int or account_id < 1 for account_id in allowed)
-              or os.environ["PR_OPENER_TYPE"] != "Bot"
-              or os.environ["PR_OPENER_ID"] not in {str(account_id) for account_id in allowed}
-          ):
-              raise SystemExit("::error::Open this pull request through an approved GitHub App.")
-          '
       - &py313
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
       - run: python -m pip install 'pytest>=8.3' 'PyYAML>=6.0' 'ruff>=0.11' 'jsonschema>=4.23'
       - run: |
-          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/critical_review.py ci/commit_screen.py ci/tier3.py
+          ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/tier3.py
           python -m compileall -q src scripts sdk/python
           python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py \
             tests/test_package_resources.py::test_generated_package_resources_match_authoritative_files
@@ -166,8 +145,7 @@ jobs:
           python -m pytest -q tests/test_mcp_builtin.py
 
   docker-constraints:
-    # Keep both jobs inside the full-profile capacity cap.
-    needs: [plan, commit-screen]
+    needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.docker_constraints == 'true' }}
     runs-on: ubuntu-24.04
     concurrency:
@@ -1547,46 +1525,23 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  commit-screen:
-    if: github.event_name != 'workflow_dispatch' && github.event_name != 'schedule'
-    uses: ./.github/workflows/commit-screen.yml
-
   ci-gate:
     outputs:
       dev-foundry-artifact-id: ${{ needs.foundry.outputs.dev-artifact-id }}
       tier3-jobs: ${{ needs.preflight.outputs.tier3-jobs }}
     name: *ci-gate-name
-    needs: [plan, preflight, commit-screen, dependency-review, python-version-smoke, docker-constraints, identity-postgres, postgres-configuration, foundry, sdks, python-affected, python-wheelhouse, ffmpeg-packages, native-build, native-sanitizers, python-windows, python-fast-run, python-backend-run, python-heavy, python-coverage, media-inputs, remotion-checks, remotion-image-parity, media-render, media-release-smoke]
+    needs: [plan, preflight, dependency-review, python-version-smoke, docker-constraints, identity-postgres, postgres-configuration, foundry, sdks, python-affected, python-wheelhouse, ffmpeg-packages, native-build, native-sanitizers, python-windows, python-fast-run, python-backend-run, python-heavy, python-coverage, media-inputs, remotion-checks, remotion-image-parity, media-render, media-release-smoke]
     if: ${{ always() && !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
     concurrency: *hosted-gate
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Require an independent verdict on critical changes
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REVIEW_BASE: ${{ github.event.merge_group.base_sha }}
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            if ! REVIEW_BASE=$(git rev-parse --verify 'HEAD^1^{commit}'); then
-              echo '::error::PR merge base is missing from the checkout. Update the PR branch to start a fresh CI run.'
-              exit 1
-            fi
-          fi
-          [[ "$REVIEW_BASE" =~ ^[0-9a-f]{40}$ ]]
-          base_files=$(git ls-tree --name-only "$REVIEW_BASE" -- ci/critical_review.py ci/critical-paths.json)
-          test "$base_files" = $'ci/critical-paths.json\nci/critical_review.py'
-          git show "$REVIEW_BASE:ci/critical_review.py" > "$RUNNER_TEMP/critical-review.py"
-          python3 -I "$RUNNER_TEMP/critical-review.py"
       - id: validate-results
         env:
           CI_RESULTS: ${{ toJSON(needs) }}

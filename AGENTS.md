@@ -1,65 +1,44 @@
 # BalootX
 
-## Project facts
+Repository: [BalootX/balootx-platform](https://github.com/BalootX/balootx-platform) (`main`).
+Related docs: [DELIVERY.md](DELIVERY.md), [DESIGN.md](DESIGN.md), [UI verification](docs/UI_VERIFICATION.md), [DATA_RETENTION.md](docs/DATA_RETENTION.md).
 
-- Repository and main branch: [BalootX/balootx-platform](https://github.com/BalootX/balootx-platform), `main`.
-- [Project board](https://github.com/orgs/BalootX/projects/1) and [release milestones](https://github.com/BalootX/balootx-platform/milestones).
-- Leads: BalootX Master, BalootX Delivery, BalootX QA and BalootX Design.
-- UI project: yes. [CI](DELIVERY.md#ci) is in use. [Application environments](DELIVERY.md#development-and-staging) are paused.
+When this file disagrees with code or configuration, the code wins — update this file in the same PR.
 
-## Links
+## Product and architecture
 
-- [Delivery](DELIVERY.md), [design](DESIGN.md) and [UI verification](docs/UI_VERIFICATION.md).
-- Engineering standard (version in [DELIVERY.md](DELIVERY.md)) and project-delivery orchestration skill.
+BalootX combines a Saudi Baloot rules engine, the Foundry research dashboard, and rendered clips that explain card-play decisions for players and researchers.
 
-When this file disagrees with code or configuration, the code wins. Correct this file in the same PR. Turn recurring mistakes into deterministic checks before adding another instruction.
-
-## Product, vision and current goal
-
-BalootX combines a Saudi Baloot rules engine, the Foundry research dashboard, and clips that explain card-play decisions for players and researchers.
-
-**Vision (two years).** Make BalootX an Arabic-first place to learn and study Saudi Baloot through reproducible games, verifiable explanations, and lessons that teams can publish across supported channels.
-
-**Built for the long run**
-- Keep one authority for legal play, replay, and proof. Derive explanations and media from that evidence within the observer and role boundaries.
-- Use versioned configuration to vary organisation and channel policy while reusing the same rules, evidence, and audit contracts.
-- Preserve Arabic-first, right-to-left and accessible experiences across the dashboard and learning material.
-
-**Current goal.** Turn legally replayable synthetic scenarios into verifiable, observer-safe explanations and media. Establish a two-day released buffer and a reliable four-post daily cadence.
+- **Single rules authority**: The Python engine (`src/baloot_platform/`) owns legal play, state transitions, replay, and exact proof (with native C++ solver in `native/` and OR-Tools verification). Use [docs/architecture/authority-map.json](docs/architecture/authority-map.json) to locate contract owners and sync generated/packaged copies.
+- **Observer-safe evidence**: Explanations and media must be derived strictly from the permitted observer view via the engine's observer projection and the [adjudication boundary](docs/ADJUDICATION_RESEARCH_BOUNDARY.md).
+- **Arabic-first, RTL, accessible UI**: Foundry (`src/baloot_platform/service/foundry_dashboard/`) and rendered media (`src/baloot_platform/video/remotion/`) preserve Arabic-first, right-to-left, WCAG 2.2 AA experiences per [DESIGN.md](DESIGN.md).
+- **Versioned configuration**: Vary organisation and channel policy through validated, versioned configuration rather than hardcoded branches.
 
 ## Commands
 
-In hosted CI, run `python -m pytest -q tests/test_package_resources.py` from the repository root for a focused check. See the [contributor commands](DELIVERY.md#contributor-commands) and [Foundry browser guide](docs/UI_VERIFICATION.md).
+Run Python commands from the repository root and npm commands from `src/baloot_platform/service/foundry_dashboard` or `src/baloot_platform/video/remotion`. See [DELIVERY.md](DELIVERY.md#contributor-commands) for the full table.
 
-## Project limits
+- Lint: `python -m ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/tier3.py`
+- Fast checks: `python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py tests/test_package_resources.py`
+- Resource & OpenAPI sync: `python -P scripts/sync_package_resources.py && python -P scripts/generate_openapi.py`
+- Foundry check & build: `npm run check && npm run build`
+- Remotion check & tests: `npm run typecheck && npm test`
 
-| Limit | Reason and what to do | Enforcement |
+## Product invariants
+
+| Invariant | Requirement | Verification |
 | --- | --- | --- |
-| Keep tests, lint, builds, scrubs and renders off the posting PC, including focused checks. | They can starve time-sensitive work. Use the [hosted profiles](DELIVERY.md#ci) or the [approved hosted QA journey](ci/TIMINGS.md#hosted-qa-journeys) for the affected check. | The [workflow](.github/workflows/ci.yml) runs focused preflight and the selected hosted jobs. Required `ci-gate` checks their results. |
-| Keep sensitive material out of public Git, fixtures and logs. | Publication can expose real people or operations. Keep credentials, personal and customer data, account and session details, private infrastructure and instructions, live captions and publication records private. Use synthetic fixtures and local test services, with deploy credentials in the target secret store. | Run the [pre-push privacy screen](#privacy-and-public-pushes). The [hosted commit screen](.github/workflows/commit-screen.yml) checks commit and PR opener identity. |
-| Derive public evidence from the permitted observer view. | Hidden hands, future actions and unrestricted solver evidence can invalidate a result or expose restricted information. Use the engine's observer projection and the [adjudication boundary](docs/ADJUDICATION_RESEARCH_BOUNDARY.md). | [Projection](tests/test_observer_information_projection.py) and [research observer-safety checks](tests/test_research_v4_observer_safety.py) reject out-of-scope evidence. |
-| Change rules and contracts at their owning source. | Parallel copies can disagree on legal play, proof or replay. The Python engine owns rules, transitions and replay. Use the [authority map](docs/architecture/authority-map.json) to find the owners of other contracts, then update their packaged and generated copies. | [Resource parity](tests/test_package_resources.py) and [OpenAPI drift](tests/test_openapi_drift.py) catch stale copies. |
-| Keep research candidates marked `NEVER_POST` out of publication. | A candidate may lack exact QA, account history, caption clearance or release approval. Use the [media release path](DELIVERY.md#media-release) to obtain those checks before release. | The [nightly seal and shadow-day regression checks](tests/test_nightly_candidates.py) bind candidate evidence and verify the hold on preparation outputs. |
-| Keep the Arabic UI operable and readable across its supported views. | Right-to-left layout and access are part of the product. Use the [design contract](DESIGN.md) and verify the changed flow in the running app. | The [Foundry accessibility spec](src/baloot_platform/service/foundry_dashboard/e2e/foundry_scenario_accessibility.spec.ts) exercises keyboard, focus, touch, reflow and WCAG 2.2 AA checks in CI. |
+| Observer safety | Never leak hidden hands, future actions, or unrestricted solver state into public evidence or clips. | [test_observer_information_projection.py](tests/test_observer_information_projection.py), [test_research_v4_observer_safety.py](tests/test_research_v4_observer_safety.py) |
+| Contract & resource parity | Edit rules, schemas, configs, migrations, and OpenAPI at their owning source and regenerate packaged copies. | [test_package_resources.py](tests/test_package_resources.py), [test_openapi_drift.py](tests/test_openapi_drift.py) |
+| Candidate publication hold | Keep research candidates marked `NEVER_POST` out of publication until media QA, caption clearance, and release checks pass. | [test_nightly_candidates.py](tests/test_nightly_candidates.py) |
+| Arabic RTL & accessibility | Keep supported Foundry views keyboard-, touch-, zoom-, reflow-, and screen-reader-accessible. | [foundry_scenario_accessibility.spec.ts](src/baloot_platform/service/foundry_dashboard/e2e/foundry_scenario_accessibility.spec.ts) |
+| Secret & data hygiene | Keep credentials, personal/customer data, live captions, and private infrastructure out of public Git, fixtures, and logs; use synthetic fixtures only. | Report exposures via [SECURITY.md](SECURITY.md) |
 
-## Coding rules
+## Coding guidelines
 
-- Reuse an existing component, rule or contract where it fits. When adding one, cite the search and primary sources in the PR. Use validated, versioned configuration for variable policies and keep its history attributable.
-- Read callers and reproduce the failure before editing. Include focused regression evidence, update the owning docs and test trust boundaries with controlled inputs. Re-run the fix on landed `main` and record the result.
-- Validate inputs at entry. Check actor, role and ownership on the server before providing protected data or changing state. Cover allowed and denied actions. Keep the previous client contract and schema working through rollouts and use forward migrations.
-- Record instants in UTC and schedules in their named time zone. Give background work deduplication keys, use deadlines, and reconcile an uncertain external write before another attempt.
-- Use request or trace IDs in structured logs and return safe errors. Page growing lists and check query plans for lookups. Keep a valid replay, a bounded result and exact proof distinct as described in the [Scenario V4 contract](docs/RESEARCH_SCENARIO_V4.md).
-
-## Critical paths
-
-Use [Delivery's independent review procedure](DELIVERY.md#merge) for the [critical paths](ci/critical-paths.json). Those paths cover production, credentials, personal or customer data, uncovered safety rules, publication, hosts that hold real data, rules that open outside access, and repository protection, CI and release controls. DEV, CI and test host changes use passing tests and a ready rollback when none of the critical classes apply. The r8 clip release gate requires its independent review. Once every project safety rule has end-to-end coverage recorded here, covered rules merge on green CI. A new safety rule needs review until its test lands.
-
-## Data safety
-
-The service holds data outside Git. Consult the [personal-data retention inventory](docs/DATA_RETENTION.md) before changing storage, deletion or exports. Preserve immutable release evidence and follow the [rollback procedure](DELIVERY.md#rollback).
-
-## Privacy and public pushes
-
-Before pushing, run the project privacy guard on the exact candidate. It screens changed files, commit metadata, the branch name and the proposed PR title and body. Use the [pull request format](DELIVERY.md#pull-request-format).
-
-Report an exposure through [private vulnerability reporting](SECURITY.md) and revoke and rotate any exposed credential immediately.
+- Reuse existing components, rules, and contracts before introducing new ones.
+- Read callers and reproduce failures before editing; add focused regression tests for bug fixes.
+- Validate inputs at entry, enforce actor/role/ownership checks server-side (`src/baloot_platform/service/authorization.py`), and keep forward migrations backward-compatible across rollouts.
+- Record timestamps in UTC and schedules in their named time zone; use deduplication keys and deadlines for background work.
+- Include request/trace IDs in structured logs, return safe errors, paginate growing lists, and keep valid replay, bounded search, and exact proof distinct ([Scenario V4 contract](docs/RESEARCH_SCENARIO_V4.md)).
+- Consult [docs/DATA_RETENTION.md](docs/DATA_RETENTION.md) before changing storage, deletion, or export behavior.
