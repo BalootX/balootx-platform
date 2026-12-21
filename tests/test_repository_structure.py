@@ -13,6 +13,7 @@ import sys
 import tarfile
 import tomllib
 from pathlib import Path
+from urllib.request import HTTPRedirectHandler, Request
 from zipfile import ZipFile
 
 import yaml
@@ -90,7 +91,7 @@ def npm_notices_checkout(root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyP
                 member.size = len(payload)
                 archive.addfile(member, io.BytesIO(payload))
         data = gzip.compress(buffer.getvalue(), mtime=0)
-        url = f"https://registry.example/{name}-{version}.tgz"
+        url = f"https://registry.npmjs.org/{name}-{version}.tgz"
         archives[url] = data
         integrity = base64.b64encode(hashlib.sha512(data).digest()).decode("ascii")
         packages[f"node_modules/{name}"] = {
@@ -207,6 +208,11 @@ def test_npm_notices_record_the_verified_public_notice_digest(
             id="member-unicode",
         ),
         pytest.param(
+            [("package/LICENSE-\u2460", b"MIT\n"), ("package/LICENSE-1", b"Other terms\n")],
+            "Duplicate Foundry archive member path",
+            id="member-compatibility",
+        ),
+        pytest.param(
             [("package/LICENSE", b"MIT\n"), ("package/LICENSE/child", b"Other terms\n")],
             "Conflicting Foundry archive member path",
             id="non-directory-parent",
@@ -231,17 +237,37 @@ def test_npm_notices_record_the_verified_public_notice_digest(
             "Conflicting Foundry licence path",
             id="label-unicode",
         ),
+        pytest.param(
+            [("package/LICENSE-\u2460", b"MIT\n"), ("LICENSE-1", b"Other terms\n")],
+            "Conflicting Foundry licence path",
+            id="label-compatibility",
+        ),
     ],
 )
 def test_npm_notices_reject_invalid_verified_archive_members(
     npm_notices_checkout: Path, monkeypatch: pytest.MonkeyPatch, members: list[tuple[str, bytes]], message: str,
 ) -> None:
+    replace_verified_vite_archive(monkeypatch, members)
+    generated = [npm_notices_checkout / path for path in npm_notice_paths()]
+    generated.extend([supply_chain.FRONTEND_NOTICE_MANIFEST, supply_chain.ATTRIBUTION_REPORT])
+    original = [path.read_bytes() for path in generated]
+    with pytest.raises(SystemExit, match=message):
+        run_npm_notices(monkeypatch, "--refresh-frontend-notices")
+    assert [path.read_bytes() for path in generated] == original
+
+
+def replace_verified_vite_archive(monkeypatch: pytest.MonkeyPatch, members: list[tuple[str, bytes | str]]) -> None:
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w:gz") as archive:
         for path, payload in members:
             entry = tarfile.TarInfo(path)
-            entry.size = len(payload)
-            archive.addfile(entry, io.BytesIO(payload))
+            if isinstance(payload, str):
+                entry.type = tarfile.SYMTYPE
+                entry.linkname = payload
+                archive.addfile(entry)
+            else:
+                entry.size = len(payload)
+                archive.addfile(entry, io.BytesIO(payload))
     archive_bytes = output.getvalue()
     lock = json.loads(supply_chain.FOUNDRY_LOCK.read_bytes())
     package = lock["packages"]["node_modules/vite"]
@@ -257,12 +283,104 @@ def test_npm_notices_reject_invalid_verified_archive_members(
 
     monkeypatch.setattr(supply_chain, "urlopen", open_archive)
 
-    generated = [npm_notices_checkout / path for path in npm_notice_paths()]
-    generated.extend([supply_chain.FRONTEND_NOTICE_MANIFEST, supply_chain.ATTRIBUTION_REPORT])
-    original = [path.read_bytes() for path in generated]
+
+@pytest.mark.parametrize(
+    ("members", "limit", "size", "message"),
+    [
+        pytest.param(
+            [(f"package/NOTICE-{index}", b"Text\n") for index in range(13)],
+            "MAX_ARCHIVE_MEMBERS", 12, "archive member count", id="members",
+        ),
+        pytest.param(
+            [("package/LICENSE", b"MIT\n"), ("package/data.bin", b"x" * 13_000)],
+            "MAX_TAR_BYTES", 12_288, "expanded tar byte budget", id="expanded-tar",
+        ),
+        pytest.param(
+            [("package/LICENSE", b"x" * 512)],
+            "MAX_MEMBER_BYTES", 256, "member byte budget", id="member",
+        ),
+        pytest.param(
+            [("package/NOTICE.gz", gzip.compress(b"x" * 512, mtime=0))],
+            "MAX_MEMBER_BYTES", 256, "expanded licence byte budget", id="nested-gzip",
+        ),
+    ],
+)
+def test_npm_notices_reject_verified_archives_over_budget(
+    npm_notices_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+    members: list[tuple[str, bytes]], limit: str, size: int, message: str,
+) -> None:
+    replace_verified_vite_archive(monkeypatch, members)
+    monkeypatch.setattr(supply_chain, limit, size, raising=False)
     with pytest.raises(SystemExit, match=message):
         run_npm_notices(monkeypatch, "--refresh-frontend-notices")
-    assert [path.read_bytes() for path in generated] == original
+
+
+def test_npm_notices_reject_a_linked_notice_with_a_regular_licence(
+    npm_notices_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    replace_verified_vite_archive(monkeypatch, [
+        ("package/LICENSE", b"MIT\n"),
+        ("package/README.md", b"Upstream attribution.\n"),
+        ("package/NOTICE", "README.md"),
+    ])
+    with pytest.raises(SystemExit, match="Unsupported linked Foundry licence"):
+        run_npm_notices(monkeypatch, "--refresh-frontend-notices")
+
+
+@pytest.mark.parametrize(
+    ("url", "integrity", "message", "requests"),
+    [
+        ("https://registry.example.invalid/package.tgz", None, "npm registry URL", 0),
+        ("https://registry.npmjs.org/package.tgz", "sha512-AAAA", "archive integrity format", 0),
+        ("https://registry.npmjs.org/package.tgz", None, "download byte budget", 1),
+    ],
+    ids=["host", "integrity", "download"],
+)
+def test_npm_archive_checks_transport_boundaries(
+    monkeypatch: pytest.MonkeyPatch, url: str, integrity: str | None, message: str, requests: int,
+) -> None:
+    payload = b"Test archive bytes"
+    digest = base64.b64encode(hashlib.sha512(payload).digest()).decode("ascii")
+    contacted = []
+
+    def open_archive(url: str, *, timeout: int) -> io.BytesIO:
+        contacted.append(url)
+        return io.BytesIO(payload)
+
+    monkeypatch.setattr(supply_chain, "urlopen", open_archive)
+    monkeypatch.setattr(supply_chain, "MAX_DOWNLOAD_BYTES", len(payload) - 1, raising=False)
+    with pytest.raises(ValueError, match=message):
+        supply_chain.verified_archive("synthetic", {"resolved": url, "integrity": integrity or f"sha512-{digest}"})
+    assert len(contacted) == requests
+
+
+def test_npm_archive_rejects_an_off_registry_redirect() -> None:
+    handler = getattr(supply_chain, "RegistryRedirectHandler", HTTPRedirectHandler)()
+    request = Request("https://registry.npmjs.org/package.tgz")
+    with pytest.raises(ValueError, match="npm registry URL"):
+        handler.redirect_request(request, io.BytesIO(), 302, "Found", {}, "https://redirect.example.invalid/package.tgz")
+
+
+@pytest.mark.parametrize(
+    "source_map",
+    [
+        None,
+        {"sections": [None]},
+        {"sections": [{"map": []}]},
+        {"sources": [1], "sourcesContent": ["text"]},
+        {"sources": ["index.js"], "sourcesContent": [5]},
+        {"sources": ["index.js"], "sourcesContent": []},
+    ],
+)
+def test_npm_notices_reject_malformed_source_maps(
+    npm_notices_checkout: Path, monkeypatch: pytest.MonkeyPatch, source_map: object,
+) -> None:
+    replace_verified_vite_archive(monkeypatch, [
+        ("package/LICENSE", b"MIT\n"),
+        ("package/index.js.map", json.dumps(source_map).encode()),
+    ])
+    with pytest.raises(SystemExit, match="Invalid Foundry source map.*index"):
+        run_npm_notices(monkeypatch, "--refresh-frontend-notices")
 
 
 def test_npm_notices_rejects_omitting_an_unaudited_locked_version(

@@ -3390,6 +3390,20 @@ def test_docker_constraint_job_resolves_the_shared_target(root):
     assert "docker-constraints" not in jobs["media-inputs"]["needs"]
 
 
+def test_docker_python_installs_use_hash_verified_wheels(root):
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    rows = (root / "requirements-docker.txt").read_text(encoding="utf-8").splitlines()
+    assert all(
+        re.fullmatch(r"[\w.-]+==[\w.+!-]+(?: --hash=sha256:[0-9a-f]{64})+", line)
+        for line in rows if line and not line.startswith("#")
+    )
+    download = next(line for line in dockerfile.splitlines() if "pip download" in line)
+    assert "--require-hashes" in download and "-r /opt/baloot-build/requirements-docker.txt" in download
+    for line in dockerfile.splitlines():
+        if "pip install" in line:
+            assert "--no-index --find-links=/opt/baloot-wheels" in line
+
+
 def test_oidc_postgres_proof_uses_hosted_database_before_the_shard(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     shard = jobs["python-fast-run"]
