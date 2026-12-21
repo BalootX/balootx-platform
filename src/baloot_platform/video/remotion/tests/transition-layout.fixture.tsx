@@ -5,6 +5,7 @@ import {ProfessionalDecisionClip} from "../src/professional-decision-clip";
 
 type FixtureProps = React.ComponentProps<typeof ProfessionalDecisionClip> & {
   overlapFrame?: number;
+  tailOverlapFrame?: number;
 };
 
 type Box = Pick<DOMRectReadOnly, "left" | "top" | "right" | "bottom">;
@@ -52,7 +53,7 @@ function clippedRoleBounds(root: Element, elements: Element[]) {
   });
 }
 
-const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
+const SyntheticDecisionClip = ({overlapFrame, tailOverlapFrame, ...props}: FixtureProps) => {
   const frame = useCurrentFrame();
   const {width, height, fps} = props.bundle.render;
   const pulse = overlapFrame === undefined ? 0 : Math.max(0, 1 - Math.abs(frame - overlapFrame) / (fps / 2));
@@ -147,7 +148,8 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
       const pairs = Object.entries(pairSelectors).map(([role, [selector, stackSelector]]) =>
         ({role, elements: Array.from(root.querySelectorAll(selector)), stackSelector}));
       const trayCards = Array.from(root.querySelectorAll(".tray-card"));
-      const clipped = await clippedRoleBounds(root, [...pairs.flatMap(({elements}) => elements), ...trayCards]);
+      const callTails = Array.from(root.querySelectorAll(".call > .call-tail"));
+      const clipped = await clippedRoleBounds(root, [...pairs.flatMap(({elements}) => elements), ...trayCards, ...callTails]);
       const pairedRoles = pairs.flatMap(({role, elements, stackSelector}) => {
         const stacks = stackSelector ? Array.from(root.querySelectorAll(stackSelector)) : [];
         return elements.flatMap((element, index) => {
@@ -155,12 +157,18 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
           if (!rect) return [];
           const placement = (role === "roleBadge" ? element.parentElement : element)?.getAttribute("class")
             ?.match(/(?:call-at|tray-at|tags)-(north|west|south|east)/);
-          const seat = element.closest(".row-south") ? "south" : element.closest(".backs-north") ? "north" : placement?.[1];
+          const seatClass = element.closest(".seat-row, .fan")?.getAttribute("class")
+            ?.match(/(?:row|backs)-(north|west|south|east)/);
+          const seat = placement?.[1] ?? seatClass?.[1];
           const stack = stackSelector ? stacks.indexOf(element.closest(stackSelector)!) : -1;
+          const tail = element.querySelector(":scope > .call-tail");
+          const tailRect = tail && clipped.get(tail);
           return [{...normalize(rect), visible: true, id: `${role}:${index}`, role, seat,
             projectAnnouncement: element.classList.contains("call-proj"),
             balootCall: element.classList.contains("call-baloot"),
             setupCall: element.classList.contains("call-setup"),
+            callBody: role === "announcement" ? normalize(element.getBoundingClientRect()) : undefined,
+            callTail: tailRect ? normalize(tailRect) : undefined,
             stack: stack < 0 ? null : `${role}:${stack}`}];
         });
       });
@@ -237,6 +245,9 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
   return <>
     <ProfessionalDecisionClip {...props} />
     {pulse > 0 && <style>{`.decision-prompt { top: calc(var(--prompt-top) + ${pulse} * (var(--safe-top) + 12px - var(--prompt-top))); }`}</style>}
+    {frame === tailOverlapFrame && <style>{`
+      .call-at-north.call-setup > .call-tail { translate: calc(-1 * var(--call-tail-gap)) 0; }
+    `}</style>}
     {countdown !== null && <Artifact filename="countdown.txt" content={countdown} />}
     {noticeText !== null && <Artifact filename="notice-text.json" content={noticeText} />}
     {safeAreaGeometry !== null && <Artifact filename="safe-area-geometry.json" content={safeAreaGeometry} />}

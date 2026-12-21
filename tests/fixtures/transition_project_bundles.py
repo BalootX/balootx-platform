@@ -13,9 +13,10 @@ from baloot_platform.core.engine import BalootEngine
 from baloot_platform.core.enums import GamePhase, Seat
 from baloot_platform.core.rules import RuleBook
 from baloot_platform.core.scenario import EpisodeSpec
+from baloot_platform.identity.models import DISPLAY_NAME_MAX_LENGTH
 from baloot_platform.research.scenario_contracts import canonical_sha256
 from baloot_platform.video.render_bundle import build_export_timeline, build_render_bundle
-from baloot_platform.video.scene import SceneDocumentV1, content_hash
+from baloot_platform.video.scene import reduce_scene_document
 from baloot_platform.video.scene_adapter import build_legacy_episode_scene_package
 from scripts.render_research_notice import ROOT, notice_profile
 
@@ -57,11 +58,18 @@ CASES = {
         Seat.SOUTH: "S7 D9 DQ DK HA H10 CQ CA",
         Seat.EAST: "SJ S8 S10 HJ DJ CJ HK DA",
     },
+    "trump-siri-pause": {
+        Seat.NORTH: "D7 S9 D8 D10 HQ C8 C10 CK",
+        Seat.WEST: "H7 H8 H9 H10 HJ SK SQ SA",
+        Seat.SOUTH: "S7 D9 DQ DK HA C9 CQ CA",
+        Seat.EAST: "S8 S10 SJ DJ CJ HK DA C7",
+    },
 }
 
 
 def replay_round(rules, hand_codes, *, case):
-    dealer_buys = case == "dealer-buyer-baloot"
+    trump_siri = case == "trump-siri-pause"
+    dealer_buys = case == "dealer-buyer-baloot" or trump_siri
     hokum = dealer_buys or case.startswith("hokum-")
     dealer, buyer = (Seat.WEST, Seat.WEST) if dealer_buys else (Seat.EAST, Seat.NORTH)
     engine = BalootEngine(rules)
@@ -83,46 +91,69 @@ def replay_round(rules, hand_codes, *, case):
         auction.submit("pass")
     assert engine.complete_deal_from_bid_result(state, auction.result)
     engine.prepare_projects(state)
-    if dealer_buys:
+    if trump_siri:
+        opening = ((Seat.SOUTH, "S7"), (Seat.EAST, "S8"), (Seat.NORTH, "D7"), (Seat.WEST, "SK"))
+    elif dealer_buys:
         opening = ((Seat.SOUTH, "S7"), (Seat.EAST, "SJ"), (Seat.NORTH, "S9"), (Seat.WEST, "SK"))
     else:
         first = ("S7", "SK", "D7", "SJ") if hokum else ("S7", "SA", "D7", "SJ")
         opening = zip(Seat, first, strict=True)
+    def play(seat, code):
+        card = Card.parse(code)
+        assert state.current_player == seat and card in engine.legal_moves(state)
+        engine.play_card(state, card)
+
+    pauses = {}
     for seat, code in opening:
-        assert state.current_player == seat
-        engine.play_card(state, Card.parse(code))
+        if case == "two-siri" and len(state.played_cards) == 3:
+            pauses["fourth-to-play"] = (state.clone(), Card.parse(code))
+        play(seat, code)
     assert not any(project.revealed for project in state.projects)
-    if hokum:
+    if trump_siri:
+        play(Seat.WEST, "SQ")
+        assert state.current_player == Seat.SOUTH
+        assert not state.played_cards[-1].baloot
+    elif hokum:
         for seat, code in ((Seat.EAST, "S8"), (Seat.NORTH, "SA"), (Seat.WEST, "SQ")):
-            assert state.current_player == seat
-            engine.play_card(state, Card.parse(code))
+            play(seat, code)
         assert state.played_cards[-1].baloot
     else:
         assert state.current_player == Seat.WEST
         engine.play_card(state, min(engine.legal_moves(state), key=lambda card: card.id))
     revealed = [project for project in state.projects if project.revealed and project.owner == Seat.WEST]
     assert len(revealed) == (1 if case == "hokum-five-card" else 2)
+    if trump_siri:
+        assert sorted(len(project.cards) for project in revealed) == [3, 5]
 
-    pauses = {}
     # The last-trick flagship pause makes the governed replay fast enough
     # for the first-trick call to survive through West's SQ in trick two.
-    earliest_pause = 28 if hokum else 8
+    earliest_pause = 5 if trump_siri else 28 if hokum else 8
     while state.phase == GamePhase.PLAYING:
         choice = min(engine.legal_moves(state), key=lambda card: card.id)
-        if len(state.played_cards) >= earliest_pause and state.current_player not in pauses:
-            pauses[state.current_player] = (state.clone(), choice)
+        position = len(state.played_cards)
+        seat = state.current_player.name.lower()
+        if case == "hokum-baloot" and position == 7:
+            pauses["after-baloot"] = (state.clone(), choice)
+        if len(state.played_cards) >= earliest_pause and seat not in pauses:
+            pauses[seat] = (state.clone(), choice)
         engine.play_card(state, choice)
-    assert state.phase == GamePhase.SCORED and set(pauses) == set(Seat)
+    assert state.phase == GamePhase.SCORED and {seat.name.lower() for seat in Seat} <= pauses.keys()
     return state, pauses
 
 
 def build_project_bundles(rules, profile):
+    def content(scene, name):
+        return next(layer["content"] for layer in scene.value["layers"] if layer["id"] == name)
+
     bundles = {}
     for case, hands in CASES.items():
         final, pauses = replay_round(rules, hands, case=case)
         bundles[case] = []
-        for seat, (before, choice) in pauses.items():
-            name = f"{case}-{seat.name.lower()}"
+        for label, (before, choice) in pauses.items():
+            seat = before.current_player
+            assert final.played_cards[len(before.played_cards)].seat == seat
+            assert final.played_cards[len(before.played_cards)].card == choice
+            name = f"{case}-{label}"
             episode = EpisodeSpec(
                 schema_version=7, episode_id=name, bundle_hash=canonical_sha256(profile),
                 viewer=seat, state_before_pause=before, final_state=final,
@@ -136,17 +167,44 @@ def build_project_bundles(rules, profile):
                 question_ar=profile["localizations"]["video.decision.choose_best_move"],
             )
             package = build_legacy_episode_scene_package(episode, profile)
-            continuation = package.scene("continuation").to_dict()
-            lifecycle = next(layer["content"] for layer in continuation["layers"] if layer["id"] == "public-lifecycle")
-            # The legacy adapter supplies complete public tricks. The full-round
-            # timeline builder also uses their ordered play list to size the phases.
+            continuation = package.scene("continuation")
+            lifecycle = content(continuation, "public-lifecycle")
+            # Supply the engine's public purchase and ordered play facts used
+            # by the full-round timeline builder.
+            lifecycle["purchaseRecipient"] = final.purchase_recipient.name.lower()
             lifecycle["plays"] = [play for trick in lifecycle["completedTricks"] for play in trick["plays"]]
-            continuation["sceneId"] = content_hash({
-                key: value for key, value in continuation.items() if key not in {"sceneId", "fieldDisclosures"}
-            })
+            reveal = package.scene("reveal")
+            prompt = content(reveal, "decision-prompt")
+            analysis = content(reveal, "analysis")
+            analysis.update(decisionKind="play", selectedAction=choice.code)
+            scene_context = {
+                "observer_view": BalootEngine.observer_view(before, seat),
+                "effective_config_sha256": episode.bundle_hash,
+                "locale": profile["render"]["locale"],
+                "direction": profile["render"]["direction"],
+            }
+            replacements = {
+                "continuation": reduce_scene_document(
+                    **scene_context,
+                    stage="continuation",
+                    public_events=content(continuation, "public-events")["items"],
+                    public_lifecycle_facts=lifecycle,
+                    observer_lifecycle_facts=content(continuation, "observer-lifecycle"),
+                ),
+                "reveal": reduce_scene_document(
+                    **scene_context,
+                    stage="reveal",
+                    public_events=content(reveal, "public-events")["items"],
+                    prompt_key=prompt["textKey"],
+                    legal_choices=prompt["legalChoices"],
+                    acting_seat=prompt["actingSeat"],
+                    prompt_contract=prompt["promptContract"],
+                    rendition_type=prompt["renditionType"],
+                    analysis_facts=analysis,
+                ),
+            }
             scenes = tuple(
-                SceneDocumentV1(continuation) if scene.value["stage"] == "continuation" else scene
-                for scene in package.scenes
+                replacements.get(scene.value["stage"], scene) for scene in package.scenes
             )
             identity = {
                 "gameSerial": "LAYOUT-01",
@@ -163,7 +221,7 @@ def build_project_bundles(rules, profile):
                     scenes=scenes, timeline=timeline, profile=profile, export_preset=preset,
                     localizations=profile["localizations"], identity=identity, repository_root=ROOT,
                 )
-                bundles[case].append(bundle.to_dict())
+                bundles[case].append({"label": label, "bundle": bundle.to_dict()})
     return bundles
 
 
@@ -172,8 +230,11 @@ if __name__ == "__main__":
     profile = notice_profile()
     Path(sys.argv[1]).write_text(
         json.dumps({
-            name: build_project_bundles(RuleBook.load(ROOT / f"configs/rules/{name}.yaml"), profile)
-            for name in rule_profiles
+            "displayNameLimit": DISPLAY_NAME_MAX_LENGTH,
+            "profiles": {
+                name: build_project_bundles(RuleBook.load(ROOT / f"configs/rules/{name}.yaml"), profile)
+                for name in rule_profiles
+            },
         }, ensure_ascii=False),
         encoding="utf-8",
     )
