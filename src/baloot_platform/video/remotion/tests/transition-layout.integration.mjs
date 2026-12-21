@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
-import {readFile} from "node:fs/promises";
+import {appendFile, readFile} from "node:fs/promises";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
+import {isDeepStrictEqual} from "node:util";
 import {bundle} from "@remotion/bundler";
 import {openBrowser, renderStill, selectComposition} from "@remotion/renderer";
 import {checkLayoutGeometry, layoutFrames, loadLayoutTable, pngHash, propsSha256, sha256} from "../scripts/layout-gate.mjs";
 import {parseValidatedRenderBundle} from "../scripts/render-options.mjs";
 import {createRenderOutput, writeRenderEvidence} from "../scripts/render-output.mjs";
 
-const [inputPath, output] = process.argv.slice(2);
+const [inputPath, output, checkpointsPath] = process.argv.slice(2);
+const expectedOverlap = [["promptPill:0", "researchNotice:0"]];
+const overlapPairs = ({validation}) => validation.disallowedIntersections?.map(({first, second}) => [first, second]);
 const repository = fileURLToPath(new URL("../../../../../", import.meta.url));
 const bytes = await readFile(inputPath);
 const bundleData = parseValidatedRenderBundle(bytes);
@@ -78,6 +81,8 @@ async function measure(name, frames, motionFrame) {
       const row = {...checkpoint, source, validation: {status: "failed"}};
       report.items.push(row);
       let geometry;
+      let check = "render_failed";
+      let failureReason;
       try {
         await renderStill({
           composition, serveUrl, frame, inputProps, output: stillPath, imageFormat: "png",
@@ -87,13 +92,28 @@ async function measure(name, frames, motionFrame) {
             if (filename === "countdown.txt") row.countdownText = String(content);
           },
         });
+        check = "invalid_png";
         Object.assign(row, {geometry, pngSha256: pngHash(await readFile(stillPath), width, height)});
         if (checkpoint.expectedCountdown !== undefined) {
+          check = "countdown_mismatch";
           assert.equal(row.countdownText, checkpoint.expectedCountdown, `rendered countdown at frame ${frame}`);
         }
+        check = "invalid_geometry";
         row.validation = checkLayoutGeometry(geometry, {...checkpoint, width, height, playDecision: decisionKind === "play", binding}, table);
       } catch (error) {
         row.validation = error.validation ?? {status: "failed", error: String(error)};
+        failureReason = error.validation ? "unapproved_overlap" : check;
+      }
+      if (frame === motionFrame) {
+        if (row.validation.status === "failed" && isDeepStrictEqual(overlapPairs(row), expectedOverlap)) {
+          failureReason = undefined;
+        } else {
+          failureReason ??= "expected_overlap_missing";
+        }
+      }
+      if (failureReason) {
+        const failure = {check: name, phase, frame, reason: failureReason};
+        await appendFile(checkpointsPath, `${JSON.stringify(failure)}\n`, {mode: 0o600});
       }
       console.log(`${name} ${phase} frame ${frame} (${checkpoint.samples.join(", ")}): ${row.validation.status}`);
     }
@@ -115,8 +135,7 @@ try {
   assert.ok(baseline.every(row => row.validation.status === "passed"), JSON.stringify(baseline));
   console.log(`Moving overlap: steady sampling passed at frames ${baseline.map(({frame}) => frame).join(", ")}.`);
   assert.equal(transition.validation.status, "failed");
-  assert.deepEqual(transition.validation.disallowedIntersections?.map(({first, second}) => [first, second]),
-    [["promptPill:0", "researchNotice:0"]]);
+  assert.deepEqual(overlapPairs(transition), expectedOverlap);
   console.log(`Moving overlap: transition sampling rejected frame ${transition.frame} for prompt/notice contact.`);
 
   assert.deepEqual(decisionRows.filter(({validation}) => validation.status !== "passed"), [],

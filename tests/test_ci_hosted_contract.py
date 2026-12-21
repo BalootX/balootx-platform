@@ -3231,35 +3231,76 @@ def test_foundry_archive_inventory_requires_exact_names_and_bytes(root, tmp_path
         assert "Playwright package cache inventory" in verified.stderr
 
 
-def test_media_render_uploads_only_stage_logs_and_reports(root):
+def test_media_render_uploads_only_shard_media_and_staged_diagnostics(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
-    upload = jobs["media-render"]["steps"][-1]["with"]
-    allowed = [
-        "status.json",
-        "hook-layout.log",
-        "render-shard.log",
-        "transition-layout.log",
-        "shard/*.stdout.log",
-        "shard/*.stderr.log",
-        "shard/*.receipt.json",
-        "shard/repeat/*.stdout.log",
-        "shard/repeat/*.stderr.log",
-        "shard/repeat/*.receipt.json",
+    steps = jobs["media-render"]["steps"]
+    uploads = [step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@")]
+    main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+    assert [(step["with"]["name"], step["with"]["path"].splitlines(), step.get("if")) for step in uploads] == [
+        ("media-render-${{ matrix.shard }}", [
+            "${{ runner.temp }}/media-shard.tar",
+            "${{ matrix.shard == 'decision' && " + main_push + " && "
+            "format('{0}/notice-on-hook-frames/*.png', runner.temp) || '' }}",
+        ], None),
+        ("media-stage-logs-${{ matrix.shard }}-attempt-${{ github.run_attempt }}",
+         ["${{ steps.stage-diagnostics.outputs.path }}"],
+         "${{ always() && steps.stage-diagnostics.outcome == 'success' }}"),
     ]
-    prefix = "${{ runner.temp }}/media-stage-logs/"
-    assert upload["path"].splitlines() == [prefix + path for path in allowed]
+    assert uploads[-1]["with"]["if-no-files-found"] == "error"
+
+
+@pytest.mark.parametrize("source_type", ["file", "symlink", "directory"])
+def test_media_diagnostics_stages_only_regular_status_report(root, tmp_path, source_type):
+    steps = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]["media-render"]["steps"]
+    stage = next((step for step in steps if step.get("id") == "stage-diagnostics"), None)
+    assert stage is not None, "media diagnostics require a separate staging boundary"
+    assert stage["if"] == "${{ always() && steps.record-diagnostics.outputs.ready == 'true' }}"
+    source = tmp_path / "media-stage-status.json"
+    payload = tmp_path / "bundle.json"
+    payload.write_text("synthetic fixture payload", encoding="utf-8")
+    if source_type == "file":
+        source.write_text('{"schemaVersion":2}\n', encoding="utf-8")
+    elif source_type == "symlink":
+        source.symlink_to(payload)
+    else:
+        source.mkdir()
+        (source / payload.name).write_bytes(payload.read_bytes())
+
+    output = tmp_path / "outputs"
+    output.touch()
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", stage["run"]], capture_output=True, text=True, timeout=10,
+        env={**os.environ, "RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(output)},
+    )
+    if source_type == "file":
+        assert result.returncode == 0, result.stderr
+        path = Path(output.read_text().strip().removeprefix("path="))
+        assert path.parent == tmp_path
+        assert sorted(entry.name for entry in path.iterdir()) == ["status.json"]
+        assert (path / "status.json").read_bytes() == source.read_bytes()
+    else:
+        assert result.returncode != 0
+        assert output.read_text() == ""
+
+
+def test_media_render_keeps_raw_producer_output_on_runner(root):
+    steps = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]["media-render"]["steps"]
+    for stage_name in ("hook-layout", "render-shard", "transition-layout"):
+        stage = next(step for step in steps if step.get("id") == stage_name)
+        assert f'exec >"$RUNNER_TEMP/media-stage-work/{stage_name}.log" 2>&1' in stage["run"]
+    render = next(step for step in steps if step.get("id") == "render-shard")
+    assert render["env"]["BALOOT_RENDER_EVIDENCE_DIR"] == "${{ runner.temp }}/media-stage-work/shard"
 
 
 @pytest.mark.parametrize("case", [
     "success", "failure", "not_started", "cancelled", "stale", "missing", "invalid", "no_checkout",
+    "layout_failure", "invalid_checkpoint",
 ])
 def test_media_render_records_and_requires_stage_diagnostics(root, tmp_path, case):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     steps = jobs["media-render"]["steps"]
-    finalize, upload = steps[-2:]
-    assert finalize["if"] == upload["if"] == "always()"
-    assert upload["with"]["if-no-files-found"] == "error"
-    assert "${{ github.run_attempt }}" in upload["with"]["name"]
+    finalize = next(step for step in steps if step.get("name") == "Record render stage status")
+    assert finalize["if"] == "always()"
     assert finalize["env"] == {
         "SHARD": "${{ matrix.shard }}",
         "HOOK_OUTCOME": "${{ steps.hook-layout.outcome }}",
@@ -3280,38 +3321,54 @@ def test_media_render_records_and_requires_stage_diagnostics(root, tmp_path, cas
         head, tree = subprocess.check_output(
             [*git, "rev-parse", "HEAD", "HEAD^{tree}"], cwd=checkout, env=env, text=True, timeout=10,
         ).splitlines()
-    output = tmp_path / "media-stage-logs"
+    output = tmp_path / "media-stage-work"
     child = output / "shard"
     stage = "flagship.receipt.json"
+    layout_failure = case in {"layout_failure", "invalid_checkpoint"}
+    checkpoint = {"check": "decision-clip", "phase": "question", "frame": 42, "reason": "countdown_mismatch"}
+    raw_details = "synthetic fixture payload"
     outcome = {"not_started": "skipped", "cancelled": "cancelled", "failure": "failure"}.get(case, "success")
     status = {"success": "passed", "failure": "failed", "cancelled": "cancelled", "skipped": "not_started"}[outcome]
     if case != "not_started":
         child.mkdir(parents=True)
-        (output / "render-shard.log").touch()
+        (output / "render-shard.log").write_text(raw_details, encoding="utf-8")
         for stream in ("stdout", "stderr"):
             (child / f"flagship.{stream}.log").touch()
         value = {
             "schemaVersion": 1, "stage": "flagship", "sourceHead": head,
             "sourceTree": "0" * 40 if case == "stale" else tree,
             "status": "started" if case == "cancelled" else "launch_failed" if case == "failure" else "passed",
+            "command": [raw_details],
         }
         if case != "missing":
             (child / stage).write_text("{" if case == "invalid" else json.dumps(value), encoding="utf-8")
+    if layout_failure:
+        (output / "transition-layout.log").write_text(raw_details, encoding="utf-8")
+        row = {**checkpoint, "rendererPayload": raw_details}
+        if case == "invalid_checkpoint":
+            row["reason"] = raw_details
+        (output / "transition-checkpoints.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
 
     result = subprocess.run(
         [sys.executable, "-I", "-c", finalize["run"]], cwd=checkout, capture_output=True, text=True, timeout=15,
         env={
             **env, "RUNNER_TEMP": str(tmp_path), "GITHUB_SHA": head, "GITHUB_RUN_ID": "123",
             "GITHUB_RUN_ATTEMPT": "2", "SHARD": "flagship", "HOOK_OUTCOME": "skipped",
-            "RENDER_OUTCOME": outcome, "TRANSITION_OUTCOME": "",
+            "RENDER_OUTCOME": outcome, "TRANSITION_OUTCOME": "failure" if layout_failure else "",
+            "GITHUB_OUTPUT": str(tmp_path / "outputs"),
         },
     )
-    value = json.loads((output / "status.json").read_bytes())
+    assert (tmp_path / "outputs").read_text() == "ready=true\n"
+    report = (tmp_path / "media-stage-status.json").read_text()
+    assert raw_details not in report
+    value = json.loads(report)
     assert (value["sourceHead"], value["sourceTree"], value["runId"], value["runAttempt"]) == (head, tree, "123", "2")
-    assert {stage: row["status"] for stage, row in value["stages"].items()} == {
-        "hook-layout": "not_started", "render-shard": status, "transition-layout": "not_started",
+    assert value["stages"] == {
+        "hook-layout": {"status": "not_started"}, "render-shard": {"status": status},
+        "transition-layout": {"status": "failed" if layout_failure else "not_started"},
     }
-    if case in {"stale", "missing", "invalid", "no_checkout"}:
+    assert value["transitionFailures"] == ([checkpoint] if case == "layout_failure" else [])
+    if case in {"stale", "missing", "invalid", "no_checkout", "invalid_checkpoint"}:
         assert result.returncode == 1
         assert value["validationErrors"]
         if case == "no_checkout":
