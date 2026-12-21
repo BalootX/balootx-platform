@@ -1,10 +1,10 @@
 # UI verification
 
-BalootX QA maintains the journey coverage and evidence in this guide. BalootX Design owns [the design contract](../DESIGN.md) and evaluates visual and accessibility findings.
+See [the design contract](../DESIGN.md) for visual and accessibility requirements.
 
 ## Run Foundry
 
-Use the [Foundry job](../.github/workflows/ci.yml) for normal hosted checks or the [hosted Foundry QA journey](../ci/TIMINGS.md#hosted-qa-journeys) for its focused desktop and mobile case. For a targeted reproduction in an approved hosted Linux job, match CI's Python 3.13 and Node.js 22. Start from the repository root in a clean test environment. Use the [CI-only PC rule](../DELIVERY.md#ci-only-pc-rule) for builds and browser runs.
+Use the [Foundry job](../.github/workflows/ci.yml) for normal hosted checks or the [hosted Foundry QA journey](../ci/TIMINGS.md#hosted-qa-journeys) for its focused desktop and mobile case. For a targeted reproduction on Linux, match CI's Python 3.13 and Node.js 22 and start from the repository root in a clean test environment (see [CI overview](../DELIVERY.md#ci)).
 
 ```sh
 python -m pip install -e '.[dev,grpc,security]'

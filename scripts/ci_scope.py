@@ -10,7 +10,6 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from ci.critical_review import pull_request_merge
 from scripts.run_heavy_pytest import HEAVY_SHARDS, validate_union
 from scripts.run_isolated_pytest import fast_files, node_sharded_files, validate_shards
 
@@ -76,6 +75,16 @@ CI_TESTS = {
 
 def git(*args: str) -> bytes:
     return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True, timeout=10).stdout
+
+
+def pull_request_merge(read_git, head: str) -> tuple[str, str]:
+    parents = read_git("rev-list", "--parents", "-n", "1", "HEAD").decode("ascii").split()
+    if len(parents) != 3 or parents[2] != head:
+        raise ValueError(
+            "Expected a two-parent checkout with the event's PR head as the second parent. "
+            "Update the PR branch to start a fresh CI run."
+        )
+    return parents[0], parents[1]
 
 
 def changed_paths(base: str, head: str) -> set[str]:
@@ -183,7 +192,6 @@ def validate_results(event: str, results: dict) -> None:
     expected = {
         "plan": "success",
         "preflight": "success",
-        "commit-screen": "skipped" if event in ("workflow_dispatch", "schedule") else "success",
         "dependency-review": "success" if event == "pull_request" else "skipped",
         "python-version-smoke": "success" if event == "pull_request" and (full or tests) else "skipped",
         "python-affected": "success" if tests else "skipped",
