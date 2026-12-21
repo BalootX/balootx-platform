@@ -21,11 +21,14 @@
   --side-fan-top: 772px;
   --call-tail-size: 16px;
   --replay-callout-gap: 12px;
+  --call-tail-gap: calc(var(--call-tail-size) + var(--replay-callout-gap));
   --replay-call-rail-width: calc((var(--canvas-width) - var(--safe-left) - var(--safe-right)
     - var(--seat-fan-width)) / 2 + var(--seat-lane-gap));
   --hand-depth: 324px;
   --seat-pill-height: 64px;
   --viewer-pill-hand-gap: 14px;
+  --viewer-pill-max-width: calc(var(--canvas-width)
+    - 2 * (max(var(--safe-left), var(--safe-right)) + var(--side-row-width) + var(--seat-lane-gap)));
   --prompt-offset: 106px;
   --viewer-reveal-offset: 86px;
   --hand-top: calc(100% - var(--safe-bottom) - var(--hand-depth));
@@ -588,12 +591,6 @@
 
 .seat-dock :is(.row-west, .row-east) .name {
   line-height: 1.4;
-  overflow-wrap: anywhere;
-  white-space: normal;
-}
-
-.seat-dock :is(.row-west, .row-east) .count {
-  flex: none;
 }
 
 .row-south {
@@ -617,6 +614,7 @@
 
 .count {
   display: flex;
+  flex: none;
   width: 50px;
   height: 50px;
   align-items: center;
@@ -753,12 +751,15 @@
   width: auto;
 }
 
+:is(.lane-south, .row-south) .seat {
+  max-width: var(--viewer-pill-max-width);
+}
+
 :is(.lane-south, .row-south).is-reveal .seat {
   max-width: var(--reveal-pill-max-width);
 }
 
-:is(.lane-south, .row-south).is-reveal .name,
-.canvas:has(.lane-north .ptray) :is(.lane-north, .row-north) .name {
+:is(.seat-row, .seat-lane) .name {
   display: -webkit-box;
   overflow: hidden;
   line-height: 1;
@@ -768,12 +769,7 @@
   -webkit-line-clamp: 2;
 }
 
-:is(.lane-south, .row-south).is-reveal .count,
-.canvas:has(.lane-north .ptray) :is(.lane-north, .row-north) .count {
-  flex: none;
-}
-
-.canvas:has(.lane-north .ptray) :is(.lane-north, .row-north) .seat {
+:is(.lane-north, .row-north) .seat {
   max-width: var(--seat-fan-width);
 }
 
@@ -814,6 +810,10 @@
 
 .lane-end {
   justify-self: start;
+}
+
+.lane-north .lane-end:has(> .call-setup) {
+  margin-left: calc(var(--call-tail-gap) - var(--seat-lane-gap));
 }
 
 .seat-lane .seat-tags,
@@ -961,13 +961,12 @@
   box-shadow: 0 10px 24px rgba(0, 0, 0, 0.45);
 }
 
-.call::after {
+.call-tail {
   position: absolute;
   width: var(--call-tail-size);
   height: var(--call-tail-size);
   border: inherit;
   background: inherit;
-  content: "";
   transform: rotate(45deg);
 }
 
@@ -1105,11 +1104,11 @@
 }
 
 .call-layer > .call-at-west {
-  left: calc(var(--safe-left) + var(--side-row-width) + 12px);
+  left: calc(var(--safe-left) + var(--side-row-width) + var(--call-tail-gap));
 }
 
 .call-layer > .call-at-east {
-  right: calc(var(--safe-right) + var(--side-row-width) + 12px);
+  right: calc(var(--safe-right) + var(--side-row-width) + var(--call-tail-gap));
 }
 
 .call-layer > .call-at-south.call-setup {
@@ -1143,6 +1142,10 @@
 }
 
 .replay-calls-north {
+  /* Keep the taller announcement outboard of the name and north fan. */
+  flex-direction: row-reverse;
+  justify-content: flex-start;
+  gap: var(--call-tail-gap);
   top: calc(var(--hud-top) + var(--hud-height) + var(--replay-callout-gap));
 }
 
@@ -1153,7 +1156,8 @@
 /* The side bubbles sit between the north row and the two side fans. */
 .replay-calls-west,
 .replay-calls-east {
-  top: calc(var(--north-row-top) + var(--seat-pill-height) + var(--seat-lane-gap) + var(--replay-callout-gap));
+  /* The upward tails need a full reserve below the north pill row. */
+  top: calc(var(--north-row-top) + var(--seat-pill-height) + var(--call-tail-gap));
 }
 
 .replay-call-stack:not(.replay-calls-south) {
@@ -1175,7 +1179,14 @@
   inset: 0 auto auto 0;
   width: var(--side-row-width);
   flex-direction: column;
+  gap: var(--call-tail-gap);
   padding-bottom: var(--call-tail-size);
+}
+
+.replay-calls-south:has(> .call + .call) {
+  /* Budget the first tail before fitting the column and its last tail to the inset. */
+  --south-callouts-tail-reserve: var(--call-tail-size);
+  top: calc(-1 * var(--south-callouts-tail-reserve));
 }
 
 .replay-calls-south > .call {
@@ -1192,7 +1203,8 @@
 .replay-calls-south,
 .south-callouts .replay-project-stack {
   /* Keep each stack's own bottom inside the inset, including the last bubble's tail. */
-  transform: translateY(min(0px, calc(var(--hand-depth) - var(--south-callouts-hand-offset) - 100%)));
+  transform: translateY(min(0px, calc(var(--hand-depth) - var(--south-callouts-hand-offset)
+    + var(--south-callouts-tail-reserve, 0px) - 100%)));
 }
 
 .canvas:has(.south-callouts, :is(.row-west, .row-east) .ptray) {
@@ -1200,30 +1212,29 @@
     - 2 * (max(var(--safe-left), var(--safe-right)) + var(--side-row-width) + 12px) - 248px);
 }
 
-.call-at-north.call-setup::after,
-.call-at-west.call-setup::after {
+.call-at-north.call-setup > .call-tail,
+.call-at-west.call-setup > .call-tail {
   top: calc(50% - 11px);
   left: -11px;
   border-top: 0;
   border-right: 0;
 }
 
-:is(.call-at-east.call-setup, .call-at-north.call-play)::after {
+:is(.call-at-east.call-setup, .call-at-north.call-play) > .call-tail {
   top: calc(50% - 11px);
   right: -11px;
   border-bottom: 0;
   border-left: 0;
 }
 
-.call-at-west.call-play::after,
-.call-at-east.call-play::after {
+:is(.call-at-west.call-play, .call-at-east.call-play) > .call-tail {
   top: -6px;
   left: calc(50% - 11px);
   border-right: 0;
   border-bottom: 0;
 }
 
-.call-at-south::after {
+.call-at-south > .call-tail {
   bottom: -11px;
   left: calc(50% - 11px);
   border-top: 0;

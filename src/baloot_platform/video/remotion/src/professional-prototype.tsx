@@ -350,7 +350,9 @@ const TeamScore: React.FC<{team: "us" | "them"; label: string; score: number; ta
 );
 
 const CallBubble: React.FC<{seat: Seat; kind: string; placement: "setup" | "play"; opacity: number; children: React.ReactNode}> = ({seat, kind, placement, opacity, children}) => (
-  <div className={`call call-${kind} call-at-${seat} call-${placement}`} style={{opacity}}>{children}</div>
+  <div className={`call call-${kind} call-at-${seat} call-${placement}`} style={{opacity}}>
+    {children}<span className="call-tail" aria-hidden="true" />
+  </div>
 );
 
 const SunIcon: React.FC<{label: string}> = ({label}) => (

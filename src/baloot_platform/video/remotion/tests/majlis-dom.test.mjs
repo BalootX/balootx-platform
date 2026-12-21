@@ -228,8 +228,8 @@ test("decision-clip bidding: the dealer calls أول, the first round, then ثا
     ["0", "round", "east"], ["1", "bid", "south"], ["2", "bid", "west"], ["3", "bid", "north"], ["4", "bid", "east"],
     ["5", "round", "east"], ["6", "bid", "south"], ["7", "purchase", "south"],
   ]);
-  assert.match(frameAt(value, 0), /class="call call-hot call-at-east call-setup"[^>]*><b>L\(video\.bid\.round\.1\)<\/b><\/div>/);
-  assert.match(frameAt(value, 57), /class="call call-hot call-at-east call-setup"[^>]*><b>L\(video\.bid\.round\.2\)<\/b><\/div>/);
+  assert.match(frameAt(value, 0), /class="call call-hot call-at-east call-setup"[^>]*><b>L\(video\.bid\.round\.1\)<\/b><span class="call-tail" aria-hidden="true"><\/span><\/div>/);
+  assert.match(frameAt(value, 57), /class="call call-hot call-at-east call-setup"[^>]*><b>L\(video\.bid\.round\.2\)<\/b><span class="call-tail" aria-hidden="true"><\/span><\/div>/);
 });
 
 test("decision-clip bidding with a single recorded round never calls ثاني", () => {

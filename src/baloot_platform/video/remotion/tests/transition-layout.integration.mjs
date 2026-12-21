@@ -198,11 +198,18 @@ function measureRoleClearance({pairedRoles, bounds, trickState, sideNameLines}, 
     "the clipped measurement includes the visible answer panel");
   assert.equal(pairedRoles.filter(({role}) => role === "outcomeLedger").length, Number(checkpoint.phase === "outcome"),
     "the outcome ledger is visible and measured on the outcome");
+  if (checkpoint.expectedSideNameLines) {
+    assert.deepEqual(sideNameLines, checkpoint.expectedSideNameLines, "the two-word name wraps in both side pills");
+  }
   if (checkpoint.viewerSetupCall) {
     for (const role of ["announcement", "namePill"]) {
       assert.equal(pairedRoles.filter(box => box.seat === "south" && box.role === role).length, 1,
         `the opening bid checkpoint measures the viewer's ${role}`);
     }
+  }
+  for (const {id, callBody, callTail, ...box} of pairedRoles.filter(({role}) => role === "announcement")) {
+    assert.ok(callTail && contains(box, callTail), `${id} includes its visible painted tail`);
+    assert.ok(!contains(callBody, callTail), `${id} tail extends past its bubble body`);
   }
   if (checkpoint.projectSample) {
     const {seat, nameLines, badges, simultaneous} = checkpoint.projectSample;
@@ -225,13 +232,15 @@ function measureRoleClearance({pairedRoles, bounds, trickState, sideNameLines}, 
     if (phaseRole) assert.equal(pairedRoles.filter(box => box.role === phaseRole).length, 1, `the ${phaseRole} is visible`);
     const bottomOf = roles => roles.length ? Math.max(...roles.map(box => box.bottom)) : null;
     lane = {seat, callsBottomPx: bottomOf(seatRoles.filter(box => box.role === "announcement")),
-      trayBottomPx: bottomOf(seatRoles.filter(box => box.role === "projectTray"))};
+      trayBottomPx: bottomOf(seatRoles.filter(box => box.role === "projectTray")), pairs: []};
   }
 
   const {width, height} = fixture.render;
   const {left_px, top_px, right_px, bottom_px} = fixture.presentation.safe_areas;
   const minima = {};
   const violations = [];
+  const laneRoles = new Set(["announcement", "namePill", "roleBadge", "projectTray", "projectBadge"]);
+  const inLane = box => lane && box.seat === lane.seat && laneRoles.has(box.role);
   for (const [index, first] of pairedRoles.entries()) {
     assert.ok(first.left >= left_px && first.top >= top_px
       && first.right <= width - right_px && first.bottom <= height - bottom_px,
@@ -245,6 +254,11 @@ function measureRoleClearance({pairedRoles, bounds, trickState, sideNameLines}, 
       const key = [first.role, second.role].sort().join("/");
       if (!minima[key] || gapPx < minima[key].gapPx) minima[key] = pair;
       if (gapPx < minimumSeatClearancePx) violations.push(pair);
+      if (lane) {
+        const phaseRole = checkpoint.laneSample.phaseRole;
+        if ((inLane(first) && (inLane(second) || second.role === phaseRole)) ||
+            (inLane(second) && first.role === phaseRole)) lane.pairs.push(pair);
+      }
     }
   }
   if (trickState.playProgress < 1 && bounds.played.length) {
@@ -315,14 +329,15 @@ function assertGroupedTray({projectTrays}, {seat, cardGroups}, fixture) {
     minimumCardHeightPx: Math.min(...cards.map(card => card.bottom - card.top))};
 }
 
-async function measure(name, frames, {motionFrame, fixture = bundleData, fixtureBytes = bytes} = {}) {
+async function measure(name, frames, {motionFrame, tailOverlapFrame, fixture = bundleData, fixtureBytes = bytes} = {}) {
   const {width, height} = fixture.render;
   const layoutBinding = {
     mode: "qualification", bundleFileSha256: sha256(fixtureBytes),
     bundleSha256: fixture.bundleSha256, tableSha256: table.tableSha256,
   };
   const binding = {...layoutBinding, propsSha256: propsSha256(fixture)};
-  const fixtureProps = motionFrame === undefined ? {} : {overlapFrame: motionFrame};
+  const fixtureProps = {...(motionFrame === undefined ? {} : {overlapFrame: motionFrame}),
+    ...(tailOverlapFrame === undefined ? {} : {tailOverlapFrame})};
   const inputProps = {bundle: fixture, reducedMotion: false, capturePlaybackDom: true, layoutBinding, ...fixtureProps};
   const composition = await selectComposition({
     serveUrl, id: "SyntheticDecisionClip", inputProps, chromiumOptions, puppeteerInstance: browser,
@@ -505,32 +520,32 @@ function projectTiming(fixture, owner) {
   const revealed = turn(layout.project_reveal_trick);
   assert.ok(announced >= 0 && revealed > announced && revealed < replayCount, "fixture replays both project turns");
   const interval = replay.durationFrames / replayCount;
-  const deadline = replay.startFrame + announced * interval + timeline.project_call_seconds * fixture.render.fps;
+  const announcedAt = replay.startFrame + announced * interval;
+  const deadline = announcedAt + timeline.project_call_seconds * fixture.render.fps;
   const start = replay.startFrame + revealed * interval;
-  return {revealed, interval, start, deadline};
+  return {interval, start, deadline, announcedAt};
 }
 
-function moveDecisionToProjectTurn(fixture, owner, {revealed, interval}, questionFrames = 12) {
-  const {card} = playsFrom(fixture)[revealed];
-  for (const stage of ["context", "continuation"]) {
-    layer(fixture, stage, "public-lifecycle").pauseBeforePlayIndex = revealed;
+function assertEnginePause(fixture) {
+  const {observerSeat: observer} = fixture;
+  const {pauseBeforePlayIndex} = layer(fixture, "context", "public-lifecycle");
+  assert.equal(layer(fixture, "continuation", "public-lifecycle").pauseBeforePlayIndex, pauseBeforePlayIndex);
+  const plays = playsFrom(fixture);
+  const {seat, card} = plays[pauseBeforePlayIndex];
+  assert.equal(observer, seat, "the viewer is the engine's next actor");
+  assert.equal(layer(fixture, "question", "decision-prompt").actingSeat, seat);
+  const {selectedAction, recommendedAction} = layer(fixture, "reveal", "analysis");
+  assert.equal(selectedAction, card.code);
+  assert.equal(recommendedAction.card.id, card.id);
+  const spent = new Set(plays.slice(0, pauseBeforePlayIndex).filter(play => play.seat === seat).map(play => play.card.id));
+  const remaining = layer(fixture, "context", "observer-lifecycle").initialHandCards
+    .map(card => card.id).filter(id => !spent.has(id)).sort();
+  assert.ok(remaining.includes(card.id), "the answer belongs to the next actor's remaining hand");
+  for (const stage of ["question", "reveal"]) {
+    assert.equal(layer(fixture, stage, "table").currentPlayer, seat);
+    assert.deepEqual(layer(fixture, stage, "observer-hand").cards.map(card => card.id).sort(), remaining);
   }
-  layer(fixture, "question", "decision-prompt").actingSeat = owner;
-  Object.assign(layer(fixture, "reveal", "analysis"), {
-    selectedAction: card.code,
-    recommendedAction: {card},
-  });
-  // A short synthetic pause shows the answer while both governed project windows are open.
-  const duration = {replay: revealed * interval, question: questionFrames, continuation: (playsFrom(fixture).length - revealed) * interval};
-  let start = 0;
-  for (const segment of fixture.timeline.segments) {
-    segment.startFrame = segment.startTime.numerator = start;
-    segment.durationFrames = segment.durationTime.numerator = duration[segment.stage] ?? segment.durationFrames;
-    start += segment.durationFrames;
-  }
-  fixture.timeline.totalFrames = start;
-  const {timelineSha256: _, ...timeline} = fixture.timeline;
-  fixture.timeline.timelineSha256 = sha256(JSON.stringify(canonical(timeline)));
+  return {actor: seat, pauseBeforePlayIndex, answer: card.code};
 }
 
 async function measureProjectCases(label, template, owner, presets, {reveal = false} = {}) {
@@ -568,15 +583,6 @@ async function measureProjectCases(label, template, owner, presets, {reveal = fa
         };
         const rows = await run(fixture, frames, name);
         const failures = rows.filter(({validation}) => validation.status !== "passed");
-        if (reveal && observer === owner) {
-          moveDecisionToProjectTurn(fixture, owner, timing);
-          const segment = fixture.timeline.segments.find(({stage}) => stage === "reveal");
-          const frame = segment.startFrame;
-          assert.ok(frame < timing.deadline, "the viewer's announcement survives into the answer");
-          const revealRows = await run(fixture, [{phase: "reveal", frame, samples: ["viewer-project-at-answer-reveal"],
-            projectSample}], `${name}-reveal`);
-          failures.push(...revealRows.filter(({validation}) => validation.status !== "passed"));
-        }
         assert.deepEqual(failures.map(({phase, frame, validation, roleClearance}) => ({
           phase, frame, validation, violations: roleClearance?.violations,
         })), [], `see ${name} layout evidence`);
@@ -618,7 +624,75 @@ function rewindAndOutcomeCheckpoints(fixture) {
   });
 }
 
-async function measureGroupedProjects(profile, fixtures) {
+async function measureProjectPause(name, fixture, seat, expected) {
+  const decision = assertEnginePause(fixture);
+  const {deadline, start, announcedAt} = projectTiming(fixture, "west");
+  const trayEnd = start + fixture.presentation.timeline.project_reveal_seconds * fixture.render.fps;
+  const sample = (phase, phaseRole, frame, boundary) => {
+    const announcement = frame < deadline;
+    const tray = frame < trayEnd;
+    return {phase, frame, samples: [`engine-pause-${phase}-${boundary}`], decision,
+      laneSample: {seat, announcement, baloot: false, tray, phaseRole, badges: expected.badges},
+      groupedProject: tray ? {seat, cardGroups: expected.cardGroups} : undefined};
+  };
+  const entries = [["question", "prompt"], ["reveal", "answer"]].flatMap(([phase, phaseRole]) => {
+    const {startFrame, durationFrames} = fixture.timeline.segments.find(({stage}) => stage === phase);
+    const first = sample(phase, phaseRole, startFrame, "entry");
+    return expected.reviewCase ? [first, sample(phase, phaseRole, startFrame + durationFrames - 1, "exit")] : [first];
+  });
+  if (expected.reviewCase) {
+    assert.equal(decision.pauseBeforePlayIndex, 5);
+    if (fixture.exportPreset === "decision_clip") {
+      assert.equal(entries[2].frame - announcedAt, 129, "the reported announcement is 129 frames old at answer entry");
+      assert.ok(entries.every(({laneSample}) => laneSample.tray), "the reported deal keeps its 5+3 tray through both phases");
+      assert.deepEqual(entries.map(({laneSample}) => laneSample.announcement), [true, true, true, false],
+        "the announcement survives into the answer and expires on schedule");
+    }
+  }
+  const serialized = JSON.stringify(fixture);
+  await writeRenderEvidence(path.join(output, `${name}-bundle.json`), serialized);
+  const rows = await measure(name, entries, {
+    fixture: parseValidatedRenderBundle(Buffer.from(serialized)), fixtureBytes: serialized,
+  });
+  assert.deepEqual(rows.filter(({validation}) => validation.status !== "passed")
+    .map(({phase, frame, validation}) => ({phase, frame, validation})), [], `see ${name}-layout-evidence.json`);
+  console.log(`${name} lane clearance: ${JSON.stringify(rows.map(({phase, roleClearance}) => [phase, roleClearance.lane]))}`);
+}
+
+function withPlayerNames(template, playerName) {
+  const {bundleSha256: _, ...fixture} = structuredClone(template);
+  fixture.identity.players = Object.fromEntries(seatRing.map(seat => [seat, playerName]));
+  return JSON.stringify({...fixture, bundleSha256: sha256(JSON.stringify(canonical(fixture)))});
+}
+
+async function measureSetupNames(name, fixture, checkpoints, displayNameLimit, {plantCollision}) {
+  for (const [label, playerName] of [["two-word", "Example Player"], ["max-length", "W".repeat(displayNameLimit)]]) {
+    const serialized = withPlayerNames(fixture, playerName);
+    const named = parseValidatedRenderBundle(Buffer.from(serialized));
+    const samples = checkpoints.map(checkpoint =>
+      ({...checkpoint, expectedSideNameLines: label === "two-word" ? [2, 2] : undefined}));
+    const rows = await measure(`${name}-${label}`, samples, {fixture: named, fixtureBytes: serialized});
+    assert.deepEqual(rows.filter(({validation}) => validation.status !== "passed")
+      .map(({frame, validation}) => ({frame, validation})), [], `see ${name}-${label}-layout-evidence.json`);
+    console.log(`${name}-${label} setup clearance: ${JSON.stringify(rows.map(row => row.roleClearance.lane.pairs))}`);
+    if (label === "two-word" && plantCollision) {
+      const [sample] = samples;
+      const [planted] = await measure(`${name}-tail-overlap`, [sample], {
+        fixture: named, fixtureBytes: serialized, tailOverlapFrame: sample.frame,
+      });
+      const roles = planted.safeAreaGeometry.pairedRoles;
+      const call = roles.find(box => box.seat === "north" && box.setupCall);
+      const pill = roles.find(box => box.seat === "north" && box.role === "namePill");
+      assert.ok(gap(call.callBody, pill) >= 12 && gap(call.callTail, pill) < 0,
+        "the planted tail touches the pill while the bubble body still clears it");
+      assert.equal(planted.validation.status, "failed");
+      assert.ok(planted.roleClearance.violations.some(({first, second, gapPx}) =>
+        first === pill.id && second === call.id && gapPx < 0), "the pairwise gate detects the tail-only contact");
+    }
+  }
+}
+
+async function measureGroupedProjects(profile, fixtures, displayNameLimit) {
   const siri = [["C7", "C8", "C9"], ["H7", "H8", "H9"]];
   const cardGroups = {
     "dealer-buyer-baloot": siri,
@@ -626,29 +700,43 @@ async function measureGroupedProjects(profile, fixtures) {
     "five-card-sequence": [["H10", "H7", "H8", "H9", "HJ"], ["SA", "SK", "SQ"]],
     "hokum-baloot": siri,
     "hokum-five-card": [["C10", "C7", "C8", "C9", "CJ"]],
+    "trump-siri-pause": [["H10", "H7", "H8", "H9", "HJ"], ["SA", "SK", "SQ"]],
     "two-siri": siri,
   };
   assert.deepEqual(Object.keys(fixtures).sort(), Object.keys(cardGroups));
   for (const [caseName, bundles] of Object.entries(fixtures)) {
     const combinations = new Set();
-    for (const fixture of bundles) {
+    for (const {bundle: fixture, label} of bundles) {
       const {observerSeat: observer, exportPreset} = fixture;
-      const name = `${profile}-${caseName}-${exportPreset}-${observer}`;
-      combinations.add(`${exportPreset}-${observer}`);
+      const name = `${profile}-${caseName}-${exportPreset}-${label}`;
+      if (label === "fourth-to-play") {
+        await measureFourthToPlay(`${name}-short-name`, fixture, false);
+        await measureFourthToPlay(`${name}-long-name`, fixture, true);
+        continue;
+      }
+      if (label === observer) combinations.add(`${exportPreset}-${observer}`);
       const {buyer, dealer, projects} = layer(fixture, "context", "public-lifecycle");
-      const dealerBuys = caseName === "dealer-buyer-baloot";
+      const trumpSiri = caseName === "trump-siri-pause";
+      const dealerBuys = trumpSiri || caseName === "dealer-buyer-baloot";
       assert.deepEqual([buyer, dealer], dealerBuys ? ["west", "west"] : ["north", "east"]);
       const hokum = dealerBuys || caseName.startsWith("hokum-");
       const plays = playsFrom(fixture);
       const opening = dealerBuys ? ["S7", "SJ", "S9", "SK"] : ["S7", hokum ? "SK" : "SA", "D7", "SJ"];
-      const prefix = hokum ? [...opening, "S8", "SA", "SQ"] : opening;
+      const prefix = trumpSiri ? ["S7", "S8", "D7", "SK", "SQ"] : hokum ? [...opening, "S8", "SA", "SQ"] : opening;
       assert.deepEqual(plays.slice(0, prefix.length).map(({card}) => card.code), prefix);
-      assert.equal(plays[hokum ? 6 : 4].seat, "west", "West reveals on their second turn");
-      if (hokum) assert.equal(plays[6].baloot, true, "the engine records the Baloot on SQ");
+      const revealPlay = plays[hokum && !trumpSiri ? 6 : 4];
+      assert.equal(revealPlay.seat, "west", "West reveals on their second turn");
+      if (hokum) assert.equal(Boolean(revealPlay.baloot), !trumpSiri, "the engine distinguishes separate and included Baloot");
       const expected = cardGroups[caseName];
       assert.deepEqual(projects.filter(({owner, revealed}) => owner === "west" && revealed)
         .map(({cards}) => cards.map(({code}) => code).sort()).sort(), expected, "the groups come from the legal replay");
-      const {start, interval, deadline, revealed} = projectTiming(fixture, "west");
+      const seat = seatRing[(seatRing.indexOf("west") - seatRing.indexOf(observer) + 6) % 4];
+      if (trumpSiri || label === "after-baloot") {
+        await measureProjectPause(name, fixture, seat,
+          {badges: dealerBuys ? 2 : 0, cardGroups: expected, reviewCase: trumpSiri && observer === "south"});
+        continue;
+      }
+      const {start, interval, deadline} = projectTiming(fixture, "west");
       const flightFrames = playbackMotionTiming(interval, fixture.presentation.motion).flightFrames;
       // Sample the whole reported triple while both calls have positive opacity.
       const frame = Math.ceil(hokum ? Math.min(start + flightFrames, deadline - 1) : start + flightFrames);
@@ -656,7 +744,6 @@ async function measureGroupedProjects(profile, fixtures) {
         assert.ok(frame > start && frame < deadline, "the legal replay overlaps Baloot and the project call");
         if (exportPreset === "decision_clip") assert.equal(frame, 423);
       }
-      const seat = seatRing[(seatRing.indexOf("west") - seatRing.indexOf(observer) + 6) % 4];
       const frames = [{phase: "replay", frame, buyerVisible: true, samples: ["grouped-project-turn"],
         groupedProject: {seat, cardGroups: expected},
         laneSample: {seat, announcement: frame < deadline, baloot: hokum, tray: true, badges: dealerBuys ? 2 : 0},
@@ -665,13 +752,20 @@ async function measureGroupedProjects(profile, fixtures) {
         const [openingBid, afterPurchase] = setupCheckpoints(fixture);
         const buyerSeat = seatRing[(seatRing.indexOf(buyer) - seatRing.indexOf(observer) + 6) % 4];
         const laneSample = {seat: buyerSeat, announcement: false, baloot: false, tray: false, setup: true};
-        frames.push({...openingBid, viewerSetupCall: observer === buyer, laneSample}, {...afterPurchase, laneSample});
+        const bid = {...openingBid, viewerSetupCall: observer === buyer, laneSample};
+        const setup = [bid, {...afterPurchase, laneSample}];
+        frames.push(...setup);
+        await measureSetupNames(`${name}-bid`, fixture, setup, displayNameLimit, {
+          plantCollision: buyerSeat === "north" && exportPreset === "decision_clip" && profile === "saudi_common_v1",
+        });
         const replay = fixture.timeline.segments.find(({stage}) => stage === "replay");
         frames.push({phase: "replay", frame: replay.startFrame, buyerVisible: true, samples: ["replay-entry"]});
       }
       if (dealerBuys) {
         const [, afterPurchase] = setupCheckpoints(fixture);
-        frames.push({...afterPurchase, laneSample: {seat, announcement: false, baloot: false, tray: false, setup: true, badges: 2}});
+        const purchase = {...afterPurchase, laneSample: {seat, announcement: false, baloot: false, tray: false, setup: true, badges: 2}};
+        frames.push(purchase);
+        await measureSetupNames(`${name}-purchase`, fixture, [purchase], displayNameLimit, {plantCollision: false});
       }
       if (exportPreset === "hooked_flagship" && observer === "west" && caseName === "two-siri") {
         assert.deepEqual(fixture.timeline.segments.map(({stage}) => stage),
@@ -688,30 +782,6 @@ async function measureGroupedProjects(profile, fixtures) {
         .map(({phase, frame, validation}) => ({phase, frame, validation})), [], `see ${name}-layout-evidence.json`);
       console.log(`${name} lane clearance: ${JSON.stringify(rows[0].roleClearance.lane)}`);
       console.log(`${name} tray clearance: ${JSON.stringify(rows[0].groupedTray)}`);
-      if (dealerBuys) {
-        const {bundleSha256: _, ...pause} = structuredClone(fixture);
-        // Isolate the pause geometry with the same publicly replayed West turn.
-        // The slow early flagship pause has a tray but its announcement has expired.
-        const flagship = exportPreset === "hooked_flagship";
-        const replay = pause.timeline.segments.find(({stage}) => stage === "replay");
-        const pauseInterval = flagship ? replay.durationFrames / revealed : interval;
-        const questionFrames = pause.timeline.segments.find(({stage}) => stage === "question").durationFrames;
-        moveDecisionToProjectTurn(pause, "west", {revealed, interval: pauseInterval}, questionFrames);
-        const sample = [["question", "prompt"], ["reveal", "answer"]].map(([phase, phaseRole]) => {
-          const segment = pause.timeline.segments.find(({stage}) => stage === phase);
-          return {phase, frame: segment.startFrame + 1, samples: [`projects-during-${phase}`],
-            laneSample: {seat, announcement: !flagship, baloot: false, tray: true, phaseRole, badges: 2}};
-        });
-        const pauseName = `${name}-pause`;
-        const pauseBytes = JSON.stringify({...pause, bundleSha256: sha256(JSON.stringify(canonical(pause)))});
-        await writeRenderEvidence(path.join(output, `${pauseName}-bundle.json`), pauseBytes);
-        const pauseRows = await measure(pauseName, sample, {
-          fixture: parseValidatedRenderBundle(Buffer.from(pauseBytes)), fixtureBytes: pauseBytes,
-        });
-        assert.deepEqual(pauseRows.filter(({validation}) => validation.status !== "passed")
-          .map(({frame, validation}) => ({frame, validation})), [], `see ${pauseName}-layout-evidence.json`);
-        console.log(`${pauseName} lane clearance: ${JSON.stringify(pauseRows.map(({phase, roleClearance}) => [phase, roleClearance.lane]))}`);
-      }
     }
     assert.deepEqual([...combinations].sort(),
       ["decision_clip", "hooked_flagship"].flatMap(preset => seatRing.map(seat => `${preset}-${seat}`)).sort());
@@ -719,24 +789,10 @@ async function measureGroupedProjects(profile, fixtures) {
 }
 
 async function measureFourthToPlay(name, template, longName) {
-  // Replay the synthetic opening trick up to the fourth play and make that
-  // player the viewer so the reveal has a played card at all three other seats.
+  assert.equal(assertEnginePause(template).pauseBeforePlayIndex, 3, "the real fourth actor sees all three opponent cards");
   const {bundleSha256: _, ...fixture} = structuredClone(template);
-  const plays = playsFrom(fixture);
-  const {seat, card} = plays[3];
-  fixture.observerSeat = seat;
-  fixture.audioCues = [];
   fixture.identity.players = Object.fromEntries(seatRing.map((key, index) =>
     [key, longName ? ["Alexandria Example", "Constantine Example", "Maximilian Example", "Elizabeth Example"][index] : "A"]));
-  fixture.scenes.forEach(scene => { scene.observer = seat; });
-  const publicLifecycle = layer(fixture, "context", "public-lifecycle");
-  publicLifecycle.pauseBeforePlayIndex = 3;
-  layer(fixture, "context", "observer-lifecycle").initialHandCards = plays.filter(play => play.seat === seat).map(play => play.card);
-  layer(fixture, "question", "decision-prompt").actingSeat = seat;
-  Object.assign(layer(fixture, "reveal", "analysis"), {
-    selectedAction: card.code,
-    recommendedAction: {card},
-  });
   const serialized = JSON.stringify({...fixture, bundleSha256: sha256(JSON.stringify(canonical(fixture)))});
   await writeRenderEvidence(path.join(output, `${name}-bundle.json`), serialized);
   const reveal = layoutFrames(fixture).find(({phase}) => phase === "reveal");
@@ -796,8 +852,6 @@ try {
     "flagship geometry failed; see hooked-flagship-layout-evidence.json");
   assert.ok(flagshipRows.some(row => row.safeAreaGeometry.bounds.hand.length === 8), "flagship exercises the full hand");
   for (const [preset, fixture] of [["decision-clip", bundleData], ["hooked-flagship", flagship]]) {
-    await measureFourthToPlay(`${preset}-short-name`, fixture, false);
-    await measureFourthToPlay(`${preset}-long-name`, fixture, true);
     await measureRoundSeatClearance(`${preset}-round`, fixture);
   }
   const r8 = parseValidatedRenderBundle(await readFile(r8Path));
@@ -817,9 +871,10 @@ try {
   await measureProjectCases("r8-west-siri", r8, "west", presets);
   const decisionLifecycle = layer(bundleData, "continuation", "public-lifecycle");
   await measureProjectCases("buyer-project", bundleData, decisionLifecycle.buyer, presets, {reveal: true});
-  const groupedProjects = JSON.parse(await readFile(projectBundlesPath, "utf8"));
+  const {displayNameLimit, profiles: groupedProjects} = JSON.parse(await readFile(projectBundlesPath, "utf8"));
+  assert.ok(Number.isInteger(displayNameLimit) && displayNameLimit >= "Example Player".length);
   assert.deepEqual(Object.keys(groupedProjects).sort(), ["saudi_common_v1", "saudi_federation_2023_v8"]);
-  for (const [profile, fixtures] of Object.entries(groupedProjects)) await measureGroupedProjects(profile, fixtures);
+  for (const [profile, fixtures] of Object.entries(groupedProjects)) await measureGroupedProjects(profile, fixtures, displayNameLimit);
 } finally {
   await browser.close({silent: true});
 }
