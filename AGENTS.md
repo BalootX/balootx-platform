@@ -42,3 +42,10 @@ Run Python commands from the repository root and npm commands from `src/baloot_p
 - Record timestamps in UTC and schedules in their named time zone; use deduplication keys and deadlines for background work.
 - Include request/trace IDs in structured logs, return safe errors, paginate growing lists, and keep valid replay, bounded search, and exact proof distinct ([Scenario V4 contract](docs/RESEARCH_SCENARIO_V4.md)).
 - Consult [docs/DATA_RETENTION.md](docs/DATA_RETENTION.md) before changing storage, deletion, or export behavior.
+
+## Anti-Over-Engineering
+
+- Never add custom agent hooks, git/gh publication wrappers, standing multi-lead schedules, or process-policing CI checks without an explicit owner request.
+- No Prevention Decision Ladder: fix product bugs with product tests; never turn one-off LLM slips into permanent governance scripts or prompt bloat.
+- Rely on native GitHub controls (branch rulesets, Secret Scanning, Push Protection, Environments) and OS/IAM environment isolation rather than custom Python guards.
+- Use plain `git` and `gh` directly.
