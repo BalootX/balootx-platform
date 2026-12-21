@@ -66,6 +66,7 @@ def atomic_write_text(
     *,
     encoding: str = "utf-8",
     newline: str | None = "\n",
+    fsync: bool = False,
 ) -> None:
     """Write a complete sibling file, then atomically publish it."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -82,6 +83,9 @@ def atomic_write_text(
         ) as stream:
             temporary = Path(stream.name)
             stream.write(value)
+            if fsync:
+                stream.flush()
+                os.fsync(stream.fileno())
         _replace(temporary, path)
         temporary = None
     finally:
