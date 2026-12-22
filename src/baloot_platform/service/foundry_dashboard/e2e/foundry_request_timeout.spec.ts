@@ -1,4 +1,5 @@
-import {expect, test} from '@playwright/test';
+import {expect} from '@playwright/test';
+import {test} from './openapiFixtures';
 
 test('the default served dashboard gives recovery guidance on a request timeout', async ({page}, testInfo) => {
   await page.addInitScript(() => {

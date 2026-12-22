@@ -19,6 +19,8 @@ npm run test:operator-e2e -- --reporter=json
 
 The [Playwright configuration](../src/baloot_platform/service/foundry_dashboard/e2e/playwright.config.cjs) starts the [fixture API](../tests/browser/serve_foundry_operator_e2e.py) on demand and waits for loopback port 8174 to report healthy. It uses a temporary local data store, synthetic family data and a generated test API key. The tests navigate to `/foundry` and use the installed package's assets on the normal service route. The config selects Chromium desktop, mobile touch, reduced motion and zoom coverage by test tag. Leave server reuse disabled for exact-source verification.
 
+Import `test` from the [Foundry fixture module](../src/baloot_platform/service/foundry_dashboard/e2e/openapiFixtures.ts) when adding a spec. The hosted suite checks fulfilled API responses against [OpenAPI](../api/openapi.json) using their request method and path and their response status and media type. Pages created outside the test context need the `watchApiFixtures` fixture, as in the performance sampler. The [validator](../tests/browser/validate_foundry_api_fixtures.py) records narrowly scoped exceptions for intentional failures.
+
 ## Feature map
 
 | Journey | Fixture and coverage | Remaining coverage |

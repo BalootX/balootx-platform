@@ -1,4 +1,5 @@
-import {expect, test, type Page} from '@playwright/test';
+import {expect, type Page} from '@playwright/test';
+import {test} from './openapiFixtures';
 import {selectChallenge} from './settingsFamily';
 
 const target = 'scenarioResearchV4.qualityExecution.familyTarget';

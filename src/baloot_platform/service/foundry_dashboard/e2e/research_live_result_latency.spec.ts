@@ -1,20 +1,28 @@
-import {expect, test, type Locator, type Page, type Request} from '@playwright/test';
+import {expect, type Locator, type Page, type Request} from '@playwright/test';
+import {test} from './openapiFixtures';
 import {mkdir, writeFile} from 'node:fs/promises';
 import {dirname, resolve} from 'node:path';
 import {performance} from 'node:perf_hooks';
 import {fileURLToPath} from 'node:url';
 import {measureFoundryPage} from './foundryPagePerformance';
 import {nativeResearchBundleRevision} from './nativeResearchBundle';
+import {exactResultEvidence, recipeFixture, renderBatchIdentity, researchRunIdentity, resultPage} from './researchApiFixtures';
+
+async function researchStats(page: Page, runCode: string) {
+  const response = await page.request.get('/api/v2/research-stats');
+  await expect(response).toBeOK();
+  return {...await response.json(), scope: 'run', runCode};
+}
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../..');
 const sampleOutput = process.env.BALOOT_LIVE_RESULT_LATENCY_SAMPLE_OUTPUT
   || resolve(root, 'output/playwright/research-live-result-latency-samples.json');
 
 test('shows safe live quality work without claiming proof', async ({page}) => {
-  const runCode = 'RUN-LIVE-QUALITY-WORK';
-  const recipeCode = 'RCP-LIVE-QUALITY-WORK';
+  const runCode = 'RUN-LIVEQUALITY1';
+  const recipeCode = 'RCP-LIVEQUALITY';
   const run = {
-    runCode, recipeCode, status: 'running', progress: 0,
+    ...researchRunIdentity(runCode, recipeCode), status: 'running', progress: 0,
     resultCount: 0, qualifiedCount: 0, quarantineCount: 0,
     campaignProgress: {
       currentStage: 'playingQuality',
@@ -28,27 +36,9 @@ test('shows safe live quality work without claiming proof', async ({page}) => {
   await page.route((url) => url.pathname === `/api/v2/research-runs/${runCode}`,
     async (route) => route.fulfill({json: run}));
   await page.route((url) => url.pathname === `/api/v2/research-runs/${runCode}/stats`,
-    async (route) => route.fulfill({json: {
-      performance: {
-        shardCount: 0, attemptedSeeds: 0, resultCount: 0, qualifiedCount: 0,
-        qualifiedDistinctScenarioCount: null, qualifiedDistinctScenariosPerWallHour: null,
-        qualifiedDistinctScenariosPerCpuHour: null, qualifiedPer100Attempts: 0,
-        duplicateCount: null, costProxy: {wallSecondsPerQualified: null}, timing: {},
-        solverStatusDistribution: {construction: {}, playCompiler: {}},
-        operations: {repeatedExecutionCount: 0, currentCancelledShardCount: 0, retryCount: null},
-      },
-      sequentialSearch: {
-        admittedSeedCount: 0, exactRejectionCount: 0, noGoodAppliedCount: 0,
-        noGoodUnappliedCount: 0, continuationSolveCount: 0,
-        continuationStatusDistribution: {optimal: 0, infeasible: 0},
-        stopReasonDistribution: {candidates_exhausted: 0, maximum_solutions_reached: 0,
-          qualified: 0, incomplete: 0, cancelled: 0, fatal_quarantine: 0},
-      },
-    }}));
+    async (route) => route.fulfill({json: await researchStats(page, runCode)}));
   await page.route((url) => url.pathname === `/api/v2/research-recipes/${recipeCode}`,
-    async (route) => route.fulfill({json: {schemaVersion: 4, code: recipeCode,
-      sha256: 'a'.repeat(64), lifecycleStatus: 'published', status: 'published',
-      configuration: {bundleVersion: '24.0.0'}}}));
+    async (route) => route.fulfill({json: recipeFixture(recipeCode)}));
   await page.route((url) => url.pathname === `/api/v2/research-runs/${runCode}/events`,
     async (route) => route.fulfill({status: 200, contentType: 'text/event-stream', body: ''}));
   await page.goto('/foundry?section=research');
@@ -68,28 +58,26 @@ test('shows safe live quality work without claiming proof', async ({page}) => {
   }
 });
 
-test('retains governed live-result latency and Foundry page performance samples', async ({context, baseURL, locale}) => {
+test('retains governed live-result latency and Foundry page performance samples', async ({context, baseURL, locale, watchApiFixtures}) => {
   const latenciesMilliseconds: number[] = [];
   const browser = context.browser();
   if (!browser) throw new Error('browser_identity_unavailable');
 
   for (let sample = 0; sample < 5; sample += 1) {
     const page = await context.newPage();
-    const runCode = `RUN-LIVE-LATENCY-${sample + 1}`;
-    const recipeCode = `RCP-LIVE-LATENCY-${sample + 1}`;
+    const runCode = `RUN-LIVELATENCY${sample + 1}`;
+    const recipeCode = `RCP-LIVELATENCY${sample + 1}`;
     const candidateHash = String(sample + 1).repeat(64);
     let eventEmittedAt: number | null = null;
     let detailReads = 0;
     const run = (visible: boolean) => ({
-      runCode,
-      recipeCode,
+      ...researchRunIdentity(runCode, recipeCode),
       status: 'running',
       progress: 0.5,
       resultCount: visible ? 1 : 0,
       qualifiedCount: visible ? 1 : 0,
       quarantineCount: 0,
-      scenarioResearchStatus: 'running',
-      scenarioYieldCounts: {attempted: 1, structurallyFeasible: 1, legalReplay: 1, qualified: 0},
+      scenarioYieldCounts: {attempted: 1, structurallyFeasible: 1, legalReplay: 1, semanticSatisfied: 0, proofCompleted: 0, qualified: 0},
       campaignProgress: {
         currentStage: 'proof',
         proofIncomplete: 0,
@@ -117,18 +105,12 @@ test('retains governed live-result latency and Foundry page performance samples'
       detailReads += 1;
       await route.fulfill({json: run(eventEmittedAt !== null)});
     });
+    const stats = await researchStats(page, runCode);
     await page.route((url) => url.pathname === `/api/v2/research-runs/${runCode}/stats`, async (route) => {
-      await route.fulfill({json: {}});
+      await route.fulfill({json: stats});
     });
     await page.route((url) => url.pathname === `/api/v2/research-recipes/${recipeCode}`, async (route) => {
-      await route.fulfill({json: {
-        schemaVersion: 4,
-        code: recipeCode,
-        sha256: 'a'.repeat(64),
-        lifecycleStatus: 'published',
-        status: 'published',
-        configuration: {bundleVersion: '24.0.0'},
-      }});
+      await route.fulfill({json: recipeFixture(recipeCode)});
     });
     await page.route((url) => url.pathname === `/api/v2/research-runs/${runCode}/events`, async (route) => {
       eventEmittedAt = performance.now();
@@ -174,7 +156,7 @@ test('retains governed live-result latency and Foundry page performance samples'
   try {
     if (!baseURL || !locale) throw new Error('Foundry performance requires the project base URL and locale');
     pagePerformance = await test.step('Measure Foundry overview load and research interaction',
-      () => measureFoundryPage(browser, baseURL, locale));
+      () => measureFoundryPage(browser, baseURL, locale, watchApiFixtures));
   } finally {
     const receipt = `${JSON.stringify({...measurement, pagePerformance}, null, 2)}\n`;
     await mkdir(dirname(sampleOutput), {recursive: true});
@@ -190,14 +172,13 @@ test('retains governed live-result latency and Foundry page performance samples'
 });
 
 test('refreshes terminal run stats when a progress event observes completion', async ({page}) => {
-  const runCode = 'RUN-TERMINAL-STATS';
-  const recipeCode = 'RCP-TERMINAL-STATS';
-  const baseStats = await (await page.request.get('/api/v2/research-stats')).json();
+  const runCode = 'RUN-TERMINALSTAT';
+  const recipeCode = 'RCP-TERMINALSTATS';
+  const baseStats = await researchStats(page, runCode);
   let terminal = false;
   let statsReads = 0;
   const run = () => ({
-    runCode,
-    recipeCode,
+    ...researchRunIdentity(runCode, recipeCode),
     status: terminal ? 'completed' : 'running',
     progress: terminal ? 1 : 0.5,
     resultCount: terminal ? 1 : 0,
@@ -221,14 +202,7 @@ test('refreshes terminal run stats when a progress event observes completion', a
     }});
   });
   await page.route((url) => url.pathname === `/api/v2/research-recipes/${recipeCode}`, async (route) => {
-    await route.fulfill({json: {
-      schemaVersion: 4,
-      code: recipeCode,
-      sha256: 'a'.repeat(64),
-      lifecycleStatus: 'published',
-      status: 'published',
-      configuration: {bundleVersion: '24.0.0'},
-    }});
+    await route.fulfill({json: recipeFixture(recipeCode)});
   });
   await page.route((url) => url.pathname === `/api/v2/research-runs/${runCode}/events`, async (route) => {
     terminal = true;
@@ -251,9 +225,9 @@ test('refreshes terminal run stats when a progress event observes completion', a
 });
 
 test('reconciles a completed run when the event stream stays open but silent', async ({page}) => {
-  const runCode = 'RUN-SILENT-TERMINAL';
-  const recipeCode = 'RCP-SILENT-TERMINAL';
-  const baseStats = await (await page.request.get('/api/v2/research-stats')).json();
+  const runCode = 'RUN-SILENTTERMIN';
+  const recipeCode = 'RCP-SILENTTERMINAL';
+  const baseStats = await researchStats(page, runCode);
   let terminal = false;
   let releaseTerminalStats: (() => void) | undefined;
   const terminalStatsGate = new Promise<void>((resolve) => { releaseTerminalStats = resolve; });
@@ -267,8 +241,7 @@ test('reconciles a completed run when the event stream stays open but silent', a
     });
   });
   const run = () => ({
-    runCode,
-    recipeCode,
+    ...researchRunIdentity(runCode, recipeCode),
     status: terminal ? 'completed' : 'running',
     progress: terminal ? 1 : 0.5,
     resultCount: 0,
@@ -286,14 +259,7 @@ test('reconciles a completed run when the event stream stays open but silent', a
     await route.fulfill({json: baseStats});
   });
   await page.route((url) => url.pathname === `/api/v2/research-recipes/${recipeCode}`, async (route) => {
-    await route.fulfill({json: {
-      schemaVersion: 4,
-      code: recipeCode,
-      sha256: 'a'.repeat(64),
-      lifecycleStatus: 'published',
-      status: 'published',
-      configuration: {bundleVersion: '24.0.0'},
-    }});
+    await route.fulfill({json: recipeFixture(recipeCode)});
   });
 
   await page.goto('/foundry?section=research');
@@ -309,21 +275,20 @@ test('reconciles a completed run when the event stream stays open but silent', a
   await expect(runDialog.getByRole('button', {name: 'أوقف البحث'})).toHaveCount(0);
 });
 
-const staleRunCode = 'RUN-STALE-DRAWER-A';
-const currentRunCode = 'RUN-STALE-DRAWER-B';
+const staleRunCode = 'RUN-STALEDRAWERA';
+const currentRunCode = 'RUN-STALEDRAWERB';
 
 // The first run's details stay unanswered until released, so each test decides what happens before they arrive.
 async function holdFirstRunDetails(page: Page) {
-  const recipeCode = 'RCP-STALE-DRAWER';
-  const baseStats = await (await page.request.get('/api/v2/research-stats')).json();
+  const recipeCode = 'RCP-STALEDRAWER';
+  const baseStats = await researchStats(page, staleRunCode);
   let currentRunTerminal = false;
   let releaseStaleDetails!: () => void;
   let releaseEvents!: () => void;
   const staleDetailsGate = new Promise<void>((resolve) => { releaseStaleDetails = resolve; });
   const eventsGate = new Promise<void>((resolve) => { releaseEvents = resolve; });
   const run = (runCode: string) => ({
-    runCode,
-    recipeCode,
+    ...researchRunIdentity(runCode, recipeCode),
     status: runCode === currentRunCode && currentRunTerminal ? 'completed' : 'running',
     progress: 0.5,
     resultCount: 0,
@@ -341,7 +306,7 @@ async function holdFirstRunDetails(page: Page) {
     });
     await page.route((url) => url.pathname === `/api/v2/research-runs/${runCode}/stats`, async (route) => {
       if (runCode === staleRunCode) await staleDetailsGate;
-      await route.fulfill({json: baseStats});
+      await route.fulfill({json: {...baseStats, runCode}});
     });
     await page.route((url) => url.pathname === `/api/v2/research-runs/${runCode}/events`, async (route) => {
       await eventsGate;
@@ -353,14 +318,7 @@ async function holdFirstRunDetails(page: Page) {
     });
   }
   await page.route((url) => url.pathname === `/api/v2/research-recipes/${recipeCode}`, async (route) => {
-    await route.fulfill({json: {
-      schemaVersion: 4,
-      code: recipeCode,
-      sha256: 'a'.repeat(64),
-      lifecycleStatus: 'published',
-      status: 'published',
-      configuration: {bundleVersion: '24.0.0'},
-    }});
+    await route.fulfill({json: recipeFixture(recipeCode)});
   });
 
   await page.goto('/foundry?section=research');
@@ -556,44 +514,24 @@ const laffaDrawerLoad: DrawerLoad = {
   },
 };
 
-const staleResultCode = 'LAF-STALE-RESULT';
+const staleResultCode = 'LAF-STALERES01';
 const staleResultPath = `/api/v2/research-results/${staleResultCode}`;
-const staleResultRecipeCode = 'RCP-STALE-RESULT';
+const staleResultRecipeCode = 'RCP-STALERESULT';
 
 // The result link starts its load with the page, and the laffa opened meanwhile is the drawer to keep.
 const researchResultDrawerLoad: DrawerLoad = {
   name: 'research result',
   stalePath: `${staleResultPath}/decisions`,
-  staleAnswer: {items: []},
+  staleAnswer: {resultCode: staleResultCode, items: []},
   showsLoadingDrawer: false,
   async arrange(page) {
     await arrangeLaffat(page);
     await answer(page, staleResultPath, {
-      resultCode: staleResultCode,
-      recipeCode: staleResultRecipeCode,
-      schemaVersion: 2,
-      classification: 'scenario_v4',
-      disposition: 'qualified',
-      qualification: {failures: []},
-      scenarioProjection: {
-        schemaVersion: 1, status: 'satisfied', origin: 'search',
-        decisionKind: 'play', predicateEvidenceCount: 11, exactStateAvailable: true,
-      },
-      proofOutcome: {
-        requestedMode: 'exact', achievedMode: 'exact', achievedVisibility: 'complete_state',
-        claim: 'winning_root_action_count', completionStatus: 'exact_complete',
-        winningRootActionCount: 1, claimSatisfied: true,
-      },
+      ...exactResultEvidence(), truthLabel: 'exact_optimal', resultCode: staleResultCode,
+      runCode: 'RUN-STALERESULT1', recipeCode: staleResultRecipeCode,
     });
-    await answer(page, `${staleResultPath}/renders`, {items: []});
-    await answer(page, `/api/v2/research-recipes/${staleResultRecipeCode}`, {
-      schemaVersion: 4,
-      code: staleResultRecipeCode,
-      sha256: 'a'.repeat(64),
-      lifecycleStatus: 'published',
-      status: 'published',
-      configuration: {bundleVersion: '24.0.0'},
-    });
+    await answer(page, `${staleResultPath}/renders`, {resultCode: staleResultCode, items: []});
+    await answer(page, `/api/v2/research-recipes/${staleResultRecipeCode}`, recipeFixture(staleResultRecipeCode));
   },
   startStale: (page) => page.goto(`/foundry?section=laffat&result=${staleResultCode}`),
   openCurrent: laffaDrawerLoad.openCurrent,
@@ -611,9 +549,10 @@ const campaign = (campaignHash: string, createdAt: string, shardCount: number) =
 });
 type Campaign = ReturnType<typeof campaign>;
 const campaignShards = ({campaignHash, shardCounts}: Campaign) => ({
+  campaignHash,
   shards: Array.from({length: shardCounts.completed}, (_, shardIndex) => ({
     specHash: `${campaignHash}-${shardIndex}`,
-    shardIndex,
+    campaignHash, shardIndex, spec: {}, fencingToken: 1,
     status: 'completed',
     attempts: 1,
   })),
@@ -630,10 +569,10 @@ const campaignDrawerLoad: DrawerLoad = {
   staleAnswer: campaignShards(staleCampaign),
   showsLoadingDrawer: false,
   async arrange(page) {
-    await answer(page, '/api/v2/campaigns', {items: [staleCampaign, currentCampaign]});
+    await answer(page, '/api/v2/campaigns', {items: [staleCampaign, currentCampaign], nextCursor: null});
     await answer(page, `/api/v2/campaigns/${currentCampaign.campaignHash}/shards`, campaignShards(currentCampaign));
     for (const item of [staleCampaign, currentCampaign]) {
-      await answer(page, `/api/v2/campaigns/${item.campaignHash}/attempts`, {attempts: []});
+      await answer(page, `/api/v2/campaigns/${item.campaignHash}/attempts`, {campaignHash: item.campaignHash, attempts: []});
     }
   },
   async startStale(page) {
@@ -723,13 +662,13 @@ for (const load of [sakkaDrawerLoad, laffaDrawerLoad, researchResultDrawerLoad, 
 for (const variant of ['desktop', '@mobile']) {
   test(`keeps Research results and recovery tied to the current query ${variant}`, async ({page, isMobile}, testInfo) => {
     if (!isMobile) await page.setViewportSize({width: 1280, height: 900});
-    const firstRun = 'RUN-RESULT-QUERY-10';
-    const currentRun = 'RUN-RESULT-QUERY-09';
-    const firstCode = 'LAF-RESULT-QUERY-10';
-    const currentCode = 'LAF-RESULT-QUERY-09';
-    const staleCode = 'LAF-RESULT-QUERY-LATE';
+    const firstRun = 'RUN-RESULTQRY010';
+    const currentRun = 'RUN-RESULTQRY009';
+    const firstCode = 'LAF-RESULTQ010';
+    const currentCode = 'LAF-RESULTQ009';
+    const staleCode = 'LAF-RESULTLATE';
     const runs = [firstRun, currentRun].map((runCode) => ({
-      runCode, recipeCode: 'RCP-RESULT-QUERY', status: 'completed', progress: 1,
+      ...researchRunIdentity(runCode, 'RCP-RESULTQUERY'), status: 'completed', progress: 1,
       resultCount: 2, selectedCount: 2, qualifiedCount: 2, quarantineCount: 0,
     }));
     await answer(page, '/api/v2/research-runs', {items: runs});
@@ -756,19 +695,17 @@ for (const variant of ['desktop', '@mobile']) {
           if (currentReads === 2) {
             await recovery.promise;
             codes = [];
-          } else codes = [currentCode, `${currentCode}-B`];
+          } else codes = [currentCode, 'LAF-RESULTQ00B'];
         }
       }
       const items = codes.map((resultCode) => ({
-        resultCode, runCode, classification: 'scenario_v4', disposition: 'qualified',
+        ...exactResultEvidence(), truthLabel: 'exact_optimal',
+        resultCode, runCode: runCode || firstRun, recipeCode: 'RCP-RESULTQUERY',
         researchBackend: 'ortools_cp_sat_v3', runtimeCompatibilityStatus: 'passed',
-        scenarioProjection: {decisionKind: 'play', status: 'satisfied'},
-        proofOutcome: {achievedMode: 'exact', completionStatus: 'exact_complete'},
       }));
-      await route.fulfill({json: {
-        items, total: items.length,
+      await route.fulfill({json: resultPage(items, {
         groups: groupBy && items.length ? [{value: 'play', count: items.length}] : [],
-      }});
+      })});
     });
 
     const runQuery = (runCode: string, groupBy = 'decision_kind') => (request: Request) => {
@@ -880,24 +817,19 @@ for (const variant of ['desktop', '@mobile']) {
 for (const variant of ['desktop', '@mobile']) {
   test(`keeps Research batch and drawer actions with their originating selection ${variant}`, async ({page, isMobile}) => {
     if (!isMobile) await page.setViewportSize({width: 1280, height: 900});
-    const firstRun = 'RUN-ACTION-QUERY-A';
-    const secondRun = 'RUN-ACTION-QUERY-B';
+    const firstRun = 'RUN-ACTIONQUERYA';
+    const secondRun = 'RUN-ACTIONQUERYB';
     const resultsPath = '/api/v2/research-results';
-    const recipeCode = 'RCP-ACTION-QUERY';
-    await answer(page, `/api/v2/research-recipes/${recipeCode}`, {
-      code: recipeCode, schemaVersion: 4, sha256: 'b'.repeat(64), lifecycleStatus: 'published',
-      configuration: {bundleVersion: '24.0.0'},
-    });
+    const recipeCode = 'RCP-ACTIONQUERY';
+    await answer(page, `/api/v2/research-recipes/${recipeCode}`, recipeFixture(recipeCode));
     const results = [firstRun, secondRun].map((runCode, index) => ({
-      resultCode: `LAF-ACTION-QUERY-${index + 1}`, runCode, recipeCode,
-      schemaVersion: 2, classification: 'scenario_v4', disposition: 'qualified', score: 75,
+      ...exactResultEvidence(), truthLabel: 'exact_optimal',
+      resultCode: `LAF-ACTIONQRY${index + 1}`, runCode, recipeCode,
       researchBackend: 'ortools_cp_sat_v3', runtimeCompatibilityStatus: 'passed',
-      qualification: {failures: []}, tacticalTags: [],
-      scenarioProjection: {decisionKind: 'play', status: 'satisfied', exactStateAvailable: true},
-      proofOutcome: {requestedMode: 'exact', achievedMode: 'exact', completionStatus: 'exact_complete'},
     }));
     await answer(page, '/api/v2/research-runs', {items: results.map(({runCode}) => ({
-      runCode, recipeCode, status: 'completed', progress: 1, resultCount: 1, selectedCount: 1, qualifiedCount: 1, quarantineCount: 0,
+      ...researchRunIdentity(runCode, recipeCode), status: 'completed', progress: 1,
+      resultCount: 1, selectedCount: 1, qualifiedCount: 1, quarantineCount: 0,
     }))});
     const firstFailure = Promise.withResolvers<void>();
     const delayedBatch = Promise.withResolvers<void>();
@@ -914,20 +846,21 @@ for (const variant of ['desktop', '@mobile']) {
       }
       const selected = new URL(route.request().url()).searchParams.get('runCode');
       const items = results.filter(({runCode}) => !selected || runCode === selected);
-      await route.fulfill({json: {items, total: items.length, groups: []}});
+      await route.fulfill({json: resultPage(items)});
     });
     for (const result of results) {
       const path = `${resultsPath}/${result.resultCode}`;
       await answer(page, path, result);
-      await answer(page, `${path}/renders`, {items: []});
+      await answer(page, `${path}/renders`, {resultCode: result.resultCode, items: []});
       await page.route((url) => url.pathname === `${path}/decisions`, async (route) => {
         if (result.runCode === firstRun) await delayedDetail.promise;
-        await route.fulfill({json: {items: []}});
+        await route.fulfill({json: {resultCode: result.resultCode, items: []}});
       });
     }
 
     const runRenderPath = `/api/v2/research-runs/${firstRun}:render-selected`;
     const batch = (jobId: string) => ({
+      ...renderBatchIdentity(),
       jobId, status: 'running',
       request: {items: [{
         source: {code: results[0].resultCode},

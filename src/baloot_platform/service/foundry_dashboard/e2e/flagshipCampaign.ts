@@ -1,4 +1,5 @@
 import {expect, type Page} from '@playwright/test';
+import {exactResultEvidence, fixtureHash, renderBatchIdentity, researchRunIdentity, resultPage} from './researchApiFixtures';
 
 // Synthetic result documents exercise rendering and navigation of solver receipts.
 // The browser still authors, validates, estimates and publishes a recipe on the test server.
@@ -9,13 +10,14 @@ export async function useFlagshipCampaign(
   const statsResponse = await page.request.get('/api/v2/research-stats');
   await expect(statsResponse).toBeOK();
   const stats = await statsResponse.json();
-  const runCode = 'RUN-E2E-FLAGSHIP';
+  const runCode = 'RUN-E2EFLAGSHIP1';
   const runsPath = '/api/v2/research-runs';
   const runPath = `${runsPath}/${runCode}`;
   const resultsPath = '/api/v2/research-results';
   const batchPath = '/api/v2/render-batches/RENDER-E2E-FLAGSHIP';
   const digest = (ordinal: number) => ordinal.toString(16).padStart(64, '0');
   const results = Array.from({length: resultCount}, (_, index) => ({
+    ...exactResultEvidence(),
     resultCode: `LAF-${String(index + 1).padStart(10, '0')}`,
     runCode,
     schemaVersion: 2,
@@ -24,15 +26,6 @@ export async function useFlagshipCampaign(
     qualificationAuthority: 'cp_sat',
     disposition: 'qualified',
     qualification: {failures: []},
-    scenarioProjection: {
-      schemaVersion: 1, status: 'satisfied', origin: 'search',
-      decisionKind: 'play', predicateEvidenceCount: 11, exactStateAvailable: true,
-    },
-    proofOutcome: {
-      requestedMode: 'exact', achievedMode: 'exact', achievedVisibility: 'complete_state',
-      claim: 'winning_root_action_count', completionStatus: 'exact_complete',
-      winningRootActionCount: 1, claimSatisfied: true,
-    },
     runtimeCompatibilityStatus: 'passed',
   }));
   let run: Record<string, unknown> | undefined;
@@ -46,7 +39,7 @@ export async function useFlagshipCampaign(
     const recipe = await recipeResponse.json();
     expect(recipe.output.resultCount).toBe(active ? 1 : resultCount);
     run = {
-      runCode, recipeCode, recipeHash: recipe.sha256, status: active ? 'running' : 'completed',
+      ...researchRunIdentity(runCode, recipeCode), recipeHash: recipe.sha256, status: active ? 'running' : 'completed',
       progress: active ? 0 : 1, resultCount, selectedCount: resultCount,
       qualifiedCount: resultCount, quarantineCount: 0,
     };
@@ -63,8 +56,8 @@ export async function useFlagshipCampaign(
     return route.fulfill({json: run});
   });
   await page.route((url) => url.pathname === resultsPath, (route) => {
-    const items = run ? results : [];
-    return route.fulfill({json: {items, total: items.length, limit: resultCount, offset: 0, groups: []}});
+    const items = run ? results.map((result) => ({...result, recipeCode: run?.recipeCode})) : [];
+    return route.fulfill({json: resultPage(items, {limit: Math.max(1, resultCount)})});
   });
   for (const [index, result] of results.entries()) {
     const path = `${resultsPath}/${result.resultCode}`;
@@ -72,7 +65,7 @@ export async function useFlagshipCampaign(
       route.fulfill({json: {...result, recipeCode: run?.recipeCode}}));
     for (const relation of ['decisions', 'renders']) {
       await page.route((url) => url.pathname === `${path}/${relation}`, (route) =>
-        route.fulfill({json: {items: []}}));
+        route.fulfill({json: {resultCode: result.resultCode, items: []}}));
     }
     await page.route((url) => url.pathname === `${path}/quality-audit`, (route) =>
       route.fulfill({status: 404, json: {detail: 'No quality audit for the synthetic result'}}));
@@ -81,17 +74,25 @@ export async function useFlagshipCampaign(
         schemaVersion: 1, resultCode: result.resultCode,
         researchAuthority: {
           schemaVersion: 1, backendId: result.researchBackend, qualificationAuthority: 'cp_sat',
-          bundleRevisionId, traceHash: digest(index + 1),
+          bundleRevisionId, traceHash: digest(index + 1), backendVersion: 'synthetic',
+          solverVersion: 'synthetic', bundleHash: fixtureHash, domainIrHashes: {},
+          loweringManifestHash: fixtureHash, constructionModelHash: fixtureHash, proofModelHash: fixtureHash,
+          graphHash: fixtureHash, proofOutcomeHash: fixtureHash, sha256: fixtureHash,
         },
-        runtimeCompatibility: {schemaVersion: 1, status: 'passed', failureCodes: []},
+        runtimeCompatibility: {
+          schemaVersion: 1, status: 'passed', failureCodes: [], bundleHash: fixtureHash,
+          traceHash: digest(index + 1), sha256: fixtureHash,
+        },
         executionReceipt: {
           schemaVersion: 1, semanticResultHash: digest(index + 101),
-          stageTimings: {finalNormalization: 0.01},
+          stageTimings: {finalNormalization: 0.01}, cpuSeconds: 0, peakMemoryBytes: 0,
+          conflicts: 0, branches: 0, cacheBytes: 0, completedVariants: 1, machine: {}, sha256: fixtureHash,
         },
       }}));
   }
 
   let batch = {
+    ...renderBatchIdentity(),
     jobId: 'RENDER-E2E-FLAGSHIP', status: 'queued',
     request: {items: results.map(({resultCode}) => ({locator: {universalLink: `/c/${resultCode}`}}))},
   };
