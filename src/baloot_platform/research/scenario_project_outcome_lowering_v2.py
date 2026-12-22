@@ -33,23 +33,6 @@ PROJECT_PREDICATE_KINDS_V2 = frozenset(
         "project.overlap_count",
     }
 )
-OUTCOME_PREDICATE_KINDS_V2 = frozenset(
-    {
-        "outcome.buyer_contract",
-        "outcome.team_round",
-        "outcome.team_match",
-        "outcome.raw_points",
-        "outcome.game_points",
-        "outcome.project_points",
-        "outcome.round_margin",
-        "outcome.kabout",
-        "outcome.gahwa",
-        "outcome.match_target_crossing",
-    }
-)
-PROJECT_OUTCOME_PREDICATE_KINDS_V2 = (
-    PROJECT_PREDICATE_KINDS_V2 | OUTCOME_PREDICATE_KINDS_V2
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,28 +134,6 @@ class ProjectOutcomePredicateRegistrationV1:
     evidence_extractor_id: str
 
 
-_EXTRACTORS = MappingProxyType(
-    {
-        kind: f"cp_sat.{kind.replace('.', '_')}_evidence_v1"
-        for kind in sorted(PROJECT_OUTCOME_PREDICATE_KINDS_V2)
-    }
-)
-
-
-def project_outcome_predicate_registrations_v1(
-) -> tuple[ProjectOutcomePredicateRegistrationV1, ...]:
-    """Return stable registrations for the later combined lowering registry."""
-
-    return tuple(
-        ProjectOutcomePredicateRegistrationV1(
-            kind,
-            "project" if kind in PROJECT_PREDICATE_KINDS_V2 else "outcome",
-            _EXTRACTORS[kind],
-        )
-        for kind in sorted(PROJECT_OUTCOME_PREDICATE_KINDS_V2)
-    )
-
-
 def _and(model: cp_model.CpModel, values: Sequence[Any], name: str) -> cp_model.IntVar:
     result = model.new_bool_var(name)
     if not values:
@@ -227,6 +188,203 @@ def _team(value: Any) -> Team:
 
 def _project_state(project: ProjectPatternEvidenceV1, state: str) -> bool:
     return bool(getattr(project, state))
+
+
+_OutcomeObservation = Callable[[Mapping[str, Any]], Mapping[str, Any]]
+
+
+def _bind_buyer_contract(
+    predicate: ScenarioPredicateV1,
+    context: CpSatOutcomePredicateContextV1,
+    args: Mapping[str, Any],
+) -> tuple[cp_model.IntVar, _OutcomeObservation]:
+    model = context.model
+    predicate_id = predicate.predicate_id
+    buyer_team = model.new_int_var(0, 1, f"{predicate_id}_buyer_team")
+    model.add_allowed_assignments(
+        [context.buyer_seat, buyer_team],
+        [(int(seat), int(seat.team)) for seat in Seat],
+    )
+    won = _equal(model, context.round_winner, buyer_team, f"{predicate_id}_won")
+    source = won if args["status"] == "won" else _negate(
+        model, won, f"{predicate_id}_lost"
+    )
+
+    def observe(snapshot: Mapping[str, Any]) -> Mapping[str, Any]:
+        return {"status": "won" if snapshot["roundWinner"] == snapshot["buyerTeam"] else "lost"}
+
+    return source, observe
+
+
+def _bind_team_result(
+    predicate: ScenarioPredicateV1,
+    context: CpSatOutcomePredicateContextV1,
+    args: Mapping[str, Any],
+) -> tuple[cp_model.IntVar, _OutcomeObservation]:
+    model = context.model
+    predicate_id = predicate.predicate_id
+    is_round = predicate.kind == "outcome.team_round"
+    team = _team(args["team"])
+    winner = context.round_winner if is_round else context.match_winner
+    expected = {
+        "won": int(team),
+        "lost": int(team.other),
+        "tied": 2,
+    }[args["status"]]
+    source = _equal(model, winner, expected, f"{predicate_id}_status")
+
+    def observe(snapshot: Mapping[str, Any]) -> Mapping[str, Any]:
+        actual = snapshot["roundWinner" if is_round else "matchWinner"]
+        statuses = {team.name.lower(): "won", team.other.name.lower(): "lost"}
+        return {"team": team.name.lower(), "status": statuses.get(actual, "tied")}
+
+    return source, observe
+
+
+def _bind_point_range(
+    predicate: ScenarioPredicateV1,
+    context: CpSatOutcomePredicateContextV1,
+    args: Mapping[str, Any],
+) -> tuple[cp_model.IntVar, _OutcomeObservation]:
+    model = context.model
+    predicate_id = predicate.predicate_id
+    kind = predicate.kind
+    team = _team(args["team"])
+    values = {
+        "outcome.raw_points": context.raw_points,
+        "outcome.game_points": context.game_points,
+        "outcome.project_points": context.project_points,
+    }
+    value = (
+        context.game_points[int(team)] - context.game_points[int(team.other)]
+        if kind == "outcome.round_margin"
+        else values[kind][int(team)]
+    )
+    minimum = math.ceil(args["minimum"])
+    maximum = math.floor(args["maximum"])
+    source = (
+        model.new_constant(0)
+        if minimum > maximum
+        else _range(model, value, minimum, maximum, f"{predicate_id}_range")
+    )
+
+    def observe(snapshot: Mapping[str, Any]) -> Mapping[str, Any]:
+        field = {
+            "outcome.raw_points": "rawPoints",
+            "outcome.game_points": "gamePoints",
+            "outcome.project_points": "projectPoints",
+            "outcome.round_margin": "roundMargin",
+        }[kind]
+        return {
+            "team": team.name.lower(),
+            "value": snapshot[field][int(team)],
+            "minimum": args["minimum"],
+            "maximum": args["maximum"],
+        }
+
+    return source, observe
+
+
+def _bind_round_event(
+    predicate: ScenarioPredicateV1,
+    context: CpSatOutcomePredicateContextV1,
+    args: Mapping[str, Any],
+) -> tuple[cp_model.IntVar, _OutcomeObservation]:
+    model = context.model
+    predicate_id = predicate.predicate_id
+    team = _team(args["team"])
+    is_kabout = predicate.kind == "outcome.kabout"
+    occurred = context.kabout if is_kabout else context.gahwa
+    team_won = _equal(
+        model, context.round_winner, int(team), f"{predicate_id}_team_won"
+    )
+    achieved = _and(model, (occurred, team_won), f"{predicate_id}_achieved")
+    source = achieved if args["achieved"] else _negate(
+        model, achieved, f"{predicate_id}_not_achieved"
+    )
+
+    def observe(snapshot: Mapping[str, Any]) -> Mapping[str, Any]:
+        team_name = team.name.lower()
+        event = snapshot["kabout" if is_kabout else "gahwa"]
+        return {"team": team_name, "achieved": event and snapshot["roundWinner"] == team_name}
+
+    return source, observe
+
+
+def _bind_match_target_crossing(
+    predicate: ScenarioPredicateV1,
+    context: CpSatOutcomePredicateContextV1,
+    args: Mapping[str, Any],
+) -> tuple[cp_model.IntVar, _OutcomeObservation]:
+    model = context.model
+    predicate_id = predicate.predicate_id
+    team = _team(args["team"])
+    winner = _equal(
+        model, context.match_winner, int(team), f"{predicate_id}_winner"
+    )
+    reached = _range(
+        model,
+        context.final_match_score[int(team)],
+        context.match_target,
+        2_147_483_647,
+        f"{predicate_id}_target",
+    )
+    achieved = _and(model, (winner, reached), f"{predicate_id}_achieved")
+    source = achieved if args["achieved"] else _negate(
+        model, achieved, f"{predicate_id}_not_achieved"
+    )
+
+    def observe(snapshot: Mapping[str, Any]) -> Mapping[str, Any]:
+        team_name = team.name.lower()
+        return {
+            "team": team_name,
+            "achieved": snapshot["matchWinner"] == team_name
+            and snapshot["finalMatchScore"][int(team)] >= context.match_target,
+        }
+
+    return source, observe
+
+
+_OUTCOME_BINDERS = MappingProxyType(
+    {
+        "outcome.buyer_contract": _bind_buyer_contract,
+        "outcome.team_round": _bind_team_result,
+        "outcome.team_match": _bind_team_result,
+        "outcome.raw_points": _bind_point_range,
+        "outcome.game_points": _bind_point_range,
+        "outcome.project_points": _bind_point_range,
+        "outcome.round_margin": _bind_point_range,
+        "outcome.kabout": _bind_round_event,
+        "outcome.gahwa": _bind_round_event,
+        "outcome.match_target_crossing": _bind_match_target_crossing,
+    }
+)
+OUTCOME_PREDICATE_KINDS_V2 = frozenset(_OUTCOME_BINDERS)
+PROJECT_OUTCOME_PREDICATE_KINDS_V2 = (
+    PROJECT_PREDICATE_KINDS_V2 | OUTCOME_PREDICATE_KINDS_V2
+)
+
+
+_EXTRACTORS = MappingProxyType(
+    {
+        kind: f"cp_sat.{kind.replace('.', '_')}_evidence_v1"
+        for kind in sorted(PROJECT_OUTCOME_PREDICATE_KINDS_V2)
+    }
+)
+
+
+def project_outcome_predicate_registrations_v1(
+) -> tuple[ProjectOutcomePredicateRegistrationV1, ...]:
+    """Return stable registrations for the later combined lowering registry."""
+
+    return tuple(
+        ProjectOutcomePredicateRegistrationV1(
+            kind,
+            "project" if kind in PROJECT_PREDICATE_KINDS_V2 else "outcome",
+            _EXTRACTORS[kind],
+        )
+        for kind in sorted(PROJECT_OUTCOME_PREDICATE_KINDS_V2)
+    )
 
 
 class ProjectOutcomePredicateLoweringV2:
@@ -487,79 +645,7 @@ class ProjectOutcomePredicateLoweringV2:
         args = dict(predicate.arguments)
         kind = predicate.kind
 
-        if kind == "outcome.buyer_contract":
-            buyer_team = model.new_int_var(
-                0, 1, f"{predicate.predicate_id}_buyer_team"
-            )
-            model.add_allowed_assignments(
-                [context.buyer_seat, buyer_team],
-                [(int(seat), int(seat.team)) for seat in Seat],
-            )
-            won = _equal(model, context.round_winner, buyer_team, f"{predicate.predicate_id}_won")
-            source = won if args["status"] == "won" else _negate(
-                model, won, f"{predicate.predicate_id}_lost"
-            )
-        elif kind in {"outcome.team_round", "outcome.team_match"}:
-            team = _team(args["team"])
-            winner = context.round_winner if kind == "outcome.team_round" else context.match_winner
-            expected = {
-                "won": int(team),
-                "lost": int(team.other),
-                "tied": 2,
-            }[args["status"]]
-            source = _equal(model, winner, expected, f"{predicate.predicate_id}_status")
-        elif kind in {
-            "outcome.raw_points",
-            "outcome.game_points",
-            "outcome.project_points",
-            "outcome.round_margin",
-        }:
-            team = _team(args["team"])
-            values = {
-                "outcome.raw_points": context.raw_points,
-                "outcome.game_points": context.game_points,
-                "outcome.project_points": context.project_points,
-            }
-            value = (
-                context.game_points[int(team)] - context.game_points[int(team.other)]
-                if kind == "outcome.round_margin"
-                else values[kind][int(team)]
-            )
-            minimum = math.ceil(args["minimum"])
-            maximum = math.floor(args["maximum"])
-            source = (
-                model.new_constant(0)
-                if minimum > maximum
-                else _range(model, value, minimum, maximum, f"{predicate.predicate_id}_range")
-            )
-        elif kind in {"outcome.kabout", "outcome.gahwa"}:
-            team = _team(args["team"])
-            occurred = context.kabout if kind == "outcome.kabout" else context.gahwa
-            team_won = _equal(
-                model, context.round_winner, int(team), f"{predicate.predicate_id}_team_won"
-            )
-            achieved = _and(model, (occurred, team_won), f"{predicate.predicate_id}_achieved")
-            source = achieved if args["achieved"] else _negate(
-                model, achieved, f"{predicate.predicate_id}_not_achieved"
-            )
-        elif kind == "outcome.match_target_crossing":
-            team = _team(args["team"])
-            winner = _equal(
-                model, context.match_winner, int(team), f"{predicate.predicate_id}_winner"
-            )
-            reached = _range(
-                model,
-                context.final_match_score[int(team)],
-                context.match_target,
-                2_147_483_647,
-                f"{predicate.predicate_id}_target",
-            )
-            achieved = _and(model, (winner, reached), f"{predicate.predicate_id}_achieved")
-            source = achieved if args["achieved"] else _negate(
-                model, achieved, f"{predicate.predicate_id}_not_achieved"
-            )
-        else:  # pragma: no cover - closed kind set guards this branch
-            raise AssertionError(f"unhandled outcome predicate: {kind}")
+        source, observe = _OUTCOME_BINDERS[kind](predicate, context, args)
 
         def extract(solver: cp_model.CpSolver) -> Mapping[str, Any]:
             buyer = Seat(int(solver.value(context.buyer_seat)))
@@ -589,55 +675,7 @@ class ProjectOutcomePredicateLoweringV2:
                 "finalMatchScore": final_match,
                 "matchTarget": context.match_target,
             }
-            if kind == "outcome.buyer_contract":
-                snapshot["status"] = (
-                    "won" if round_winner_value == int(buyer.team) else "lost"
-                )
-            elif kind in {"outcome.team_round", "outcome.team_match"}:
-                team = _team(args["team"])
-                winner = round_winner_value if kind == "outcome.team_round" else match_winner_value
-                snapshot.update(
-                    {
-                        "team": team.name.lower(),
-                        "status": "won" if winner == int(team) else "lost" if winner == int(team.other) else "tied",
-                    }
-                )
-            elif kind in {
-                "outcome.raw_points",
-                "outcome.game_points",
-                "outcome.project_points",
-                "outcome.round_margin",
-            }:
-                team = _team(args["team"])
-                observed = {
-                    "outcome.raw_points": raw[int(team)],
-                    "outcome.game_points": game[int(team)],
-                    "outcome.project_points": projects[int(team)],
-                    "outcome.round_margin": game[int(team)] - game[int(team.other)],
-                }[kind]
-                snapshot.update(
-                    {
-                        "team": team.name.lower(),
-                        "value": observed,
-                        "minimum": args["minimum"],
-                        "maximum": args["maximum"],
-                    }
-                )
-            elif kind in {"outcome.kabout", "outcome.gahwa"}:
-                team = _team(args["team"])
-                event = snapshot["kabout"] if kind == "outcome.kabout" else snapshot["gahwa"]
-                snapshot.update(
-                    {"team": team.name.lower(), "achieved": event and round_winner_value == int(team)}
-                )
-            else:
-                team = _team(args["team"])
-                snapshot.update(
-                    {
-                        "team": team.name.lower(),
-                        "achieved": match_winner_value == int(team) and final_match[int(team)] >= context.match_target,
-                    }
-                )
-            return snapshot
+            return {**snapshot, **observe(snapshot)}
 
         return self._result_literal(model, predicate, source), extract
 
