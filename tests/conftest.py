@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 # Establish a fresh, process-local runtime before any test module imports the
@@ -63,6 +64,23 @@ def root() -> Path:
 @pytest.fixture(scope="session")
 def rules(root: Path) -> RuleBook:
     return RuleBook.load(root / "configs/rules/saudi_common_v1.yaml")
+
+
+@pytest.fixture
+def capture_service_events(caplog):
+    from baloot_platform.observability import EVENT_LOGGER
+
+    @contextmanager
+    def capture():
+        with pytest.MonkeyPatch.context() as logging_setup:
+            logging_setup.setattr(EVENT_LOGGER, "propagate", False)
+            EVENT_LOGGER.addHandler(caplog.handler)
+            try:
+                yield
+            finally:
+                EVENT_LOGGER.removeHandler(caplog.handler)
+
+    return capture
 
 
 @pytest.fixture(scope="session")
