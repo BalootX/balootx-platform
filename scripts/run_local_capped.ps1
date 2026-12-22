@@ -9,6 +9,33 @@ param(
     [string[]]$CommandArguments = @()
 )
 $ErrorActionPreference = 'Stop'
+
+function Write-LauncherPhase([string]$Phase, [Diagnostics.Process]$ObservedProcess, [switch]$CurrentProcess) {
+    if ($env:BALOOT_LAUNCHER_TRACE_DIR) {
+        try {
+            $path = Join-Path $env:BALOOT_LAUNCHER_TRACE_DIR "launcher-$PID.txt"
+            if ($CurrentProcess) { $ObservedProcess = [Diagnostics.Process]::GetCurrentProcess() }
+            try {
+                if ($null -ne $ObservedProcess) {
+                    $created = $ObservedProcess.StartTime.ToUniversalTime().ToFileTimeUtc()
+                    $Phase += " pid=$($ObservedProcess.Id) created=$created"
+                }
+                $line = "{0:o} {1}{2}" -f [DateTime]::UtcNow, $Phase, [Environment]::NewLine
+                [IO.File]::AppendAllText($path, $line)
+            } finally {
+                if ($CurrentProcess) { $ObservedProcess.Dispose() }
+            }
+        } catch {
+            $traceError = "launcher $PID $Phase $($_.Exception.GetType().Name)`n"
+            try {
+                [IO.File]::AppendAllText($env:BALOOT_LAUNCHER_TRACE_ERRORS, $traceError)
+            } catch {
+                # The collector checks the retained phase sequence even if both writes fail.
+            }
+        }
+    }
+}
+Write-LauncherPhase "shell-entry attach=$($AttachRootId -gt 0) target=$AttachRootId" -CurrentProcess
 if (-not $PSBoundParameters.ContainsKey('ConfigPath')) {
     $ConfigPath = Join-Path $PSScriptRoot '../configs/runtime/local_cpu.json'
 }
@@ -24,7 +51,9 @@ if (($keys -join ',') -ne 'cpuPercent,schemaVersion' -or
     throw 'Expected schemaVersion: 1 and integer cpuPercent: 1..25; unknown fields are forbidden.'
 }
 $checkout = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+Write-LauncherPhase 'cpu-cim-start'
 $logicalCpus = [int](Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
+Write-LauncherPhase 'cpu-cim-return'
 $allowedCpus = [int][Math]::Floor($logicalCpus * $config.cpuPercent / 100)
 if ($logicalCpus -gt 64 -or $allowedCpus -lt 1) {
     throw 'The aggregate ceiling cannot be represented by one Windows processor group on this host; refusing uncapped work.'
@@ -68,10 +97,13 @@ function Confirm-CappedProcess($Process, [bool]$VerifyOnly = $false) {
 
 if (-not ('BalootCpuJob' -as [type])) {
     # Test runtimes can remove an inherited temp directory before Add-Type runs.
+    Write-LauncherPhase 'temp-create-start'
     $compileTemp = [IO.Path]::GetTempPath()
     [void][IO.Directory]::CreateDirectory($compileTemp)
+    Write-LauncherPhase 'temp-create-return'
     $env:TEMP = $compileTemp
     $env:TMP = $compileTemp
+    Write-LauncherPhase 'add-type-start'
     Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -172,6 +204,7 @@ public static class BalootCpuJob {
     }
 }
 '@
+    Write-LauncherPhase 'add-type-return'
 }
 $sha = [Security.Cryptography.SHA256]::Create()
 try { $identity = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($checkout))).Replace('-', '') }
@@ -197,6 +230,7 @@ try {
         throw 'An older percentage-quota job exists; restart owned work before applying this CPU-set ceiling.'
     }
     if ($AttachRootId -gt 0) {
+        Write-LauncherPhase 'fallback-attach-start'
         $properties = 'ProcessId', 'ParentProcessId', 'CreationDate', 'Name'
         $root = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $AttachRootId" -Property $properties
         if ($null -eq $root.CreationDate) { throw "Cannot verify creation time for root process $AttachRootId." }
@@ -214,6 +248,7 @@ try {
                 $verifiedTree[$id] = $process.CreationDate
             }
         }
+        Write-LauncherPhase 'fallback-attach-return'
         Write-Output "Verified CPU ceiling: $($config.cpuPercent)%; shared CPU set: $allowedCpus/$logicalCpus; attached tree: $($verifiedTree.Count) processes."
     } else {
         if (-not [BalootCpuJob]::Attach($job, $PID, 0, $affinity, "$PID (launcher)", $false)) {
@@ -236,14 +271,23 @@ try {
                 '"' + ([regex]::Replace($_, '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
             }) -join ' ')
         }
+        Write-LauncherPhase 'child-start'
         $command = [Diagnostics.Process]::Start($start)
+        Write-LauncherPhase 'child-started' -ObservedProcess $command
         try {
             $stdoutTask = $command.StandardOutput.BaseStream.CopyToAsync([Console]::OpenStandardOutput())
             $stderrTask = $command.StandardError.BaseStream.CopyToAsync([Console]::OpenStandardError())
+            Write-LauncherPhase 'child-exit-wait'
             $command.WaitForExit()
+            Write-LauncherPhase "child-exit code=$($command.ExitCode)"
+            Write-LauncherPhase 'stdout-drain-start'
             [void]$stdoutTask.GetAwaiter().GetResult()
+            Write-LauncherPhase 'stdout-drain-return'
+            Write-LauncherPhase 'stderr-drain-start'
             [void]$stderrTask.GetAwaiter().GetResult()
+            Write-LauncherPhase 'stderr-drain-return'
             if ($command.ExitCode -ne 0) { throw "Capped command exited with code $($command.ExitCode)." }
         } finally { $command.Dispose() }
     }
 } finally { [void][BalootCpuJob]::CloseHandle($job) }
+Write-LauncherPhase 'launcher-return'
