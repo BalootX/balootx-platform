@@ -792,9 +792,11 @@ def test_show_justification_text_false_hides_reason_and_proof_text_only(
     assert reveal.index('className="winning-move-code"') < guard_start
     assert "data-selected-action={selectedActionCode" in reveal[:guard_start]
     proof = source[: source.index('className="reveal-reason proof-boundary-only"')]
-    assert proof.rstrip().endswith(
-        "{showOutcome && !terminalOutcomeAvailable && showJustification ? (\n        <section"
+    assert (
+        "const showProofBoundary = showOutcome && !terminalOutcomeAvailable && showJustification;"
+        in proof
     )
+    assert proof.rstrip().endswith("{showProofBoundary ? (\n        <section")
     # Every rendered reason/proof/sun-tie string sits behind the guard.
     assert source.count("{reason}") == 2
     assert source.count("localized(proofScopeKey)") == 1

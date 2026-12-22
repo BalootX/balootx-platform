@@ -477,7 +477,7 @@ def render_candidate(bundle, renderer, scratch, ffmpeg):
     )
     manifest = json.loads(artifacts.manifest.read_bytes())
     layout, evidence_files = notice._release_layout(
-        manifest, artifacts.video, bundle.bundle_sha256
+        manifest, artifacts.video, bundle.value
     )
     audio_finishing = manifest.get("audioFinishing")
     with stable_mp4(artifacts.video) as video:

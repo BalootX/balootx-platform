@@ -10,10 +10,22 @@ const selectors = {
   choiceBox: ".reveal-reason .pick, .decision-choices",
   researchNotice: ".rhead.research-notice",
   broadcastHud: ".broadcast-hud",
+  answerBadge: ".reveal-reason:not(.proof-boundary-only) .reason",
+  cards: "img.card",
+  callouts: ".call, .ptray-label, .project-badge",
+  outcomeOverlay: ".outcome-card.ledger, .proof-boundary-only .reason",
 };
 
-function visibleBounds(element: Element, root: Element) {
-  const rects = [element, ...Array.from(element.querySelectorAll("*"))].filter(node => {
+export type LayoutRoleCounts = Record<keyof typeof selectors, number>;
+
+function visibleBounds(element: Element, root: Element, includeDescendants = true) {
+  const bounds = element.getBoundingClientRect();
+  if (!(bounds.width > 0 && bounds.height > 0)) {
+    const {left, top, right, bottom} = bounds;
+    return {visible: false, left, top, right, bottom};
+  }
+  const nodes = includeDescendants ? [element, ...Array.from(element.querySelectorAll("*"))] : [element];
+  const rects = nodes.filter(node => {
     const visibility = getComputedStyle(node).visibility;
     if (visibility === "hidden" || visibility === "collapse") return false;
     for (let ancestor: Element | null = node; ancestor; ancestor = ancestor.parentElement) {
@@ -23,7 +35,7 @@ function visibleBounds(element: Element, root: Element) {
     }
     return true;
   }).map(node => node.getBoundingClientRect()).filter(rect => rect.width > 0 && rect.height > 0);
-  let {left, top, right, bottom} = rects[0] ?? element.getBoundingClientRect();
+  let {left, top, right, bottom} = rects[0] ?? bounds;
   // shortcut: include descendant overflow conservatively, account for clipping if a valid layout is rejected.
   for (const rect of rects.slice(1)) {
     left = Math.min(left, rect.left);
@@ -46,7 +58,8 @@ export const LayoutGeometryArtifact: React.FC<{
   binding: Record<string, string>;
   reducedMotion: boolean;
   capturePlaybackDom: boolean;
-}> = ({bundle, binding, reducedMotion, capturePlaybackDom}) => {
+  expectedVisible: LayoutRoleCounts;
+}> = ({bundle, binding, reducedMotion, capturePlaybackDom, expectedVisible}) => {
   const frame = useCurrentFrame();
   const [snapshot, setSnapshot] = React.useState<string | null>(null);
   const [handle] = React.useState(() => delayRender("measure decision clip layout"));
@@ -63,7 +76,8 @@ export const LayoutGeometryArtifact: React.FC<{
       const scaleY = bundle.render.height / height;
       const roles = Object.fromEntries(Object.entries(selectors).map(([role, selector]) => {
         const items = Array.from(root.querySelectorAll(selector), (element, index) => {
-          const rect = visibleBounds(element, root);
+          // The answer and outcome panels clip their contents at the panel edge.
+          const rect = visibleBounds(element, root, role !== "answerBadge" && role !== "outcomeOverlay");
           return {id: `${role}:${index}`, visible: rect.visible,
             left: (rect.left - left) * scaleX, top: (rect.top - top) * scaleY,
             right: (rect.right - left) * scaleX, bottom: (rect.bottom - top) * scaleY};
@@ -76,11 +90,11 @@ export const LayoutGeometryArtifact: React.FC<{
       const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(props)));
       const propsSha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
       setSnapshot(JSON.stringify({schemaVersion: 1, measurementMethod: "DOM.getBoundingClientRect", coordinateSpace: "composition_pixels",
-        phase, frame, width: bundle.render.width, height: bundle.render.height,
+        phase, frame, width: bundle.render.width, height: bundle.render.height, expectedVisible,
         rootRect: {left, top, width, height}, binding: {...binding, propsSha256}, roles}));
     };
     void capture().catch(cancelRender);
-  }, [bundle, binding, frame, reducedMotion, capturePlaybackDom]);
+  }, [bundle, binding, frame, reducedMotion, capturePlaybackDom, expectedVisible]);
   React.useLayoutEffect(() => {
     if (snapshot !== null) continueRender(handle);
   }, [snapshot, handle]);
