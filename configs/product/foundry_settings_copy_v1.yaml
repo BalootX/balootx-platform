@@ -1,5 +1,11 @@
 schema_version: 1
 settings:
+  profile_load_dashboard_forbidden: "بعض بيانات لوحة التحكم غير متاحة بصلاحياتك الحالية."
+  profile_load_editor_unavailable: "محرّر الإعدادات غير متاح"
+  profile_load_error: "تعذّر تحميل ملفات الإعدادات."
+  profile_load_forbidden: "لا تملك صلاحية عرض ملفات الإعدادات. اطلب صلاحية الوصول من مسؤول النظام."
+  profile_load_pending: "جاري تحميل ملفات الإعدادات…"
+  profile_load_retry: "أعد تحميل ملفات الإعدادات"
   profile_schedule_create_error: "تعذّر إنشاء المسودة. راجع الحقول وقائمة النسخ قبل المحاولة مرة ثانية."
   profile_schedule_created: "انحفظت المسودة بجدول سريان. ما تغيّر التشغيل الحالي."
   profile_schedule_end: "ينتهي السريان"
