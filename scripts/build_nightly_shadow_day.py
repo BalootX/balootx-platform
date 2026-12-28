@@ -15,6 +15,7 @@ from baloot_platform.research.slot_sequencer import (
     require,
     simulated_post,
 )
+from baloot_platform.video.remotion_renderer import qualified_layout_checkpoints
 from baloot_platform.video.render_bundle import (
     APPROVED_V4_NOTICE_SENTENCE_SHA256,
     RenderBundleV1,
@@ -115,6 +116,7 @@ def verify_clip(directory, candidate, source):
         row["file"]: {"name": row["file"], "sha256": row["sha256"]}
         for row in candidate["fullLayout"]
     }
+    evidence = json.loads((directory / "candidate-layout.json").read_bytes())
     layout, _ = notice._release_layout(
         {
             "layoutGeometry": media["layoutGeometry"],
@@ -122,15 +124,15 @@ def verify_clip(directory, candidate, source):
                 "layoutTable": files["candidate-layout-table.json"],
                 "layoutGeometry": files["candidate-layout.json"],
                 **{
-                    f"layout:{phase}": files[f"candidate-layout-{phase}.png"]
-                    for phase in media["layoutGeometry"]["phases"]
+                    key: files[row["source"]]
+                    for key, row in qualified_layout_checkpoints(evidence, bundle, playback_evidence=True).items()
                 },
             },
         },
         video,
-        bundle["bundleSha256"],
+        bundle,
     )
-    frames = json.loads((directory / "candidate-layout.json").read_bytes())["items"]
+    frames = evidence["items"]
     require(
         len(frames) == len(layout["phases"])
         and {row["phase"] for row in frames} == set(layout["phases"])

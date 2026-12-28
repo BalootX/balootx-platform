@@ -339,6 +339,22 @@ def test_playback_evidence_derives_all_complete_trace_boundaries(root: Path, vie
         renderer._playback_state_evidence(bundle, checkpoints)
 
 
+def _layout_test_bundle():
+    stages = ("hook", "rewind", "setup", "replay", "question", "reveal", "continuation", "outcome")
+    return {
+        "bundleSha256": "bundle-sha",
+        "presentation": {"majlis": {"research_notice": True}},
+        "render": {"fps": 30},
+        "timeline": {"segments": [
+            {"stage": stage, "startFrame": index * 60, "durationFrames": 60}
+            for index, stage in enumerate(stages)
+        ]},
+        "scenes": [{"stage": "continuation", "layers": [{
+            "id": "public-lifecycle", "content": {"pauseBeforePlayIndex": 16, "plays": [{}] * 32},
+        }]}],
+    }
+
+
 @pytest.mark.parametrize("case", ["approved", "widened", "repinned"])
 def test_layout_receipt_binds_raw_mp4_bundle_table_and_checkpoint_bytes(
     root, tmp_path, monkeypatch, case
@@ -357,18 +373,22 @@ def test_layout_receipt_binds_raw_mp4_bundle_table_and_checkpoint_bytes(
     elif case == "repinned":
         approved += b"\n"
     table, table_sha = retain("layout-table.json", approved)
-    bundle, bundle_sha = retain("render-bundle.json", b'{"schemaVersion": 1}')
+    bundle, bundle_sha = retain("render-bundle.json", json.dumps(_layout_test_bundle()).encode())
     video, video_sha = retain("render.mp4", b"rendered media")
     binding = {
         "mode": "qualification", "tableSha256": table_sha,
         "bundleSha256": "bundle-sha", "bundleFileSha256": bundle_sha,
     }
-    rows = []
-    for phase in ("hook", "question", "reveal"):
+    def row(phase, frame):
         png, png_sha = retain(f"{phase}.png", b"checkpoint")
-        rows.append({"phase": phase, "source": png.name, "pngSha256": png_sha, "binding": binding,
-            "validation": {"status": "passed", "tableSha256": table_sha}})
-    evidence = {"schemaVersion": 1, "status": "passed", "binding": binding, "items": rows, "videoSha256": video_sha}
+        return {"phase": phase, "frame": frame, "source": png.name, "pngSha256": png_sha, "binding": binding,
+                "validation": {"status": "passed", "tableSha256": table_sha}}
+
+    evidence = {
+        "schemaVersion": 2, "status": "passed", "binding": binding, "videoSha256": video_sha,
+        "items": [row("hook", 30), row("question", 270), row("reveal", 330)],
+        "additionalCheckpoints": [row("setup", 150), row("replay", 206), row("continuation", 363), row("outcome", 450)],
+    }
     receipt, _ = retain("layout-evidence.json", json.dumps(evidence).encode("utf-8"))
 
     def read():
@@ -407,7 +427,7 @@ def test_layout_receipt_binds_raw_mp4_bundle_table_and_checkpoint_bytes(
         assert result.stdout.strip() == read()["binding"]["tableSha256"]
 
     assert read() == evidence
-    for file in (table, bundle, video, png):
+    for file in (table, bundle, video, tmp_path / "outcome.png"):
         original = file.read_bytes()
         file.write_bytes(original + b"changed")
         with pytest.raises(ValueError, match="layout table, bundle and rendered MP4|checkpoint binding"):
@@ -422,6 +442,100 @@ def test_layout_receipt_binds_raw_mp4_bundle_table_and_checkpoint_bytes(
     receipt.write_text(json.dumps(evidence), encoding="utf-8")
     with pytest.raises(ValueError, match="permanently NEVER_POST"):
         read()
+
+
+def test_export_retains_and_verifies_all_layout_checkpoint_pngs(root, tmp_path):
+    work = tmp_path / "rendered"
+    work.mkdir()
+    output = tmp_path / "output"
+    digest = remotion_renderer_module._sha256
+    table = work / "layout-table.json"
+    table.write_bytes(
+        (root / "src/baloot_platform/video/remotion" / media_validation.APPROVED_LAYOUT_TABLE).read_bytes()
+    )
+    bundle = work / "bundle.json"
+    bundle.write_text(json.dumps(_layout_test_bundle()), encoding="utf-8")
+    video = work / "render.mp4"
+    video.write_bytes(b"synthetic render")
+    binding = {
+        "mode": "qualification",
+        "tableSha256": digest(table),
+        "bundleSha256": "bundle-sha",
+        "bundleFileSha256": digest(bundle),
+    }
+
+    def checkpoint(phase, frame):
+        png = work / f"still-{frame}.png"
+        png.write_bytes(phase.encode())
+        return {
+            "phase": phase, "frame": frame, "source": png.name, "pngSha256": digest(png),
+            "binding": binding, "validation": {"status": "passed", "tableSha256": digest(table)},
+        }
+
+    canonical = [checkpoint(phase, frame) for phase, frame in [("hook", 30), ("question", 270), ("reveal", 330)]]
+    additional = [
+        checkpoint(phase, frame)
+        for phase, frame in [("setup", 150), ("replay", 206), ("continuation", 363), ("outcome", 450)]
+    ]
+    receipt = work / "layout-evidence.json"
+    evidence = {
+        "schemaVersion": 2, "status": "passed", "binding": binding, "videoSha256": digest(video),
+        "items": canonical, "additionalCheckpoints": additional,
+    }
+
+    def validate():
+        receipt.write_text(json.dumps(evidence), encoding="utf-8")
+        return remotion_renderer_module._qualified_layout_evidence(
+            work, bundle_path=bundle, bundle_sha256="bundle-sha",
+        )
+
+    evidence["schemaVersion"] = 1
+    with pytest.raises(ValueError, match="current layout qualification requires a full checkpoint receipt"):
+        validate()
+    evidence["schemaVersion"] = 2
+    del evidence["additionalCheckpoints"]
+    with pytest.raises(ValueError, match="invalid additional layout checkpoints"):
+        validate()
+    evidence["additionalCheckpoints"] = []
+    with pytest.raises(ValueError, match="checkpoint coverage is incomplete"):
+        validate()
+    evidence["additionalCheckpoints"] = additional[:-1]
+    with pytest.raises(ValueError, match="checkpoint coverage is incomplete"):
+        validate()
+    evidence["additionalCheckpoints"] = [*additional, canonical[0]]
+    with pytest.raises(ValueError, match="duplicate layout checkpoint frame across receipt lists"):
+        validate()
+    evidence["additionalCheckpoints"] = additional
+
+    setup = additional[0]
+    source = setup["source"]
+    outside = tmp_path / "outside.png"
+    outside.write_bytes((work / source).read_bytes())
+    setup["source"] = "../outside.png"
+    with pytest.raises(ValueError, match="checkpoint binding"):
+        validate()
+    setup["source"] = source
+    (work / source).write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="checkpoint binding"):
+        validate()
+    (work / source).write_bytes(outside.read_bytes())
+    additional.append(setup)
+    with pytest.raises(ValueError, match="duplicate additional layout checkpoint frame"):
+        validate()
+    additional.pop()
+
+    files = remotion_renderer_module._export_layout_evidence(work, output, "clip", validate())
+    shutil.rmtree(work)
+    exported = json.loads(files["layoutGeometry"].read_bytes())
+    checkpoint_paths = {path for key, path in files.items() if key.startswith("layout:")}
+    assert checkpoint_paths == {
+        output / row["source"] for row in (*exported["items"], *exported["additionalCheckpoints"])
+    }
+    assert len(checkpoint_paths) == len(canonical) + len(additional)
+    for row in (*exported["items"], *exported["additionalCheckpoints"]):
+        png = output / row["source"]
+        assert png.resolve().parent == output.resolve()
+        assert digest(png) == row["pngSha256"]
 
 
 @pytest.mark.parametrize("pause", [24, 25, 26])
@@ -470,7 +584,7 @@ def test_decision_clip_checks_selected_states_without_claiming_full_replay(root:
     with pytest.raises(ValueError, match="observer safety"):
         renderer._playback_state_evidence(candidate, checkpoints, clip_evidence=True, require_rendered_dom=True)
     checkpoints["items"][0]["frame"] += 1
-    with pytest.raises(ValueError, match="cover context"):
+    with pytest.raises(ValueError, match="cover all scheduled playback checkpoints"):
         renderer._playback_state_evidence(candidate, checkpoints, clip_evidence=True)
 
 

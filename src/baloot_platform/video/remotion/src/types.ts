@@ -178,6 +178,7 @@ export type PrototypeProps = {
   rewinding?: boolean;
   suppressAudio?: boolean;
   capturePlaybackDom?: boolean;
+  layoutBinding?: Record<string, string>;
 };
 
 export type MultiAngleSegment = {

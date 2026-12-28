@@ -4,9 +4,10 @@ import {ProfessionalDecisionClip} from "../src/professional-decision-clip";
 
 type FixtureProps = React.ComponentProps<typeof ProfessionalDecisionClip> & {
   overlapFrame?: number;
+  compositionScale?: number;
 };
 
-const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
+const SyntheticDecisionClip = ({overlapFrame, compositionScale, ...props}: FixtureProps) => {
   const frame = useCurrentFrame();
   const {height, fps} = props.bundle.render;
   const pulse = overlapFrame === undefined ? 0 : Math.max(0, 1 - Math.abs(frame - overlapFrame) / (fps / 2));
@@ -14,9 +15,23 @@ const SyntheticDecisionClip = ({overlapFrame, ...props}: FixtureProps) => {
   React.useLayoutEffect(() => {
     setCountdown(document.querySelector(".decision-prompt .timer > span")?.textContent ?? null);
   }, [frame]);
+  React.useLayoutEffect(() => {
+    if (!pulse) return;
+    const root = document.querySelector(".canvas.majlis");
+    const notice = root?.querySelector(".rhead.research-notice");
+    const prompt = root?.querySelector<HTMLElement>(".decision-prompt");
+    const pill = prompt?.querySelector(".ask");
+    if (!root || !notice || !prompt || !pill) throw new Error("Synthetic prompt and notice bounds are required");
+    const band = notice.getBoundingClientRect();
+    const ask = pill.getBoundingClientRect();
+    const dy = band.top + (band.height - ask.height) / 2 - ask.top;
+    const scale = root.getBoundingClientRect().height / height;
+    prompt.style.translate = `0 ${dy * pulse / scale}px`;
+    return () => { prompt.style.removeProperty("translate"); };
+  }, [height, pulse]);
   return <>
     <ProfessionalDecisionClip {...props} />
-    {pulse > 0 && <style>{`.decision-prompt { translate: 0 ${-0.6 * height * pulse}px; }`}</style>}
+    {compositionScale !== undefined && <style>{`.canvas.majlis { transform: scale(${compositionScale}); transform-origin: top left; }`}</style>}
     {countdown !== null && <Artifact filename="countdown.txt" content={countdown} />}
   </>;
 };
