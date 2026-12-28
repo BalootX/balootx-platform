@@ -236,6 +236,8 @@ def test_multi_angle_composer_preserves_isolation_and_validates_output(
         item["perspectiveName"]
         for item in staged_values[0]["plan"]["segments"]  # type: ignore[index]
     ] == ["Player 03", "Player 01"]
+    assert staged_values[0]["plan"]["fontFamily"] == "NotoSansArabic, sans-serif"  # type: ignore[index]
+    assert staged_values[0]["plan"]["palette"] == south.value["presentation"]["majlis"]["palette"]  # type: ignore[index]
     assert not Path(calls[0]["BALOOTX_MULTI_ANGLE_INPUT"]).exists()
 
     reused = composer.execute(

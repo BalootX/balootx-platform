@@ -198,6 +198,8 @@ export type MultiAngleProps = {
     width: number;
     height: number;
     totalFrames: number;
+    palette?: Record<string, string>;
+    fontFamily?: string;
     segments: MultiAngleSegment[];
   };
 };

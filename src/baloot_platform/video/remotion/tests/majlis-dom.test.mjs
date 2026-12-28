@@ -151,6 +151,20 @@ test("show_justification_text=false hides reason, analysis and proof text; absen
   }
 });
 
+test("answer-only reveal omits the panel when the governed answer is absent", () => {
+  const value = bundle();
+  value.presentation.presentation.show_justification_text = false;
+  const [, question] = value.scenes;
+  value.scenes = [value.scenes[0], question, {
+    ...question,
+    stage: "reveal",
+    layers: [...question.layers, {id: "analysis", content: {reasonKey: "video.analysis.expert_reason"}}],
+  }];
+  const html = render(value, "reveal");
+  assert.doesNotMatch(html, /class="reveal-reason"/);
+  assert.doesNotMatch(html, /class="reason-band"/);
+});
+
 const approvedNotice = "هذا الفيديو لأغراض البحث فقط، ويُمنع تداوله أو نشره أو مشاركته";
 const researchNoticeBundle = (noticeStrings = {}) => {
   const value = bundle({
@@ -399,6 +413,10 @@ test("north tray meets the pill-row bottom", () => {
   const [padTop, , padBottom] = tray.match(/padding:\s*(\d+)px (\d+)px (\d+)px/).slice(1).map(Number);
   const border = Number(tray.match(/border:\s*(\d+)px/)[1]);
   const cardHeight = Number(rule(".tray-card").match(/height:\s*(\d+)px/)[1]);
+  const label = rule(".tray-card-label");
+  assert.match(label, /font-size:\s*18px/);
+  assert.match(label, /font-family:\s*NotoSansArabic/);
+  assert.match(rule(".tray-card-shell"), /width:\s*64px/);
   const bottom = laneTop + rowHeight;
   const top = bottom - (padTop + padBottom + 2 * border + cardHeight);
   assert.ok(bottom <= 540, `tray bottom ${bottom} must stay above the rug top 540`);
