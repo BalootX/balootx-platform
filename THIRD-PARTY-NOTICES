@@ -95,7 +95,7 @@ lightningcss-linux-x64-musl, lightningcss-win32-arm64-msvc,
 lightningcss-win32-x64-msvc, mediabunny.
 
 Columns: component | version | declared licence | source
-@axe-core/playwright | 4.14.0 | MPL-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@axe-core/playwright | 4.14.1 | MPL-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @babel/code-frame | 8.0.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @babel/compat-data | 8.0.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @babel/core | 8.0.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
@@ -103,19 +103,16 @@ Columns: component | version | declared licence | source
 @babel/helper-compilation-targets | 8.0.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @babel/helper-globals | 8.0.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @babel/helper-string-parser | 7.29.7 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@babel/helper-string-parser | 8.1.3 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@babel/helper-string-parser | 8.1.8 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @babel/helper-validator-identifier | 7.29.7 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@babel/helper-validator-identifier | 8.0.6 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@babel/helper-validator-identifier | 8.1.8 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @babel/helper-validator-option | 8.0.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @babel/helpers | 8.0.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@babel/parser | 8.1.3 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@babel/parser | 8.1.9 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @babel/template | 8.0.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @babel/traverse | 8.0.4 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @babel/types | 7.29.8 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@babel/types | 8.1.3 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@emnapi/core | 2.0.0-beta.2 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@emnapi/runtime | 2.0.0-beta.2 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@emnapi/wasi-threads | 2.2.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@babel/types | 8.1.8 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @hey-api/codegen-core | 0.9.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @hey-api/json-schema-ref-parser | 1.4.4 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @hey-api/openapi-ts | 0.99.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
@@ -128,39 +125,37 @@ Columns: component | version | declared licence | source
 @jridgewell/trace-mapping | 0.3.31 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @jsdevtools/ono | 7.1.3 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @lukeed/ms | 2.0.2 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@napi-rs/wasm-runtime | 1.2.6 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@oxc-project/types | 0.156.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@playwright/test | 1.65.1 | Apache-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/binding-android-arm-eabi | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/binding-android-arm64 | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/binding-darwin-arm64 | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/binding-darwin-x64 | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/binding-freebsd-x64 | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/binding-linux-arm-gnueabihf | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/binding-linux-arm64-gnu | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/binding-linux-arm64-musl | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/binding-linux-ppc64-gnu | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/binding-linux-s390x-gnu | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/binding-linux-x64-gnu | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/binding-linux-x64-musl | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/binding-openharmony-arm64 | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/binding-wasm32-wasi | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/binding-win32-arm64-msvc | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/binding-win32-x64-msvc | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/plugin-babel | 0.3.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@rolldown/pluginutils | 1.0.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@tanstack/react-store | 0.11.2 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@tanstack/react-table | 9.3.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@tanstack/store | 0.11.2 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@tanstack/table-core | 9.3.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@tybys/wasm-util | 0.10.4 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@oxc-project/types | 0.164.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@playwright/test | 1.66.1 | Apache-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/binding-android-arm-eabi | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/binding-android-arm64 | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/binding-darwin-arm64 | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/binding-darwin-x64 | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/binding-freebsd-x64 | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/binding-linux-arm-gnueabihf | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/binding-linux-arm64-gnu | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/binding-linux-arm64-musl | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/binding-linux-ppc64-gnu | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/binding-linux-s390x-gnu | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/binding-linux-x64-gnu | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/binding-linux-x64-musl | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/binding-openharmony-arm64 | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/binding-wasm32-wasi | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/binding-win32-arm64-msvc | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/binding-win32-x64-msvc | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/plugin-babel | 0.3.2 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@rolldown/pluginutils | 1.1.2 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@tanstack/react-store | 0.11.4 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@tanstack/react-table | 9.3.8 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@tanstack/store | 0.11.3 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@tanstack/table-core | 9.3.8 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @types/chai | 5.2.3 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @types/deep-eql | 4.0.2 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@types/estree | 1.0.10 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@types/estree | 1.0.11 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @types/gensync | 1.0.5 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @types/jsesc | 2.5.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @types/json-schema | 7.0.15 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@types/react | 19.3.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@types/react | 19.3.4 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @types/react-dom | 19.3.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @typescript/native | 7.0.2 | Apache-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @typescript/old | 6.0.3 | Apache-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
@@ -184,9 +179,9 @@ Columns: component | version | declared licence | source
 @typescript/typescript-sunos-x64 | 7.0.2 | Apache-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @typescript/typescript-win32-arm64 | 7.0.2 | Apache-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
 @typescript/typescript-win32-x64 | 7.0.2 | Apache-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@vitejs/plugin-react | 6.3.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@vitest/mocker | 5.1.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@vitest/spy | 5.1.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@vitejs/plugin-react | 6.4.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@vitest/mocker | 5.1.2 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+@vitest/spy | 5.1.2 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 ansi-colors | 4.1.3 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 argparse | 2.0.1 | Python-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
 artichokie | 0.4.5 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
@@ -250,8 +245,9 @@ lightningcss-linux-x64-musl | 1.33.0 | MPL-2.0 | src/baloot_platform/service/fou
 lightningcss-win32-arm64-msvc | 1.33.0 | MPL-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
 lightningcss-win32-x64-msvc | 1.33.0 | MPL-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
 lru-cache | 11.5.2 | BlueOak-1.0.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
-magic-string | 1.4.5 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+magic-string | 1.5.3 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 nanoid | 3.3.18 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+napi-windows-process-start-time | 0.1.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 node-releases | 2.0.51 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 obug | 2.1.4 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 obug | 3.0.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
@@ -263,37 +259,36 @@ perfect-debounce | 2.1.0 | MIT | src/baloot_platform/service/foundry_dashboard/p
 picocolors | 1.1.1 | ISC | src/baloot_platform/service/foundry_dashboard/package-lock.json
 picomatch | 4.0.7 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 pkg-types | 2.4.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-playwright | 1.65.1 | Apache-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
-playwright-core | 1.65.1 | Apache-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
-postcss | 8.5.33 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+playwright | 1.66.1 | Apache-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
+playwright-core | 1.66.1 | Apache-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
+postcss | 8.5.35 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 powershell-utils | 0.1.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 rc9 | 3.1.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 react | 19.3.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 react-dom | 19.3.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 readdirp | 5.1.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 resolve-pkg-maps | 1.0.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-rolldown | 1.2.19 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+rolldown | 1.6.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 run-applescript | 7.1.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 scheduler | 0.28.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 semver | 7.8.6 | ISC | src/baloot_platform/service/foundry_dashboard/package-lock.json
 shebang-command | 2.0.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 shebang-regex | 3.0.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-source-map-js | 1.2.2 | BSD-3-Clause | src/baloot_platform/service/foundry_dashboard/package-lock.json
+source-map-js | 1.3.0 | BSD-3-Clause | src/baloot_platform/service/foundry_dashboard/package-lock.json
 std-env | 4.3.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 tinybench | 6.2.3 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 tinyexec | 1.3.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 tinyglobby | 0.2.17 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-tslib | 2.9.1 | 0BSD | src/baloot_platform/service/foundry_dashboard/package-lock.json
 typescript | 6.0.2 | Apache-2.0 | src/baloot_platform/service/foundry_dashboard/package-lock.json
 update-browserslist-db | 1.2.3 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 use-sync-external-store | 1.7.0 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-vite | 8.3.8 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-vitest | 5.1.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+vite | 8.4.6 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
+vitest | 5.1.2 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 which | 2.0.2 | ISC | src/baloot_platform/service/foundry_dashboard/package-lock.json
 why-is-node-running | 3.2.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
 wsl-utils | 0.3.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-lock.json
-@babel/helper-string-parser | 7.29.14 | MIT | src/baloot_platform/video/remotion/package-lock.json
-@babel/helper-validator-identifier | 7.29.7 | MIT | src/baloot_platform/video/remotion/package-lock.json
+@babel/helper-string-parser | 7.29.20 | MIT | src/baloot_platform/video/remotion/package-lock.json
+@babel/helper-validator-identifier | 7.29.20 | MIT | src/baloot_platform/video/remotion/package-lock.json
 @babel/parser | 7.24.1 | MIT | src/baloot_platform/video/remotion/package-lock.json
 @babel/types | 7.24.0 | MIT | src/baloot_platform/video/remotion/package-lock.json
 @emnapi/core | 1.11.3 | MIT | src/baloot_platform/video/remotion/package-lock.json
@@ -330,37 +325,37 @@ wsl-utils | 0.3.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-
 @jridgewell/source-map | 0.3.11 | MIT | src/baloot_platform/video/remotion/package-lock.json
 @jridgewell/sourcemap-codec | 1.5.5 | MIT | src/baloot_platform/video/remotion/package-lock.json
 @jridgewell/trace-mapping | 0.3.31 | MIT | src/baloot_platform/video/remotion/package-lock.json
-@mediabunny/aac-encoder | 1.66.0 | MPL-2.0 | src/baloot_platform/video/remotion/package-lock.json
-@mediabunny/flac-encoder | 1.66.0 | MPL-2.0 | src/baloot_platform/video/remotion/package-lock.json
-@mediabunny/mp3-encoder | 1.66.0 | MPL-2.0 | src/baloot_platform/video/remotion/package-lock.json
+@mediabunny/aac-encoder | 1.66.8 | MPL-2.0 | src/baloot_platform/video/remotion/package-lock.json
+@mediabunny/flac-encoder | 1.66.8 | MPL-2.0 | src/baloot_platform/video/remotion/package-lock.json
+@mediabunny/mp3-encoder | 1.66.8 | MPL-2.0 | src/baloot_platform/video/remotion/package-lock.json
 @napi-rs/wasm-runtime | 1.1.6 | MIT | src/baloot_platform/video/remotion/package-lock.json
-@remotion/bundler | 4.0.545 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
-@remotion/captions | 4.0.545 | MIT | src/baloot_platform/video/remotion/package-lock.json
-@remotion/codemods | 4.0.545 | MIT | src/baloot_platform/video/remotion/package-lock.json
-@remotion/compositor-darwin-arm64 | 4.0.545 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
-@remotion/compositor-darwin-x64 | 4.0.545 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
-@remotion/compositor-linux-arm64-gnu | 4.0.545 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
-@remotion/compositor-linux-arm64-musl | 4.0.545 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
-@remotion/compositor-linux-x64-gnu | 4.0.545 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
-@remotion/compositor-linux-x64-musl | 4.0.545 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
-@remotion/compositor-win32-x64-msvc | 4.0.545 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
-@remotion/effects | 4.0.545 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
-@remotion/elevenlabs | 4.0.545 | MIT | src/baloot_platform/video/remotion/package-lock.json
-@remotion/licensing | 4.0.545 | MIT | src/baloot_platform/video/remotion/package-lock.json
-@remotion/media | 4.0.545 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
-@remotion/media-utils | 4.0.545 | MIT | src/baloot_platform/video/remotion/package-lock.json
-@remotion/openai-whisper | 4.0.545 | MIT | src/baloot_platform/video/remotion/package-lock.json
-@remotion/paths | 4.0.545 | MIT | src/baloot_platform/video/remotion/package-lock.json
-@remotion/player | 4.0.545 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
-@remotion/renderer | 4.0.545 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
-@remotion/sdk | 4.0.545 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
-@remotion/streaming | 4.0.545 | MIT | src/baloot_platform/video/remotion/package-lock.json
-@remotion/studio | 4.0.545 | MIT | src/baloot_platform/video/remotion/package-lock.json
-@remotion/studio-protocol | 4.0.545 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
-@remotion/studio-shared | 4.0.545 | MIT | src/baloot_platform/video/remotion/package-lock.json
-@remotion/timeline-utils | 4.0.545 | MIT | src/baloot_platform/video/remotion/package-lock.json
-@remotion/web-renderer | 4.0.545 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
-@remotion/zod-types | 4.0.545 | MIT | src/baloot_platform/video/remotion/package-lock.json
+@remotion/bundler | 4.0.551 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
+@remotion/captions | 4.0.551 | MIT | src/baloot_platform/video/remotion/package-lock.json
+@remotion/codemods | 4.0.551 | MIT | src/baloot_platform/video/remotion/package-lock.json
+@remotion/compositor-darwin-arm64 | 4.0.551 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
+@remotion/compositor-darwin-x64 | 4.0.551 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
+@remotion/compositor-linux-arm64-gnu | 4.0.551 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
+@remotion/compositor-linux-arm64-musl | 4.0.551 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
+@remotion/compositor-linux-x64-gnu | 4.0.551 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
+@remotion/compositor-linux-x64-musl | 4.0.551 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
+@remotion/compositor-win32-x64-msvc | 4.0.551 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
+@remotion/effects | 4.0.551 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
+@remotion/elevenlabs | 4.0.551 | MIT | src/baloot_platform/video/remotion/package-lock.json
+@remotion/licensing | 4.0.551 | MIT | src/baloot_platform/video/remotion/package-lock.json
+@remotion/media | 4.0.551 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
+@remotion/media-utils | 4.0.551 | MIT | src/baloot_platform/video/remotion/package-lock.json
+@remotion/openai-whisper | 4.0.551 | MIT | src/baloot_platform/video/remotion/package-lock.json
+@remotion/paths | 4.0.551 | MIT | src/baloot_platform/video/remotion/package-lock.json
+@remotion/player | 4.0.551 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
+@remotion/renderer | 4.0.551 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
+@remotion/sdk | 4.0.551 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
+@remotion/streaming | 4.0.551 | MIT | src/baloot_platform/video/remotion/package-lock.json
+@remotion/studio | 4.0.551 | MIT | src/baloot_platform/video/remotion/package-lock.json
+@remotion/studio-protocol | 4.0.551 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
+@remotion/studio-shared | 4.0.551 | MIT | src/baloot_platform/video/remotion/package-lock.json
+@remotion/timeline-utils | 4.0.551 | MIT | src/baloot_platform/video/remotion/package-lock.json
+@remotion/web-renderer | 4.0.551 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
+@remotion/zod-types | 4.0.551 | MIT | src/baloot_platform/video/remotion/package-lock.json
 @rspack/binding | 2.3.0 | MIT | src/baloot_platform/video/remotion/package-lock.json
 @rspack/binding-darwin-arm64 | 2.3.0 | MIT | src/baloot_platform/video/remotion/package-lock.json
 @rspack/binding-darwin-x64 | 2.3.0 | MIT | src/baloot_platform/video/remotion/package-lock.json
@@ -388,7 +383,7 @@ wsl-utils | 0.3.1 | MIT | src/baloot_platform/service/foundry_dashboard/package-
 @types/estree | 1.0.9 | MIT | src/baloot_platform/video/remotion/package-lock.json
 @types/json-schema | 7.0.15 | MIT | src/baloot_platform/video/remotion/package-lock.json
 @types/node | 26.1.2 | MIT | src/baloot_platform/video/remotion/package-lock.json
-@types/react | 19.3.0 | MIT | src/baloot_platform/video/remotion/package-lock.json
+@types/react | 19.3.4 | MIT | src/baloot_platform/video/remotion/package-lock.json
 @types/react-dom | 19.3.0 | MIT | src/baloot_platform/video/remotion/package-lock.json
 @typescript/native | 7.0.2 | Apache-2.0 | src/baloot_platform/video/remotion/package-lock.json
 @typescript/old | 6.0.3 | Apache-2.0 | src/baloot_platform/video/remotion/package-lock.json
@@ -477,7 +472,7 @@ json-parse-even-better-errors | 2.3.1 | MIT | src/baloot_platform/video/remotion
 json-schema-traverse | 1.0.0 | MIT | src/baloot_platform/video/remotion/package-lock.json
 jsqr | 1.4.0 | Apache-2.0 | src/baloot_platform/video/remotion/package-lock.json
 loader-runner | 4.3.2 | MIT | src/baloot_platform/video/remotion/package-lock.json
-mediabunny | 1.66.0 | MPL-2.0 | src/baloot_platform/video/remotion/package-lock.json
+mediabunny | 1.66.8 | MPL-2.0 | src/baloot_platform/video/remotion/package-lock.json
 memfs | 3.4.3 | Unlicense | src/baloot_platform/video/remotion/package-lock.json
 merge-stream | 2.0.0 | MIT | src/baloot_platform/video/remotion/package-lock.json
 mime-db | 1.52.0 | MIT | src/baloot_platform/video/remotion/package-lock.json
@@ -504,7 +499,7 @@ react | 19.3.1 | MIT | src/baloot_platform/video/remotion/package-lock.json
 react-dom | 19.3.1 | MIT | src/baloot_platform/video/remotion/package-lock.json
 react-refresh | 0.18.0 | MIT | src/baloot_platform/video/remotion/package-lock.json
 recast | 0.23.21 | MIT | src/baloot_platform/video/remotion/package-lock.json
-remotion | 4.0.545 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
+remotion | 4.0.551 | SEE LICENSE IN LICENSE.md | src/baloot_platform/video/remotion/package-lock.json
 require-from-string | 2.0.2 | MIT | src/baloot_platform/video/remotion/package-lock.json
 scheduler | 0.28.0 | MIT | src/baloot_platform/video/remotion/package-lock.json
 schema-utils | 4.3.3 | MIT | src/baloot_platform/video/remotion/package-lock.json
