@@ -145,43 +145,38 @@ def exact_team_value(
     history_scores: dict[tuple[bool, int], int] = {}
 
     def key(current: RoundState) -> tuple:
+        # The future only depends on the active trick, completed trick count
+        # and accumulated scoring state.  Replaying every completed trick and
+        # project card in every node made the transposition key O(history).
+        # These compact semantic fields preserve distinct future states while
+        # avoiding allocation of nested tuples on the hot path.
         trick = tuple(
-            (play.seat, play.card.id, play.ekka, play.baloot)
-            for play in (current.current_trick.plays if current.current_trick else [])
-        )
-        completed = tuple(
-            (
-                item.winner,
-                item.raw_points,
-                tuple(
-                    (play.seat, play.card.id, play.ekka, play.baloot)
-                    for play in item.plays
-                ),
-            )
-            for item in current.completed_tricks
+            (int(play.seat), play.card.id, bool(play.ekka), bool(play.baloot))
+            for play in (current.current_trick.plays if current.current_trick else ())
         )
         projects = tuple(
             (
-                project.owner,
-                project.kind,
-                tuple(card.id for card in project.cards),
-                project.declared,
-                project.declaration_order,
-                project.scoring,
-                project.revealed,
+                int(project.owner), project.kind, project.card_mask,
+                bool(project.declared), project.declaration_order,
+                bool(project.scoring), bool(project.revealed),
             )
             for project in current.projects
         )
         return (
             tuple(current.hands),
-            current.current_player,
+            int(current.current_player) if current.current_player is not None else -1,
             current.current_trick.index if current.current_trick else -1,
             trick,
-            completed,
+            len(current.completed_tricks),
+            tuple(
+                (int(item.winner) if item.winner is not None else -1, item.raw_points)
+                for item in current.completed_tricks
+            ),
             projects,
-            current.project_winning_team,
+            int(current.project_winning_team) if current.project_winning_team is not None else -1,
             tuple(sorted(int(value) for value in current.baloot_teams)),
             current.trump_broken,
+            tuple(current.round_score.awarded_points) if current.round_score else (),
             tuple(current.match_score),
         )
 

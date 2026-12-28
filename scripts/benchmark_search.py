@@ -19,6 +19,7 @@ from baloot_platform.core.enums import Seat
 from baloot_platform.core.scenario import ScenarioRequest
 from baloot_platform.filesystem import atomic_write_text
 from baloot_platform.performance import PerformanceService
+from baloot_platform.native.accelerator import NativeAccelerator, NativeUnavailable
 from baloot_platform.release_scope import (
     SOURCE_EXCLUDED_PATHS,
     SOURCE_SCOPE,
@@ -289,11 +290,53 @@ def run_benchmark(
         budget_key="shallow_analysis_p95_ms",
         retain_samples=retain_samples,
     )
+    native_search = None
+    native_observation: dict[str, Any] | None = None
+    try:
+        native = NativeAccelerator(bundle.rules)
+    except NativeUnavailable:
+        native = None
+    if native is not None and native.supports_v3:
+        def native_exact_search() -> None:
+            nonlocal native_observation
+            result = native.exact_team_value(
+                state,
+                engine,
+                Seat.SOUTH.team,
+                max_nodes=request.exact_search_max_nodes,
+                max_seconds=request.exact_search_max_seconds,
+                max_depth=request.exact_search_max_depth,
+                max_cache_entries=request.exact_search_max_cache_entries,
+            )
+            if result.completion_status != "exact":
+                raise RuntimeError(
+                    f"native exact-search benchmark was {result.completion_status}"
+                )
+            observation = {
+                "completionStatus": result.completion_status,
+                "nodes": result.nodes,
+                "principalVariation": list(result.principal_variation),
+                "value": result.value,
+            }
+            if native_observation and observation != native_observation:
+                raise RuntimeError("native exact-search benchmark observation drifted")
+            native_observation = observation
+
+        native_search = service.measure(
+            "native_exact_search_four_card",
+            native_exact_search,
+            iterations=iterations,
+            warmup=warmup,
+            budget_key="shallow_analysis_p95_ms",
+            retain_samples=retain_samples,
+        )
     final_hash = engine.state_hash(state)
     if final_hash != original_hash:
         raise RuntimeError("benchmark mutated its frozen source state")
 
-    report = service.report([reversible, search])
+    report = service.report(
+        [item for item in (reversible, search, native_search) if item is not None]
+    )
     source_fixture = {
         "id": case["id"],
         "stateSha256": case["stateSha256"],
@@ -357,6 +400,11 @@ def run_benchmark(
             "researchAuthority": research_authority,
             "searchBudget": search_budget,
             "exactSearchObservation": dict(search_observation),
+            **(
+                {"nativeExactSearchObservation": dict(native_observation)}
+                if native_observation is not None
+                else {}
+            ),
             "reproducibility": {
                 **reproducibility_core,
                 "sha256": canonical_sha256(reproducibility_core),
@@ -377,6 +425,16 @@ def run_benchmark(
                 "exactFourCardSearchesPerSecond": round(
                     1000.0 / max(search.median_ms, 1e-9),
                     2,
+                ),
+                **(
+                    {
+                        "nativeExactFourCardSearchesPerSecond": round(
+                            1000.0 / max(native_search.median_ms, 1e-9),
+                            2,
+                        )
+                    }
+                    if native_search is not None
+                    else {}
                 ),
             },
             "proofBoundary": (

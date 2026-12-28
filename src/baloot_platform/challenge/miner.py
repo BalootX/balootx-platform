@@ -38,6 +38,11 @@ from baloot_platform.learning.challenge_publication import publication_policy_sh
 from baloot_platform.learning.service import LearningService
 from baloot_platform.learning.store import LearningStore
 from baloot_platform.plugins.base import PluginDescriptor
+from baloot_platform.tactics import (
+    InterestingPlayProfileV1,
+    InterestingPlayMotif,
+    load_interesting_play_profile,
+)
 
 
 def _canonical(value: Any) -> str:
@@ -115,6 +120,8 @@ class MinedChallenge:
                 "debateScore": self.vector.debate_score,
                 "comebackScore": self.vector.comeback_score,
                 "surpriseScore": self.vector.surprise_score,
+                "highDramaScore": self.vector.high_drama_score,
+                "motifScores": dict(self.vector.motif_scores),
                 "hiddenInformationScore": self.vector.hidden_information_score,
                 "educationalScore": self.vector.educational_score,
                 "robustnessScore": self.vector.robustness_score,
@@ -181,6 +188,7 @@ class ProgressiveChallengeMiner:
             or AgentProfileRegistry.from_bundle(self.root)
         )
         self.profile = self.bundle.component("challenge")
+        self.interesting_play_profile = load_interesting_play_profile(self.root)
         self.contract_profile = ContractProfile.from_mapping(
             self.bundle.component("challenge_contracts")
         )
@@ -334,7 +342,34 @@ class ProgressiveChallengeMiner:
         return _hash(identity)
 
     @staticmethod
-    def _vector(episode: EpisodeSpec) -> InterestingnessVector:
+    def _observer_motifs(episode: EpisodeSpec) -> tuple[str, ...]:
+        """Classify only from the projected state and visible analysis signals."""
+        state = episode.state_before_pause
+        remaining = 8 - len(state.completed_tricks)
+        motifs: set[str] = set()
+        if state.contract == Contract.HOKUM and remaining <= 5:
+            motifs.add(InterestingPlayMotif.TRUMP_SACRIFICE.value)
+        if state.contract == Contract.ASHKAL:
+            motifs.add(InterestingPlayMotif.ASHKAL_SUN_TENSION.value)
+        if episode.analysis.signals:
+            motifs.add(InterestingPlayMotif.PARTNER_FINESSE.value)
+        if remaining <= 3 and len(episode.analysis.actions) >= 2:
+            motifs.add(InterestingPlayMotif.DISCARD_SQUEEZE.value)
+            motifs.add(InterestingPlayMotif.LATE_TRICK_TEMPO.value)
+        if state.projects:
+            motifs.add(InterestingPlayMotif.PROJECT_BALOOT_TIMING.value)
+        score_gap = int(state.match_score[0]) - int(state.match_score[1])
+        if remaining <= 2 and score_gap < 0:
+            motifs.add(InterestingPlayMotif.KABOUT_SAVE.value)
+        if remaining <= 2 and score_gap > 0:
+            motifs.add(InterestingPlayMotif.KABOUT_CLINCH.value)
+        return tuple(sorted(motifs))
+
+    @staticmethod
+    def _vector(
+        episode: EpisodeSpec,
+        profile: InterestingPlayProfileV1 | None = None,
+    ) -> InterestingnessVector:
         state = episode.state_before_pause
         actions = episode.analysis.actions
         outcomes = [
@@ -365,8 +400,9 @@ class ProgressiveChallengeMiner:
             project_relevant=bool(state.projects),
             escalation_relevant=state.escalation != "normal",
             tags=(state.contract.value,),
+            motifs=ProgressiveChallengeMiner._observer_motifs(episode),
         )
-        return score_interestingness(outcomes, context)
+        return score_interestingness(outcomes, context, profile)
 
     @staticmethod
     def _archetype(vector: InterestingnessVector, requested: str) -> str:
@@ -537,7 +573,10 @@ class ProgressiveChallengeMiner:
         return _hash(identity)
 
     @staticmethod
-    def _bid_vector(episode: BidEpisodeSpec) -> InterestingnessVector:
+    def _bid_vector(
+        episode: BidEpisodeSpec,
+        profile: InterestingPlayProfileV1 | None = None,
+    ) -> InterestingnessVector:
         outcomes = [
             ActionOutcome(
                 action_id=item.choice.id,
@@ -572,7 +611,7 @@ class ProgressiveChallengeMiner:
             escalation_relevant=final.escalation != "normal",
             tags=("bid", final.contract.value if final.contract else "all_pass"),
         )
-        return score_interestingness(outcomes, context)
+        return score_interestingness(outcomes, context, profile)
 
     def _mine_bid(self, request: MiningRequest) -> list[dict[str, Any]]:
         start = monotonic()
@@ -599,7 +638,7 @@ class ProgressiveChallengeMiner:
             except Exception:
                 stats["generationRejected"] += 1
                 continue
-            vector = self._bid_vector(episode)
+            vector = self._bid_vector(episode, self.interesting_play_profile)
             verification = self._verify_bid_contract(episode, vector, request.content_contract)
             if not verification.accepted:
                 stats[f"contractRejected:{verification.contract.value}"] += 1
@@ -759,7 +798,7 @@ class ProgressiveChallengeMiner:
             if not self._relationship_matches(episode, request.buyer_relationship):
                 stats["buyerFilterRejected"] += 1
                 continue
-            vector = self._vector(episode)
+            vector = self._vector(episode, self.interesting_play_profile)
             cheap = max(
                 vector.cliff_score,
                 vector.debate_score,
@@ -828,7 +867,7 @@ class ProgressiveChallengeMiner:
                         }
                     )
                 continue
-            vector = self._vector(deep)
+            vector = self._vector(deep, self.interesting_play_profile)
             verification = self._verify_play_contract(deep, vector, request.content_contract)
             if not verification.accepted:
                 stats[f"contractRejected:{verification.contract.value}"] += 1
@@ -923,7 +962,7 @@ class ProgressiveChallengeMiner:
                     episode = self.learning.create_bid_episode_from_decision(
                         decision["decisionId"], analysis_id=analysis["analysisId"]
                     )
-                    vector = self._bid_vector(episode)
+                    vector = self._bid_vector(episode, self.interesting_play_profile)
                     verification = self._verify_bid_contract(episode, vector, request.content_contract)
                     if not verification.accepted:
                         stats[f"contractRejected:{verification.contract.value}"] += 1
@@ -949,7 +988,7 @@ class ProgressiveChallengeMiner:
                     if not self._relationship_matches(episode, request.buyer_relationship):
                         stats["buyerFilterRejected"] += 1
                         continue
-                    vector = self._vector(episode)
+                    vector = self._vector(episode, self.interesting_play_profile)
                     verification = self._verify_play_contract(episode, vector, request.content_contract)
                     if not verification.accepted:
                         stats[f"contractRejected:{verification.contract.value}"] += 1

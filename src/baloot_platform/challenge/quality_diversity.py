@@ -38,12 +38,14 @@ class QualityDiversityProfileV1:
     top_k_per_cell: int
     rejected_audit_modulus: int
     sha256: str
+    minimum_dimension_counts: tuple[tuple[str, str, int], ...] = ()
 
     @classmethod
     def build(cls, value: Mapping[str, Any]) -> "QualityDiversityProfileV1":
         allowed = {
             "schemaVersion", "cellDimensions", "topKPerCell",
             "rejectedAuditModulus",
+            "minimumDimensionCounts",
         }
         unknown = set(value) - allowed
         if unknown:
@@ -60,22 +62,55 @@ class QualityDiversityProfileV1:
         modulus = int(value.get("rejectedAuditModulus", 0))
         if not 1 <= top_k <= 1_000 or not 1 <= modulus <= 1_000_000:
             raise ValueError("quality-diversity bounds exceed governed limits")
+        raw_quotas = value.get("minimumDimensionCounts") or {}
+        if not isinstance(raw_quotas, Mapping):
+            raise ValueError("minimumDimensionCounts must be a mapping")
+        quotas: list[tuple[str, str, int]] = []
+        for dimension, values in raw_quotas.items():
+            dimension = str(dimension)
+            if dimension not in _CELL_DIMENSIONS or not isinstance(values, Mapping):
+                raise ValueError(f"unsupported minimum dimension quota: {dimension}")
+            for value, count in values.items():
+                count = int(count)
+                if count < 0:
+                    raise ValueError("minimum dimension quotas cannot be negative")
+                quotas.append((dimension, str(value), count))
+        quotas.sort()
         core = {
             "schemaVersion": 1,
             "cellDimensions": list(dimensions),
             "topKPerCell": top_k,
             "rejectedAuditModulus": modulus,
         }
-        return cls(dimensions, top_k, modulus, canonical_sha256(core))
+        if quotas:
+            core["minimumDimensionCounts"] = {
+                dimension: {
+                    value: count
+                    for quota_dimension, value, count in quotas
+                    if quota_dimension == dimension
+                }
+                for dimension in sorted({item[0] for item in quotas})
+            }
+        return cls(dimensions, top_k, modulus, canonical_sha256(core), tuple(quotas))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "schemaVersion": 1,
             "cellDimensions": list(self.cell_dimensions),
             "topKPerCell": self.top_k_per_cell,
             "rejectedAuditModulus": self.rejected_audit_modulus,
             "sha256": self.sha256,
         }
+        if self.minimum_dimension_counts:
+            result["minimumDimensionCounts"] = {
+                dimension: {
+                    value: count
+                    for quota_dimension, value, count in self.minimum_dimension_counts
+                    if quota_dimension == dimension
+                }
+                for dimension in sorted({item[0] for item in self.minimum_dimension_counts})
+            }
+        return result
 
 @dataclass(frozen=True, slots=True)
 class QualityDiversityCandidateV1:
@@ -315,7 +350,35 @@ class QualityDiversitySelectorV1:
             )
             cell_counts.append((canonical_sha256(dict(cell)), len(kept)))
 
+        # Reserve the governed minimum coverage after cell top-K selection.
+        # A quota can intentionally admit one extra candidate from a crowded
+        # cell, while remaining deterministic and fingerprint-deduplicated.
+        selected_hashes = {item.sha256 for item in selected}
+        for dimension, value, minimum in profile.minimum_dimension_counts:
+            current = sum(
+                1
+                for item in selected
+                if dict(item.dimensions).get(dimension) == value
+            )
+            if current >= minimum:
+                continue
+            reserve = [
+                item for item in unique
+                if item.sha256 not in selected_hashes
+                and dict(item.dimensions).get(dimension) == value
+            ]
+            for item in sorted(reserve, key=self._rank)[: minimum - current]:
+                selected.append(item)
+                selected_hashes.add(item.sha256)
+                rejected = [
+                    entry for entry in rejected
+                    if entry["candidateHash"] != item.sha256
+                ]
         selected.sort(key=lambda item: (item.cell(profile), *self._rank(item)))
+        cell_counts = []
+        for cell in sorted({item.cell(profile) for item in selected}):
+            cell_counts.append((canonical_sha256(dict(cell)), sum(1 for item in selected if item.cell(profile) == cell)))
+
         rejected.sort(key=lambda item: (item["reason"], item["candidateHash"]))
         audit_sample = tuple(
             item["candidateHash"]
