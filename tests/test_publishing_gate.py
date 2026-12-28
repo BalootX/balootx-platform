@@ -397,6 +397,8 @@ def test_invoke_rejects_tower_elapsed_longer_than_pc_transport(monkeypatch, name
     gate = standing_gate(
         use_case(case), gate_schema(), lambda _: GateClockWitness(sample(request, 0), 0, 0, 0),
     )
+    healthy = invoke(gate, request, sending=950_000, received=1_050_000)
+    assert healthy.status in ("ADMITTED", "REFUSED")
     original_exchange = gate._exchange
 
     def exchange(_self, *args):
@@ -404,8 +406,31 @@ def test_invoke_rejects_tower_elapsed_longer_than_pc_transport(monkeypatch, name
         return replace(result, timing=replace(result.timing, elapsed_us=500_000))
 
     monkeypatch.setattr(CommandStandingGate, "_exchange", exchange)
-    with pytest.raises(GateUncertain):
-        invoke(gate, request, sending=1_800_000, received=1_900_000)
+    with pytest.raises(GateUncertain) as error:
+        invoke(gate, request, sending=950_000, received=1_050_000)
+    assert isinstance(error.value.__cause__, ValueError)
+    assert str(error.value.__cause__) == "standing gate Tower elapsed time exceeds qualified PC transport"
+
+
+def test_invoke_rejects_unverified_pc_transport_monotonic_interval():
+    request = original()
+    gate = standing_gate(
+        use_case(cases()["gate_released"]), gate_schema(),
+        lambda _: GateClockWitness(sample(request, 0), 0, 0, 1),
+    )
+    def invoke_with_samples(sending, received, sending_monotonic, received_monotonic):
+        samples = iter((
+            sample(request, sending, monotonic=sending_monotonic),
+            sample(request, received, monotonic=received_monotonic),
+        ))
+        return gate._invoke_reserved(request, clock=lambda: next(samples), reservation_verified=lambda: True)
+
+    healthy = invoke_with_samples(500_000, 2_000_000, 500_000, 2_000_001)
+    assert healthy.status == "ADMITTED"
+    with pytest.raises(GateUncertain) as error:
+        invoke_with_samples(500_000, 2_000_001, 500_001, 2_000_000)
+    assert isinstance(error.value.__cause__, ValueError)
+    assert str(error.value.__cause__) == "standing gate PC transport monotonic interval is unverified"
 
 
 def test_historical_release_readback_rejects_stamp_outside_slot():
