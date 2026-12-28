@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
+import time
 import uuid
 from dataclasses import replace
 from pathlib import Path
@@ -47,6 +48,7 @@ class SakkaService:
                  game_manager: GameManager, audit_service: Any | None = None,
                  default_maximum_rounds: int = 16,
                  default_room_players: int = 16,
+                 audit_maximum_seconds: float = 25.0,
                  board_signer: BoardSigner | None = None,
                  player_names: Mapping[str, str] | None = None,
                  clock: Callable[[], str] | None = None,
@@ -58,6 +60,13 @@ class SakkaService:
         self.audit_service = audit_service
         self.default_maximum_rounds = max(1, int(default_maximum_rounds))
         self.default_room_players = max(2, int(default_room_players))
+        if (
+            isinstance(audit_maximum_seconds, bool)
+            or not 0.1 <= float(audit_maximum_seconds) <= 55.0
+        ):
+            raise ValueError("audit_maximum_seconds must be between 0.1 and 55 seconds")
+        self.audit_maximum_seconds = float(audit_maximum_seconds)
+        self.monotonic = time.monotonic
         self.board_signer = board_signer
         self.player_names = {
             str(seat).lower(): str(name).strip()
@@ -853,7 +862,17 @@ class SakkaService:
         decision_ids = list(decision_sequences)[: max(1, int(maximum_decisions))]
         audits: list[dict[str, Any]] = []
         failures: list[dict[str, str]] = []
+        started = self.monotonic()
+        deadline = started + self.audit_maximum_seconds
+        budget_exhausted = False
         for decision_id in decision_ids:
+            if self.monotonic() >= deadline:
+                budget_exhausted = True
+                failures.append({
+                    "decisionId": decision_id,
+                    "error": "audit server budget exhausted before this decision",
+                })
+                break
             try:
                 audit = self.audit_service.audit_decision(
                     decision_id, deep=deep, force=force,
@@ -861,6 +880,9 @@ class SakkaService:
                 audits.append({**audit, "sakkaSequence": decision_sequences[decision_id]})
             except Exception as exc:  # an unavailable deep evaluator must not corrupt the run
                 failures.append({"decisionId": decision_id, "error": str(exc)})
+            if self.monotonic() >= deadline:
+                budget_exhausted = True
+                break
         total_regret = sum(float(item.get("expectedRegret", 0.0)) for item in audits)
         total_win_drop = sum(float(item.get("winProbabilityDrop", 0.0)) for item in audits)
         non_forced = [item for item in audits if not bool(item.get("forced"))]
@@ -876,6 +898,9 @@ class SakkaService:
             "deep": bool(deep),
             "decisionCount": len(audits),
             "failedDecisionCount": len(failures),
+            "budgetSeconds": self.audit_maximum_seconds,
+            "elapsedSeconds": self.monotonic() - started,
+            "budgetExhausted": budget_exhausted,
             "totalExpectedRegret": total_regret,
             "totalWinProbabilityDrop": total_win_drop,
             "averageDecisionQuality": quality,

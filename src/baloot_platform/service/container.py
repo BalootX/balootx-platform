@@ -674,6 +674,11 @@ def _build_container(
         default_room_players=int(
             duplicate_profile.get("rooms", {}).get("default_max_players", 16)
         ),
+        audit_maximum_seconds=float(
+            bundle.component("audit").get("batch", {}).get(
+                "interactive_maximum_seconds", 25.0
+            )
+        ),
         player_names=bundle.component("video")["identity"]["default_player_names"],
     )
     audit = ReplayAuditService(

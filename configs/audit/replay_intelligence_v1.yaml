@@ -40,6 +40,7 @@ batch:
   maximum_decisions_per_sync_request: 12
   default_async: true
   worker_batch_size: 8
+  interactive_maximum_seconds: 25.0
   maximum_seconds: 7200
 retention:
   preserve_all_audits: true

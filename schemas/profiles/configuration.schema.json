@@ -29,6 +29,11 @@
         },
         "scheduled_activation": {
           "type": "boolean"
+        },
+        "maximum_compile_seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 55
         }
       },
       "required": [
