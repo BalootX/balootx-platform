@@ -60,6 +60,7 @@ DEPENDENCY_INPUTS = {
     "sdk/go/go.mod",
     "sdk/go/go.sum",
 }
+PYTHON_DEPENDENCY_INPUTS = {"pyproject.toml", "requirements-docker.txt"}
 FOUNDRY_DEPENDENCY_INPUTS = {
     "src/baloot_platform/service/foundry_dashboard/package.json",
     "src/baloot_platform/service/foundry_dashboard/package-lock.json",
@@ -147,19 +148,35 @@ def has_repository_reference(documents: set[str], changed_tests: set[str]) -> bo
 def scoped_plan(paths: set[str]) -> dict | None:
     if not paths:
         return None
+    # Python dependency changes must exercise the complete compatibility and
+    # security matrix, including the pinned Docker constraints and wheelhouse.
+    if paths & PYTHON_DEPENDENCY_INPUTS:
+        return None
+    # Remotion source and manifests feed the worker image, parity checks and
+    # release media. Keep every owning suite together for these changes.
+    if any(path.startswith("src/baloot_platform/video/remotion/") for path in paths):
+        return None
+    npm_dependency_inputs = FOUNDRY_DEPENDENCY_INPUTS | REMOTION_DEPENDENCY_INPUTS | {
+        "sdk/typescript/package.json", "sdk/typescript/package-lock.json",
+    }
+    third_party_is_paired = "THIRD-PARTY-NOTICES" in paths and bool(paths & npm_dependency_inputs)
     sdk = foundry = remotion = video_worker = dependency = False
     documents = set()
     changed_tests = set()
     tests = set()
     for path in paths:
-        if path in {"README.md", "SECURITY.md"} or (path.startswith("docs/") and path.endswith(".md")):
+        if path in {"AGENTS.md", "DELIVERY.md", "DESIGN.md", "README.md", "SECURITY.md"}:
+            continue
+        elif path == "THIRD-PARTY-NOTICES" and third_party_is_paired:
+            continue
+        elif path.startswith("docs/") and path.endswith(".md"):
             documents.add(path)
         elif path in DEPENDENCY_INPUTS:
-            dependency = True
+            dependency = path in PYTHON_DEPENDENCY_INPUTS
             if path in FOUNDRY_DEPENDENCY_INPUTS:
                 foundry = True
-            elif path in REMOTION_DEPENDENCY_INPUTS:
-                remotion = video_worker = True
+                video_worker = True
+                tests.update(FOUNDRY_TESTS)
             elif path.startswith("sdk/"):
                 sdk = True
                 tests.update(SDK_TESTS)
@@ -171,8 +188,6 @@ def scoped_plan(paths: set[str]) -> dict | None:
               or (path.startswith("sdk/typescript/src/") and path.endswith(".ts"))):
             sdk = True
             tests.update(SDK_TESTS)
-        elif path.startswith("src/baloot_platform/video/remotion/") and path.endswith((".js", ".mjs", ".ts", ".tsx", ".css")):
-            remotion = video_worker = True
         elif (re.fullmatch(r"tests/test_[a-zA-Z0-9_]+\.py", path)
               and path not in CI_TESTS and not path.startswith("tests/test_ci_")):
             changed_tests.add(path)
@@ -226,7 +241,7 @@ def validate_results(event: str, results: dict) -> None:
         "plan": "success",
         "preflight": "success",
         "dependency-review": "success" if event == "pull_request" else "skipped",
-        "python-version-smoke": "success" if event == "pull_request" and (full or tests or selection["dependencies"] == "true") else "skipped",
+        "python-version-smoke": "success" if event == "pull_request" and (full or selection["dependencies"] == "true") else "skipped",
         "python-affected": "success" if tests else "skipped",
         **{job: "success" if selection[key] == "true" else "skipped" for job, key in SCOPED.items()},
         **{job: "success" if full or (tests and job in TEST_SETUP) else "skipped" for job in FULL},

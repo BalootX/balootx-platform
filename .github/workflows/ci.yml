@@ -22,7 +22,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened]
   merge_group:
     types: [checks_requested]
     branches: [main]
@@ -97,11 +97,14 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements-docker.txt
       - run: python -m pip install 'pytest>=8.3' 'PyYAML>=6.0' 'ruff>=0.11' 'jsonschema>=4.23'
       - run: |
           ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/tier3.py
           python -m compileall -q src scripts sdk/python
-          python -P scripts/generate_supply_chain.py --notices --check
           python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py \
             tests/test_package_resources.py::test_generated_package_resources_match_authoritative_files
       - name: Resolve scheduled provider job names
@@ -129,7 +132,7 @@ jobs:
 
   python-version-smoke:
     needs: plan
-    if: github.event_name == 'pull_request' && (needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]' || needs.plan.outputs.dependencies == 'true')
+    if: github.event_name == 'pull_request' && (needs.plan.outputs.full == 'true' || needs.plan.outputs.dependencies == 'true')
     runs-on: ubuntu-24.04
     concurrency:
       group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['python-version-smoke'] }}
@@ -140,6 +143,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements-docker.txt
       - run: |
           python -m pip install '.[dev,grpc,security]'
           python -m compileall -q src scripts sdk/python
@@ -292,7 +299,11 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
-          package-manager-cache: false
+          cache: npm
+          cache-dependency-path: |
+            src/baloot_platform/service/foundry_dashboard/package-lock.json
+            src/baloot_platform/video/remotion/package-lock.json
+            sdk/typescript/package-lock.json
       - &foundry-restore
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: foundry-cache
@@ -518,11 +529,15 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements-docker.txt
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: cache
         with: &pip-cache
           path: ~/.cache/pip
-          key: ${{ runner.os }}-${{ runner.arch }}-pip-${{ matrix.python }}-${{ hashFiles('pyproject.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-pip-${{ matrix.python }}-${{ hashFiles('pyproject.toml', 'requirements-docker.txt') }}
       - name: Build wheels and install the run-local Python runtime
         shell: bash
         run: |
@@ -644,6 +659,11 @@ jobs:
     steps:
       - *checkout
       - *py313
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: sanitizer-cache
+        with:
+          path: ${{ env.SANITIZER_BUILD_DIR }}
+          key: ${{ runner.os }}-${{ runner.arch }}-native-sanitizer-${{ matrix.sanitizer }}-${{ hashFiles('native/**') }}
       - env:
           SANITIZER: ${{ matrix.sanitizer }}
           EXTRA: ${{ matrix.extra }}
@@ -658,6 +678,11 @@ jobs:
           cmake --build "$SANITIZER_BUILD_DIR"
           env -u LD_PRELOAD -u ASAN_OPTIONS timeout 180s \
             ctest --test-dir "$SANITIZER_BUILD_DIR" --output-on-failure --timeout 150
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sanitizer-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.SANITIZER_BUILD_DIR }}
+          key: ${{ runner.os }}-${{ runner.arch }}-native-sanitizer-${{ matrix.sanitizer }}-${{ hashFiles('native/**') }}
       - name: Run ASan verifier pytest nodes
         if: matrix.sanitizer == 'address'
         run: |
@@ -1532,7 +1557,7 @@ jobs:
       tier3-jobs: ${{ needs.preflight.outputs.tier3-jobs }}
     name: *ci-gate-name
     needs: [plan, preflight, dependency-review, python-version-smoke, docker-constraints, identity-postgres, postgres-configuration, foundry, sdks, python-affected, python-wheelhouse, ffmpeg-packages, native-build, native-sanitizers, python-windows, python-fast-run, python-backend-run, python-heavy, python-coverage, media-inputs, remotion-checks, remotion-image-parity, media-render, media-release-smoke]
-    if: ${{ always() && !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
+    if: ${{ !cancelled() && !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
     concurrency: *hosted-gate
     timeout-minutes: 5

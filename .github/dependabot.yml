@@ -17,6 +17,8 @@ updates:
         versions: [">=4,<5"] # Revisit with #131.
       - dependency-name: protobuf
         versions: [">=7,<8"] # Revisit with #132.
+      - dependency-name: grpcio-tools
+        versions: [">=1.86"] # Keep the compiler compatible with OR-Tools' protobuf 6 pin.
     groups:
       python:
         patterns: ["*"]

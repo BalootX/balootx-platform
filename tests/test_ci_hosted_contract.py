@@ -119,7 +119,7 @@ def test_hosted_ci_contract(root):
     assert triggers["merge_group"] == {"types": ["checks_requested"], "branches": ["main"]}
     assert "pull_request_target" not in triggers
     assert not {"paths", "paths-ignore"} & triggers["pull_request"].keys()
-    assert triggers["pull_request"]["types"] == ["opened", "synchronize", "reopened", "labeled"]
+    assert triggers["pull_request"]["types"] == ["opened", "synchronize", "reopened"]
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
     main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main' && "
@@ -156,8 +156,7 @@ def test_hosted_ci_contract(root):
     assert smoke["needs"] == "plan"
     assert smoke["if"] == (
         "github.event_name == 'pull_request' && "
-        "(needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]' || "
-        "needs.plan.outputs.dependencies == 'true')"
+        "(needs.plan.outputs.full == 'true' || needs.plan.outputs.dependencies == 'true')"
     )
     assert smoke["steps"][1]["with"]["python-version"] == "3.12"
     assert "python -m pytest" in smoke["steps"][-1]["run"]
@@ -189,7 +188,7 @@ def test_hosted_ci_contract(root):
     assert set(jobs) == expected_producers | {
         "ci-gate", "viewer-seat-proof", "qa-journey", "dev-runtime",
     }
-    assert jobs["ci-gate"]["if"] == "${{ always() && !inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}"
+    assert jobs["ci-gate"]["if"] == "${{ !cancelled() && !inputs.viewer-seat-proof && " + NO_QA_JOURNEY + " }}"
     assert jobs["ci-gate"]["permissions"] == {"contents": "read"}
     for name in (
         "plan", "ci-gate", "python-coverage", "python-fast-run", "python-backend-run", "python-heavy",
@@ -1809,7 +1808,8 @@ def test_address_sanitizer_requires_both_verifier_nodes_against_its_build(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     sanitizer = jobs["native-sanitizers"]
     assert "native-sanitizers" in jobs["ci-gate"]["needs"]
-    build, verify = sanitizer["steps"][-2:]
+    build = next(step for step in sanitizer["steps"] if 'cmake --build "$SANITIZER_BUILD_DIR"' in step.get("run", ""))
+    verify = sanitizer["steps"][-1]
     assert 'cmake --build "$SANITIZER_BUILD_DIR"' in build["run"]
     assert verify["if"] == "matrix.sanitizer == 'address'"
     assert "continue-on-error" not in verify
@@ -2213,7 +2213,7 @@ def test_gate_requires_exact_scoped_producers(root, paths, producers):
     selection = ci_scope.scoped_plan(paths)
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     required = producers | {"plan", "preflight", "dependency-review"}
-    if "python-affected" in producers:
+    if selection["full"] or selection["dependencies"]:
         required.add("python-version-smoke")
     results = {job: {"result": "success" if job in required else "skipped"} for job in jobs["ci-gate"]["needs"]}
     results["plan"]["outputs"] = {key: json.dumps(value) for key, value in selection.items()}
@@ -2234,7 +2234,7 @@ def test_gate_requires_exact_scoped_producers(root, paths, producers):
 
 @pytest.mark.parametrize("path", [
     "ci/TIMINGS.md",
-    "sdk/typescript/package.json", ci_scope.FOUNDRY + "../package-lock.json",
+    ci_scope.FOUNDRY + "../package-lock.json",
     "tests/conftest.py", "tests/test_ci_hosted_contract.py", "tests/test_core.py",
     "tests/test_research_ortools_unified_executor.py", "tests/test_unmeasured.py",
     "docs/architecture/authority-map.json", "src/baloot_platform/core/rules.py",
@@ -2245,7 +2245,7 @@ def test_gate_requires_exact_scoped_producers(root, paths, producers):
     "assets/fonts/manifest.json", "release/saudi-baloot-official-source-verification-20260831-v2.json",
 ])
 def test_unknown_shared_and_ci_paths_force_the_full_profile(monkeypatch, path):
-    monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {"README.md", path})
+    monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {path})
     assert ci_scope.current_plan("pull_request") == ci_scope.current_plan() | {"docker_constraints": False}
 
 
@@ -2257,7 +2257,7 @@ def test_docker_constraint_inputs_select_the_resolver(monkeypatch, path):
     monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {path})
     plan = ci_scope.current_plan("pull_request")
     if path in {"pyproject.toml", "requirements-docker.txt"}:
-        assert not plan["full"] and plan["dependencies"] and plan["docker_constraints"]
+        assert plan["full"] and plan["docker_constraints"]
     else:
         assert plan == ci_scope.current_plan()
 
@@ -2278,21 +2278,27 @@ def test_plan_falls_back_for_cross_test_path(root, monkeypatch):
 
 
 @pytest.mark.parametrize(("path", "expected"), [
-    ("pyproject.toml", {"dependencies", "docker_constraints"}),
-    ("requirements-docker.txt", {"dependencies", "docker_constraints"}),
-    ("src/baloot_platform/service/foundry_dashboard/package-lock.json", {"dependencies", "foundry"}),
-    ("src/baloot_platform/video/remotion/package-lock.json", {"dependencies", "remotion", "video_worker"}),
+    ("src/baloot_platform/service/foundry_dashboard/package-lock.json", {"foundry", "video_worker"}),
 ])
 def test_dependency_manifests_use_scoped_smoke_and_owner_checks(monkeypatch, path, expected):
     monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {path})
     plan = ci_scope.current_plan("pull_request")
     assert not plan["full"]
     assert {key for key, value in plan.items() if value is True} >= expected
-    assert plan["tests"] == []
+    assert set(plan["tests"]) >= ci_scope.FOUNDRY_TESTS
+
+
+@pytest.mark.parametrize("path", ["pyproject.toml", "requirements-docker.txt"])
+def test_python_dependency_manifests_restore_the_full_profile(monkeypatch, path):
+    monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {path})
+    plan = ci_scope.current_plan("pull_request")
+    assert plan["full"]
+    assert plan["docker_constraints"]
 
 
 def test_full_ci_label_restores_the_complete_profile(monkeypatch):
-    monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {"README.md"})
+    monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {"docs/CI_SCOPE_UNREFERENCED_DOC.md"})
+    assert not ci_scope.current_plan("pull_request")["full"]
     assert ci_scope.current_plan("pull_request", labels="kind:ci,full-ci") == ci_scope.current_plan()
 
 
