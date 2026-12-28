@@ -34,7 +34,6 @@ governance:
   retain_dissent: true
   audit_hash_chain: true
   maximum_payload_bytes: 1048576
-  maximum_compile_seconds: 25.0
   scheduled_activation: true
   deterministic_rollout: true
 lifecycle:
