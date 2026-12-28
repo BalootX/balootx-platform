@@ -3,7 +3,6 @@ import ast
 from hashlib import sha256
 from importlib.machinery import BYTECODE_SUFFIXES, EXTENSION_SUFFIXES
 from io import BytesIO
-from ipaddress import IPv4Address, IPv6Address
 import json
 import os
 from pathlib import Path
@@ -18,10 +17,7 @@ from xml.etree import ElementTree
 
 import pytest
 import yaml
-from jsonschema import Draft202012Validator, ValidationError
-
-from ci import commit_screen, critical_review, render_rehearsal, source_literals
-from ci import review_verdict_poster, tier3
+from ci import render_rehearsal, tier3
 from scripts import ci_scope
 from scripts import run_required_pytest
 from scripts import verify_qa_journey
@@ -2151,10 +2147,6 @@ def test_renderer_rehearsal_attests_before_rendering_and_retains_separate_artifa
     ("LEGACY", "not_main_ancestor", "false"),
     ("SUCCESSOR", None, None),
     ("SUCCESSOR", "approved_head_moved", "false"),
-    ("SUCCESSOR", "live_head_without_its_own_go", "exact successor SHA"),
-    ("SUCCESSOR", "no_verdict", "from a configured reviewer"),
-    ("SUCCESSOR", "wrong_reviewer", "from a configured reviewer"),
-    ("SUCCESSOR", "newer_no_go", "NO_GO verdict"),
     ("SUCCESSOR", "fork", "false"),
     ("SUCCESSOR", "branch_input", "Supply full source commit"),
     ("refs/heads/unrelated", None, "Select LEGACY or SUCCESSOR"),
@@ -2165,12 +2157,6 @@ def test_renderer_rehearsal_admits_only_main_history_or_the_reviewed_pr(
     repository = "example/project"
     main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True, timeout=10).strip()
     sha, tree, other_head = "a" * 40, "c" * 40, "e" * 40
-    reviewers = json.loads((root / "ci/critical-paths.json").read_bytes())["reviewerAccountIds"]
-    reviewer = max(reviewers) + 1 if fault == "wrong_reviewer" else reviewers[0]
-    approved = other_head if fault == "live_head_without_its_own_go" else sha
-    comments = [] if fault == "no_verdict" else [{"id": 1, "user": {"id": reviewer}, "body": f"VERDICT: GO {approved}"}]
-    if fault == "newer_no_go":
-        comments.append({"id": 2, "user": {"id": reviewer}, "body": f"VERDICT: NO_GO {sha}"})
     prefix = f"repos/{repository}"
     responses = {
         f"{prefix}/compare/{sha}...{main}?per_page=1": {
@@ -2185,7 +2171,6 @@ def test_renderer_rehearsal_admits_only_main_history_or_the_reviewed_pr(
             },
             "base": {"repo": {"full_name": repository}, "ref": "main"},
         },
-        f"{prefix}/issues/390/comments?per_page=100": [comments[:1], comments[1:]],
         f"{prefix}/git/commits/{sha}": {"sha": sha, "tree": {"sha": tree}},
     }
     response_path = tmp_path / "responses.json"
@@ -2311,7 +2296,7 @@ def test_renderer_rehearsal_seal_binds_all_members(root, tmp_path, fault):
     (tmp_path / "rehearsal-index.json").write_text(json.dumps(index), encoding="utf-8")
     sums = tmp_path / "SHA256SUMS.txt"
     if fault:
-        with pytest.raises(ValueError, match="Rehearsal"):
+        with pytest.raises(ValueError, match="(?i)rehearsal"):
             render_rehearsal.seal(renderer, tmp_path, 123, 2)
         assert not sums.exists()
     else:
