@@ -1,8 +1,8 @@
 """Build synthetic, engine-replayed project and setup cases for hosted layout CI."""
 
-from pathlib import Path
 import json
 import sys
+from pathlib import Path
 
 from baloot_platform.analysis.models import AnalysisResult
 from baloot_platform.core.auction_ir import AuctionDomainIRV1
@@ -15,11 +15,13 @@ from baloot_platform.core.rules import RuleBook
 from baloot_platform.core.scenario import EpisodeSpec
 from baloot_platform.identity.models import DISPLAY_NAME_MAX_LENGTH
 from baloot_platform.research.scenario_contracts import canonical_sha256
-from baloot_platform.video.render_bundle import build_export_timeline, build_render_bundle
+from baloot_platform.video.render_bundle import (
+    build_export_timeline,
+    build_render_bundle,
+)
 from baloot_platform.video.scene import reduce_scene_document
 from baloot_platform.video.scene_adapter import build_legacy_episode_scene_package
 from scripts.render_research_notice import ROOT, notice_profile
-
 
 CASES = {
     "two-siri": {
@@ -44,6 +46,12 @@ CASES = {
         Seat.NORTH: "S7 SA D8 D10 HQ S9 C10 CK",
         Seat.WEST: "SK SQ H7 H8 H9 C7 C8 C9",
         Seat.SOUTH: "D7 D9 DQ DK HA H10 CQ CA",
+        Seat.EAST: "SJ S8 S10 HJ DJ CJ HK DA",
+    },
+    "hokum-fifty-baloot": {
+        Seat.NORTH: "S7 SA D8 D10 HQ S9 C10 CK",
+        Seat.WEST: "SK SQ H7 H8 H9 H10 C7 C8",
+        Seat.SOUTH: "D7 D9 DQ DK HA C9 CQ CA",
         Seat.EAST: "SJ S8 S10 HJ DJ CJ HK DA",
     },
     "hokum-five-card": {
@@ -92,7 +100,7 @@ def replay_round(rules, hand_codes, *, case):
     assert engine.complete_deal_from_bid_result(state, auction.result)
     engine.prepare_projects(state)
     if trump_siri:
-        opening = ((Seat.SOUTH, "S7"), (Seat.EAST, "S8"), (Seat.NORTH, "D7"), (Seat.WEST, "SK"))
+        opening = ((Seat.SOUTH, "S7"), (Seat.EAST, "S8"), (Seat.NORTH, "S9"), (Seat.WEST, "SK"))
     elif dealer_buys:
         opening = ((Seat.SOUTH, "S7"), (Seat.EAST, "SJ"), (Seat.NORTH, "S9"), (Seat.WEST, "SK"))
     else:
@@ -110,8 +118,9 @@ def replay_round(rules, hand_codes, *, case):
         play(seat, code)
     assert not any(project.revealed for project in state.projects)
     if trump_siri:
-        play(Seat.WEST, "SQ")
-        assert state.current_player == Seat.SOUTH
+        while state.current_player != Seat.WEST:
+            play(state.current_player, min(engine.legal_moves(state), key=lambda card: card.id).code)
+        play(Seat.WEST, min(engine.legal_moves(state), key=lambda card: card.id).code)
         assert not state.played_cards[-1].baloot
     elif hokum:
         for seat, code in ((Seat.EAST, "S8"), (Seat.NORTH, "SA"), (Seat.WEST, "SQ")):
@@ -121,7 +130,9 @@ def replay_round(rules, hand_codes, *, case):
         assert state.current_player == Seat.WEST
         engine.play_card(state, min(engine.legal_moves(state), key=lambda card: card.id))
     revealed = [project for project in state.projects if project.revealed and project.owner == Seat.WEST]
-    assert len(revealed) == (1 if case == "hokum-five-card" else 2)
+    assert len(revealed) == (1 if case in {"hokum-five-card", "hokum-fifty-baloot"} else 2)
+    if case == "hokum-fifty-baloot":
+        assert any(project.kind == "fifty" and len(project.cards) == 4 for project in revealed)
     if trump_siri:
         assert sorted(len(project.cards) for project in revealed) == [3, 5]
 

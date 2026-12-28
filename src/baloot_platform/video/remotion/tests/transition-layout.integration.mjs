@@ -211,6 +211,18 @@ function measureRoleClearance({pairedRoles, bounds, trickState, sideNameLines}, 
     assert.ok(callTail && contains(box, callTail), `${id} includes its visible painted tail`);
     assert.ok(!contains(callBody, callTail), `${id} tail extends past its bubble body`);
   }
+  const westTray = pairedRoles.filter(box => box.seat === "west" && box.role === "projectTray");
+  const southBuyer = pairedRoles.filter(box => box.seat === "south" && box.role === "roleBadge" && box.classes?.includes("buyer"));
+  if (westTray.length && southBuyer.length) {
+    assert.ok(gap(westTray[0], southBuyer[0]) >= minimumSeatClearancePx,
+      "a west project tray clears the south buyer lane by 12 px");
+  }
+  const northBuyer = pairedRoles.find(box => box.seat === "north" && box.role === "roleBadge" && box.classes?.includes("buyer"));
+  const westReplayCall = pairedRoles.find(box => box.seat === "west" && box.role === "announcement");
+  if (northBuyer && westReplayCall?.callTail) {
+    assert.ok(gap(northBuyer, westReplayCall.callTail) >= minimumSeatClearancePx,
+      "the north buyer card clears the west replay-call tail by 12 px");
+  }
   if (checkpoint.projectSample) {
     const {seat, nameLines, badges, simultaneous} = checkpoint.projectSample;
     assert.deepEqual(sideNameLines, [nameLines, nameLines]);
@@ -221,7 +233,7 @@ function measureRoleClearance({pairedRoles, bounds, trickState, sideNameLines}, 
   }
   let lane;
   if (checkpoint.laneSample) {
-    const {seat, announcement, baloot, tray, phaseRole, badges, setup = false} = checkpoint.laneSample;
+    const {seat, announcement, baloot, tray, phaseRole, badges, setup = false, concurrentCalls = false} = checkpoint.laneSample;
     const seatRoles = pairedRoles.filter(box => box.seat === seat);
     assert.equal(seatRoles.filter(box => box.projectAnnouncement).length, Number(announcement), `${seat} project call`);
     assert.equal(seatRoles.filter(box => box.balootCall).length, Number(baloot), `${seat} Baloot call`);
@@ -230,6 +242,14 @@ function measureRoleClearance({pairedRoles, bounds, trickState, sideNameLines}, 
     assert.equal(seatRoles.filter(box => box.role === "projectBadge").length, 0, "the governed presets disable persistent badges");
     if (badges !== undefined) assert.equal(seatRoles.filter(box => box.role === "roleBadge").length, badges, `${seat} buyer and dealer badges`);
     if (phaseRole) assert.equal(pairedRoles.filter(box => box.role === phaseRole).length, 1, `the ${phaseRole} is visible`);
+    if (concurrentCalls) {
+      const calls = seatRoles.filter(box => box.projectAnnouncement || box.balootCall);
+      assert.ok(calls.length >= 2, `${seat} exposes both replay calls during the concurrent checkpoint`);
+      const railWidth = seat === "north" ? 391 : 363;
+      const edges = calls.flatMap(box => [box.left, box.right, box.callTail?.left, box.callTail?.right].filter(Number.isFinite));
+      const span = Math.max(...edges) - Math.min(...edges);
+      assert.ok(span <= railWidth, `${seat} concurrent replay calls fit within ${railWidth}px: ${span}px`);
+    }
     const bottomOf = roles => roles.length ? Math.max(...roles.map(box => box.bottom)) : null;
     lane = {seat, callsBottomPx: bottomOf(seatRoles.filter(box => box.role === "announcement")),
       trayBottomPx: bottomOf(seatRoles.filter(box => box.role === "projectTray")), pairs: []};
@@ -699,6 +719,7 @@ async function measureGroupedProjects(profile, fixtures, displayNameLimit) {
     "eight-cards": [["CA", "DA", "HA", "SA"], ["CK", "DK", "HK", "SK"]],
     "five-card-sequence": [["H10", "H7", "H8", "H9", "HJ"], ["SA", "SK", "SQ"]],
     "hokum-baloot": siri,
+    "hokum-fifty-baloot": [["H10", "H7", "H8", "H9"]],
     "hokum-five-card": [["C10", "C7", "C8", "C9", "CJ"]],
     "trump-siri-pause": [["H10", "H7", "H8", "H9", "HJ"], ["SA", "SK", "SQ"]],
     "two-siri": siri,
@@ -746,7 +767,8 @@ async function measureGroupedProjects(profile, fixtures, displayNameLimit) {
       }
       const frames = [{phase: "replay", frame, buyerVisible: true, samples: ["grouped-project-turn"],
         groupedProject: {seat, cardGroups: expected},
-        laneSample: {seat, announcement: frame < deadline, baloot: hokum, tray: true, badges: dealerBuys ? 2 : 0},
+        laneSample: {seat, announcement: frame < deadline, baloot: hokum, tray: true, badges: dealerBuys ? 2 : 0,
+          concurrentCalls: hokum && frame < deadline},
         phoneCapture: ["eight-cards", "hokum-baloot"].includes(caseName) && seat === "south"}];
       if (caseName === "eight-cards") {
         const [openingBid, afterPurchase] = setupCheckpoints(fixture);

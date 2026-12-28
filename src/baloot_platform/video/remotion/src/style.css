@@ -5,6 +5,7 @@
 
 .canvas {
   /* Older bundles omit the inset profile and use the original vertical margins. */
+  --canvas-width: 1080px;
   --safe-top: 180px;
   --safe-right: 72px;
   --safe-bottom: 300px;
@@ -709,6 +710,10 @@
 
 .lane-south {
   z-index: 31;
+  /* Keep south role badges outboard of the west seat column. The shifted grid
+     still leaves enough center width for a buyer card and a two-line name. */
+  left: calc(var(--safe-left) + var(--side-row-width) + var(--replay-callout-gap));
+  --viewer-pill-max-width: calc(100% - 2 * (var(--side-row-width) + var(--seat-lane-gap)));
   top: calc(var(--viewer-reveal-bottom) - 40px);
   grid-template-rows: 40px;
 }
@@ -722,6 +727,7 @@
    badge beside the pill (column gap), all clear of the raised card below. */
 .lane-south.is-reveal {
   z-index: 55;
+  left: var(--safe-left);
   right: calc(var(--safe-right) + 2 * var(--reveal-center-shift));
 }
 
@@ -1146,11 +1152,12 @@
   flex-direction: row-reverse;
   justify-content: flex-start;
   gap: var(--call-tail-gap);
-  top: calc(var(--hud-top) + var(--hud-height) + var(--replay-callout-gap));
+  top: calc(var(--hud-top) + var(--hud-height) + 2 * var(--replay-callout-gap));
+  width: min(var(--replay-call-rail-width), 379px);
 }
 
 .canvas:has(.replay-calls-north) .lane-north .lane-start {
-  translate: 0 var(--replay-callout-gap);
+  translate: 0 calc(var(--replay-callout-gap) / 2);
 }
 
 /* The side bubbles sit between the north row and the two side fans. */
@@ -1158,10 +1165,34 @@
 .replay-calls-east {
   /* The upward tails need a full reserve below the north pill row. */
   top: calc(var(--north-row-top) + var(--seat-pill-height) + var(--call-tail-gap));
+  width: min(var(--replay-call-rail-width), 363px);
 }
 
 .replay-call-stack:not(.replay-calls-south) {
-  width: var(--replay-call-rail-width);
+  box-sizing: border-box;
+  flex-wrap: wrap;
+  align-content: flex-start;
+}
+
+.replay-call-stack:not(.replay-calls-south):has(> .call + .call) {
+  gap: 8px;
+}
+
+.replay-call-stack:not(.replay-calls-south):has(> .call + .call) > .call {
+  flex: 1 1 0;
+  min-width: 0;
+  justify-content: center;
+  white-space: normal;
+}
+
+.replay-call-stack:not(.replay-calls-south):has(> .call + .call) > .call-proj {
+  padding-inline: 16px;
+  font-size: 32px;
+}
+
+.replay-call-stack:not(.replay-calls-south):has(> .call + .call) > .call-baloot {
+  padding-inline: 16px;
+  font-size: 34px;
 }
 
 /* The viewer's callouts flank the hand below the decision controls. */
