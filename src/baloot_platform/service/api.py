@@ -46,7 +46,7 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 
 from baloot_platform.config import build_bundle
-from baloot_platform.service.foundry_copy import load_foundry_settings_copy
+from baloot_platform.service.foundry_copy import load_foundry_served_copy
 from baloot_platform.configuration.schedule import (
     ConfigurationIntegrityError,
     ConfigurationScheduleConflict,
@@ -7430,12 +7430,14 @@ def foundry_dashboard():
     template = (_FOUNDRY_STATIC / "index.html").read_text(encoding="utf-8")
     profile = dict(ACTIVE_BUNDLE.component("product")["foundry_copy"])
     groups = profile["groups"]
+    served_copy = load_foundry_served_copy(ROOT)
     profile["groups"] = {
         **groups,
-        "settings": {**groups["settings"], **load_foundry_settings_copy(ROOT)},
+        "settings": {**groups["settings"], **served_copy["settings"]},
         "helpers": {
             "request_timeout": ACTIVE_BUNDLE.video["challenge_copy"]["request_timeout"],
             **groups["helpers"],
+            **served_copy["helpers"],
         },
     }
     serialized = (

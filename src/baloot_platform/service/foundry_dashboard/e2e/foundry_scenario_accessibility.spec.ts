@@ -1031,6 +1031,74 @@ for (const tag of ['', '@mobile '] as const) {
       await expectAccessible(page, 'the scenario results');
     });
 
+    test('an incomplete Results filter does not block scenario authoring', async ({page}, testInfo) => {
+      await openStudio(page);
+      await addPredicate(page, 'auction.contract', 'EXPR-CONSTRAINTS', 'PRED-0001');
+      await setPredicateSelect(page, 'PRED-0001', 'contract', 'sun');
+      await addPredicate(page, 'outcome.team_round', 'EXPR-OUTCOME', 'PRED-0002');
+
+      const recipe = JSON.parse((await page.locator('#scenario-execution > details > pre').textContent())!);
+      const filter = page.locator('.scenario-result-facets input[pattern]');
+      const resultsQuery = (message: {url(): string}) => new URL(message.url()).pathname === '/api/v2/research-results';
+      const exactStateId = 'STATE-0123456789ABCDEF0123';
+      const queryWithExactStateId = (response: {url(): string}) => resultsQuery(response)
+        && new URL(response.url()).searchParams.get('exactStateId') === exactStateId;
+      const initialQuery = page.waitForResponse(queryWithExactStateId);
+      await filter.fill(exactStateId);
+      const initialResponse = await initialQuery;
+      expect(initialResponse.status()).toBe(200);
+      expect(await initialResponse.finished()).toBeNull();
+
+      const partialQuery = page.waitForRequest(resultsQuery);
+      await filter.fill('STATE-12');
+      expect(new URL((await partialQuery).url()).searchParams.has('exactStateId')).toBe(false);
+
+      const validate = page.getByRole('button', {name: 'افحص الوصفة', exact: true});
+      const estimate = page.getByRole('button', {name: 'احسب التكلفة والوقت', exact: true});
+      const activate = async (button: Locator) => {
+        if (tag) await button.tap();
+        else await button.press('Enter');
+      };
+      const submissions: unknown[] = [];
+      page.on('request', (request) => {
+        if (/\/api\/v2\/research-recipes:(validate|estimate)$/.test(request.url())) {
+          submissions.push(request.postDataJSON());
+        }
+      });
+      const [validation] = await Promise.all([
+        page.waitForResponse('**/api/v2/research-recipes:validate'),
+        activate(validate).then(() => expect(filter).not.toBeFocused({timeout: 1000})),
+      ]);
+      expect(validation.status()).toBe(200);
+      expect(await validation.json()).toMatchObject({valid: true});
+      await expect(estimate).toBeEnabled();
+      const estimateResponse = page.waitForResponse('**/api/v2/research-recipes:estimate');
+      await activate(estimate);
+      expect((await estimateResponse).status()).toBe(200);
+      expect(submissions).toEqual([recipe, recipe]);
+      await expect(filter).toHaveValue('STATE-12');
+      await expect(filter).toHaveAttribute('aria-invalid', 'true');
+      await expect(filter).toHaveAccessibleDescription(/أكمل معرّف الحالة بهذا الشكل STATE-0123456789ABCDEF0123/);
+      await filter.scrollIntoViewIfNeeded();
+      const width = page.viewportSize()!.width;
+      expect(await page.locator('html').evaluate((element) => element.scrollWidth)).toBeLessThanOrEqual(width);
+      await page.screenshot({path: testInfo.outputPath('partial-exact-state-filter.png')});
+
+      const trick = page.locator('#research-play-trick-index');
+      await trick.fill('1.5');
+      expect(await trick.evaluate((element: HTMLInputElement) => element.validity.stepMismatch)).toBe(true);
+      await expect(estimate).toBeDisabled();
+      await activate(validate);
+      await expect(trick).toBeFocused();
+      expect(submissions).toHaveLength(2);
+
+      const completeQuery = page.waitForResponse(queryWithExactStateId);
+      await filter.fill(exactStateId.toLowerCase());
+      expect((await completeQuery).status()).toBe(200);
+      await expect(filter).toHaveValue(exactStateId);
+      await expect(filter).not.toHaveAttribute('aria-invalid', 'true');
+    });
+
     test('the advanced JSON editor in settings', async ({page}) => {
       await routeDraftChallengeProfile(page, 'CPR-ACCESSIBLE-JSON-EDITOR');
       await page.goto('/foundry?section=settings');
