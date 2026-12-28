@@ -1188,6 +1188,7 @@ def main():
     parser.add_argument("--slot-authority", type=Path)
     parser.add_argument("--day-index", default=0, nargs="?")
     action = parser.add_mutually_exclusive_group()
+    action.add_argument("--accept-prepared", action="store_true")
     action.add_argument("--prepare-slot", metavar="SLOT_UTC")
     action.add_argument("--reconcile-slot", metavar="SLOT_UTC")
     args, args_extras = parser.parse_known_args()
