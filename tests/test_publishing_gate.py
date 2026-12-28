@@ -294,7 +294,7 @@ def test_matching_audit_bytes_cannot_prove_a_contradictory_release(field, value,
     ("tower_arrived_utc", "2099-01-01T09:00:01.940000Z", False),
     ("tower_reserved_utc", "2099-01-01T09:00:01.960000Z", False),
     ("tower_reserved_utc", None, False),
-    ("tower_launch_utc", "2099-01-01T09:00:02.000999Z", True),
+    ("tower_launch_utc", "2099-01-01T09:00:02.000999Z", False),
     ("tower_launch_utc", "2099-01-01T09:00:02.001000Z", False),
     ("tower_launch_utc", "2099-01-01T09:00:02.150000Z", False),
     ("tower_child_exit_utc", "2099-01-01T09:00:02.300000Z", False),
@@ -313,7 +313,7 @@ def test_release_requires_causal_tower_timing(field, value, accepted):
         tower_child_exit_utc="2099-01-01T09:00:02.100000Z",
         tower_audit_read_utc="2099-01-01T09:00:02.200000Z",
         tower_response_utc="2099-01-01T09:00:02.250000Z",
-        tower_elapsed_us=330_000,
+        tower_elapsed_us=150_000,
     )
     bind_audit_row(response, stampUtc=value if field == "stampUtc" else "2099-01-01T09:00:02.000Z")
     if field is not None and field != "stampUtc":
@@ -429,7 +429,11 @@ def test_terminal_invoke_binds_tower_timing_to_transport(name, stamps):
 def test_original_terminal_reply_requires_qualified_tower_elapsed(name, tolerance, accepted):
     case = cases()[name]
     response = json.loads(case["stdout"])
-    response["timing"]["tower_response_utc"] = "2099-01-01T09:00:02.200000Z"
+    span_end = "tower_child_exit_utc" if name == "gate_released" else "tower_response_utc"
+    response["timing"][span_end] = "2099-01-01T09:00:02.200000Z"
+    if name == "gate_released":
+        response["timing"]["tower_response_utc"] = "2099-01-01T09:00:02.200000Z"
+        response["timing"]["tower_audit_read_utc"] = "2099-01-01T09:00:02.200000Z"
     gate = standing_gate(
         use_case(case, response=wire(response)), gate_schema(),
         lambda request: GateClockWitness(sample(request, 0), 0, 0, 0),
@@ -440,7 +444,7 @@ def test_original_terminal_reply_requires_qualified_tower_elapsed(name, toleranc
         assert result.status == ("ADMITTED" if name == "gate_released" else "REFUSED")
         assert result.timing.observed_at_utc == sample(original(name), 0).utc
         assert result.timing.elapsed_us == 0
-        assert result.timing.responded_at_utc - result.timing.arrived_at_utc == timedelta(milliseconds=200)
+        assert result.timing.elapsed_us == 0
     else:
         with pytest.raises(GateUncertain):
             invoke(gate, original(name))

@@ -106,16 +106,24 @@ class GateChildTiming(GateTiming):
     audit_read_at_utc: datetime
 
 
-def _verify_original_timing(timing: dict, tolerance_seconds: float) -> GateTiming:
+def _verify_original_timing(
+    timing: dict, tolerance_seconds: float, *, child_span: bool = False, allow_outside_window: bool = False,
+) -> GateTiming:
     observed, arrival, response = (
         observed_time(timing[key])
         for key in ("studio_observed_at_utc", "tower_arrived_utc", "tower_response_utc")
     )
     elapsed = timing.get("tower_elapsed_us")
+    span_start, span_end = arrival, response
+    if child_span:
+        span_start, span_end = (
+            observed_time(timing[key]) for key in ("tower_launch_utc", "tower_child_exit_utc")
+        )
     if (
-        not observed <= arrival <= response <= observed + _GATE_OBSERVATION_LIMIT
+        (not allow_outside_window and not observed <= arrival <= response <= observed + _GATE_OBSERVATION_LIMIT)
+        or (allow_outside_window and arrival > response)
         or type(elapsed) is not int or not 0 <= elapsed <= _GATE_OBSERVATION_LIMIT // timedelta(microseconds=1)
-        or abs((response - arrival).total_seconds() - elapsed / 1_000_000) > tolerance_seconds
+        or abs((span_end - span_start).total_seconds() - elapsed / 1_000_000) > tolerance_seconds
     ):
         raise ValueError("standing gate original observation or Tower elapsed time is outside its qualified window")
     return GateTiming(observed, arrival, response, elapsed)
@@ -426,6 +434,13 @@ class CommandStandingGate:
             received = clock()
             if received.monotonic < sending.monotonic or witness.remaining(request, received) < timedelta(0):
                 raise ValueError("standing gate response deadline exceeded")
+            transport_wall = received.utc - sending.utc
+            transport_monotonic = received.monotonic - sending.monotonic
+            if (
+                min(transport_wall, transport_monotonic) < timedelta(0)
+                or abs(transport_wall - transport_monotonic) > timedelta(microseconds=witness.local_step_limit_us)
+            ):
+                raise ValueError("standing gate PC transport monotonic interval is unverified")
             witness.verify_exchange(result.tower_arrived_utc, result.tower_response_utc, sending, received)
             if result.status == "ADMITTED":
                 audit = _decode_command_line(result.audit_bytes)
@@ -515,8 +530,16 @@ class CommandStandingGate:
             if status == "ADMITTED" and not released:
                 raise ValueError("gate command did not prove original admission")
             child_timing = None
+            prechild_refusal = (
+                exit_status is None and decision is None and audit_receipt is None and response_utc is not None
+                and _prechild_refusal_reason(hold_reason)
+                and _prechild_refusal_timing(timing, require_reservation=status == "EVIDENCE_ONLY")
+            )
             original_timing = (
-                _verify_original_timing(timing, self.clock_tolerance_seconds)
+                _verify_original_timing(
+                    timing, self.clock_tolerance_seconds, child_span=released,
+                    allow_outside_window=prechild_refusal and hold_reason == "GATE_OBSERVATION_OUTSIDE_WINDOW",
+                )
                 if status in ("ADMITTED", "REFUSED", "EVIDENCE_ONLY") else None
             )
             if raw is not None:
@@ -527,12 +550,11 @@ class CommandStandingGate:
                     raise ValueError("standing gate audit stamp missing")
                 if observed_time(decision["auditRow"]["studioObservedAtUtc"]) != original_timing.observed_at_utc:
                     raise ValueError("standing gate audit observation mismatch")
+                stamp_time, _ = _audit_stamp(stamp)
+                slot = parse_utc(decision["auditRow"]["slotUtc"])
+                if not slot <= stamp_time < slot + _SLOT_WINDOW:
+                    raise ValueError("standing gate historical audit outside its sealed slot")
                 child_timing = _verify_child_sequence(timing, original_timing, stamp)
-            prechild_refusal = (
-                exit_status is None and decision is None and audit_receipt is None and response_utc is not None
-                and _prechild_refusal_reason(hold_reason)
-                and _prechild_refusal_timing(timing, require_reservation=status == "EVIDENCE_ONLY")
-            )
             child_refusal = (
                 exit_status == 1 and decision is not None and decision["decision"] == "NEVER_POST"
                 and audit_receipt is not None and audit_receipt["pending_count"] == audit_receipt["record_count"] == 0
