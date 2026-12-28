@@ -1689,7 +1689,8 @@ describe('OR-Tools Scenario Studio capability integration', () => {
     expect(audit).toContain('qualityAudit.optimalDecisionCount');
     expect(audit).toContain("!isScenarioV4 && <Stat label={t('workflow.research_column_score')}");
     expect(audit).toContain("!isScenarioV4 && <Stat label={t('workflow.research_column_confidence')}");
-    expect(main).toContain("item.classification==='scenario_v4'?'':` · ${number.format(Math.round(item.score))}`");
+    expect(main).toContain("item.truthLabel ? truthLabel[item.truthLabel] || item.truthLabel : ''");
+    expect(main).toContain("item.classification !== 'scenario_v4' && Number.isFinite(item.score) ? number.format(Math.round(item.score)) : ''");
     expect(main).toContain("item.qualificationStatus === 'qualified' && !item.publicationEligible");
     expect(main).toContain("{unifiedLaffaQualificationLabel(item)}");
     expect(audit).toContain("prepared.qualificationStatus === 'qualified' && !prepared.publicationEligible ? t('workflow.research_status_qualified')");

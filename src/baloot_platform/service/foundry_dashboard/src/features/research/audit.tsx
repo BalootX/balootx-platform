@@ -957,7 +957,7 @@ export function ResearchDecisionAudit({
       const perspectiveRow = perspectiveRows.find((row) => String(row.decisionId) === String(item.decisionId));
       const perspectivePrompt = String(perspectiveRow?.promptContract || '');
       const decisionConfidence = actorView ? item.confidence : perspectiveRow?.confidence;
-      const decisionTruth = String(actorView ? item.truthLabel : perspectiveRow?.truthLabel || '');
+      const decisionTruth = String((actorView ? item.truthLabel : perspectiveRow?.truthLabel) ?? '');
       return <details key={String(item.decisionId)}><summary><span>{number.format(Number(item.ordinal))}</span><b>{seatLabel[String(item.actingSeat)] || String(item.actingSeat)}</b><i>{decisionLabel[String(item.decisionKind)] || t('workflow.m_b587409de388')}</i>{!isNativeV3 && <em>{truthLabel[decisionTruth] || decisionTruth}</em>}</summary><div className="decision-audit-grid">
         <div><span>{t('workflow.research_actual_action')}</span><b dir="ltr">{actionLabel(item.actualAction as JsonObject)}</b></div>{actorView && <div><span>{t('workflow.research_recommended_action')}</span><b dir="ltr">{actionLabel(item.recommendedAction as JsonObject)}</b></div>}
         {!isNativeV3 && <div><span>{t('workflow.research_decision_confidence')}</span><b>{percent(decisionConfidence)}</b></div>}{!isNativeV3 && <div><span>{t('workflow.research_decision_truth')}</span><b>{truthLabel[decisionTruth] || decisionTruth}</b><small>{item.forced ? t('workflow.research_forced_play') : t('workflow.research_not_forced_play')}</small></div>}
