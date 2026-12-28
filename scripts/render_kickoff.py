@@ -16,7 +16,6 @@ import shutil
 from stat import S_IMODE, S_ISDIR, S_ISREG
 import subprocess
 import sys
-import tarfile
 from tempfile import TemporaryDirectory
 import tomllib
 import traceback
@@ -118,6 +117,25 @@ def git(checkout: Path, *args: str, timeout: int, outside_repository: bool = Fal
         raise ValueError(f"cannot verify render source with git {args[0]}") from exc
 
 
+def git_bytes(checkout: Path, *args: str, timeout: int) -> bytes:
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0",
+    )
+    try:
+        return subprocess.run(
+            ["git", "--no-replace-objects", "-c", "core.fsmonitor=false", *args],
+            cwd=checkout,
+            env=env,
+            check=True,
+            capture_output=True,
+            timeout=timeout,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"cannot read source blob with git {args[0]}") from exc
+
+
 def project_nightly_checkout(source_head: str, manifest: Path, checkout: Path, destination: Path) -> str:
     """Export the retained blobs and modes of a pinned commit, independent of the index and working tree."""
     if not SOURCE_SHA.fullmatch(source_head):
@@ -150,21 +168,15 @@ def project_nightly_checkout(source_head: str, manifest: Path, checkout: Path, d
             files[name] = [mode, blob]
 
     destination.mkdir()
-    with TemporaryDirectory() as temporary:
-        archive = Path(temporary) / "source.tar"
-        git(checkout, "archive", "--format=tar", "--output", str(archive), head,
-            timeout=policy["gitTimeoutSeconds"]["local"])
-        with tarfile.open(archive, mode="r:") as members:
-            for member in members:
-                if member.name not in files:
-                    continue
-                if not member.isfile():
-                    raise ValueError(f"projected source inventory has a nonregular file: {member.name}")
-                target = destination / member.name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with members.extractfile(member) as source, target.open("xb") as output:
-                    shutil.copyfileobj(source, output)
-                target.chmod(int(files[member.name][0][-3:], 8))
+    for name, (mode, _) in files.items():
+        # Read the object directly so committed .gitattributes filters cannot
+        # rewrite bytes while constructing the projection.
+        payload = git_bytes(checkout, "cat-file", "blob", f"{head}:{name}",
+                            timeout=policy["gitTimeoutSeconds"]["local"])
+        target = destination / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+        target.chmod(int(mode[-3:], 8))
 
     payload = json.dumps({"sourceHead": head, "sourceTree": tree, "files": files}, sort_keys=True).encode("utf-8")
     manifest_sha256 = sha256(payload).hexdigest()
