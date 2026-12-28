@@ -165,14 +165,13 @@ def scoped_plan(paths: set[str]) -> dict | None:
     changed_tests = set()
     tests = set()
     for path in paths:
-        if path in {"AGENTS.md", "DELIVERY.md", "DESIGN.md", "README.md", "SECURITY.md"}:
+        if path in {"AGENTS.md", "DELIVERY.md", "README.md", "SECURITY.md"}:
             continue
         elif path == "THIRD-PARTY-NOTICES" and third_party_is_paired:
             continue
         elif path.startswith("docs/") and path.endswith(".md"):
             documents.add(path)
         elif path in DEPENDENCY_INPUTS:
-            dependency = path in PYTHON_DEPENDENCY_INPUTS
             if path in FOUNDRY_DEPENDENCY_INPUTS:
                 foundry = True
                 video_worker = True

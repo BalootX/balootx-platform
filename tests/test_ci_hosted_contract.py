@@ -131,6 +131,13 @@ def test_hosted_ci_contract(root):
         for step in job["steps"]:
             if "uses" in step:
                 assert re.fullmatch(r"[0-9a-f]{40}", step["uses"].rsplit("@", 1)[-1])
+                if step["uses"].startswith("actions/setup-python@"):
+                    assert "cache" not in step.get("with", {})
+                    assert "cache-dependency-path" not in step.get("with", {})
+                if step["uses"].startswith("actions/setup-node@"):
+                    assert step.get("with", {}).get("package-manager-cache") is False
+                    assert "cache" not in step.get("with", {})
+                    assert "cache-dependency-path" not in step.get("with", {})
                 if step["uses"].startswith("actions/checkout@"):
                     assert step["with"]["persist-credentials"] is False
                     assert not {"ref", "repository"} & step["with"].keys(), name
@@ -2297,9 +2304,14 @@ def test_python_dependency_manifests_restore_the_full_profile(monkeypatch, path)
 
 
 def test_full_ci_label_restores_the_complete_profile(monkeypatch):
-    monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {"docs/CI_SCOPE_UNREFERENCED_DOC.md"})
+    monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {f"docs/{__name__}.md"})
     assert not ci_scope.current_plan("pull_request")["full"]
     assert ci_scope.current_plan("pull_request", labels="kind:ci,full-ci") == ci_scope.current_plan()
+
+
+def test_design_documentation_selects_the_full_profile(monkeypatch):
+    monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {"DESIGN.md"})
+    assert ci_scope.current_plan("pull_request")["full"]
 
 
 @pytest.mark.parametrize(("path", "consumer", "reference"), [
