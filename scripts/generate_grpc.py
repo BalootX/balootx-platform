@@ -9,6 +9,8 @@ import tomllib
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+from packaging.specifiers import SpecifierSet
+
 ROOT = Path(__file__).resolve().parents[1]
 PROTO = ROOT / "proto/baloot/v2/platform.proto"
 OUT = ROOT / "src/baloot_platform/generated"
@@ -17,13 +19,13 @@ OUT = ROOT / "src/baloot_platform/generated"
 def protoc_command() -> list[str]:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     extra = project["optional-dependencies"]["grpc-dev"]
-    pin, = (requirement for requirement in extra if requirement.startswith("grpcio-tools=="))
-    expected = pin.removeprefix("grpcio-tools==")
+    pin, = (requirement for requirement in extra if requirement.startswith("grpcio-tools"))
+    expected = SpecifierSet(pin.removeprefix("grpcio-tools"))
     try:
         installed = version("grpcio-tools")
     except PackageNotFoundError:
         installed = None
-    if installed != expected:
+    if installed is None or installed not in expected:
         raise RuntimeError(f"Install {pin} with the project's grpc-dev extra.")
     return [sys.executable, "-m", "grpc_tools.protoc"]
 

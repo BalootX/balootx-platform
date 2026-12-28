@@ -119,7 +119,7 @@ def test_hosted_ci_contract(root):
     assert triggers["merge_group"] == {"types": ["checks_requested"], "branches": ["main"]}
     assert "pull_request_target" not in triggers
     assert not {"paths", "paths-ignore"} & triggers["pull_request"].keys()
-    assert triggers["pull_request"]["types"] == ["opened", "synchronize", "reopened"]
+    assert triggers["pull_request"]["types"] == ["opened", "synchronize", "reopened", "labeled"]
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
     main_push = "github.event_name == 'push' && github.ref == 'refs/heads/main' && "
@@ -147,15 +147,17 @@ def test_hosted_ci_contract(root):
     )
     assert jobs["plan"]["steps"][0]["with"]["fetch-depth"] == 2
     plan_env = jobs["plan"]["steps"][-1]["env"]
-    assert set(plan_env) == {"PR_BASE", "PR_HEAD", "PR_HOSTED_SLOT_COUNT"}
+    assert set(plan_env) == {"PR_BASE", "PR_HEAD", "PR_LABELS", "PR_HOSTED_SLOT_COUNT"}
     assert plan_env["PR_BASE"] == "${{ github.event.pull_request.base.sha }}"
     assert plan_env["PR_HEAD"] == "${{ github.event.pull_request.head.sha }}"
+    assert plan_env["PR_LABELS"] == "${{ join(github.event.pull_request.labels.*.name, ',') }}"
     assert jobs["dependency-review"]["if"] == "github.event_name == 'pull_request'"
     smoke = jobs["python-version-smoke"]
     assert smoke["needs"] == "plan"
     assert smoke["if"] == (
         "github.event_name == 'pull_request' && "
-        "(needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]')"
+        "(needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]' || "
+        "needs.plan.outputs.dependencies == 'true')"
     )
     assert smoke["steps"][1]["with"]["python-version"] == "3.12"
     assert "python -m pytest" in smoke["steps"][-1]["run"]
@@ -2253,7 +2255,11 @@ def test_unknown_shared_and_ci_paths_force_the_full_profile(monkeypatch, path):
 ])
 def test_docker_constraint_inputs_select_the_resolver(monkeypatch, path):
     monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {path})
-    assert ci_scope.current_plan("pull_request") == ci_scope.current_plan()
+    plan = ci_scope.current_plan("pull_request")
+    if path in {"pyproject.toml", "requirements-docker.txt"}:
+        assert not plan["full"] and plan["dependencies"] and plan["docker_constraints"]
+    else:
+        assert plan == ci_scope.current_plan()
 
 
 def test_plan_falls_back_for_documentation_anchor(root, monkeypatch):
@@ -2269,6 +2275,25 @@ def test_plan_falls_back_for_cross_test_path(root, monkeypatch):
     assert match
     monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {match[1].decode()})
     assert ci_scope.current_plan("pull_request") == ci_scope.current_plan() | {"docker_constraints": False}
+
+
+@pytest.mark.parametrize(("path", "expected"), [
+    ("pyproject.toml", {"dependencies", "docker_constraints"}),
+    ("requirements-docker.txt", {"dependencies", "docker_constraints"}),
+    ("src/baloot_platform/service/foundry_dashboard/package-lock.json", {"dependencies", "foundry"}),
+    ("src/baloot_platform/video/remotion/package-lock.json", {"dependencies", "remotion", "video_worker"}),
+])
+def test_dependency_manifests_use_scoped_smoke_and_owner_checks(monkeypatch, path, expected):
+    monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {path})
+    plan = ci_scope.current_plan("pull_request")
+    assert not plan["full"]
+    assert {key for key, value in plan.items() if value is True} >= expected
+    assert plan["tests"] == []
+
+
+def test_full_ci_label_restores_the_complete_profile(monkeypatch):
+    monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {"README.md"})
+    assert ci_scope.current_plan("pull_request", labels="kind:ci,full-ci") == ci_scope.current_plan()
 
 
 @pytest.mark.parametrize(("path", "consumer", "reference"), [

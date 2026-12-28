@@ -22,7 +22,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, labeled]
   merge_group:
     types: [checks_requested]
     branches: [main]
@@ -60,6 +60,7 @@ jobs:
       remotion: ${{ steps.plan.outputs.remotion }}
       video_worker: ${{ steps.plan.outputs.video_worker }}
       docker_constraints: ${{ steps.plan.outputs.docker_constraints }}
+      dependencies: ${{ steps.plan.outputs.dependencies }}
       tests: ${{ steps.plan.outputs.tests }}
       hosted-group-prefix: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}
       hosted-job-slots: ${{ steps.plan.outputs.hosted-job-slots }}
@@ -72,6 +73,7 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           # Standing PR budget is 5. Restore it when pending PR jobs stay under 20 for 2 h or by 2026-12-11T10:00Z.
           # Restore it immediately if the release-cut CI queues.
           PR_HOSTED_SLOT_COUNT: '10'
@@ -99,6 +101,7 @@ jobs:
       - run: |
           ruff check --select E9,F63,F7,F82 src scripts sdk/python tests ci/tier3.py
           python -m compileall -q src scripts sdk/python
+          python -P scripts/generate_supply_chain.py --notices --check
           python -m pytest -q tests/test_ci_hosted_contract.py tests/test_repository_structure.py tests/test_media_render_artifact.py \
             tests/test_package_resources.py::test_generated_package_resources_match_authoritative_files
       - name: Resolve scheduled provider job names
@@ -126,9 +129,7 @@ jobs:
 
   python-version-smoke:
     needs: plan
-    if: >-
-      github.event_name == 'pull_request' &&
-      (needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]')
+    if: github.event_name == 'pull_request' && (needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]' || needs.plan.outputs.dependencies == 'true')
     runs-on: ubuntu-24.04
     concurrency:
       group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['python-version-smoke'] }}
