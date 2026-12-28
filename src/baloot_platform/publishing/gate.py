@@ -107,23 +107,18 @@ class GateChildTiming(GateTiming):
 
 
 def _verify_original_timing(
-    timing: dict, tolerance_seconds: float, *, child_span: bool = False, allow_outside_window: bool = False,
+    timing: dict, tolerance_seconds: float, *, allow_outside_window: bool = False,
 ) -> GateTiming:
     observed, arrival, response = (
         observed_time(timing[key])
         for key in ("studio_observed_at_utc", "tower_arrived_utc", "tower_response_utc")
     )
     elapsed = timing.get("tower_elapsed_us")
-    span_start, span_end = arrival, response
-    if child_span:
-        span_start, span_end = (
-            observed_time(timing[key]) for key in ("tower_launch_utc", "tower_child_exit_utc")
-        )
     if (
         (not allow_outside_window and not observed <= arrival <= response <= observed + _GATE_OBSERVATION_LIMIT)
         or (allow_outside_window and arrival > response)
         or type(elapsed) is not int or not 0 <= elapsed <= _GATE_OBSERVATION_LIMIT // timedelta(microseconds=1)
-        or abs((span_end - span_start).total_seconds() - elapsed / 1_000_000) > tolerance_seconds
+        or abs((response - arrival).total_seconds() - elapsed / 1_000_000) > tolerance_seconds
     ):
         raise ValueError("standing gate original observation or Tower elapsed time is outside its qualified window")
     return GateTiming(observed, arrival, response, elapsed)
@@ -441,6 +436,10 @@ class CommandStandingGate:
                 or abs(transport_wall - transport_monotonic) > timedelta(microseconds=witness.local_step_limit_us)
             ):
                 raise ValueError("standing gate PC transport monotonic interval is unverified")
+            if result.timing is None or timedelta(microseconds=result.timing.elapsed_us) > (
+                transport_monotonic + timedelta(microseconds=witness.local_step_limit_us)
+            ):
+                raise ValueError("standing gate Tower elapsed time exceeds qualified PC transport")
             witness.verify_exchange(result.tower_arrived_utc, result.tower_response_utc, sending, received)
             if result.status == "ADMITTED":
                 audit = _decode_command_line(result.audit_bytes)
@@ -537,7 +536,7 @@ class CommandStandingGate:
             )
             original_timing = (
                 _verify_original_timing(
-                    timing, self.clock_tolerance_seconds, child_span=released,
+                    timing, self.clock_tolerance_seconds,
                     allow_outside_window=prechild_refusal and hold_reason == "GATE_OBSERVATION_OUTSIDE_WINDOW",
                 )
                 if status in ("ADMITTED", "REFUSED", "EVIDENCE_ONLY") else None

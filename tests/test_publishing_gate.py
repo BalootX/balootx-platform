@@ -294,7 +294,7 @@ def test_matching_audit_bytes_cannot_prove_a_contradictory_release(field, value,
     ("tower_arrived_utc", "2099-01-01T09:00:01.940000Z", False),
     ("tower_reserved_utc", "2099-01-01T09:00:01.960000Z", False),
     ("tower_reserved_utc", None, False),
-    ("tower_launch_utc", "2099-01-01T09:00:02.000999Z", False),
+    ("tower_launch_utc", "2099-01-01T09:00:02.000999Z", True),
     ("tower_launch_utc", "2099-01-01T09:00:02.001000Z", False),
     ("tower_launch_utc", "2099-01-01T09:00:02.150000Z", False),
     ("tower_child_exit_utc", "2099-01-01T09:00:02.300000Z", False),
@@ -313,7 +313,7 @@ def test_release_requires_causal_tower_timing(field, value, accepted):
         tower_child_exit_utc="2099-01-01T09:00:02.100000Z",
         tower_audit_read_utc="2099-01-01T09:00:02.200000Z",
         tower_response_utc="2099-01-01T09:00:02.250000Z",
-        tower_elapsed_us=150_000,
+        tower_elapsed_us=330_000,
     )
     bind_audit_row(response, stampUtc=value if field == "stampUtc" else "2099-01-01T09:00:02.000Z")
     if field is not None and field != "stampUtc":
@@ -390,6 +390,34 @@ def test_original_invoke_requires_qualified_wall_monotonic_and_tower_bounds(wall
             gate._invoke_reserved(request, clock=lambda: next(samples), reservation_verified=lambda: True)
 
 
+@pytest.mark.parametrize("name", ["gate_released", "gate_hold"], ids=["admitted", "child-refused"])
+def test_invoke_rejects_tower_elapsed_longer_than_pc_transport(monkeypatch, name):
+    request = original(name)
+    case = cases()[name]
+    gate = standing_gate(
+        use_case(case), gate_schema(), lambda _: GateClockWitness(sample(request, 0), 0, 0, 0),
+    )
+    original_exchange = gate._exchange
+
+    def exchange(_self, *args):
+        result = original_exchange(*args)
+        return replace(result, timing=replace(result.timing, elapsed_us=500_000))
+
+    monkeypatch.setattr(CommandStandingGate, "_exchange", exchange)
+    with pytest.raises(GateUncertain):
+        invoke(gate, request, sending=1_800_000, received=1_900_000)
+
+
+def test_historical_release_readback_rejects_stamp_outside_slot():
+    case = cases()["gate_completed_readback"]
+    response = json.loads(case["stdout"])
+    bind_audit_row(response, stampUtc="2099-01-01T09:01:00.000000Z")
+    key = json.loads(case["stdin"])
+    gate = standing_gate(use_case(case, response=wire(response)), gate_schema(), lambda _: None)
+    with pytest.raises(GateUncertain):
+        gate.gate_readback(key["intent_id"], key["invocation_sha256"])
+
+
 @pytest.mark.parametrize(("name", "stamps"), [
     pytest.param("gate_released", {
         "tower_arrived_utc": "2099-01-01T09:00:00.800000Z",
@@ -444,7 +472,7 @@ def test_original_terminal_reply_requires_qualified_tower_elapsed(name, toleranc
         assert result.status == ("ADMITTED" if name == "gate_released" else "REFUSED")
         assert result.timing.observed_at_utc == sample(original(name), 0).utc
         assert result.timing.elapsed_us == 0
-        assert result.timing.elapsed_us == 0
+        assert result.timing.responded_at_utc - result.timing.arrived_at_utc == timedelta(milliseconds=200)
     else:
         with pytest.raises(GateUncertain):
             invoke(gate, original(name))
