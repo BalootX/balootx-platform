@@ -2,7 +2,7 @@ import {useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useStat
 
 import type {JsonObject, JsonValue} from '../../shared/json';
 import {hasFoundryCopy, number, t, tCatalog} from '../../shared/localization';
-import {researchRunStatusLabel, scenarioStatusLabel} from '../../shared/presentation';
+import {researchRunStatusLabel, scenarioStatusLabel, type DrawerFocusFallback} from '../../shared/presentation';
 import {researchRunDisplayStatus} from './model';
 import type {ConfigBundle, ConfigProfile} from '../configuration/model';
 import {
@@ -125,7 +125,7 @@ type ScenarioStudioProps = {
   setBusy: (value: boolean) => void;
   setMessage: (value: string) => void;
   refresh: () => Promise<void>;
-  onOpenRun: (item: ResearchRun) => void;
+  onOpenRun: (item: ResearchRun, focusFallback?: DrawerFocusFallback) => void;
   onOpenResult: (item: ResearchResult, queryStillActive: () => boolean) => void;
   runs: ResearchRun[];
 };
@@ -2296,16 +2296,10 @@ export function ScenarioStudio({
   const [activeRunCode, setActiveRunCode] = useState('');
   const renderBatch = renderBatches.get(activeRunCode);
   const visibleRunCode = useRef('');
-  useLayoutEffect(() => {
-    visibleRunCode.current = activeRunCode;
-    return () => { visibleRunCode.current = ''; };
-  }, [activeRunCode]);
-  const rememberRenderBatch = useCallback((runCode: string, job: RenderJob) => {
-    setRenderBatches((current) => new Map(current).set(runCode, job));
-  }, []);
-  const setRunRenderMessage = useCallback((runCode: string, message: string) => {
-    if (visibleRunCode.current === runCode) setMessage(message);
-  }, [setMessage]);
+  useLayoutEffect(() => { visibleRunCode.current = activeRunCode; return () => { visibleRunCode.current = ''; }; }, [activeRunCode]);
+  const rememberRenderBatch = useCallback((runCode: string, job: RenderJob) => { setRenderBatches((current) => new Map(current).set(runCode, job)); }, []);
+  const setRunRenderMessage = useCallback((runCode: string, message: string) => { if (visibleRunCode.current === runCode) setMessage(message); }, [setMessage]);
+  const runSelector = useRef<HTMLSelectElement>(null);
   const initialRunSelected = useRef(false);
   const [resultFilters, setResultFilters] = useState<ResearchV4ResultFilters>({});
   const [lessonTagFilters, setLessonTagFilters] = useState<ResearchLessonTagQuery>({});
@@ -3214,6 +3208,8 @@ export function ScenarioStudio({
     }
   };
   const activeRun = runs.find((run)=>run.runCode===activeRunCode);
+  const visibleRuns = runs.slice(0, 8);
+  const olderSelectedRun = activeRun && !visibleRuns.includes(activeRun) ? activeRun : undefined;
   const activeRunStatus = activeRun?.status ?? '';
   const activeRunProgress = jsonObject(activeRun?.campaignAccounting ?? activeRun?.campaignProgress);
   const currentSolverCounters = jsonObject(activeRunProgress.currentSolverCounters);
@@ -3873,7 +3869,10 @@ export function ScenarioStudio({
         </div>
       </header>
       <div className="scenario-grid">
-        <label className="field-label"><span>{t('workflow.research_scenario_facet_run')}</span><select ref={resultRunFilter} value={activeRunCode} onChange={(event)=>setActiveRunCode(event.target.value)}><option value="">{t('workflow.research_scenario_facet_all')}</option>{runs.map((run)=><option value={run.runCode} key={run.runCode}>{run.runCode}</option>)}</select></label>
+        <div className="scenario-run-filter">
+          <label className="field-label"><span>{t('workflow.research_scenario_facet_run')}</span><select ref={resultRunFilter} value={activeRunCode} onChange={(event)=>setActiveRunCode(event.target.value)}><option value="">{t('workflow.research_scenario_facet_all')}</option>{runs.map((run)=><option value={run.runCode} key={run.runCode}>{run.runCode}</option>)}</select></label>
+          {olderSelectedRun && <button type="button" className="secondary" aria-haspopup="dialog" onClick={(event)=>onOpenRun(olderSelectedRun, {opener:event.currentTarget,getTarget:()=>resultRunFilter.current})}>{t('workflow.research_run_details')}</button>}
+        </div>
         <label className="field-label"><span>{t('workflow.research_scenario_group_by')}</span><select value={resultGroupBy} onChange={(event)=>setResultGroupBy(event.target.value as ResearchV4ResultFacetName|'')}><option value="">{t('workflow.research_group_none')}</option>{groupFields.map((field)=><option value={resultFacetParameters[field]} key={field}>{facetLabels[field]}</option>)}</select></label>
         {facetFields.map((field)=><label className="field-label" key={field}><span>{facetLabels[field]}</span>{field==='exactStateId'?<input dir="ltr" pattern="STATE-[A-F0-9]{20}" maxLength={26} value={resultFilters.exactStateId??''} onChange={(event)=>setResultFilters((current)=>({...current,exactStateId:event.target.value.toUpperCase()||undefined}))}/>:<select value={resultFilters[field]??''} onChange={(event)=>setResultFilters((current)=>({...current,[field]:event.target.value||undefined}))}><option value="">{t('workflow.research_scenario_facet_all')}</option>{facetOptions[field].map((value)=><option value={value} key={value}>{resultFacetValueLabel(authoringCatalog,value)}</option>)}</select>}</label>)}
       </div>
