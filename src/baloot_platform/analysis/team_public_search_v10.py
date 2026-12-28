@@ -96,6 +96,7 @@ def analyze_team_public_hybrid(
                     working,
                     card,
                     verify_identity=False,
+                    validate=False,
                 )
                 try:
                     result = exact_team_value(

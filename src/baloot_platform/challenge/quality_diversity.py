@@ -42,27 +42,42 @@ class QualityDiversityProfileV1:
 
     @classmethod
     def build(cls, value: Mapping[str, Any]) -> "QualityDiversityProfileV1":
+        if not isinstance(value, Mapping):
+            raise ValueError("quality-diversity profile must be a mapping")
         allowed = {
             "schemaVersion", "cellDimensions", "topKPerCell",
             "rejectedAuditModulus",
             "minimumDimensionCounts",
         }
+        required = {"schemaVersion", "cellDimensions", "topKPerCell", "rejectedAuditModulus"}
+        missing = required - set(value)
+        if missing:
+            raise ValueError(
+                f"quality-diversity profile is missing keys: {sorted(missing)}"
+            )
         unknown = set(value) - allowed
         if unknown:
             raise ValueError(f"unknown quality-diversity profile keys: {sorted(unknown)}")
-        if int(value.get("schemaVersion", 0)) != 1:
+        if type(value["schemaVersion"]) is not int or value["schemaVersion"] != 1:
             raise ValueError("unsupported quality-diversity profile schema")
-        dimensions = tuple(str(item) for item in value.get("cellDimensions") or ())
+        raw_dimensions = value["cellDimensions"]
+        if not isinstance(raw_dimensions, (list, tuple)):
+            raise ValueError("quality-diversity cell dimensions must be a sequence")
+        if any(type(item) is not str or not item for item in raw_dimensions):
+            raise ValueError("quality-diversity cell dimensions must be non-empty strings")
+        dimensions = tuple(raw_dimensions)
         if not dimensions or len(set(dimensions)) != len(dimensions):
             raise ValueError("quality-diversity cell dimensions must be unique and non-empty")
         unsupported = set(dimensions) - _CELL_DIMENSIONS
         if unsupported:
             raise ValueError(f"unsupported quality-diversity dimensions: {sorted(unsupported)}")
-        top_k = int(value.get("topKPerCell", 0))
-        modulus = int(value.get("rejectedAuditModulus", 0))
+        top_k = value["topKPerCell"]
+        modulus = value["rejectedAuditModulus"]
+        if type(top_k) is not int or type(modulus) is not int:
+            raise ValueError("quality-diversity bounds must be integers")
         if not 1 <= top_k <= 1_000 or not 1 <= modulus <= 1_000_000:
             raise ValueError("quality-diversity bounds exceed governed limits")
-        raw_quotas = value.get("minimumDimensionCounts") or {}
+        raw_quotas = value.get("minimumDimensionCounts", {})
         if not isinstance(raw_quotas, Mapping):
             raise ValueError("minimumDimensionCounts must be a mapping")
         quotas: list[tuple[str, str, int]] = []
@@ -70,11 +85,12 @@ class QualityDiversityProfileV1:
             dimension = str(dimension)
             if dimension not in _CELL_DIMENSIONS or not isinstance(values, Mapping):
                 raise ValueError(f"unsupported minimum dimension quota: {dimension}")
-            for value, count in values.items():
-                count = int(count)
-                if count < 0:
+            for dimension_value, count in values.items():
+                if type(dimension_value) is not str or not dimension_value:
+                    raise ValueError("minimum dimension quota values must be non-empty strings")
+                if type(count) is not int or count < 0:
                     raise ValueError("minimum dimension quotas cannot be negative")
-                quotas.append((dimension, str(value), count))
+                quotas.append((dimension, dimension_value, count))
         quotas.sort()
         core = {
             "schemaVersion": 1,

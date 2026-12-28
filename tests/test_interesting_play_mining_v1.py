@@ -1,13 +1,22 @@
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
+import yaml
+from jsonschema import Draft202012Validator, ValidationError
 
 from baloot_platform.challenge.interestingness_v4 import (
     ActionOutcome,
     ContextFeatures,
     score_interestingness,
 )
+from baloot_platform.challenge.miner import ProgressiveChallengeMiner
 from baloot_platform.challenge.quality_diversity import QualityDiversityProfileV1
+from baloot_platform.core.models import Project
+from baloot_platform.core.scenario import ScenarioRequest, generate_episode
 from baloot_platform.tactics import InterestingPlayMotif, load_interesting_play_profile
 
 
@@ -61,3 +70,61 @@ def test_quality_diversity_profile_accepts_minimum_coverage_quotas() -> None:
     )
     assert profile.minimum_dimension_counts == (("contract", "sun", 2),)
     assert profile.to_dict()["minimumDimensionCounts"] == {"contract": {"sun": 2}}
+
+
+def test_interesting_play_schema_validates_governed_yaml_and_rejects_bad_keys(root: Path) -> None:
+    schema = json.loads(
+        (root / "schemas/profiles/interesting_play_v1.schema.json").read_text(encoding="utf-8")
+    )
+    validator = Draft202012Validator(schema)
+    payload = yaml.safe_load(
+        (root / "configs/challenge/interesting_play_v1.yaml").read_text(encoding="utf-8")
+    )
+    validator.validate(payload)
+    invalid = dict(payload)
+    invalid["modeQuotas"] = {"invalid": 1}
+    with pytest.raises(ValidationError):
+        validator.validate(invalid)
+
+
+def test_hidden_undeclared_project_does_not_change_observer_miner_features(root: Path) -> None:
+    from baloot_platform.config import build_bundle
+
+    bundle = build_bundle(root)
+    request = ScenarioRequest.governed(
+        seed=17,
+        viewer="south",
+        buyer="south",
+        contract="hokum",
+        trump_suit="hearts",
+        requested_samples=2,
+        exact_allocation_limit=100,
+        exact_search_max_remaining=2,
+        max_seed_attempts=20,
+    )
+    episode = generate_episode(
+        bundle.rules,
+        bundle.convention,
+        bundle_hash=bundle.sha256,
+        request=request,
+    )
+    baseline_motifs = ProgressiveChallengeMiner._observer_motifs(episode)
+    baseline_vector = ProgressiveChallengeMiner._vector(episode)
+    hidden = Project(
+        owner=episode.viewer.partner,
+        kind="sequence",
+        cards=(),
+        value=100,
+        high_rank=0,
+        category_priority=0,
+    )
+    state = episode.state_before_pause.clone()
+    state.projects.append(hidden)
+    altered = replace(episode, state_before_pause=state)
+    assert ProgressiveChallengeMiner._observer_motifs(altered) == baseline_motifs
+    assert ProgressiveChallengeMiner._vector(altered) == baseline_vector
+    restored_state = altered.state_before_pause.clone()
+    restored_state.projects.remove(hidden)
+    restored = replace(altered, state_before_pause=restored_state)
+    assert ProgressiveChallengeMiner._observer_motifs(restored) == baseline_motifs
+    assert ProgressiveChallengeMiner._vector(restored) == baseline_vector

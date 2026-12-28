@@ -362,6 +362,7 @@ class EngineReducedBestResponseProblemBuilderV1:
                     working,
                     action,
                     verify_identity=False,
+                    validate=False,
                     emit_events=False,
                 )
                 try:
@@ -429,6 +430,7 @@ class EngineReducedBestResponseProblemBuilderV1:
                 state,
                 action,
                 verify_identity=False,
+                validate=False,
                 emit_events=False,
             )
             try:

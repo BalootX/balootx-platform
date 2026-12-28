@@ -168,10 +168,13 @@ class BalootEngine:
         ekka: bool = False,
         verify_identity: bool = True,
         emit_events: bool = True,
+        validate: bool = True,
     ) -> EngineUndoToken:
         """Apply one legal play and return a bounded reversible delta."""
         if type(ekka) is not bool:
             raise TypeError("ekka must be a boolean")
+        if type(validate) is not bool:
+            raise TypeError("validate must be a boolean")
         before_sha256 = self.state_hash(state) if verify_identity else None
         snapshot = _PlayUndoSnapshot(
             hands=tuple(state.hands),
@@ -194,7 +197,7 @@ class BalootEngine:
                 Card.parse(action),
                 ekka=ekka,
                 emit_events=emit_events,
-                validate=False,
+                validate=validate,
             )
         except Exception:
             self._restore_play_snapshot(state, snapshot)

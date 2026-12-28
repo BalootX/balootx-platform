@@ -29,6 +29,7 @@ from baloot_platform.challenge.interestingness_v4 import (
 )
 from baloot_platform.config import ProfileBundle, build_bundle, platform_root
 from baloot_platform.core.engine import BalootEngine
+from baloot_platform.core.bots import BotProfile, HeuristicBot
 from baloot_platform.core.enums import Contract
 from baloot_platform.core.scenario import EpisodeSpec, ScenarioRequest, generate_episode
 from baloot_platform.core.episode_io import episode_spec_from_dict
@@ -346,6 +347,12 @@ class ProgressiveChallengeMiner:
         """Classify only from the projected state and visible analysis signals."""
         state = episode.state_before_pause
         remaining = 8 - len(state.completed_tricks)
+        viewer_team = episode.viewer.team
+        visible_projects = tuple(
+            project
+            for project in state.projects
+            if project.owner == episode.viewer or project.declared or project.revealed
+        )
         motifs: set[str] = set()
         if state.contract == Contract.HOKUM and remaining <= 5:
             motifs.add(InterestingPlayMotif.TRUMP_SACRIFICE.value)
@@ -356,12 +363,24 @@ class ProgressiveChallengeMiner:
         if remaining <= 3 and len(episode.analysis.actions) >= 2:
             motifs.add(InterestingPlayMotif.DISCARD_SQUEEZE.value)
             motifs.add(InterestingPlayMotif.LATE_TRICK_TEMPO.value)
-        if state.projects:
+        if visible_projects or state.baloot_teams:
             motifs.add(InterestingPlayMotif.PROJECT_BALOOT_TIMING.value)
-        score_gap = int(state.match_score[0]) - int(state.match_score[1])
-        if remaining <= 2 and score_gap < 0:
+        score_gap = int(state.match_score[int(viewer_team)]) - int(
+            state.match_score[int(viewer_team.other)]
+        )
+        completed_winners = tuple(
+            trick.winner.team
+            for trick in state.completed_tricks
+            if trick.winner is not None
+        )
+        swept_team = (
+            completed_winners[0]
+            if completed_winners and all(team == completed_winners[0] for team in completed_winners)
+            else None
+        )
+        if remaining <= 2 and swept_team == viewer_team.other and score_gap < 0:
             motifs.add(InterestingPlayMotif.KABOUT_SAVE.value)
-        if remaining <= 2 and score_gap > 0:
+        if remaining <= 2 and swept_team == viewer_team and score_gap > 0:
             motifs.add(InterestingPlayMotif.KABOUT_CLINCH.value)
         return tuple(sorted(motifs))
 
@@ -369,6 +388,7 @@ class ProgressiveChallengeMiner:
     def _vector(
         episode: EpisodeSpec,
         profile: InterestingPlayProfileV1 | None = None,
+        heuristic_card_id: str | None = None,
     ) -> InterestingnessVector:
         state = episode.state_before_pause
         actions = episode.analysis.actions
@@ -381,7 +401,7 @@ class ProgressiveChallengeMiner:
                 downside_cvar=math.tanh(item.downside_cvar / 55.0),
                 best_deal_share=item.best_share,
                 hidden_deal_values=tuple(math.tanh(value / 55.0) for value in item.deal_margins),
-                is_obvious_heuristic_choice=False,
+                is_obvious_heuristic_choice=item.card.code == heuristic_card_id,
                 explanation_features=("card_counting", "trump_control")
                 if state.contract == Contract.HOKUM
                 else ("card_counting",),
@@ -393,16 +413,49 @@ class ProgressiveChallengeMiner:
             contract=state.contract.value,
             buyer_relationship=ProgressiveChallengeMiner._relationship(episode),
             opponent_bought=state.buyer.team != episode.viewer.team,
-            score_pressure=min(1.0, abs(state.match_score[0] - state.match_score[1]) / 152.0),
+            score_pressure=min(
+                1.0,
+                abs(
+                    state.match_score[int(episode.viewer.team)]
+                    - state.match_score[int(episode.viewer.team.other)]
+                )
+                / 152.0,
+            ),
             tricks_remaining=8 - len(state.completed_tricks),
             depends_on_signal=bool(episode.analysis.signals),
             counterintuitive=episode.analysis.debate_score < 55 and len(actions) > 1,
-            project_relevant=bool(state.projects),
+            project_relevant=bool(
+                any(
+                    project.owner == episode.viewer
+                    or project.declared
+                    or project.revealed
+                    for project in state.projects
+                )
+            ),
             escalation_relevant=state.escalation != "normal",
             tags=(state.contract.value,),
             motifs=ProgressiveChallengeMiner._observer_motifs(episode),
         )
         return score_interestingness(outcomes, context, profile)
+
+    def _heuristic_card_id(self, episode: EpisodeSpec) -> str | None:
+        """Return the baseline card using only the observer-projected state."""
+        state = getattr(episode, "state_before_pause", None)
+        viewer = getattr(episode, "viewer", None)
+        if state is None or viewer is None or state.current_player != viewer:
+            return None
+        projected = state.clone()
+        projected.projects = [
+            project
+            for project in projected.projects
+            if project.owner == episode.viewer or project.declared or project.revealed
+        ]
+        try:
+            return HeuristicBot(
+                BalootEngine(self.bundle.rules), BotProfile(deterministic_seed=0)
+            ).choose(projected).code
+        except (ValueError, AssertionError):
+            return None
 
     @staticmethod
     def _archetype(vector: InterestingnessVector, requested: str) -> str:
@@ -604,7 +657,14 @@ class ProgressiveChallengeMiner:
                 else "opponent"
             ),
             opponent_bought=final.buyer is not None and final.buyer.team != episode.viewer.team,
-            score_pressure=min(1.0, abs(episode.state_at_bid.match_score[0] - episode.state_at_bid.match_score[1]) / 152.0),
+            score_pressure=min(
+                1.0,
+                abs(
+                    episode.state_at_bid.match_score[int(episode.viewer.team)]
+                    - episode.state_at_bid.match_score[int(episode.viewer.team.other)]
+                )
+                / 152.0,
+            ),
             tricks_remaining=8,
             counterintuitive=episode.analysis.recommended.action == "pass",
             project_relevant=bool(final.projects),
@@ -798,7 +858,11 @@ class ProgressiveChallengeMiner:
             if not self._relationship_matches(episode, request.buyer_relationship):
                 stats["buyerFilterRejected"] += 1
                 continue
-            vector = self._vector(episode, self.interesting_play_profile)
+            vector = self._vector(
+                episode,
+                self.interesting_play_profile,
+                self._heuristic_card_id(episode),
+            )
             cheap = max(
                 vector.cliff_score,
                 vector.debate_score,
@@ -867,7 +931,11 @@ class ProgressiveChallengeMiner:
                         }
                     )
                 continue
-            vector = self._vector(deep, self.interesting_play_profile)
+            vector = self._vector(
+                deep,
+                self.interesting_play_profile,
+                self._heuristic_card_id(deep),
+            )
             verification = self._verify_play_contract(deep, vector, request.content_contract)
             if not verification.accepted:
                 stats[f"contractRejected:{verification.contract.value}"] += 1
@@ -988,7 +1056,11 @@ class ProgressiveChallengeMiner:
                     if not self._relationship_matches(episode, request.buyer_relationship):
                         stats["buyerFilterRejected"] += 1
                         continue
-                    vector = self._vector(episode, self.interesting_play_profile)
+                    vector = self._vector(
+                        episode,
+                        self.interesting_play_profile,
+                        self._heuristic_card_id(episode),
+                    )
                     verification = self._verify_play_contract(episode, vector, request.content_contract)
                     if not verification.accepted:
                         stats[f"contractRejected:{verification.contract.value}"] += 1

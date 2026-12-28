@@ -237,6 +237,7 @@ def exact_team_value(
                         current,
                         card,
                         verify_identity=False,
+                        validate=False,
                         emit_events=False,
                     )
                 )
@@ -311,6 +312,7 @@ def exact_team_value(
                 card,
                 ekka=False,
                 verify_identity=False,
+                validate=False,
                 emit_events=False,
             )
             try:

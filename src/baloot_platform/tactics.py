@@ -224,16 +224,26 @@ class InterestingPlayProfileV1:
 
     @classmethod
     def build(cls, value: Mapping[str, Any]) -> "InterestingPlayProfileV1":
+        if not isinstance(value, Mapping):
+            raise ValueError("interesting-play profile must be a mapping")
         allowed = {
             "schemaVersion", "id", "revision", "motifWeights", "modeQuotas",
             "phaseQuotas", "motifQuotas", "highDramaMinimum", "uniquenessBonus",
         }
+        required = allowed
+        missing = required - set(value)
+        if missing:
+            raise ValueError(
+                f"interesting-play profile is missing keys: {sorted(missing)}"
+            )
         unknown = set(value) - allowed
         if unknown:
             raise ValueError(f"unknown interesting-play profile keys: {sorted(unknown)}")
-        if int(value.get("schemaVersion", 0)) != 1:
+        if type(value["schemaVersion"]) is not int or value["schemaVersion"] != 1:
             raise ValueError("unsupported interesting-play profile schema")
-        profile_id, revision = str(value.get("id") or ""), str(value.get("revision") or "")
+        profile_id, revision = value["id"], value["revision"]
+        if type(profile_id) is not str or type(revision) is not str:
+            raise ValueError("interesting-play profile identity must be strings")
         if not profile_id or not revision:
             raise ValueError("interesting-play profile identity is required")
 
@@ -242,30 +252,43 @@ class InterestingPlayProfileV1:
                 raise ValueError(f"{name} must be a mapping")
             result = []
             for key, item in sorted(raw.items(), key=lambda pair: str(pair[0])):
-                key = str(key)
+                if type(key) is not str or not key:
+                    raise ValueError(f"{name} keys must be non-empty strings")
                 if numeric:
+                    if isinstance(item, bool) or not isinstance(item, (int, float)):
+                        raise ValueError(f"{name}.{key} must be a finite number")
                     number = float(item)
-                    if not math.isfinite(number) or number < 0:
-                        raise ValueError(f"{name}.{key} must be a finite non-negative number")
+                    if not math.isfinite(number) or not 0 <= number <= 1:
+                        raise ValueError(f"{name}.{key} must be between zero and one")
                 else:
-                    number = int(item)
-                    if number < 0:
+                    if type(item) is not int or item < 0:
                         raise ValueError(f"{name}.{key} must be non-negative")
+                    number = item
                 result.append((key, number))
             return tuple(result)
 
-        weights = pairs(value.get("motifWeights") or {}, numeric=True, name="motifWeights")
+        weights = pairs(value["motifWeights"], numeric=True, name="motifWeights")
         unsupported = {key for key, _ in weights} - INTERESTING_PLAY_MOTIFS
         if unsupported:
             raise ValueError(f"unsupported interesting-play motifs: {sorted(unsupported)}")
-        modes = pairs(value.get("modeQuotas") or {}, numeric=False, name="modeQuotas")
-        phases = pairs(value.get("phaseQuotas") or {}, numeric=False, name="phaseQuotas")
-        motifs = pairs(value.get("motifQuotas") or {}, numeric=False, name="motifQuotas")
+        modes = pairs(value["modeQuotas"], numeric=False, name="modeQuotas")
+        unsupported = {key for key, _ in modes} - {"sun", "hokum", "ashkal"}
+        if unsupported:
+            raise ValueError(f"unsupported interesting-play modes: {sorted(unsupported)}")
+        phases = pairs(value["phaseQuotas"], numeric=False, name="phaseQuotas")
+        unsupported = {key for key, _ in phases} - {"early", "mid", "endgame"}
+        if unsupported:
+            raise ValueError(f"unsupported interesting-play phases: {sorted(unsupported)}")
+        motifs = pairs(value["motifQuotas"], numeric=False, name="motifQuotas")
         unsupported = {key for key, _ in motifs} - INTERESTING_PLAY_MOTIFS
         if unsupported:
             raise ValueError(f"unsupported interesting-play motif quotas: {sorted(unsupported)}")
-        drama = float(value.get("highDramaMinimum", 0.65))
-        bonus = float(value.get("uniquenessBonus", 0.15))
+        for name in ("highDramaMinimum", "uniquenessBonus"):
+            item = value[name]
+            if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(float(item)):
+                raise ValueError(f"{name} must be a finite number")
+        drama = float(value["highDramaMinimum"])
+        bonus = float(value["uniquenessBonus"])
         if not 0 <= drama <= 1 or not 0 <= bonus <= 1:
             raise ValueError("interesting-play thresholds must be between zero and one")
         core = {
@@ -285,7 +308,16 @@ class InterestingPlayProfileV1:
             "schemaVersion": 1,
             "id": "interesting_saudi_baloot_v1",
             "revision": "1",
-            "motifWeights": {motif: 1.0 for motif in sorted(INTERESTING_PLAY_MOTIFS)},
+            "motifWeights": {
+                "ashkal_sun_tension": 1.0,
+                "discard_squeeze": 1.0,
+                "kaboot_clinch": 1.0,
+                "kaboot_save": 1.0,
+                "late_trick_tempo": 0.95,
+                "partner_finesse": 0.95,
+                "project_baloot_timing": 1.0,
+                "trump_sacrifice": 1.0,
+            },
             "modeQuotas": {"sun": 1, "hokum": 1, "ashkal": 1},
             "phaseQuotas": {"early": 1, "mid": 1, "endgame": 1},
             "motifQuotas": {motif: 1 for motif in sorted(INTERESTING_PLAY_MOTIFS)},
@@ -317,6 +349,8 @@ def load_interesting_play_profile(path: str | Path | None = None) -> Interesting
     if candidate.is_dir():
         candidate = candidate / "configs/challenge/interesting_play_v1.yaml"
     if not candidate.is_file():
-        return InterestingPlayProfileV1.defaults()
-    raw = yaml.safe_load(candidate.read_text(encoding="utf-8")) or {}
+        raise FileNotFoundError(f"interesting-play profile does not exist: {candidate}")
+    raw = yaml.safe_load(candidate.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping):
+        raise ValueError("interesting-play profile YAML root must be a mapping")
     return InterestingPlayProfileV1.build(raw)

@@ -6,7 +6,7 @@ motifWeights:
   ashkal_sun_tension: 1.0
   partner_finesse: 0.95
   discard_squeeze: 1.0
-  project_baloot_timing: 1.05
+  project_baloot_timing: 1.0
   kaboot_save: 1.0
   kaboot_clinch: 1.0
   late_trick_tempo: 0.95

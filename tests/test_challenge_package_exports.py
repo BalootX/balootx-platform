@@ -32,8 +32,8 @@ original_exports = {
     "ProgressiveChallengeMiner", "score_interestingness",
 }
 exports = challenge._EXPORT_MODULES
-assert len(exports) == 153
-assert len(challenge.__all__) == 149
+assert len(exports) == 156
+assert len(challenge.__all__) == 152
 assert set(challenge.__all__) == set(exports) - original_exports
 assert set(exports).isdisjoint(vars(challenge))
 assert set(exports) <= set(dir(challenge))

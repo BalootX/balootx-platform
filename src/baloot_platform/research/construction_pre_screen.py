@@ -222,8 +222,14 @@ def _proposal_root_values(engine, state, maximum_nodes, check, *, policy_score=N
             maximize = False
         value = -math.inf if maximize else math.inf
         for action in actions:
-            token = engine.apply(state, action.card, ekka=action.ekka,
-                                 verify_identity=False, emit_events=False)
+            token = engine.apply(
+                state,
+                action.card,
+                ekka=action.ekka,
+                verify_identity=False,
+                emit_events=False,
+                validate=False,
+            )
             try:
                 result = search(alpha, beta)
             finally:
@@ -243,8 +249,14 @@ def _proposal_root_values(engine, state, maximum_nodes, check, *, policy_score=N
         for action in engine.legal_play_actions(state):
             if root_action is not None and action.code != root_action:
                 continue
-            token = engine.apply(state, action.card, ekka=action.ekka,
-                                 verify_identity=False, emit_events=False)
+            token = engine.apply(
+                state,
+                action.card,
+                ekka=action.ekka,
+                verify_identity=False,
+                emit_events=False,
+                validate=False,
+            )
             try:
                 values[action.code] = search(-math.inf, math.inf)
             finally:
