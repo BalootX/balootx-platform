@@ -1383,7 +1383,7 @@ def test_verified_late_hold_does_not_claim_failed_journal_write(handoff, tmp_pat
     assert journal_finished.wait(timeout=2)
 
 
-@pytest.mark.parametrize("fault", [None, "missing", "stale", "journal", "late", "resolution"])
+@pytest.mark.parametrize("fault", [None, "missing", "stale", "journal", "late", "monotonic-late", "resolution"])
 def test_terminal_evidence_resolves_only_the_current_day_commit(handoff, tmp_path, fault):
     clock = FakeClock()
     store = SyntheticIntentStore(tmp_path)
@@ -1429,6 +1429,13 @@ def test_terminal_evidence_resolves_only_the_current_day_commit(handoff, tmp_pat
                     "release", "STUDIO_OBSERVED", clock.utc, clock.monotonic,
                     POST_FRAME, "synthetic-late-studio-log", release_commit_id,
                 ))
+            elif fault == "monotonic-late":
+                early_utc = CLOSE - TICK
+                late_monotonic = timedelta(hours=1) + (CLOSE - SLOT) + native_submit._MAX_CLOCK_DRIFT - TICK
+                self.observe(NativeEventEvidence(
+                    "release", "STUDIO_OBSERVED", early_utc, late_monotonic,
+                    POST_FRAME, "synthetic-monotonic-late-studio-log", release_commit_id,
+                ))
             if not can_resolve() or fault == "resolution":
                 raise OSError("synthetic commit resolution unavailable")
             self.day_state.uncertain_days.remove(day)
@@ -1441,14 +1448,14 @@ def test_terminal_evidence_resolves_only_the_current_day_commit(handoff, tmp_pat
         read_admit_margin_ms=lambda: MARGIN_MS,
     )
     assert outcome.state == "UNKNOWN" and outcome.replay is False
-    assert transport.resolution_calls == (1 if fault in {None, "late", "resolution"} else 0)
+    assert transport.resolution_calls == (1 if fault in {None, "late", "monotonic-late", "resolution"} else 0)
     assert transport.resolved is (fault is None)
     if fault is not None:
         assert outcome.hold_day is True and outcome.notify_master is True
         assert not FakeTransport(day_state=transport.day_state).day_is_open(SLOT.date())
         if fault == "journal":
             assert outcome.reason == "JOURNAL_UNRESOLVED"
-        elif fault == "late":
+        elif fault in {"late", "monotonic-late"}:
             assert outcome.reason == "LATE_POSSIBLE"
         elif fault == "resolution":
             assert outcome.reason == "DAY_RESOLUTION_UNRESOLVED"
@@ -1466,6 +1473,29 @@ def test_terminal_evidence_resolves_only_the_current_day_commit(handoff, tmp_pat
     later = FakeTransport(day_state=transport.day_state)
     assert invoke(next_handoff, store, FakeClock(parse_utc(later_slot)), later) == "UNKNOWN"
     assert later.requests == [(next_handoff, TARGET)]
+
+
+def test_monotonic_late_completion_with_no_press_is_held(handoff, tmp_path):
+    class MonotonicLateNoPress(FakeTransport):
+        def dispatch(self, handoff, target, authorize, observe):
+            early_utc = CLOSE - TICK
+            late_monotonic = timedelta(hours=1) + (CLOSE - SLOT) + native_submit._MAX_CLOCK_DRIFT - TICK
+            observe(NativeEventEvidence(
+                "release", "STUDIO_OBSERVED", early_utc, late_monotonic,
+                POST_FRAME, "synthetic-monotonic-late-no-press-log",
+            ))
+            return NativeEventState.NO_PRESS
+
+    clock = FakeClock()
+    transport = MonotonicLateNoPress()
+    transport.clock = clock
+    result = dispatch_attempt(
+        handoff, target=TARGET, claim_intent=SyntheticIntentStore(tmp_path),
+        clock=clock, transport=transport, read_admit_margin_ms=lambda: MARGIN_MS,
+    )
+    assert result.state == "UNKNOWN" and result.reason == "LATE_POSSIBLE"
+    assert result.hold_day is True and result.notify_master is True
+    assert any(item.state == "LATE_POSSIBLE" for item in result.events)
 
 
 def test_committed_pair_without_completion_holds_day(handoff, tmp_path):

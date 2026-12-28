@@ -777,8 +777,15 @@ def dispatch_attempt(
                 raise ValueError("press receipt is not bound to the current commit")
         with observation_gate:
             near_cutoff |= observation.state == "NEAR_CUTOFF"
+            commit = commits.get(observation.event)
+        monotonic_deadline = initial.monotonic + (deadline - initial.utc)
+        if commit is not None:
+            monotonic_deadline = min(
+                monotonic_deadline,
+                commit[1].monotonic + (deadline - commit[1].utc),
+            )
         observed_late = observation.state == "LATE_POSSIBLE" or (
-            is_completion and observation.utc >= deadline
+            is_completion and (observation.utc >= deadline or observation.monotonic >= monotonic_deadline)
         )
         saved = retain_late(observation) if observed_late else write_evidence(observation)
         if not saved:
