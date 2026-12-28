@@ -925,35 +925,37 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
   const southLaneState = answerOnlyReveal ? " is-reveal" : showPrompt && decisionKind === "play" ? " is-play-prompt" : "";
   // A reveal without a governed selected action is a missing contract. Do not
   // paint a decorative empty panel that looks like an answer to viewers.
-  const revealPanel = showReveal && hasRevealContent ? (
-    <section
-      className="reveal-reason"
-      data-selected-action={selectedActionCode || undefined}
-      data-winning-root-action-count={String(analysis.winningRootActionCount ?? "")}
-    >
-      <div className={showJustification ? "reason" : "reason is-answer-only"} role="status">
-        <svg className="reason-band" width="780" height="14" aria-hidden="true"><rect width="780" height="14" fill="url(#mj-tris)" /></svg>
-        <div className="reason-body">
-          {selectedActionCode ? <div className="pick">
-            <small>{localized("video.decision.best_move")}</small>
-            <strong className="winning-move-code" dir="auto" aria-label={decisionKind === "play" && recommended ? cardLabel(recommended) : undefined}>{
-              decisionKind === "play"
-                ? (recommended ? <Card size="small" card={recommended} className="pick-card" /> : selectedActionCode)
-                : actionLabel(legalChoices.find((action) => action.code === selectedActionCode) ?? {code: selectedActionCode})
-            }</strong>
-          </div> : null}
-          {showJustification ? <div className="reason-text">
-            <p>{reason}</p>
-            {proofScopeKey ? <p className="scope" data-proof-visibility={String(analysis.achievedVisibility ?? "none")}>
-              {localized(proofScopeKey)}
-            </p> : null}
-            {sunTieKey && bundle.localizations[sunTieKey] ? <p className="scope" data-sun-tie-outcome={String(analysis.sunTieOutcome)}>
-              {localized(sunTieKey)}
-            </p> : null}
-          </div> : null}
+  const revealPanel = showReveal ? (
+    hasRevealContent ? (
+      <section
+        className="reveal-reason"
+        data-selected-action={selectedActionCode || undefined}
+        data-winning-root-action-count={String(analysis.winningRootActionCount ?? "")}
+      >
+        <div className={showJustification ? "reason" : "reason is-answer-only"} role="status">
+          <svg className="reason-band" width="780" height="14" aria-hidden="true"><rect width="780" height="14" fill="url(#mj-tris)" /></svg>
+          <div className="reason-body">
+            {selectedActionCode ? <div className="pick">
+              <small>{localized("video.decision.best_move")}</small>
+              <strong className="winning-move-code" dir="auto" aria-label={decisionKind === "play" && recommended ? cardLabel(recommended) : undefined}>{
+                decisionKind === "play"
+                  ? (recommended ? <Card size="small" card={recommended} className="pick-card" /> : selectedActionCode)
+                  : actionLabel(legalChoices.find((action) => action.code === selectedActionCode) ?? {code: selectedActionCode})
+              }</strong>
+            </div> : null}
+            {showJustification ? <div className="reason-text">
+              <p>{reason}</p>
+              {proofScopeKey ? <p className="scope" data-proof-visibility={String(analysis.achievedVisibility ?? "none")}>
+                {localized(proofScopeKey)}
+              </p> : null}
+              {sunTieKey && bundle.localizations[sunTieKey] ? <p className="scope" data-sun-tie-outcome={String(analysis.sunTieOutcome)}>
+                {localized(sunTieKey)}
+              </p> : null}
+            </div> : null}
+          </div>
         </div>
-      </div>
-    </section>
+      </section>
+    ) : null
   ) : null;
 
   return (
