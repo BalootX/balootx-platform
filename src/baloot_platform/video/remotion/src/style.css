@@ -520,6 +520,18 @@
   width: 1080px;
 }
 
+.row-west {
+  top: 900px;
+  left: 72px;
+  width: 208px;
+}
+
+.row-east {
+  top: 900px;
+  left: 800px;
+  width: 208px;
+}
+
 .row-west,
 .row-east {
   top: 900px;
@@ -527,14 +539,6 @@
   flex-direction: column;
   align-items: center;
   gap: 12px;
-}
-
-.row-west {
-  left: 72px;
-}
-
-.row-east {
-  left: 800px;
 }
 
 .seat {
