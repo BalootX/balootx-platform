@@ -55,7 +55,9 @@ try {
       encoding: "utf8", timeout: 120_000,
     });
     assert.equal(result.status, reject ? 1 : 0, result.error?.message ?? result.stderr);
-    assert.deepEqual(readdirSync(output).sort(), ["hook-layout-evidence.json", "layout-hook.png", "layout-table.json"]);
+    const expectedFiles = ["hook-layout-evidence.json", "layout-hook.png", "layout-table.json"];
+    if (!reject) expectedFiles.push("render-timings.json");
+    assert.deepEqual(readdirSync(output).sort(), expectedFiles.sort());
     const report = JSON.parse(readFileSync(path.join(output, "hook-layout-evidence.json"), "utf8"));
     assert.equal(report.scope, "hook");
     assert.equal(report.postingAuthorized, false);

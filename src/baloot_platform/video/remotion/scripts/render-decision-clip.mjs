@@ -157,6 +157,7 @@ const browser = await (async () => {
   }
 })();
 timings.browserMs = Math.round(performance.now() - browserStartedAt);
+try {
 const selectStartedAt = performance.now();
 const composition = await selectComposition({serveUrl, id: "ProfessionalDecisionClip", inputProps, chromiumOptions, puppeteerInstance: browser});
 timings.selectCompositionMs = Math.round(performance.now() - selectStartedAt);
@@ -312,7 +313,6 @@ if (hookOnly) {
 }
 await writeRenderEvidence(path.join(outputDir, "render-timings.json"), `${JSON.stringify({...timings, totalMs: Math.round(performance.now() - startedAt)}, null, 2)}\n`);
 } finally {
-  await browser.close({silent: true});
   await browser?.close({silent: true});
   await cachedBundle.cleanup?.();
 }
