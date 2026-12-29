@@ -266,12 +266,34 @@ def test_reproducible_wheel_install_ignores_ambient_source_tree(
     assert captured["cwd"] == tmp_path
     assert captured["environment"] == {"PYTHONPATH": "", "BALOOT_ROOT": ""}
     assert captured["command"] == [
-        str(python),
+        sys.executable,
         "-m",
         "pip",
+        "--python",
+        str(python),
         "install",
         str(wheel),
     ]
+
+
+def test_reproducible_wheel_runtime_does_not_require_ensurepip(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    captured: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_run(command, **kwargs):
+        captured.append((command, kwargs))
+
+    monkeypatch.setattr(build_reproducible_wheel, "_run", fake_run)
+
+    runtime = tmp_path / "venv"
+    python = build_reproducible_wheel._create_runtime(runtime)
+
+    assert python == runtime / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    assert captured == [(
+        [sys.executable, "-I", "-m", "venv", "--without-pip", str(runtime)],
+        {},
+    )]
 
 
 def test_reproducible_wheel_probe_preserves_failure_output(capsys) -> None:
