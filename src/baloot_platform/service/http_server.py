@@ -23,8 +23,9 @@ def serve_http(app: ASGIApp | str, *, host: str, port: int, log_level: str, fact
 
 def create_api_app() -> ASGIApp:
     with service_startup("api"):
-        from baloot_platform.service.api import app
+        from baloot_platform.service.api import CONTAINER, app
 
+        CONTAINER.resolve()
         return app
 
 

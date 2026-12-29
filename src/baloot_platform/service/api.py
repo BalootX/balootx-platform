@@ -227,32 +227,26 @@ class _LazyAttribute:
         self._container = container
         self._name = name
 
-    def resolve(self, *args: Any, **kwargs: Any) -> Any:
-        value = getattr(self._container.resolve(), self._name)
-        if args or kwargs:
-            resolver = getattr(value, "resolve", None)
-            if callable(resolver):
-                return resolver(*args, **kwargs)
-            return value(*args, **kwargs)
-        return value
+    def _resolve(self) -> Any:
+        return getattr(self._container.resolve(), self._name)
 
     def __getattr__(self, name: str) -> Any:
-        return getattr(self.resolve(), name)
+        return getattr(self._resolve(), name)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        return self.resolve()(*args, **kwargs)
+        return self._resolve()(*args, **kwargs)
 
     def __iter__(self):
-        return iter(self.resolve())
+        return iter(self._resolve())
 
     def __getitem__(self, key: Any) -> Any:
-        return self.resolve()[key]
+        return self._resolve()[key]
 
     def __len__(self) -> int:
-        return len(self.resolve())
+        return len(self._resolve())
 
     def __bool__(self) -> bool:
-        return bool(self.resolve())
+        return bool(self._resolve())
 
 
 class _LazyValue:
@@ -272,6 +266,9 @@ class _LazyValue:
 
     def __iter__(self) -> Iterator[Any]:
         return iter(self.resolve())
+
+    def __contains__(self, item: Any) -> bool:
+        return item in self.resolve()
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self.resolve()(*args, **kwargs)
@@ -326,7 +323,7 @@ LEARNING_STORE = _container_attr("learning_store")
 AGENT_REGISTRY = _container_attr("agent_registry")
 GAMES = _container_attr("games")
 LEARNING = _container_attr("learning")
-IDENTITY_PROFILE = _container_attr("identity_profile")
+IDENTITY_PROFILE = _LazyMapping(lambda: CONTAINER.resolve().identity_profile)
 IDENTITY = _container_attr("identity")
 SAKKA = _container_attr("sakka")
 AUDIT = _container_attr("audit")
@@ -340,7 +337,7 @@ FOUNDRY_DEEP_ANALYSIS = _container_attr("deep_analysis")
 FOUNDRY_ANALYSIS_CANDIDATES = _container_attr("analysis_candidates")
 FOUNDRY_FINALIST_VALIDATIONS = _container_attr("finalist_validations")
 FOUNDRY_CAMPAIGN_PROOFS = _container_attr("campaign_proofs")
-FOUNDRY_PROFILE = _container_attr("foundry_profile")
+FOUNDRY_PROFILE = _LazyMapping(lambda: CONTAINER.resolve().foundry_profile)
 RENDER_BATCHES = _container_attr("render_batches")
 CONTEXT_SEARCHES = _container_attr("context_searches")
 SAKKA_GENERATIONS = _container_attr("sakka_generations")
@@ -361,7 +358,7 @@ LAFFA_LIBRARY = LaffaLibraryServiceV1(
     render_batches=RENDER_BATCHES,
     active_bundle_hash=lambda: ACTIVE_BUNDLE.sha256,
 )
-ENGINE_GUIDE = _LazyValue(lambda: build_engine_guide(ACTIVE_BUNDLE.resolve()))
+ENGINE_GUIDE = _LazyMapping(lambda: build_engine_guide(ACTIVE_BUNDLE.resolve()))
 _VIDEO_LOCALIZATIONS = _LazyMapping(lambda: ACTIVE_BUNDLE.video["localizations"])
 _IMPORT_VIDEO_LOCALIZATIONS = dict(_IMPORT_BUNDLE.video["localizations"])
 _VIDEO_JOB_TITLE_DEFAULT = str(
@@ -6561,7 +6558,7 @@ def _resolved_hash(value: Any) -> str:
 
 
 def _bundle_for_mode(mode: str):
-    return ACTIVE_BUNDLE if mode == "full" else build_bundle(ROOT, mode=mode)
+    return ACTIVE_BUNDLE.resolve() if mode == "full" else build_bundle(ROOT, mode=mode)
 
 
 def _rules_for(req: VideoJobRequest) -> tuple[RuleBook, dict, dict, str]:
@@ -7671,9 +7668,10 @@ def engine_guide_page():
     if not _GUIDE_STATIC.exists():
         raise HTTPException(503, "Engine guide assets are unavailable")
     template = (_GUIDE_STATIC / "index.html").read_text(encoding="utf-8")
+    guide = ENGINE_GUIDE.resolve()
     serialized = (
         json.dumps(
-            ENGINE_GUIDE,
+            guide,
             ensure_ascii=False,
             separators=(",", ":"),
             sort_keys=True,
@@ -7685,9 +7683,9 @@ def engine_guide_page():
         template.replace("{{engine_guide_json}}", serialized)
         .replace(
             "{{guide_page_title}}",
-            html.escape(str(ENGINE_GUIDE["pageTitle"]), quote=True),
+            html.escape(str(guide["pageTitle"]), quote=True),
         )
-        .replace("{{guide_asset_version}}", str(ENGINE_GUIDE["guideHash"]))
+        .replace("{{guide_asset_version}}", str(guide["guideHash"]))
     )
     if (
         "{{engine_guide_json}}" in rendered
@@ -7700,7 +7698,7 @@ def engine_guide_page():
 
 @app.get("/api/v1/engine-guide", response_model=EngineGuideResponse)
 def engine_guide():
-    return ENGINE_GUIDE
+    return ENGINE_GUIDE.resolve()
 
 
 @app.get("/learn", include_in_schema=False)
@@ -7786,7 +7784,7 @@ def ready(request: Request):
                 for environment, error in CONTAINER.research_configuration_errors.items()
             },
         )
-    bundle = ACTIVE_BUNDLE
+    bundle = ACTIVE_BUNDLE.resolve()
     return {
         "status": "ready",
         "bundleHash": bundle.sha256,
@@ -7820,7 +7818,7 @@ def metrics():
 
 @app.get("/api/v1/options")
 def options():
-    bundle = ACTIVE_BUNDLE
+    bundle = ACTIVE_BUNDLE.resolve()
     return {
         "bundle": bundle.to_dict(),
         "plugins": REGISTRY.list(),
@@ -9182,7 +9180,7 @@ class _LazyFoundryVideoProduction:
                         candidates=FOUNDRY_ANALYSIS_CANDIDATES,
                         finalist_validations=FOUNDRY_FINALIST_VALIDATIONS,
                         render_batches=RENDER_BATCHES,
-                        runtime_profile=FOUNDRY_PROFILE,
+                        runtime_profile=FOUNDRY_PROFILE.resolve(),
                         schedule_campaign=_schedule_local_foundry_batch_campaign,
                         schedule_analysis=_schedule_local_analysis_worker,
                         qualified_library=FOUNDRY_CATALOGS,
@@ -9270,7 +9268,7 @@ def create_foundry_video_production_batch(
                 "requirePlayDecision": profile["requirePlayDecision"],
                 "requireCritical": profile["requireCritical"],
                 "runtimeSnapshot": FoundryVideoBatchServiceV1.runtime_snapshot(
-                    FOUNDRY_PROFILE
+                    FOUNDRY_PROFILE.resolve()
                 ),
             },
             idempotency_key=idempotency_key,
@@ -10458,7 +10456,7 @@ def execute_foundry_campaign(campaign_hash: str, request: Request):
 @app.get("/api/v2/foundry-profile", response_model=FoundryRuntimeProfileResponse)
 def get_foundry_runtime_profile(request: Request):
     _require_trusted(request)
-    return FOUNDRY_PROFILE
+    return FOUNDRY_PROFILE.resolve()
 
 
 @app.get("/api/v2/campaigns", response_model=FoundryCampaignListResponse)

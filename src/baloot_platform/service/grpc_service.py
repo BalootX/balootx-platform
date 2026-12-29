@@ -1199,7 +1199,7 @@ async def serve() -> None:  # pragma: no cover - optional runtime
 
         async def Profile(self, request, context):
             await _identity(context)
-            return await self._result({"profile": HITL_PROFILE, "reasonTaxonomy": list(HITL.REASON_TAXONOMY),
+            return await self._result({"profile": dict(HITL_PROFILE), "reasonTaxonomy": list(HITL.REASON_TAXONOMY),
                                        "automaticProductionApply": False, "automaticModelPromotion": False})
 
         async def ListCases(self, request, context):
@@ -1484,7 +1484,7 @@ async def serve() -> None:  # pragma: no cover - optional runtime
             return self._result({
                 "rowVersioned": True, "tenantAware": True, "contentAddressed": True,
                 "optimisticConcurrency": True, "automaticProductionApply": False,
-                "profile": CONFIGURATION_PROFILE, "performance": PERFORMANCE_PROFILE,
+                "profile": dict(CONFIGURATION_PROFILE), "performance": dict(PERFORMANCE_PROFILE),
             })
 
         async def ListProfiles(self, request, context):
@@ -1687,7 +1687,7 @@ async def serve() -> None:  # pragma: no cover - optional runtime
 
         async def GetPerformanceProfile(self, request, context):
             await _identity(context)
-            return self._result(PERFORMANCE_PROFILE)
+            return self._result(dict(PERFORMANCE_PROFILE))
 
         async def RunPerformanceQuick(self, request, context):
             await _identity(context)
@@ -1703,7 +1703,7 @@ async def serve() -> None:  # pragma: no cover - optional runtime
 
         async def GetCertificationProfile(self, request, context):
             await _identity(context)
-            return self._result({"profile": CERTIFICATION_PROFILE, "automaticRuleActivation": False})
+            return self._result({"profile": dict(CERTIFICATION_PROFILE), "automaticRuleActivation": False})
 
         async def VerifyCertificationCandidate(self, request, context):
             await _identity(context)
@@ -1714,20 +1714,20 @@ async def serve() -> None:  # pragma: no cover - optional runtime
 
         async def GetBenchmarkProfile(self, request, context):
             await _identity(context)
-            return self._result({"profile": BENCHMARK_PROFILE, "automaticPromotion": False})
+            return self._result({"profile": dict(BENCHMARK_PROFILE), "automaticPromotion": False})
 
         async def EvaluateIntelligenceBenchmark(self, request, context):
             await _identity(context)
             value = _payload(request.canonical_json)
             try:
-                result = IntelligenceBenchmarkV18(BENCHMARK_PROFILE).evaluate(str(value.get("modelId") or value.get("model_id") or "candidate"), list(value.get("examples") or []))
+                result = IntelligenceBenchmarkV18(dict(BENCHMARK_PROFILE)).evaluate(str(value.get("modelId") or value.get("model_id") or "candidate"), list(value.get("examples") or []))
                 return self._result(result.to_dict())
             except ValueError as exc:
                 await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
 
         async def GetOperationsProfile(self, request, context):
             await _identity(context)
-            return self._result({"profile": OPERATIONS_PROFILE, "automaticProductionChange": False})
+            return self._result({"profile": dict(OPERATIONS_PROFILE), "automaticProductionChange": False})
 
 
     class AuthorizationInterceptor(grpc.aio.ServerInterceptor):

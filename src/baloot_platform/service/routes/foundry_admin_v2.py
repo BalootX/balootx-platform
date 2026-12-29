@@ -194,7 +194,7 @@ def build_foundry_admin_v2_router(
     publication_policy: Mapping[str, Any],
     research: Any | None = None,
     render_batches: Any | None = None,
-    active_bundle_hash: str | None = None,
+    active_bundle_hash: str | Callable[[], str] | None = None,
     laffa_library: LaffaLibraryServiceV1 | None = None,
 ) -> APIRouter:
     """Expose resource-oriented V2 adapters without duplicating domain logic."""

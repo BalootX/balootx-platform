@@ -628,11 +628,17 @@ if configuration_dsn:
     configuration_store = container.PostgresConfigurationStore
     with patch.object(container, 'PostgresConfigurationStore', lambda _: configuration_store(configuration_dsn)):
         from baloot_platform.service import api
+        ACCESS_TOKENS, CONFIGURATION, FOUNDRY_PROFILE, RESEARCH, app = (
+            api.ACCESS_TOKENS, api.CONFIGURATION, api.FOUNDRY_PROFILE, api.RESEARCH, api.app,
+        )
+        resolve_container = getattr(api.CONTAINER, 'resolve', None)
+        if callable(resolve_container):
+            resolve_container()
 else:
     from baloot_platform.service import api
-ACCESS_TOKENS, CONFIGURATION, FOUNDRY_PROFILE, RESEARCH, app = (
-    api.ACCESS_TOKENS, api.CONFIGURATION, api.FOUNDRY_PROFILE, api.RESEARCH, api.app,
-)
+    ACCESS_TOKENS, CONFIGURATION, FOUNDRY_PROFILE, RESEARCH, app = (
+        api.ACCESS_TOKENS, api.CONFIGURATION, api.FOUNDRY_PROFILE, api.RESEARCH, api.app,
+    )
 from baloot_platform.storage.request_context import CURRENT_DATABASE_IDENTITY, DatabaseIdentityContext
 
 admin = {'x-api-key': 'test', 'x-baloot-role': 'admin'}
