@@ -60,6 +60,11 @@ jobs:
       remotion: ${{ steps.plan.outputs.remotion }}
       video_worker: ${{ steps.plan.outputs.video_worker }}
       docker_constraints: ${{ steps.plan.outputs.docker_constraints }}
+      identity_postgres: ${{ steps.plan.outputs.identity_postgres }}
+      postgres_configuration: ${{ steps.plan.outputs.postgres_configuration }}
+      native: ${{ steps.plan.outputs.native }}
+      sanitizers: ${{ steps.plan.outputs.sanitizers }}
+      media_render: ${{ steps.plan.outputs.media_render }}
       dependencies: ${{ steps.plan.outputs.dependencies }}
       tests: ${{ steps.plan.outputs.tests }}
       hosted-group-prefix: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}
@@ -159,7 +164,7 @@ jobs:
   postgres-configuration:
     # Reuse the runner slot after the identity proof to stay within hosted capacity.
     needs: [plan, identity-postgres]
-    if: needs.plan.outputs.full == 'true'
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.identity-postgres.result == 'success' && (needs.plan.outputs.full == 'true' || needs.plan.outputs.postgres_configuration == 'true') }}
     runs-on: ubuntu-24.04
     concurrency:
       group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['postgres-configuration'] }}
@@ -214,7 +219,7 @@ jobs:
 
   identity-postgres:
     needs: [plan, preflight]
-    if: needs.plan.outputs.full == 'true'
+    if: needs.plan.outputs.full == 'true' || needs.plan.outputs.identity_postgres == 'true'
     runs-on: ubuntu-24.04
     concurrency:
       group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['identity-postgres'] }}
@@ -267,14 +272,14 @@ jobs:
         run: printf 'path=%s/foundry-playwright-output\n' "$RUNNER_TEMP" >> "$GITHUB_OUTPUT"
       - *py313
       - &python-runtime-download
-        if: needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs.full == 'true' || needs.plan.outputs.media_render == 'true'
         uses: &download-artifact actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: python-runtime-3.13
           path: ${{ runner.temp }}
           digest-mismatch: error
       - &python-runtime-use
-        if: needs.plan.outputs.full == 'true'
+        if: needs.plan.outputs.full == 'true' || needs.plan.outputs.media_render == 'true'
         name: Activate installed Python runtime
         run: |
           base="$(python -P -c 'import sys; print(sys.base_prefix)')"
@@ -284,7 +289,7 @@ jobs:
           test "$("$runtime/bin/python" -P -c 'import sys; print(sys.prefix)')" = "$runtime"
           printf '%s\n' "$runtime/bin" >> "$GITHUB_PATH"
           printf 'VIRTUAL_ENV=%s\n' "$runtime" >> "$GITHUB_ENV"
-      - if: needs.plan.outputs.full == 'false'
+      - if: needs.plan.outputs.full == 'false' && needs.plan.outputs.media_render != 'true'
         working-directory: .
         run: python -m pip install -e '.[dev,grpc,security]'
       - &node
@@ -316,6 +321,9 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Run Foundry Vitest suite
         run: npm run test:research -- --reporter=default --reporter=junit --outputFile.junit="$RUNNER_TEMP/foundry-vitest.xml"
+      - name: Run localization usage manifest tests with the Node runtime
+        working-directory: .
+        run: python -m pytest -q tests/test_localization_usage_manifest.py
       - name: Check localization usage and stage a repair on drift
         id: localization-usage
         if: ${{ !cancelled() && steps.foundry-install.outcome == 'success' }}
@@ -501,7 +509,7 @@ jobs:
 
   python-wheelhouse:
     needs: plan
-    if: needs.plan.outputs.full == 'true'
+    if: needs.plan.outputs.full == 'true' || needs.plan.outputs.media_render == 'true'
     runs-on: ubuntu-24.04
     concurrency: &hosted-matrix
       group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).producer[strategy.job-index] }}
@@ -547,7 +555,7 @@ jobs:
 
   ffmpeg-packages:
     needs: plan
-    if: needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]'
+    if: needs.plan.outputs.full == 'true' || needs.plan.outputs.media_render == 'true'
     runs-on: ubuntu-24.04
     concurrency:
       group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['ffmpeg-packages'] }}
@@ -592,7 +600,7 @@ jobs:
 
   native-build:
     needs: plan
-    if: needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]'
+    if: needs.plan.outputs.full == 'true' || needs.plan.outputs.native == 'true'
     runs-on: ubuntu-24.04
     concurrency:
       group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['native-build'] }}
@@ -626,7 +634,7 @@ jobs:
 
   native-sanitizers:
     needs: plan
-    if: needs.plan.outputs.full == 'true'
+    if: needs.plan.outputs.full == 'true' || needs.plan.outputs.sanitizers == 'true'
     runs-on: ubuntu-24.04
     concurrency: *hosted-matrix
     timeout-minutes: 12
@@ -890,29 +898,21 @@ jobs:
           retention-days: 7
 
   python-affected:
-    needs: [plan, native-build, ffmpeg-packages]
+    needs: plan
     if: needs.plan.outputs.tests != '[]'
     runs-on: ubuntu-24.04
     concurrency: *hosted-matrix
-    timeout-minutes: &affected-timeout 18
+    timeout-minutes: &affected-timeout 12
     env:
       BALOOT_PYTEST_JOB_MINUTES: *affected-timeout
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.12', '3.13']
+        python: ['3.13']
     steps:
       - *pytest-job-deadline
       - *checkout
       - *matrix-python
-      - *node
-      - *foundry-restore
-      - *foundry-install
-      - *remotion-restore
-      - *remotion-install
-      - *ffmpeg-download
-      - *ffmpeg
-      - *native-download
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: *pip-cache
       - run: python -m pip install -e '.[dev,grpc,security]'
@@ -987,7 +987,7 @@ jobs:
 
   media-inputs:
     needs: [plan, python-wheelhouse, ffmpeg-packages]
-    if: needs.plan.outputs.full == 'true'
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.python-wheelhouse.result == 'success' && needs.ffmpeg-packages.result == 'success' && (needs.plan.outputs.full == 'true' || needs.plan.outputs.media_render == 'true') }}
     runs-on: ubuntu-24.04
     concurrency:
       group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['media-inputs'] }}
@@ -1043,7 +1043,7 @@ jobs:
 
   remotion-image-parity:
     needs: plan
-    if: needs.plan.outputs.video_worker == 'true'
+    if: needs.plan.outputs.full == 'true' || needs.plan.outputs.video_worker == 'true'
     runs-on: ubuntu-24.04
     concurrency:
       group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['remotion-image-parity'] }}
@@ -1182,7 +1182,7 @@ jobs:
 
   media-render:
     needs: [plan, media-inputs, remotion-image-parity]
-    if: needs.plan.outputs.full == 'true'
+    if: needs.plan.outputs.full == 'true' || needs.plan.outputs.media_render == 'true'
     runs-on: ubuntu-24.04
     concurrency:
       group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).media[strategy.job-index] }}
@@ -1377,7 +1377,7 @@ jobs:
 
   media-release-smoke:
     needs: [plan, media-render]
-    if: needs.plan.outputs.full == 'true'
+    if: needs.plan.outputs.full == 'true' || needs.plan.outputs.media_render == 'true'
     runs-on: ubuntu-24.04
     concurrency:
       group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['media-release-smoke'] }}

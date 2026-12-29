@@ -693,8 +693,12 @@ def test_full_ci_reuses_only_the_run_local_installed_python_runtime(root: Path) 
             "path": "${{ runner.temp }}",
             "digest-mismatch": "error",
         }
-        assert steps[index].get("if") == (None if matrix else "needs.plan.outputs.full == 'true'")
-        assert steps[index + 1]["if"] == "needs.plan.outputs.full == 'true'"
+        expected_runtime_if = (
+            None if matrix else
+            "needs.plan.outputs.full == 'true' || needs.plan.outputs.media_render == 'true'"
+        )
+        assert steps[index].get("if") == (None if matrix else expected_runtime_if)
+        assert steps[index + 1]["if"] == "needs.plan.outputs.full == 'true' || needs.plan.outputs.media_render == 'true'"
         assert steps[index + 1]["name"] == "Activate installed Python runtime"
     upload = jobs["python-wheelhouse"]["steps"][-1]["with"]
     assert upload["name"] == "python-runtime-${{ matrix.python }}"
