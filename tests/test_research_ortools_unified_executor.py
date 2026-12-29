@@ -14,6 +14,7 @@ import pytest
 import yaml
 from deterministic_work import HANG_GUARD, set_monotonic
 from ortools.sat.python import cp_model
+from research_cp_sat_helpers import _leaf, _policy_templates
 
 import baloot_platform.research.ortools_research_executor as executor_module
 
@@ -1636,21 +1637,6 @@ def test_recorded_candidate_cancellation_preserves_full_trace(root, continue_pre
         assert calls
         assert campaign.status == "incomplete"
         assert campaign.execution_receipt["incompleteCompilation"]["recordedTrace"] == retained
-
-
-def _leaf(
-    predicate_id: str,
-    kind: str,
-    arguments: dict,
-    hardness: str = "hard",
-) -> dict:
-    return {
-        "predicateId": predicate_id,
-        "kind": kind,
-        "version": 1,
-        "hardness": hardness,
-        "arguments": arguments,
-    }
 
 
 @pytest.mark.real_clock
@@ -8165,23 +8151,6 @@ def _bounded_proof(
     if selected_action is not None:
         value["selectedAction"] = selected_action
     return ScenarioProofRequestV1.build(value)
-
-
-def _policy_templates() -> dict:
-    result = {}
-    for seed, seat in enumerate(("north", "west", "south", "east"), start=1):
-        core = {
-            "schemaVersion": 1,
-            "seat": seat,
-            "policyId": "fixed_action_map_v1",
-            "version": "1.0.0",
-            "seed": seed,
-            "choices": [],
-            "materialization": "seeded_legal_action_order_v1",
-        }
-        result[seat] = {key: value for key, value in core.items() if key != "seat"}
-        result[seat]["profileHash"] = canonical_sha256(core)
-    return result
 
 
 @pytest.mark.real_clock

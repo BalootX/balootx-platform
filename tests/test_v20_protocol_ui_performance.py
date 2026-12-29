@@ -689,11 +689,22 @@ def test_v20_configuration_studio_is_guided_and_scope_aware():
 
 def test_v20_semantic_operation_registry_generation(tmp_path: Path):
     root = Path(__file__).resolve().parents[1]
+    tracked_path = root / "generated/capability-parity-v20.json"
+    tracked_before = tracked_path.read_bytes()
+    output_path = tmp_path / "capability-parity-v20.json"
     env = os.environ.copy(); env.update({"PYTHONPATH": str(root / "src"), "BALOOT_ROOT": str(root), "BALOOT_ENV": "test", "BALOOT_DATA_DIR": str(tmp_path)})
-    result = subprocess.run([sys.executable, "scripts/generate_capability_parity_v20.py"], cwd=root, env=env, text=True, capture_output=True)
+    result = subprocess.run(
+        [sys.executable, "scripts/generate_capability_parity_v20.py", "--output", str(output_path)],
+        cwd=root,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
     assert result.returncode == 0, result.stderr
-    payload = json.loads((root / "generated/capability-parity-v20.json").read_text(encoding="utf-8"))
+    payload = json.loads(output_path.read_text(encoding="utf-8"))
     assert payload["status"] == "passed" and payload["semanticParity"] is True and payload["declaredOperations"] >= 14
+    assert all(entry["passed"] is True for entry in payload["operations"].values())
+    assert tracked_path.read_bytes() == tracked_before
 
 
 def test_v20_player_shell_uses_guided_summaries_instead_of_raw_json():

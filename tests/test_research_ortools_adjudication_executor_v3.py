@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from research_cp_sat_helpers import _leaf
 
 from baloot_platform.core.rules import RuleBook
 from baloot_platform.research.ortools_research_executor import (
@@ -29,21 +30,6 @@ FALSE_EKKA_AUTHORITY_SHA256 = (
 @pytest.fixture(scope="module")
 def adjudication_rules(root: Path) -> RuleBook:
     return RuleBook.load(root / "configs/rules/saudi_federation_2023_v2.yaml")
-
-
-def _leaf(
-    predicate_id: str,
-    kind: str,
-    arguments: dict,
-    hardness: str = "hard",
-) -> dict:
-    return {
-        "predicateId": predicate_id,
-        "kind": kind,
-        "version": 1,
-        "hardness": hardness,
-        "arguments": arguments,
-    }
 
 
 def _policy_proof(*, selected_action: str | None = None) -> ScenarioProofRequestV1:

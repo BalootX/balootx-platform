@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from deterministic_work import set_monotonic
+from research_cp_sat_helpers import _policy_templates
 
 from baloot_platform.core.auction_ir import AuctionDomainIRV1
 from baloot_platform.core.cards import Card
@@ -312,23 +313,6 @@ def test_rank_aware_auction_graph_rejects_missing_or_coercive_rank(root, rank):
     with pytest.raises((ValueError, TypeError), match="purchase_rank"):
         compile_auction_decision_graph_v1(domain, dealer=Seat.EAST, purchase_suit=Suit.HEARTS,
                                         purchase_rank=rank, terminal_utility=lambda _: 0)
-
-
-def _policy_templates() -> dict:
-    result = {}
-    for seed, seat in enumerate(("north", "west", "south", "east"), start=1):
-        core = {
-            "schemaVersion": 1,
-            "seat": seat,
-            "policyId": "fixed_action_map_v1",
-            "version": "1.0.0",
-            "seed": seed,
-            "choices": [],
-            "materialization": "seeded_legal_action_order_v1",
-        }
-        result[seat] = {key: value for key, value in core.items() if key != "seat"}
-        result[seat]["profileHash"] = canonical_sha256(core)
-    return result
 
 
 @pytest.mark.parametrize(

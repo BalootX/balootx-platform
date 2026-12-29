@@ -7,6 +7,7 @@ import hashlib
 import json
 
 import yaml
+from research_cp_sat_helpers import _predicate as _predicate
 
 from baloot_platform.core.auction_ir import AuctionDomainIRV1
 from baloot_platform.core.bidding_machine import BiddingMachine
@@ -127,16 +128,6 @@ def _api_budgeted_quality_prefix(root: Path) -> dict:
     assert fixture["playingQuality"] == ScenarioPlayingQualityPolicyV1.build(_api_budgeted_quality_policy()).to_dict()
     assert fixture["maximumHiddenWorldsPerDecision"] == 8
     return fixture["exactTracePrefix"]
-
-
-def _predicate(predicate_id: str, kind: str, arguments: dict) -> dict:
-    return {
-        "predicateId": predicate_id,
-        "kind": kind,
-        "version": 1,
-        "hardness": "hard",
-        "arguments": arguments,
-    }
 
 
 def _assert_public_launch_admission(admission: dict, run_code: str) -> None:
