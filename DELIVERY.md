@@ -45,6 +45,7 @@ Run Python commands from the repository root and npm commands from `src/baloot_p
 - Hosted synthetic pools (`nightly-synthetic-candidates`) are sealed with `SHA256SUMS.txt` and `candidate-index.json`, use synthetic names from [synthetic-clip-identity.json](examples/synthetic-clip-identity.json), and remain marked `NEVER_POST`.
 - Independent media QA, [viewer-seat proof](docs/RESEARCH_SCENARIO_V4.md#engine-interest-v1), [clip design](DESIGN.md#rendered-clips), loudness verification ([media_validation.py](src/baloot_platform/video/media_validation.py)), and [account-health checks](src/baloot_platform/publishing/account_health.py) gate live publication.
 - Prepare offline picks and shadow days with `scripts/pick_nightly_candidates.py` and `scripts/build_nightly_shadow_day.py`.
+- At the first-post freeze, recovery from a source hold requires an approved manual dispatch of [Nightly synthetic candidates](.github/workflows/nightly-candidates.yml) on the live protected `main` head on D-2 only, two days before the first post. Use the successful run with `--dispatch-run-id` and apply the same seal, tree and freshness checks. If no eligible pool has been picked up by 18:00 UTC on D-2, drop that first-post date and notify the Master that turn. A queued or running dispatch does not meet the cutoff.
 
 ### Manual render kickoff
 

@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import argparse
 from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 from functools import partial
+import hashlib
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+from stat import S_IMODE, S_ISDIR, S_ISREG
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import tomllib
 import traceback
 
 
@@ -49,6 +55,15 @@ def load_policy() -> dict:
             field = error.message
         raise ValueError(f"render kickoff policy has an invalid field ({field})")
     return policy
+
+
+def source_path_is_excluded(name: str, paths: list[str]) -> bool:
+    """Apply the reviewed exclusions, preserving checkout attributes."""
+    return name.rsplit("/", 1)[-1] != ".gitattributes" and any(
+        name.count("/") == path.count("/") and fnmatchcase(name, path)
+        if "*" in path else name == path or name.startswith(f"{path}/")
+        for path in paths
+    )
 
 
 def verify_worker_build(
@@ -94,13 +109,167 @@ def git(checkout: Path, *args: str, timeout: int, outside_repository: bool = Fal
             env=env,
             check=True,
             capture_output=True,
-            text=True,
             timeout=timeout,
-        ).stdout.strip()
+        ).stdout.decode("utf-8").strip()
     except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
         if args[:2] == ("diff", "--quiet") and isinstance(exc, subprocess.CalledProcessError) and exc.returncode == 1:
             raise RenderContentMismatch("render source differs from public main; repin and rebuild") from exc
         raise ValueError(f"cannot verify render source with git {args[0]}") from exc
+
+
+def git_bytes(checkout: Path, *args: str, timeout: int) -> bytes:
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0",
+    )
+    try:
+        return subprocess.run(
+            ["git", "--no-replace-objects", "-c", "core.fsmonitor=false", *args],
+            cwd=checkout,
+            env=env,
+            check=True,
+            capture_output=True,
+            timeout=timeout,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"cannot read source blob with git {args[0]}") from exc
+
+
+def project_nightly_checkout(source_head: str, manifest: Path, checkout: Path, destination: Path) -> str:
+    """Export the retained blobs and modes of a pinned commit, independent of the index and working tree."""
+    if not SOURCE_SHA.fullmatch(source_head):
+        raise ValueError("nightly projection requires a full source commit ID")
+    local_git = partial(git, checkout, timeout=10)
+    top, head, tree = local_git(
+        "rev-parse", "--show-toplevel", "HEAD", "HEAD^{tree}",
+    ).splitlines()
+    if Path(top).resolve() != checkout.resolve() or head != source_head:
+        raise ValueError("nightly projection checkout does not match the pinned commit")
+    policy = json.loads(local_git("show", f"{head}:scripts/render-kickoff.json"))
+    schema = json.loads(local_git("show", f"{head}:scripts/render-kickoff.schema.json"))
+    path_pattern = schema["$defs"]["nightlyRepositoryPath"]["pattern"]
+    exclusions = policy["nightlyExcludedPaths"]
+    if not isinstance(exclusions, list) or not all(
+        isinstance(path, str) and re.fullmatch(path_pattern, path) for path in exclusions
+    ):
+        raise ValueError("render kickoff policy has invalid nightly exclusions")
+    if manifest.resolve().is_relative_to(destination.resolve()):
+        raise ValueError("nightly projection manifest must be outside the source tree")
+
+    entries = local_git("ls-tree", "--full-tree", "-rz", tree)
+    files = {}
+    for entry in entries.removesuffix("\0").split("\0"):
+        metadata, name = entry.split("\t", 1)
+        mode, kind, blob = metadata.split()
+        if kind != "blob" or mode not in {"100644", "100755"} or not SOURCE_SHA.fullmatch(blob):
+            raise ValueError(f"nightly projection requires regular Git blobs: {name}")
+        if not source_path_is_excluded(name, exclusions):
+            files[name] = [mode, blob]
+
+    destination.mkdir()
+    for name, (mode, _) in files.items():
+        # Read the object directly so committed .gitattributes filters cannot
+        # rewrite bytes while constructing the projection.
+        payload = git_bytes(checkout, "cat-file", "blob", f"{head}:{name}",
+                            timeout=policy["gitTimeoutSeconds"]["local"])
+        target = destination / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+        target.chmod(int(mode[-3:], 8))
+
+    payload = json.dumps({"sourceHead": head, "sourceTree": tree, "files": files}, sort_keys=True).encode("utf-8")
+    manifest_sha256 = sha256(payload).hexdigest()
+    with manifest.open("xb") as stream:
+        stream.write(payload)
+    verify_projected_source(destination, source_head, manifest, manifest_sha256)
+    return manifest_sha256
+
+
+def verify_projected_source(
+    checkout: Path, source_head: str, manifest: Path, manifest_sha256: str, *, read_only: bool = False,
+) -> str:
+    if checkout.is_symlink() or manifest.is_symlink():
+        raise ValueError("projected source inventory cannot be rooted at a symlink")
+    checkout = checkout.resolve()
+    if any(os.path.lexists(path / ".git") for path in (checkout, *checkout.parents)):
+        raise ValueError("nightly projection must not have an accessible Git checkout")
+    try:
+        if read_only and not all(
+            os.statvfs(path).f_flag & os.ST_RDONLY for path in (checkout, manifest)
+        ):
+            raise ValueError("nightly projection and manifest must be mounted read-only")
+        payload = manifest.read_bytes()
+    except OSError as error:
+        raise ValueError("nightly projection source or manifest is unreadable") from error
+    if sha256(payload).hexdigest() != manifest_sha256:
+        raise ValueError("nightly projection manifest digest mismatch")
+    record = json.loads(payload)
+    if (
+        not isinstance(record, dict)
+        or record.keys() != {"sourceHead", "sourceTree", "files"}
+        or not SOURCE_SHA.fullmatch(source_head)
+        or record["sourceHead"] != source_head
+        or not isinstance(record["sourceTree"], str)
+        or not SOURCE_SHA.fullmatch(record["sourceTree"])
+        or not isinstance(record["files"], dict)
+        or not record["files"]
+    ):
+        raise ValueError("nightly projection manifest does not bind the requested source")
+
+    files = record["files"]
+    directories = {parent.as_posix() for name in files for parent in Path(name).parents} - {"."}
+    actual = set()
+    algorithm = "sha1" if len(record["sourceTree"]) == 40 else "sha256"
+    for path in checkout.rglob("*"):
+        name = path.relative_to(checkout).as_posix()
+        info = path.lstat()
+        if S_ISDIR(info.st_mode) and name in directories:
+            continue
+        if not S_ISREG(info.st_mode) or name not in files:
+            raise ValueError(f"projected source inventory has an unexpected path: {name}")
+        mode, blob = files[name]
+        if S_IMODE(info.st_mode) != int(mode[-3:], 8):
+            raise ValueError(f"projected source mode changed: {name}")
+        digest = hashlib.new(algorithm, f"blob {info.st_size}\0".encode("ascii"))
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, lambda: digest).hexdigest() != blob:
+                raise ValueError(f"projected source changed: {name}")
+        actual.add(name)
+    if actual != files.keys():
+        raise ValueError("projected source inventory is missing retained files")
+    return record["sourceTree"]
+
+
+def project_hosted_nightly_checkout(source_head: str, checkout: Path, output: Path) -> None:
+    """Prepare a read-only mount before any dependency or producer code is loaded."""
+    checkout = checkout.resolve()
+    if not (checkout / ".git").is_dir() or (checkout / ".git").is_symlink():
+        raise ValueError("nightly projection requires a standalone workflow checkout")
+
+    def sudo(*args):
+        return subprocess.run(
+            ["sudo", "-n", *args], capture_output=True, text=True, check=True, timeout=10,
+        ).stdout.strip()
+
+    root = Path(sudo("mktemp", "-d", "/opt/balootx-nightly.XXXXXXXX"))
+    sudo("chmod", "0755", str(root))
+    projection = root / "projection"
+    sudo("install", "-d", "-m", "0755", "-o", str(os.getuid()), str(projection))
+    source = projection / "source"
+    manifest = projection / "manifest.json"
+    digest = project_nightly_checkout(source_head, manifest, checkout, source)
+    sudo("mount", "--bind", str(projection), str(projection))
+    sudo("mount", "-o", "remount,bind,ro", str(projection))
+    verify_projected_source(source, source_head, manifest, digest, read_only=True)
+    # The original object store and excluded files must not remain accessible.
+    for path in checkout.iterdir():
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    with output.open("a", encoding="utf-8") as stream:
+        stream.write(f"root={root}\nsource={source}\nmanifest={manifest}\nsha256={digest}\n")
 
 
 def verify_checkout(checkout: Path, source_head: str, source_tree: str, *, timeout: int) -> None:
@@ -300,4 +469,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if sys.argv[1:2] == ["project-nightly"]:
+        _, _, commit, checkout, output = sys.argv
+        project_hosted_nightly_checkout(commit, Path(checkout), Path(output))
+    elif sys.argv[1:] == ["install-nightly-dependencies"]:
+        with (TRUSTED_ROOT / "pyproject.toml").open("rb") as stream:
+            dependencies = tomllib.load(stream)["project"]["dependencies"]
+        os.execv(sys.executable, [sys.executable, "-I", "-m", "pip", "install", *dependencies])
+    else:
+        raise SystemExit(main())

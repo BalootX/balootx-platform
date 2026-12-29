@@ -13,5 +13,25 @@
     "discovery": 30,
     "fetch": 60
   },
-  "excludedPaths": ["docs", "tests"]
+  "excludedPaths": ["docs", "tests"],
+  "nightlyExcludedPaths": [
+    "AGENTS.md",
+    "CLAUDE.md",
+    "DELIVERY.md",
+    "DESIGN.md",
+    "SECURITY.md",
+    "ci/TIMINGS.md",
+    "docs/ADJUDICATION_RESEARCH_BOUNDARY.md",
+    "docs/CONFIGURATION_SCHEDULES.md",
+    "docs/DATA_RETENTION.md",
+    "docs/ENGINE_GUIDE_AR.md",
+    "docs/IDENTITY_PAGINATION.md",
+    "docs/OIDC_OPERATIONS.md",
+    "docs/OR_TOOLS_RESEARCH_FOUNDRY.md",
+    "docs/RESEARCH_SCENARIO_V4.md",
+    "docs/SLOT_SEQUENCER.md",
+    "docs/UI_VERIFICATION.md",
+    "src/baloot_platform/service/foundry_dashboard",
+    "tests/test_*.py"
+  ]
 }

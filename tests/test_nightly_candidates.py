@@ -1659,6 +1659,7 @@ def test_public_pickup_rejects_checkout_output_before_staging(tmp_path, monkeypa
     [
         ("current", None),
         ("stale", "MANUAL_POOL_STALE: generate and seal a pool from current main"),
+        ("foundry-attributes", "MANUAL_POOL_STALE: generate and seal a pool from current main"),
         ("different-tree", "MANUAL_POOL_SOURCE_TREE_MISMATCH: generate and seal a pool from current main"),
         ("missing-tree", "MANUAL_POOL_SOURCE_TREE_MISMATCH: generate and seal a pool from current main"),
         ("stale-authority", "MANUAL_POOL_FRESHNESS_UNVERIFIED: update the checkout and restore access to public main before retrying"),
@@ -1696,9 +1697,15 @@ def test_manual_pool_uses_live_render_source_comparison(
     git("add", ".")
     git("commit", "-m", "Original renderer")
     old = git("rev-parse", "HEAD")
-    layout.write_text("fixed renderer", encoding="utf-8")
-    git("commit", "-am", "Fix renderer")
-    source = old if case == "stale" else git("rev-parse", "HEAD")
+    if case == "foundry-attributes":
+        attributes = public / "src/baloot_platform/service/foundry_dashboard/.gitattributes"
+        attributes.parent.mkdir(parents=True)
+        attributes.write_text("*.ts text eol=crlf\n", encoding="utf-8")
+    else:
+        layout.write_text("fixed renderer", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "Update renderer source")
+    source = old if case in {"stale", "foundry-attributes"} else git("rev-parse", "HEAD")
     if case == "stale-authority":
         render_kickoff.POLICY.write_bytes(render_kickoff.POLICY.read_bytes() + b"\n")
     if case == "main-unavailable":

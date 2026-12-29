@@ -24,7 +24,6 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3]
     env:
-      PYTHONPATH: src:.
       SOURCE_DATE_EPOCH: '315532800'
       BALOOT_RENDER_TIMEOUT_SECONDS: '300'
       CMAKE_BUILD_PARALLEL_LEVEL: '4'
@@ -52,10 +51,6 @@ jobs:
         with:
           path: ~/.npm
           key: ${{ runner.os }}-node22-remotion-${{ hashFiles('src/baloot_platform/video/remotion/package-lock.json') }}
-      - name: Install the locked Remotion dependencies
-        timeout-minutes: 3
-        working-directory: src/baloot_platform/video/remotion
-        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
       - &ffmpeg-cache
         id: ffmpeg-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -63,15 +58,30 @@ jobs:
         with:
           path: ${{ runner.temp }}/ffmpeg-debs
           key: ${{ runner.os }}-${{ runner.arch }}-ffmpeg-6.1.1-3ubuntu5-${{ hashFiles('.github/ffmpeg/noble-amd64.sha256') }}
+      - name: Project source and install the locked Remotion dependencies
+        id: project-source
+        timeout-minutes: 3
+        run: |
+          git --no-replace-objects show "$GITHUB_SHA:scripts/render_kickoff.py" > "$RUNNER_TEMP/nightly-projector.py"
+          python -I -B "$RUNNER_TEMP/nightly-projector.py" project-nightly "$GITHUB_SHA" "$GITHUB_WORKSPACE" "$GITHUB_OUTPUT"
+          source=$(sed -n 's/^source=//p' "$GITHUB_OUTPUT")
+          root=$(sed -n 's/^root=//p' "$GITHUB_OUTPUT")
+          runtime="$RUNNER_TEMP/nightly-remotion"
+          mkdir "$runtime"
+          cp "$source"/src/baloot_platform/video/remotion/package{,-lock}.json "$runtime/"
+          cd "$runtime"
+          npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+          sudo -n ln -s "$runtime/node_modules" "$root/node_modules"
       - &ffmpeg-install
         name: Install the pinned media tools
         timeout-minutes: 3
         env:
           CACHE_HIT: ${{ steps.ffmpeg-cache.outputs.cache-hit }}
+          SOURCE_ROOT: ${{ steps.project-source.outputs.source }}
         run: |
           mkdir -p "$RUNNER_TEMP/ffmpeg-debs"
           cd "$RUNNER_TEMP/ffmpeg-debs"
-          lock="$GITHUB_WORKSPACE/.github/ffmpeg/noble-amd64.sha256"
+          lock="$SOURCE_ROOT/.github/ffmpeg/noble-amd64.sha256"
           if [[ "$CACHE_HIT" != 'true' ]]; then
             xargs -r -P 4 -n 2 bash -euo pipefail -c '
               mkdir -p "$(dirname "$2")"
@@ -84,20 +94,30 @@ jobs:
           sudo env DEBIAN_FRONTEND=noninteractive dpkg --skip-same-version --install "${packages[@]}"
       - name: Build the native exact solver
         timeout-minutes: 4
+        env:
+          SOURCE_ROOT: ${{ steps.project-source.outputs.source }}
         run: |
-          python -m pip install .
-          cmake -S native -B build/native-release -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build/native-release --target baloot_native
+          cd "$SOURCE_ROOT"
+          python -I -B scripts/render_kickoff.py install-nightly-dependencies
+          cmake -S native -B "$RUNNER_TEMP/native-release" -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/native-release" --target baloot_native
       - name: Generate and qualify synthetic candidates
         id: qualify
         env:
           SHARD: ${{ matrix.shard }}
+          SOURCE_ROOT: ${{ steps.project-source.outputs.source }}
+          SOURCE_MANIFEST: ${{ steps.project-source.outputs.manifest }}
+          SOURCE_MANIFEST_SHA256: ${{ steps.project-source.outputs.sha256 }}
         run: |
+          cd "$SOURCE_ROOT"
+          export PYTHONPATH="$SOURCE_ROOT/src:$SOURCE_ROOT"
+          export BALOOTX_REMOTION_RUNTIME="$RUNNER_TEMP/nightly-remotion"
           remaining=$(( BALOOT_NIGHTLY_JOB_DEADLINE - $(date +%s) ))
           (( remaining > 0 ))
           timeout --kill-after=10s "${remaining}s" python -B -P scripts/nightly_candidates.py \
             --run-id "$GITHUB_RUN_ID" --source "$GITHUB_SHA" \
-            --native-library build/native-release/libbaloot_native.so \
+            --source-projection "$SOURCE_MANIFEST" "$SOURCE_MANIFEST_SHA256" \
+            --native-library "$RUNNER_TEMP/native-release/libbaloot_native.so" \
             --rounds 144 --target 5 --shard "$SHARD" --out "$RUNNER_TEMP/nightly-candidates"
       - name: Ensure an index exists after an early failure
         if: ${{ !cancelled() }}
@@ -132,8 +152,6 @@ jobs:
       group: balootx-hosted-2
       queue: max
     timeout-minutes: 6
-    env:
-      PYTHONPATH: src:.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -142,6 +160,11 @@ jobs:
         with:
           python-version: '3.13'
       - *ffmpeg-cache
+      - name: Project and bind the verified source
+        id: project-source
+        run: |
+          git --no-replace-objects show "$GITHUB_SHA:scripts/render_kickoff.py" > "$RUNNER_TEMP/nightly-projector.py"
+          python -I -B "$RUNNER_TEMP/nightly-projector.py" project-nightly "$GITHUB_SHA" "$GITHUB_WORKSPACE" "$GITHUB_OUTPUT"
       - *ffmpeg-install
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -149,10 +172,17 @@ jobs:
           path: ${{ runner.temp }}/shards
           digest-mismatch: error
       - name: Seal and verify the candidate pool
+        env:
+          SOURCE_ROOT: ${{ steps.project-source.outputs.source }}
+          SOURCE_MANIFEST: ${{ steps.project-source.outputs.manifest }}
+          SOURCE_MANIFEST_SHA256: ${{ steps.project-source.outputs.sha256 }}
         run: |
-          python -m pip install .
+          cd "$SOURCE_ROOT"
+          export PYTHONPATH="$SOURCE_ROOT/src:$SOURCE_ROOT"
+          python -I -B scripts/render_kickoff.py install-nightly-dependencies
           python -B -P scripts/nightly_candidates.py \
             --run-id "$GITHUB_RUN_ID" --source "$GITHUB_SHA" \
+            --source-projection "$SOURCE_MANIFEST" "$SOURCE_MANIFEST_SHA256" \
             --seal-shards "$RUNNER_TEMP/shards" --out "$RUNNER_TEMP/nightly-pool"
           (cd "$RUNNER_TEMP/nightly-pool" && sha256sum --check --strict SHA256SUMS.txt)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
