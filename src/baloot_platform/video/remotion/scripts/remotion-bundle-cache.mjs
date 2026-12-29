@@ -183,7 +183,7 @@ export async function cacheStill({sourceHash, bundleInputSha256, frame, stillPro
   }
 }
 
-async function waitForLock(lock, timeoutMs = 120_000) {
+export async function waitForLock(lock, timeoutMs = 120_000) {
   const started = Date.now();
   while (true) {
     try {
@@ -191,7 +191,13 @@ async function waitForLock(lock, timeoutMs = 120_000) {
       return;
     } catch (error) {
       if (error.code !== "EEXIST" || Date.now() - started >= timeoutMs) throw error;
-      const info = await lstatWithoutSymlink(lock, "bundle cache lock");
+      let info;
+      try {
+        info = await lstatWithoutSymlink(lock, "bundle cache lock");
+      } catch (error) {
+        if (error?.code === "ENOENT") continue;
+        throw error;
+      }
       const age = Date.now() - info.mtimeMs;
       if (age > 30 * 60 * 1000) await rm(lock, {recursive: true, force: true});
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -207,7 +213,8 @@ export async function cachedRemotionBundle({rendererRoot, entryPoint, publicDir,
   if (disableCache || process.env.BALOOTX_DISABLE_BUNDLE_CACHE === "1") {
     const temporary = await mkdtemp(path.join(os.tmpdir(), `balootx-remotion-bundle-${randomUUID()}-`));
     try {
-      await bundle({...bundleOptions, outDir: temporary, enableCaching: true});
+      await bundle({...bundleOptions, outDir: temporary, enableCaching: process.env.BALOOTX_DISABLE_BUNDLE_CACHE !== "1"});
+      await bundle({entryPoint, publicDir, outDir: temporary, enableCaching: process.env.BALOOTX_DISABLE_BUNDLE_CACHE !== "1", onProgress: onProgress || (() => undefined)});
       if (!(await validBundle(temporary))) throw new Error("Remotion bundle failed validation");
     } catch (error) {
       await rm(temporary, {recursive: true, force: true});

@@ -836,6 +836,8 @@ class RemotionProfessionalRenderer:
         cancel_event: Event | None,
     ) -> None:
         process_environment = {**os.environ, "BALOOTX_PYTHON": sys.executable, **environment}
+        if self.use_worker_renderer:
+            process_environment["BALOOTX_DISABLE_BUNDLE_CACHE"] = "1"
         render_temp = os.environ.get("BALOOT_RENDER_TEMP", "").strip()
         temp_root = None
         if render_temp:

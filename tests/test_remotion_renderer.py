@@ -733,6 +733,32 @@ def test_remotion_subprocess_honors_cancellation(
         )
 
 
+def test_remotion_worker_renderer_disables_bundle_cache(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    renderer = _renderer(root)
+    renderer.use_worker_renderer = True
+    captured: dict[str, str] = {}
+
+    class CompletedProcess:
+        returncode = 0
+
+        @staticmethod
+        def poll() -> int:
+            return 0
+
+    def start_process(*_args, **kwargs):
+        captured.update(kwargs["env"])
+        return CompletedProcess()
+
+    monkeypatch.setattr(renderer, "_command", lambda script: ["node", str(script)])
+    monkeypatch.setattr(subprocess, "Popen", start_process)
+
+    renderer._run_renderer(script=Path("ignored"), environment={}, cancel_event=None)
+
+    assert captured["BALOOTX_DISABLE_BUNDLE_CACHE"] == "1"
+
+
 def test_remotion_subprocess_honors_timeout(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

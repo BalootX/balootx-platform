@@ -3,7 +3,7 @@ import {mkdir, mkdtemp, readFile, rm, writeFile} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import {cacheStill, copyCachedStill, sourceFingerprint} from "../scripts/remotion-bundle-cache.mjs";
+import {cacheStill, copyCachedStill, sourceFingerprint, waitForLock} from "../scripts/remotion-bundle-cache.mjs";
 import {canUseFastStill} from "../scripts/render-decision-clip-policy.mjs";
 
 test("still cache is content-addressed and copies only complete files", async () => {
@@ -54,4 +54,26 @@ test("source fingerprint changes for CSS, TSX, and public assets", async () => {
 test("layout-qualified bundles cannot use the single-still fast path", () => {
   assert.equal(canUseFastStill({table: {}, singleStill: true, stillsOnly: true, layoutOnly: false, playbackEvidence: false}), false);
   assert.equal(canUseFastStill({table: null, singleStill: true, stillsOnly: true, layoutOnly: false, playbackEvidence: false}), true);
+});
+
+test("waitForLock tolerates a concurrent lock release", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "balootx-remotion-lock-"));
+  const lock = path.join(root, "bundle.lock");
+  await mkdir(lock);
+  try {
+    const release = new Promise((resolve, reject) => {
+      setImmediate(async () => {
+        try {
+          await rm(lock, {recursive: true, force: true});
+          resolve();
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+    await Promise.all([waitForLock(lock, 2_000), release]);
+    await rm(lock, {recursive: true, force: true});
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
 });

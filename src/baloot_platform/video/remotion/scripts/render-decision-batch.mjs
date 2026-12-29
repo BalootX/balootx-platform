@@ -34,13 +34,18 @@ export async function renderDecisionBatch({manifestPath, rendererRoot, assetsRoo
     if (bundleData.exportPreset !== "decision_clip") throw new Error(`batch manifest item ${index} requires a decision_clip bundle`);
     const totalFrames = bundleData.timeline?.totalFrames;
     if (!Number.isSafeInteger(totalFrames) || totalFrames <= 0) throw new Error(`batch manifest item ${index} has an invalid timeline totalFrames`);
+    const questionSegment = item.frame === undefined ? segment(bundleData, "question") : undefined;
+    const defaultFrame = questionSegment === undefined
+      ? undefined
+      : questionSegment.startFrame + Math.floor(questionSegment.durationFrames / 2);
     if (item.outputDir === undefined && item.output === undefined) throw new Error(`batch manifest item ${index} requires outputDir or output`);
     const outputDir = path.resolve(item.outputDir === undefined ? path.dirname(requirePath(item.output, "output", index)) : requirePath(item.outputDir, "outputDir", index));
     if (item.output !== undefined) requirePath(item.output, "output", index);
     if (item.basename !== undefined && typeof item.basename !== "string") throw new Error(`batch manifest item ${index} basename must be a string`);
     const basename = item.basename ?? (item.output === undefined ? `decision-${index + 1}` : path.basename(item.output, path.extname(item.output)));
     validateBasename(basename, index);
-    if (item.frame !== undefined && (!Number.isSafeInteger(item.frame) || item.frame < 0 || item.frame >= totalFrames)) {
+    const frame = item.frame ?? defaultFrame;
+    if (!Number.isSafeInteger(frame) || frame < 0 || frame >= totalFrames) {
       throw new Error(`batch manifest item ${index} frame must be an integer in [0, totalFrames)`);
     }
     if (item.media !== undefined && typeof item.media !== "boolean") throw new Error(`batch manifest item ${index} media must be a boolean`);
@@ -48,7 +53,7 @@ export async function renderDecisionBatch({manifestPath, rendererRoot, assetsRoo
     const output = path.resolve(outputDir, `${basename}.png`);
     if (outputPaths.has(output)) throw new Error(`batch manifest has duplicate output path: ${output}`);
     outputPaths.add(output);
-    items.push({bundlePath, bundleData, outputDir, basename, frame: item.frame});
+    items.push({bundlePath, bundleData, outputDir, basename, frame});
   }
   const renderShape = JSON.stringify(items[0].bundleData.render);
   if (items.some((item) => JSON.stringify(item.bundleData.render) !== renderShape)) throw new Error("batch manifest bundles must share one governed render profile");
@@ -70,7 +75,6 @@ export async function renderDecisionBatch({manifestPath, rendererRoot, assetsRoo
     timings.selectCompositionMs = Math.round(performance.now() - selectStarted);
     for (const item of items) {
       const inputProps = {bundle: item.bundleData, reducedMotion: false};
-      const frame = item.frame ?? segment(item.bundleData, "question").startFrame + Math.floor(segment(item.bundleData, "question").durationFrames / 2);
       const itemComposition = {...composition, durationInFrames: item.bundleData.timeline.totalFrames, props: {...composition.props, ...inputProps}};
       const output = path.join(item.outputDir, `${item.basename}.png`);
       const started = performance.now();

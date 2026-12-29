@@ -79,14 +79,17 @@ await writeRenderEvidence(
     ? `WEBVTT\n\n${timestamp(captionStart)} --> ${timestamp(captionStart + 240)}\n${captionText}\n`
     : "WEBVTT\n\n",
 );
-const {serveUrl} = await cachedRemotionBundle({
+let cachedBundle;
+let browser;
+try {
+cachedBundle = await cachedRemotionBundle({
   rendererRoot,
   entryPoint: path.join(rendererRoot, "src/index.ts"),
   publicDir: assetsRoot,
   onProgress: () => undefined,
 });
-const browser = await openBrowser("chrome", {chromiumOptions});
-try {
+browser = await openBrowser("chrome", {chromiumOptions});
+const {serveUrl} = cachedBundle;
 const composition = await selectComposition({serveUrl, id: "ProfessionalFlagship", inputProps, chromiumOptions, puppeteerInstance: browser});
 const replaySegment = timeline.segments.find(item => item.stage === "replay");
 const openingPlaybackSegment = replaySegment ?? segment("continuation");
@@ -242,5 +245,6 @@ if (!stillsOnly && !collectionOnly) {
   process.stdout.write(`${outputPath}\n`);
 }
 } finally {
-  await browser.close({silent: true});
+  await browser?.close({silent: true});
+  await cachedBundle?.cleanup?.();
 }
