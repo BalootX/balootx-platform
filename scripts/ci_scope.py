@@ -64,6 +64,16 @@ DOCKER_CONSTRAINT_INPUTS = {
     "Dockerfile", ".dockerignore", "Dockerfile.dockerignore", "pyproject.toml", "requirements-docker.txt",
     ".github/workflows/ci.yml", "scripts/ci_scope.py",
 }
+SAFE_DELETION_PREFIXES = (
+    "src/baloot_platform/service/foundry_dashboard/dist/assets/",
+    "src/baloot_platform/service/static/foundry/assets/",
+)
+SAFE_DELETION_FILES = {
+    "generated/localization-usage-ortools-v4.json",
+    "generated/localization-usage-v1.json",
+    "src/baloot_platform/resources/generated/localization-usage-ortools-v4.json",
+    "src/baloot_platform/resources/generated/localization-usage-v1.json",
+}
 DEPENDENCY_INPUTS = {
     "pyproject.toml",
     "requirements-docker.txt",
@@ -114,10 +124,24 @@ REMOTION_MEDIA_PATHS = (
     "src/baloot_platform/video/remotion_renderer.py",
 )
 FOUNDRY = "src/baloot_platform/service/foundry_dashboard/src/"
+FOUNDRY_E2E = "src/baloot_platform/service/foundry_dashboard/e2e/"
+FOUNDRY_BUILD = (
+    "src/baloot_platform/service/foundry_dashboard/dist/",
+    "src/baloot_platform/service/static/foundry/",
+)
+FOUNDRY_LOCALIZATION_MANIFESTS = {
+    "generated/localization-usage-ortools-v4.json",
+    "generated/localization-usage-v1.json",
+    "src/baloot_platform/resources/generated/localization-usage-ortools-v4.json",
+    "src/baloot_platform/resources/generated/localization-usage-v1.json",
+}
+FOUNDRY_DOCUMENTS = {"DESIGN.md", "docs/UI_VERIFICATION.md"}
 FOUNDRY_TESTS = {
     "tests/test_configuration_draft_governance.py",
     "tests/test_foundry_dashboard.py",
 }
+SCOPED_PYTHON_FIXTURE_PREFIXES = ("tests/fixtures/publishing/",)
+FOUNDRY_PYTHON_PATHS = {"src/baloot_platform/service/foundry_copy.py"}
 VIDEO_TESTS = {
     "tests/test_media_render_artifact.py",
     "tests/test_render_bundle.py",
@@ -171,10 +195,19 @@ def changed_paths(base: str, head: str) -> set[str]:
     paths = set()
     for header, path in zip(fields[:-1:2], fields[1:-1:2], strict=True):
         old_mode, new_mode, _, _, status = header.split()
-        if (new_mode != b"100644" or (old_mode, status) not in {(b":000000", b"A"), (b":100644", b"M")}
-                or not re.fullmatch(rb"[a-zA-Z0-9_./-]+", path)):
+        decoded_path = path.decode("ascii") if re.fullmatch(rb"[a-zA-Z0-9_./-]+", path) else None
+        added_or_modified = (new_mode == b"100644" and (old_mode, status) in {
+            (b":000000", b"A"), (b":100644", b"M"),
+        })
+        safe_deletion = (
+            old_mode == b":100644" and new_mode == b"000000" and status == b"D"
+            and decoded_path is not None
+            and (decoded_path in SAFE_DELETION_FILES
+                 or any(decoded_path.startswith(prefix) for prefix in SAFE_DELETION_PREFIXES))
+        )
+        if decoded_path is None or not (added_or_modified or safe_deletion):
             raise ValueError("PR diff includes a removal, mode change or unsupported path")
-        paths.add(path.decode("ascii"))
+        paths.add(decoded_path)
     return paths
 
 
@@ -203,7 +236,10 @@ def has_repository_reference(documents: set[str], changed_tests: set[str]) -> bo
 
 def _python_affected_tests(paths: set[str]) -> set[str] | None:
     changed_tests = {path for path in paths if re.fullmatch(r"tests/test_[a-zA-Z0-9_]+\.py", path)}
-    source = {path for path in paths if path.startswith("src/") and path.endswith(".py")}
+    source = {
+        path for path in paths
+        if path.startswith("src/") and path.endswith(".py") and path not in FOUNDRY_PYTHON_PATHS
+    }
     names = set()
     for path in source:
         source_path = Path(path)
@@ -224,6 +260,14 @@ def _python_affected_tests(paths: set[str]) -> set[str] | None:
             Path(path).stem.startswith(f"{name}_") for name in names
         )
     }
+    if source and not mapped:
+        # A newly-added source module and its newly-added focused test are both
+        # present in the PR checkout. Keep local simulations fail-closed when
+        # the base checkout cannot see that test yet.
+        mapped = {
+            path for path in changed_tests
+            if any(Path(path).stem.startswith(f"{name}_") for name in names)
+        }
     if source and not mapped:
         return None
     return changed_tests | mapped
@@ -252,6 +296,8 @@ def scoped_plan(paths: set[str]) -> dict | None:
     for path in paths:
         if path in {"AGENTS.md", "DELIVERY.md", "README.md", "SECURITY.md"}:
             continue
+        elif path in FOUNDRY_DOCUMENTS:
+            documents.add(path)
         elif path == "THIRD-PARTY-NOTICES" and third_party_is_paired:
             continue
         elif path.startswith("docs/") and path.endswith(".md"):
@@ -267,6 +313,25 @@ def scoped_plan(paths: set[str]) -> dict | None:
         elif path.startswith(FOUNDRY) and path.endswith((".ts", ".tsx", ".css")):
             foundry = True
             tests.update(FOUNDRY_TESTS)
+        elif path.startswith(FOUNDRY_E2E) and path.endswith((".ts", ".tsx")):
+            foundry = True
+            tests.update(FOUNDRY_TESTS)
+        elif path in FOUNDRY_LOCALIZATION_MANIFESTS or any(path.startswith(prefix) for prefix in FOUNDRY_BUILD):
+            foundry = True
+            tests.update(FOUNDRY_TESTS)
+        elif path == "src/baloot_platform/service/foundry_copy.py":
+            foundry = True
+            tests.update(FOUNDRY_TESTS)
+        elif path.startswith("configs/product/foundry_settings_copy_") and path.endswith(".yaml"):
+            foundry = True
+            tests.update(FOUNDRY_TESTS)
+        elif path.startswith("src/baloot_platform/resources/configs/product/foundry_settings_copy_") and path.endswith(".yaml"):
+            foundry = True
+            tests.update(FOUNDRY_TESTS)
+        elif any(path.startswith(prefix) for prefix in SCOPED_PYTHON_FIXTURE_PREFIXES):
+            continue
+        elif path == ".github/python-test-durations.json":
+            continue
         elif (path in SDK_BUILD_INPUTS
               or (path.startswith("sdk/go/") and path.endswith(".go"))
               or (path.startswith("sdk/typescript/src/") and path.endswith(".ts"))):
@@ -295,6 +360,11 @@ def scoped_plan(paths: set[str]) -> dict | None:
             python_changed = True
         else:
             return None
+    # These two documents are contract references for the Foundry dashboard.
+    # Keep them scoped only when the same PR also changes Foundry-owned files.
+    # A standalone design or documentation edit remains fail-closed below.
+    if foundry and documents <= FOUNDRY_DOCUMENTS:
+        documents.clear()
     if has_repository_reference(documents, changed_tests):
         return None
     if changed_tests & RUNTIME_DEPENDENT_TESTS:
@@ -317,6 +387,8 @@ def scoped_plan(paths: set[str]) -> dict | None:
                 or sum(seconds[path] for path in tests) > MAX_SCOPED_TEST_SECONDS):
             return None
     if media_render:
+        video_worker = True
+    if foundry:
         video_worker = True
     # Keep the selected profile explicit for the workflow producer predicates.
     return {
