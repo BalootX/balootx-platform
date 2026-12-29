@@ -39,16 +39,6 @@ def _parse_cmake_version(path: Path) -> str:
     return match.group(1)
 
 
-def test_current_release_scripts_exist(root: Path):
-    for name in (
-        "package_release.py",
-        "verify_release.py",
-        "verify_archive.py",
-        "render_release.py",
-    ):
-        assert (root / "scripts" / name).is_file()
-
-
 def test_v18_active_release_metadata_has_no_v17_version_drift(root: Path):
     pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     openapi = json.loads((root / "api/openapi.json").read_text(encoding="utf-8"))

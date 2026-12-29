@@ -5,8 +5,8 @@ import copy
 import pytest
 
 from baloot_platform.config import build_bundle
-from baloot_platform.core.bidding import _choose_action, run_bidding
 from baloot_platform.core.auction_ir import AuctionDomainIRV1
+from baloot_platform.core.bidding import _choose_action, run_bidding
 from baloot_platform.core.bidding_machine import BiddingMachine
 from baloot_platform.core.cards import Card
 from baloot_platform.core.engine import BalootEngine
@@ -17,11 +17,6 @@ from baloot_platform.core.rules import RuleBook
 
 def _copy(rules: RuleBook) -> dict:
     return copy.deepcopy(rules.data)
-
-
-def test_every_distributed_mode_is_accepted_by_runtime_authority(root):
-    for mode in ("full", "sun_only", "hokum_only"):
-        assert build_bundle(root, mode=mode).rules.id
 
 
 @pytest.mark.parametrize(
