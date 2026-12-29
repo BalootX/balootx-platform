@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 from dataclasses import replace
 from pathlib import Path
+from time import monotonic
 
 import pytest
 import yaml
@@ -15,6 +17,8 @@ from baloot_platform.challenge.interestingness_v4 import (
 )
 from baloot_platform.challenge.miner import ProgressiveChallengeMiner
 from baloot_platform.challenge.miner import MiningRequest
+import baloot_platform.challenge.miner as miner_module
+from baloot_platform.analysis.search_errors import SearchTimeBudgetExceeded
 from baloot_platform.challenge.quality_diversity import QualityDiversityProfileV1
 from baloot_platform.core.models import Project
 from baloot_platform.core.scenario import ScenarioRequest, generate_episode
@@ -156,3 +160,79 @@ def test_mining_request_worker_count_is_optional_and_bounded() -> None:
         content_contract="any",
     )
     assert request.workers is None
+
+
+@pytest.mark.parametrize("workers", [0, -1, 100000])
+def test_mining_rejects_worker_counts_outside_the_host_bound(root: Path, workers: int) -> None:
+    miner = ProgressiveChallengeMiner(
+        root,
+        type("Store", (), {"list_challenges": lambda _self, **_kwargs: []})(),
+    )
+    request = MiningRequest(
+        source="simulation", decision_kind="play", seed_start=1, seeds=2,
+        contract="hokum", buyer_relationship="any", archetype="any",
+        difficulty_min=0, difficulty_max=100, minimum_publishability=0.0,
+        maximum_results=1, require_project=False, pause_trick_min=1,
+        pause_trick_max=7, maximum_seconds=1.0, player_profiles=(),
+        shallow_samples=2, deep_samples=None, exact_allocation_limit=100,
+        exact_search_remaining=1, content_contract="any", workers=workers,
+    )
+    with pytest.raises(ValueError, match="workers must be between"):
+        miner.mine(request)
+
+
+@pytest.mark.parametrize("bundle_path", [None, "configs/bundle_ortools_research_native_v3.yaml"])
+def test_worker_uses_parent_bundle_for_default_and_custom_parity(
+    root: Path, bundle_path: str | None,
+) -> None:
+    from baloot_platform.agents.profiles import AgentProfileRegistry
+    from baloot_platform.config import build_bundle
+
+    bundle = build_bundle(root, bundle_path=bundle_path)
+    registry = AgentProfileRegistry.from_mapping(bundle.component("agents"))
+    request = ScenarioRequest.governed(
+        seed=17, contract="hokum", requested_samples=2,
+        exact_allocation_limit=100, exact_search_max_remaining=1,
+    )
+    backend = miner_module._search_backend_for_bundle(bundle)
+    expected = generate_episode(
+        bundle.rules, bundle.convention, bundle_hash=bundle.sha256,
+        copy=bundle.video["localizations"], request=request,
+        agent_registry=registry, exact_search_backend=backend,
+    )
+    miner_module._init_mining_worker(
+        bundle, registry, multiprocessing.get_context("spawn").Event()
+    )
+    seed, actual, error = miner_module._generate_episode_worker(
+        (17, request, monotonic() + 60.0)
+    )
+    assert seed == 17
+    assert error is None
+    assert actual is not None
+    assert actual.bundle_hash == expected.bundle_hash == bundle.sha256
+    assert actual.episode_id == expected.episode_id
+
+
+def test_parallel_worker_preserves_search_budget_exception_and_custom_bundle(
+    root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from baloot_platform.agents.profiles import AgentProfileRegistry
+    from baloot_platform.config import build_bundle
+
+    bundle = build_bundle(root, bundle_path="configs/bundle_ortools_research_native_v3.yaml")
+    registry = AgentProfileRegistry.from_mapping(bundle.component("agents"))
+    event = multiprocessing.get_context("spawn").Event()
+    miner_module._init_mining_worker(bundle, registry, event)
+    monkeypatch.setattr(
+        miner_module,
+        "generate_episode",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            SearchTimeBudgetExceeded("worker search budget exhausted")
+        ),
+    )
+    request = ScenarioRequest.governed(
+        seed=1, contract="hokum", requested_samples=2,
+        exact_allocation_limit=100, exact_search_max_remaining=1,
+    )
+    with pytest.raises(SearchTimeBudgetExceeded, match="worker search budget exhausted"):
+        miner_module._generate_episode_worker((1, request, monotonic() + 1.0))
