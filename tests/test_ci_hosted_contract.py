@@ -2062,6 +2062,42 @@ def test_nightly_candidates_serializes_runs_and_retains_failure_evidence(root):
     assert upload["with"]["if-no-files-found"] == "error"
 
 
+def test_nightly_candidates_builds_runtime_once_for_all_generation_shards(root):
+    workflow = yaml.safe_load((root / ".github/workflows/nightly-candidates.yml").read_bytes())
+    producer = workflow["jobs"]["nightly-runtime"]
+    shards = workflow["jobs"]["nightly-candidates"]
+
+    assert producer["runs-on"] == shards["runs-on"] == "ubuntu-24.04"
+    assert producer["timeout-minutes"] == 12
+    assert shards["needs"] == "nightly-runtime"
+    producer_runs = "\n".join(step.get("run", "") for step in producer["steps"])
+    assert "npm ci --omit=dev" in producer_runs
+    assert "python -m pip install --target \"$runtime/python\" ." in producer_runs
+    assert 'cmake -S native -B "$RUNNER_TEMP/native-release"' in producer_runs
+    assert "dpkg-deb -x" in producer_runs
+    producer_upload = producer["steps"][-1]
+    assert producer_upload["with"]["name"] == "nightly-runtime-assets"
+
+    shard_runs = "\n".join(step.get("run", "") for step in shards["steps"])
+    projection = next(step for step in shards["steps"] if "project-nightly" in step.get("run", ""))
+    assert projection["id"] == "project-source"
+    assert 'git --no-replace-objects show "$GITHUB_SHA:scripts/render_kickoff.py"' in projection["run"]
+    assert 'project-nightly "$GITHUB_SHA" "$GITHUB_WORKSPACE" "$GITHUB_OUTPUT"' in projection["run"]
+    download = next(step for step in shards["steps"] if step.get("uses", "").startswith("actions/download-artifact@"))
+    assert download["with"] == {
+        "name": "nightly-runtime-assets",
+        "path": "${{ runner.temp }}/nightly-runtime",
+        "digest-mismatch": "error",
+    }
+    assert "npm ci" not in shard_runs
+    assert "pip install" not in shard_runs
+    assert "cmake -S" not in shard_runs
+    assert "dpkg --" not in shard_runs
+    assert "--native-library \"$RUNNER_TEMP/nightly-runtime/native/libbaloot_native.so\"" in shard_runs
+    assert 'PATH="$RUNNER_TEMP/nightly-runtime/ffmpeg/usr/bin:$PATH"' in shard_runs
+    assert 'PYTHONPATH="$SOURCE_ROOT/src:$SOURCE_ROOT:$RUNNER_TEMP/nightly-runtime/python"' in shard_runs
+
+
 def test_full_ci_installs_pinned_ffmpeg_once_per_consumer(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     consumers = {
