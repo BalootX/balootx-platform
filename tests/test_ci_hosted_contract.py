@@ -2098,6 +2098,19 @@ def test_nightly_candidates_builds_runtime_once_for_all_generation_shards(root):
     assert 'PYTHONPATH="$SOURCE_ROOT/src:$SOURCE_ROOT:$RUNNER_TEMP/nightly-runtime/python"' in shard_runs
 
 
+def test_nightly_seal_pool_reuses_staged_ffmpeg_without_provisioning_it(root):
+    workflow = yaml.safe_load((root / ".github/workflows/nightly-candidates.yml").read_bytes())
+    runtime_steps = workflow["jobs"]["nightly-runtime"]["steps"]
+    shard_steps = workflow["jobs"]["nightly-candidates"]["steps"]
+    seal_steps = workflow["jobs"]["seal-pool"]["steps"]
+
+    assert sum(step.get("id") == "ffmpeg-cache" for step in runtime_steps) == 1
+    assert sum(step.get("name") == "Install and stage the pinned media tools" for step in runtime_steps) == 1
+    shard_run = "\n".join(step.get("run", "") for step in shard_steps)
+    assert 'PATH="$RUNNER_TEMP/nightly-runtime/ffmpeg/usr/bin:$PATH"' in shard_run
+    assert not any("ffmpeg" in json.dumps(step).lower() for step in seal_steps)
+
+
 def test_full_ci_installs_pinned_ffmpeg_once_per_consumer(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     consumers = {
