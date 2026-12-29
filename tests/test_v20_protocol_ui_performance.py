@@ -112,19 +112,34 @@ def test_http_request_error_is_safe(monkeypatch, caplog):
 
 
 @pytest.mark.parametrize(
-    ("query", "status", "close_code"),
-    [("access_token=private-token", 403, 4401), ("ticket=private-ticket", 101, 4404)],
+    ("query", "room_present", "status", "close_code"),
+    [
+        ("access_token=private-token", False, 403, 4401),
+        ("ticket=private-ticket", False, 403, 4404),
+        ("ticket=private-ticket", True, 101, 4404),
+    ],
 )
-def test_websocket_handshake_logs_are_safe(monkeypatch, caplog, query, status, close_code):
+def test_websocket_handshake_logs_are_safe(monkeypatch, caplog, query, room_present, status, close_code):
     from baloot_platform.service import api
 
     def consume(ticket, *, room_id):
         assert (ticket, room_id) == ("private-ticket", "private-room")
         return SimpleNamespace(subject_id="synthetic-subject")
 
+    def missing_view(*_args, **_kwargs):
+        raise KeyError("private-room")
+
     monkeypatch.setattr(api.WEBSOCKET_TICKETS, "consume", consume)
     monkeypatch.setattr(api.IDENTITY, "resolve_subject", lambda _: SimpleNamespace(subject_id="synthetic-subject"))
-    # An authenticated connection to a missing room closes after the upgrade.
+    # Missing rooms are rejected before upgrade (403/4404); a room present at
+    # handshake upgrades (101) and closes with 4404 if it disappears on view.
+    if room_present:
+        monkeypatch.setattr(
+            api.LIVE.store,
+            "get",
+            lambda room_id: SimpleNamespace(room_id=room_id) if room_id == "private-room" else None,
+        )
+        monkeypatch.setattr(api.LIVE, "view", missing_view)
     monkeypatch.delenv("BALOOT_WEBAUTHN_ORIGIN", raising=False)
     caplog.set_level(logging.INFO, logger=EVENT_LOGGER.name)
     client = TestClient(api.app)
