@@ -4,6 +4,8 @@ import json
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -78,11 +80,37 @@ class JobStore:
                 "CREATE INDEX IF NOT EXISTS jobs_claim ON jobs(status,priority,created_at)"
             )
 
-    def _connect(self):
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys=ON")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _row_to_job(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "jobId": row["id"],
+            "tenantId": row["tenant_id"],
+            "kind": row["kind"],
+            "status": row["status"],
+            "priority": row["priority"],
+            "progress": row["progress"],
+            "request": json.loads(row["request_json"]),
+            "result": json.loads(row["result_json"]) if row["result_json"] else None,
+            "error": row["error"],
+            "attempts": row["attempts"],
+            "maxAttempts": row["max_attempts"],
+            "leaseOwner": row["lease_owner"],
+            "leaseUntil": row["lease_until"],
+            "cancelRequested": bool(row["cancel_requested"]),
+            "createdAt": row["created_at"],
+            "updatedAt": row["updated_at"],
+        }
 
     def create(
         self,
@@ -95,30 +123,67 @@ class JobStore:
         max_attempts: int = 3,
         idempotency_key: str | None = None,
     ) -> str:
+        normalized_key = idempotency_key or None
+        payload_json = json.dumps(request, ensure_ascii=False)
         with self._lock, self._connect() as conn:
-            if idempotency_key:
+            conn.execute("BEGIN IMMEDIATE")
+            if normalized_key is not None:
                 row = conn.execute(
                     "SELECT id FROM jobs WHERE tenant_id=? AND kind=? AND idempotency_key=?",
-                    (tenant_id, kind, idempotency_key),
+                    (tenant_id, kind, normalized_key),
                 ).fetchone()
-                if row:
+                if row is not None:
+                    conn.rollback()
                     return str(row["id"])
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                """INSERT INTO jobs(id,tenant_id,kind,status,priority,progress,request_json,max_attempts,idempotency_key)
-                            VALUES(?,?,?,?,?,?,?,?,?)""",
-                (
-                    job_id,
-                    tenant_id,
-                    kind,
-                    "queued",
-                    priority,
-                    0.0,
-                    json.dumps(request, ensure_ascii=False),
-                    max_attempts,
-                    idempotency_key,
-                ),
-            )
+                cursor = conn.execute(
+                    """INSERT INTO jobs(
+                           id,tenant_id,kind,status,priority,progress,request_json,max_attempts,idempotency_key
+                       )
+                       VALUES(?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(tenant_id,kind,idempotency_key)
+                       WHERE idempotency_key IS NOT NULL
+                       DO NOTHING""",
+                    (
+                        job_id,
+                        tenant_id,
+                        kind,
+                        "queued",
+                        priority,
+                        0.0,
+                        payload_json,
+                        max_attempts,
+                        normalized_key,
+                    ),
+                )
+                if cursor.rowcount == 0:
+                    row = conn.execute(
+                        "SELECT id FROM jobs WHERE tenant_id=? AND kind=? AND idempotency_key=?",
+                        (tenant_id, kind, normalized_key),
+                    ).fetchone()
+                    conn.rollback()
+                    if row is None:
+                        raise RuntimeError(
+                            "idempotent job record missing after conflict resolution"
+                        )
+                    return str(row["id"])
+            else:
+                conn.execute(
+                    """INSERT INTO jobs(
+                           id,tenant_id,kind,status,priority,progress,request_json,max_attempts,idempotency_key
+                       )
+                       VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (
+                        job_id,
+                        tenant_id,
+                        kind,
+                        "queued",
+                        priority,
+                        0.0,
+                        payload_json,
+                        max_attempts,
+                        None,
+                    ),
+                )
             conn.execute(
                 "INSERT INTO job_events(job_id,type,payload_json) VALUES(?,?,?)",
                 (job_id, "queued", "{}"),
@@ -144,7 +209,7 @@ class JobStore:
                 (*kinds, now),
             ).fetchone()
             if row is None:
-                conn.commit()
+                conn.rollback()
                 return None
             lease = now + lease_seconds
             conn.execute(
@@ -226,16 +291,19 @@ class JobStore:
                 f"UPDATE jobs SET {','.join(fields)} WHERE {where}", values
             )
             if updated.rowcount != 1:
+                conn.rollback()
                 return False
             event = status or ("progress" if progress is not None else "updated")
             conn.execute(
                 "INSERT INTO job_events(job_id,type,payload_json) VALUES(?,?,?)",
                 (job_id, event, json.dumps({"progress": progress}, ensure_ascii=False)),
             )
+            conn.commit()
             return True
 
     def request_cancel(self, job_id: str) -> bool:
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             result = conn.execute(
                 "UPDATE jobs SET cancel_requested=1,status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status NOT IN ('completed','failed','cancelled','exhausted')",
                 (job_id,),
@@ -245,6 +313,7 @@ class JobStore:
                     "INSERT INTO job_events(job_id,type,payload_json) VALUES(?,?,?)",
                     (job_id, "cancel_requested", "{}"),
                 )
+            conn.commit()
             return result.rowcount == 1
 
     def cancelled(self, job_id: str) -> bool:
@@ -265,24 +334,7 @@ class JobStore:
                 row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         if row is None:
             return None
-        return {
-            "jobId": row["id"],
-            "tenantId": row["tenant_id"],
-            "kind": row["kind"],
-            "status": row["status"],
-            "priority": row["priority"],
-            "progress": row["progress"],
-            "request": json.loads(row["request_json"]),
-            "result": json.loads(row["result_json"]) if row["result_json"] else None,
-            "error": row["error"],
-            "attempts": row["attempts"],
-            "maxAttempts": row["max_attempts"],
-            "leaseOwner": row["lease_owner"],
-            "leaseUntil": row["lease_until"],
-            "cancelRequested": bool(row["cancel_requested"]),
-            "createdAt": row["created_at"],
-            "updatedAt": row["updated_at"],
-        }
+        return self._row_to_job(row)
 
     def list_jobs(
         self,
@@ -308,10 +360,10 @@ class JobStore:
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT id FROM jobs{where} ORDER BY created_at DESC,rowid DESC LIMIT ?",
+                f"SELECT * FROM jobs{where} ORDER BY created_at DESC,rowid DESC LIMIT ?",
                 (*values, size),
             ).fetchall()
-        return [item for row in rows if (item := self.get(str(row["id"]))) is not None]
+        return [self._row_to_job(row) for row in rows]
 
     def events(self, job_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
