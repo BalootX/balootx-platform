@@ -243,7 +243,7 @@ jobs:
             --env SOURCE_DATE_EPOCH=315532800 --env BALOOT_RENDER_TIMEOUT_SECONDS=300 \
             --env GITHUB_RUN_ID --env GITHUB_RUN_ATTEMPT \
             "$IMAGE_ID" python -B -P /rehearsal.py render /renderer-source.json /output
-          sudo chown "$(id -u)" "$output"
+          sudo chown -R --no-dereference "$(id -u):$(id -g)" "$output"
       - name: Require both pinned cases and seal their verified receipts
         run: |
           output="$RUNNER_TEMP/renderer-rehearsal"

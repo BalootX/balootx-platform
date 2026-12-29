@@ -2135,6 +2135,8 @@ def test_renderer_rehearsal_attests_before_rendering_and_retains_separate_artifa
                for step in sign["steps"])
     assert sign["steps"][1]["env"]["SUBJECTS_SHA256"] == "${{ needs.build.outputs.subjects-sha256 }}"
     assert sign["steps"][2]["with"]["subject-checksums"] == "${{ runner.temp }}/renderer-image/subjects.sha256"
+    ownership = next(step["run"] for step in render["steps"] if "sudo chown" in step.get("run", ""))
+    assert 'sudo chown -R --no-dereference "$(id -u):$(id -g)" "$output"' in ownership
     run = next(step["run"] for step in render["steps"] if "docker run" in step.get("run", ""))
     assert all(flag in run for flag in ("--pull=never", "--network none", "--read-only"))
     assert sign["steps"][-1]["with"]["name"] == "renderer-image-${{ github.run_attempt }}"
