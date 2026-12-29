@@ -2686,7 +2686,7 @@ def test_ambiguous_or_empty_git_diff_runs_full(monkeypatch, delta):
     assert ci_scope.current_plan("pull_request", base, head) == ci_scope.current_plan()
 
 
-def test_one_run_never_holds_more_than_twenty_hosted_jobs(root):
+def test_one_run_stays_within_event_hosted_job_caps(root):
     # Shared Actions capacity: the largest set of mutually independent jobs, weighted by matrix width.
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     needs = {name: set([job["needs"]] if isinstance(job.get("needs"), str) else job.get("needs", ())) for name, job in jobs.items()}
@@ -2715,8 +2715,9 @@ def test_one_run_never_holds_more_than_twenty_hosted_jobs(root):
             best = max(best, width(jobs[name], is_pr) + peak(index + 1, chosen | {name}, names, is_pr))
         return best
     full = jobs.keys() - {"python-affected", "viewer-seat-proof", "qa-journey"}
+    # PRs use the 20-job budget, while main and merge-group runs use the documented 24-job cap.
     assert peak(0, frozenset(), sorted(full), True) <= 20
-    assert peak(0, frozenset(), sorted(full - {"dependency-review", "python-version-smoke"}), False) <= 20
+    assert peak(0, frozenset(), sorted(full - {"dependency-review", "python-version-smoke"}), False) <= 24
 
 
 def test_dependabot_groups_weekly_version_minor_and_patch_updates(root):
