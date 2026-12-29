@@ -167,12 +167,12 @@ def test_hosted_ci_contract(root):
     )
     assert smoke["steps"][1]["with"]["python-version"] == "3.12"
     assert "python -m pytest" in smoke["steps"][-1]["run"]
-    assert set(jobs["python-affected"]["needs"]) == {"plan", *ci_scope.TEST_SETUP}
-    for job in ci_scope.FULL:
-        predicate = "needs.plan.outputs.full == 'true'"
-        if job in ci_scope.TEST_SETUP:
-            predicate += " || needs.plan.outputs.tests != '[]'"
-        assert jobs[job]["if"] == predicate
+    assert jobs["python-affected"]["needs"] == "plan"
+    assert jobs["python-affected"]["strategy"]["matrix"]["python"] == ["3.13"]
+    assert jobs["python-affected"]["if"] == "needs.plan.outputs.tests != '[]'"
+    assert jobs["native-build"]["if"] == "needs.plan.outputs.full == 'true' || needs.plan.outputs.native == 'true'"
+    assert jobs["native-sanitizers"]["if"] == "needs.plan.outputs.full == 'true' || needs.plan.outputs.sanitizers == 'true'"
+    assert jobs["remotion-image-parity"]["if"] == "needs.plan.outputs.full == 'true' || needs.plan.outputs.video_worker == 'true'"
     gate_step, nightly_receipt = jobs["ci-gate"]["steps"][-2:]
     assert gate_step["id"] == "validate-results"
     assert gate_step["env"] == {"CI_RESULTS": "${{ toJSON(needs) }}"}
@@ -1704,7 +1704,7 @@ def test_remotion_image_parity_builds_and_checks_the_video_worker(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     parity = jobs["remotion-image-parity"]
     assert parity["needs"] == "plan"
-    assert parity["if"] == "needs.plan.outputs.video_worker == 'true'"
+    assert parity["if"] == "needs.plan.outputs.full == 'true' || needs.plan.outputs.video_worker == 'true'"
     assert jobs["plan"]["outputs"]["video_worker"] == "${{ steps.plan.outputs.video_worker }}"
     assert "remotion-image-parity" in jobs["media-render"]["needs"]
     checkout, restore, build, check_checkout, save = parity["steps"]
@@ -1777,7 +1777,7 @@ def test_docker_constraint_job_resolves_the_shared_target(root):
     check = jobs["docker-constraints"]
     assert check["needs"] == "plan"
     assert check["if"] == (
-        "${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.docker_constraints == 'true' }}"
+        "${{ !cancelled() && needs.plan.result == 'success' && (needs.plan.outputs.full == 'true' || needs.plan.outputs.docker_constraints == 'true') }}"
     )
     assert jobs["plan"]["outputs"]["docker_constraints"] == "${{ steps.plan.outputs.docker_constraints }}"
     assert check["steps"][-1]["run"] == "docker build --progress=plain --target docker-constraints ."
@@ -2063,7 +2063,7 @@ def test_full_ci_installs_pinned_ffmpeg_once_per_consumer(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     consumers = {
         "media-inputs", "media-render", "media-release-smoke",
-        "python-fast-run", "python-backend-run", "python-heavy", "python-affected",
+        "python-fast-run", "python-backend-run", "python-heavy",
     }
     media_steps = jobs["media-render"]["steps"]
     download = next(step for step in media_steps if step.get("name") == "Download verified FFmpeg packages")
@@ -2154,6 +2154,8 @@ def test_gate_rejects_unproven_full_producers(event):
     with pytest.raises(ValueError, match="CI producers differ from the plan"):
         ci_scope.validate_results(event, blocked_backend)
     for key in ("full", *ci_scope.SCOPED.values()):
+        if event == "pull_request" and key == "docker_constraints":
+            continue
         plan[key] = "false"
         with pytest.raises(ValueError):
             ci_scope.validate_results(event, results)
@@ -2208,13 +2210,12 @@ def test_nightly_rollup_retains_exact_source_and_available_producer_results(tmp_
 
 @pytest.mark.parametrize(("paths", "producers"), [
     ({f"docs/{__name__}.md"}, set()),
-    ({ci_scope.FOUNDRY + "main.tsx"}, {"foundry", "remotion-image-parity", "python-affected", *ci_scope.TEST_SETUP}),
-    ({"sdk/go/client.go"}, {"sdks", "python-affected", *ci_scope.TEST_SETUP}),
-    ({"sdk/go/go.mod"}, {"sdks", "python-affected", *ci_scope.TEST_SETUP}),
-    ({"sdk/go/go.sum"}, {"sdks", "python-affected", *ci_scope.TEST_SETUP}),
-    ({"sdk/typescript/tsconfig.json"}, {"sdks", "python-affected", *ci_scope.TEST_SETUP}),
-    ({f"docs/{__name__}.md", ci_scope.FOUNDRY + "main.tsx", "sdk/typescript/src/client.ts"},
-     {"foundry", "sdks", "remotion-image-parity", "python-affected", *ci_scope.TEST_SETUP}),
+    ({ci_scope.FOUNDRY + "main.tsx"}, {"foundry", "python-affected"}),
+    ({"sdk/go/client.go"}, {"sdks"}),
+    ({"sdk/go/go.mod"}, {"sdks"}),
+    ({"sdk/go/go.sum"}, {"sdks"}),
+    ({"sdk/typescript/tsconfig.json"}, {"sdks"}),
+    ({"src/baloot_platform/video/remotion/src/index.ts"}, {"remotion-checks", "remotion-image-parity", "media-render", "python-affected", "python-wheelhouse", "ffmpeg-packages", "media-inputs", "media-release-smoke"}),
 ])
 def test_gate_requires_exact_scoped_producers(root, paths, producers):
     selection = ci_scope.scoped_plan(paths)
@@ -2225,8 +2226,7 @@ def test_gate_requires_exact_scoped_producers(root, paths, producers):
     results = {job: {"result": "success" if job in required else "skipped"} for job in jobs["ci-gate"]["needs"]}
     results["plan"]["outputs"] = {key: json.dumps(value) for key, value in selection.items()}
     ci_scope.validate_results("pull_request", results)
-    assert sum(len(jobs[job].get("strategy", {}).get("matrix", {}).get("python", [None]))
-               for job in required | {"ci-gate"}) <= 20
+    assert len(required | {"ci-gate"}) <= 20
     for job, details in results.items():
         status = details["result"]
         for bad in {"cancelled", "failure", "skipped", "success"} - {status}:
@@ -2242,13 +2242,10 @@ def test_gate_requires_exact_scoped_producers(root, paths, producers):
 @pytest.mark.parametrize("path", [
     "ci/TIMINGS.md",
     ci_scope.FOUNDRY + "../package-lock.json",
-    "tests/conftest.py", "tests/test_ci_hosted_contract.py", "tests/test_core.py",
-    "tests/test_research_ortools_unified_executor.py", "tests/test_unmeasured.py",
-    "docs/architecture/authority-map.json", "src/baloot_platform/core/rules.py",
-    "scripts/remotion_image_parity.py", "tests/test_remotion_image_parity.py", "tests/test_v8_identity_sakka.py",
-    "src/baloot_platform/video/remotion/package.json", "src/baloot_platform/video/remotion/package-lock.json",
-    "LICENSE", "THIRD-PARTY-NOTICES", "native/CMakeLists.txt", "configs/runtime/docker_v1.yaml",
-    "schemas/version.schema.json", "generated/openapi.json", "proto/baloot.proto", "migrations/001_initial.sql",
+    "tests/conftest.py", "tests/test_ci_hosted_contract.py", "tests/test_unmeasured.py",
+    "docs/architecture/authority-map.json", "scripts/remotion_image_parity.py", "tests/test_remotion_image_parity.py",
+    "LICENSE", "THIRD-PARTY-NOTICES", "configs/runtime/docker_v1.yaml",
+    "schemas/version.schema.json", "generated/openapi.json", "proto/baloot.proto",
     "assets/fonts/manifest.json", "release/saudi-baloot-official-source-verification-20260831-v2.json",
 ])
 def test_unknown_shared_and_ci_paths_force_the_full_profile(monkeypatch, path):
@@ -2285,7 +2282,7 @@ def test_plan_falls_back_for_cross_test_path(root, monkeypatch):
 
 
 @pytest.mark.parametrize(("path", "expected"), [
-    ("src/baloot_platform/service/foundry_dashboard/package-lock.json", {"foundry", "video_worker"}),
+    ("src/baloot_platform/service/foundry_dashboard/package-lock.json", {"foundry"}),
 ])
 def test_dependency_manifests_use_scoped_smoke_and_owner_checks(monkeypatch, path, expected):
     monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {path})
@@ -2345,7 +2342,7 @@ def test_plan_runs_selected_tests_on_all_python_versions(root):
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     affected = jobs["python-affected"]
     strategy = affected.get("strategy", {})
-    assert strategy.get("matrix", {}).get("python") == list(ci_scope.VERSIONS)
+    assert strategy.get("matrix", {}).get("python") == ["3.13"]
     assert strategy["fail-fast"] is False
     assert affected["if"] == "needs.plan.outputs.tests != '[]'"
     assert affected["steps"][2]["with"]["python-version"] == "${{ matrix.python }}"

@@ -44,6 +44,21 @@ SCOPED = {
     "sdks": "sdk", "foundry": "foundry", "remotion-checks": "remotion", "remotion-image-parity": "video_worker",
     "docker-constraints": "docker_constraints",
 }
+# These producers are full-suite jobs on protected events, while selected path
+# owners can run them on an ordinary pull request without widening the profile.
+PATH_SCOPED = {
+    "identity-postgres": "identity_postgres",
+    "postgres-configuration": "postgres_configuration",
+    "native-build": "native",
+    "native-sanitizers": "sanitizers",
+    "media-render": "media_render",
+}
+MEDIA_SCOPED = {
+    "python-wheelhouse": "media_render",
+    "ffmpeg-packages": "media_render",
+    "media-inputs": "media_render",
+    "media-release-smoke": "media_render",
+}
 DOCKER_CONSTRAINT_INPUTS = {
     "Dockerfile", ".dockerignore", "Dockerfile.dockerignore", "pyproject.toml", "requirements-docker.txt",
     ".github/workflows/ci.yml", "scripts/ci_scope.py",
@@ -69,19 +84,36 @@ REMOTION_DEPENDENCY_INPUTS = {
     "src/baloot_platform/video/remotion/package.json",
     "src/baloot_platform/video/remotion/package-lock.json",
 }
-TEST_SETUP = {"ffmpeg-packages", "native-build"}
+SAFETY_TESTS = {
+    "tests/test_observer_information_projection.py",
+    "tests/test_research_v4_observer_safety.py",
+    "tests/test_package_resources.py",
+    "tests/test_openapi_drift.py",
+}
+AUTHORITY_PATHS = (
+    "migrations/",
+    "src/baloot_platform/identity/",
+    "src/baloot_platform/security/",
+    "src/baloot_platform/configuration/",
+    "src/baloot_platform/storage/",
+)
+NATIVE_PATH = "native/"
+VIDEO_PATHS = ("src/baloot_platform/video/", "configs/video/")
+REMOTION_MEDIA_PATHS = (
+    "src/baloot_platform/video/remotion/scripts/",
+    "src/baloot_platform/video/remotion/src/",
+    "src/baloot_platform/video/render_bundle.py",
+)
 FOUNDRY = "src/baloot_platform/service/foundry_dashboard/src/"
 FOUNDRY_TESTS = {
     "tests/test_configuration_draft_governance.py",
     "tests/test_foundry_dashboard.py",
     "tests/test_localization_usage_manifest.py",
 }
-SDK_TESTS = {
-    "tests/test_foundry_catalog_control.py",
-    "tests/test_research_operator_audit_sdk_contracts.py",
-    "tests/test_v2_research_sdk_contracts.py",
-    "tests/test_v18_hitl_governance.py",
-    "tests/test_v20_protocol_ui_performance.py",
+VIDEO_TESTS = {
+    "tests/test_media_render_artifact.py",
+    "tests/test_render_bundle.py",
+    "tests/test_video_motion_release.py",
 }
 SDK_BUILD_INPUTS = {"sdk/go/go.mod", "sdk/go/go.sum", "sdk/typescript/tsconfig.json"}
 CI_TESTS = {
@@ -130,7 +162,11 @@ def changed_paths(base: str, head: str) -> set[str]:
 
 def has_repository_reference(documents: set[str], changed_tests: set[str]) -> bool:
     # Basenames also catch split paths; test module names catch imports and node IDs.
-    names = {Path(path).name for path in documents} | {Path(path).stem for path in changed_tests}
+    names = set(documents) | {Path(path).stem for path in changed_tests}
+    for path in documents:
+        if "/" in path:
+            parent, leaf = path.rsplit("/", 1)
+            names.update({f'{parent}" / "{leaf}', f"{parent}' / '{leaf}"})
     if not names:
         return False
     args = [arg for name in sorted(names) for arg in ("-e", name)]
@@ -145,25 +181,46 @@ def has_repository_reference(documents: set[str], changed_tests: set[str]) -> bo
     return True
 
 
+def _python_affected_tests(paths: set[str]) -> set[str]:
+    changed_tests = {path for path in paths if re.fullmatch(r"tests/test_[a-zA-Z0-9_]+\.py", path)}
+    source = {path for path in paths if path.startswith("src/") and path.endswith(".py")}
+    names = set()
+    for path in source:
+        source_path = Path(path)
+        stem = source_path.stem
+        parent = source_path.parent.name
+        names.update({f"test_{stem}", f"test_{parent}"})
+    inventory = {
+        path.relative_to(ROOT).as_posix()
+        for path in ROOT.glob("tests/test_*.py")
+    }
+    mapped = {
+        path for path in inventory
+        if Path(path).stem in names or any(
+            Path(path).stem.startswith(f"{name}_") for name in names
+        )
+    }
+    return changed_tests | mapped
+
+
 def scoped_plan(paths: set[str]) -> dict | None:
     if not paths:
         return None
-    # Python dependency changes must exercise the complete compatibility and
-    # security matrix, including the pinned Docker constraints and wheelhouse.
-    if paths & PYTHON_DEPENDENCY_INPUTS:
+    # Dependency, Docker and workflow changes are contract-wide by definition.
+    if paths & DOCKER_CONSTRAINT_INPUTS:
         return None
-    # Remotion source and manifests feed the worker image, parity checks and
-    # release media. Keep every owning suite together for these changes.
-    if any(path.startswith("src/baloot_platform/video/remotion/") for path in paths):
+    if paths & PYTHON_DEPENDENCY_INPUTS:
         return None
     npm_dependency_inputs = FOUNDRY_DEPENDENCY_INPUTS | REMOTION_DEPENDENCY_INPUTS | {
         "sdk/typescript/package.json", "sdk/typescript/package-lock.json",
     }
     third_party_is_paired = "THIRD-PARTY-NOTICES" in paths and bool(paths & npm_dependency_inputs)
     sdk = foundry = remotion = video_worker = dependency = False
+    identity_postgres = postgres_configuration = native = sanitizers = media_render = False
     documents = set()
     changed_tests = set()
     tests = set()
+    python_changed = False
     for path in paths:
         if path in {"AGENTS.md", "DELIVERY.md", "README.md", "SECURITY.md"}:
             continue
@@ -174,27 +231,54 @@ def scoped_plan(paths: set[str]) -> dict | None:
         elif path in DEPENDENCY_INPUTS:
             if path in FOUNDRY_DEPENDENCY_INPUTS:
                 foundry = True
-                video_worker = True
                 tests.update(FOUNDRY_TESTS)
+            elif path in REMOTION_DEPENDENCY_INPUTS:
+                remotion = video_worker = True
             elif path.startswith("sdk/"):
                 sdk = True
-                tests.update(SDK_TESTS)
         elif path.startswith(FOUNDRY) and path.endswith((".ts", ".tsx", ".css")):
-            foundry = video_worker = True
+            foundry = True
             tests.update(FOUNDRY_TESTS)
         elif (path in SDK_BUILD_INPUTS
               or (path.startswith("sdk/go/") and path.endswith(".go"))
               or (path.startswith("sdk/typescript/src/") and path.endswith(".ts"))):
             sdk = True
-            tests.update(SDK_TESTS)
-        elif (re.fullmatch(r"tests/test_[a-zA-Z0-9_]+\.py", path)
-              and path not in CI_TESTS and not path.startswith("tests/test_ci_")):
+        elif any(path.startswith(prefix) for prefix in AUTHORITY_PATHS):
+            python_changed |= path.endswith(".py")
+            identity_postgres |= path.startswith(("migrations/", "src/baloot_platform/identity/", "src/baloot_platform/security/"))
+            postgres_configuration |= path.startswith(("migrations/", "src/baloot_platform/configuration/", "src/baloot_platform/storage/"))
+            identity_postgres |= path.startswith(("src/baloot_platform/configuration/", "src/baloot_platform/storage/"))
+        elif path.startswith(NATIVE_PATH):
+            native = sanitizers = True
+        elif path.startswith(VIDEO_PATHS):
+            remotion = True
+            if path.startswith(("src/baloot_platform/video/remotion/", "configs/video/")):
+                video_worker = True
+            media_render |= path.startswith("configs/video/") or any(
+                path.startswith(prefix) for prefix in REMOTION_MEDIA_PATHS
+            )
+            if path.endswith(".py"):
+                python_changed = True
+                tests.add("tests/test_render_bundle.py")
+        elif path.startswith("src/") and path.endswith(".py"):
+            python_changed = True
+        elif path.startswith("tests/") and path.endswith(".py"):
+            if not re.fullmatch(r"tests/test_[a-zA-Z0-9_]+\.py", path):
+                return None
+            if path in CI_TESTS or path.startswith("tests/test_ci_"):
+                return None
             changed_tests.add(path)
+            python_changed = True
         else:
             return None
     if has_repository_reference(documents, changed_tests):
         return None
-    tests.update(changed_tests)
+    if python_changed or tests or foundry or remotion:
+        tests.update(_python_affected_tests(paths))
+        if python_changed or foundry or remotion:
+            tests.update(SAFETY_TESTS)
+        if remotion:
+            tests.update(VIDEO_TESTS)
     if tests:
         history = json.loads((ROOT / HISTORY).read_bytes())
         seconds = history["shardSeconds"]
@@ -204,13 +288,19 @@ def scoped_plan(paths: set[str]) -> dict | None:
     # Foundry UI is the scoped change class included in the worker's COPY src.
     return {
         "full": False, "sdk": sdk, "foundry": foundry, "remotion": remotion, "video_worker": video_worker,
-        "dependencies": dependency, "docker_constraints": False, "tests": sorted(tests),
+        "dependencies": dependency, "identity_postgres": identity_postgres,
+        "postgres_configuration": postgres_configuration, "native": native, "sanitizers": sanitizers,
+        "media_render": media_render, "docker_constraints": False, "tests": sorted(tests),
     }
 
 
 def current_plan(event: str = "", base: str = "", head: str = "", labels: str = "") -> dict:
     """Only pull requests can narrow work. A known diff scopes Docker constraint resolution independently."""
-    full = {"full": True, **dict.fromkeys(SCOPED.values(), True), "dependencies": False, "tests": []}
+    full = {
+        "full": True, **dict.fromkeys(SCOPED.values(), True),
+        **dict.fromkeys(PATH_SCOPED.values(), True),
+        "dependencies": False, "tests": [],
+    }
     if event == "pull_request":
         try:
             paths = changed_paths(base, head)
@@ -229,7 +319,7 @@ def validate_results(event: str, results: dict) -> None:
     selection = plan.get("outputs")
     if plan.get("result") != "success" or not isinstance(selection, dict):
         raise ValueError("CI plan did not succeed or its outputs are unavailable")
-    for key in ("full", *SCOPED.values(), "dependencies"):
+    for key in ("full", *SCOPED.values(), *PATH_SCOPED.values(), "dependencies"):
         if selection.get(key) not in ("true", "false"):
             raise ValueError(f"invalid CI plan output: {key}")
     tests = json.loads(selection["tests"])
@@ -242,12 +332,18 @@ def validate_results(event: str, results: dict) -> None:
         "dependency-review": "success" if event == "pull_request" else "skipped",
         "python-version-smoke": "success" if event == "pull_request" and (full or selection["dependencies"] == "true") else "skipped",
         "python-affected": "success" if tests else "skipped",
-        **{job: "success" if selection[key] == "true" else "skipped" for job, key in SCOPED.items()},
-        **{job: "success" if full or (tests and job in TEST_SETUP) else "skipped" for job in FULL},
+        **{
+            job: "skipped" if event == "pull_request" and job == "docker-constraints" and selection[key] == "false"
+            else "success" if full or selection[key] == "true" else "skipped"
+            for job, key in SCOPED.items()
+        },
+        **{job: "success" if full or selection[key] == "true" else "skipped" for job, key in PATH_SCOPED.items()},
+        **{job: "success" if full or selection[key] == "true" else "skipped" for job, key in MEDIA_SCOPED.items()},
+        **{job: "success" if full else "skipped" for job in FULL - set(PATH_SCOPED) - set(MEDIA_SCOPED)},
     }
     if not full and event != "pull_request":
         raise ValueError("full CI plan is required for this event")
-    full_keys = set(SCOPED.values())
+    full_keys = set(SCOPED.values()) | set(PATH_SCOPED.values())
     if event == "pull_request":
         full_keys.remove("docker_constraints")
     if full and (tests or any(selection[key] != "true" for key in full_keys)):
