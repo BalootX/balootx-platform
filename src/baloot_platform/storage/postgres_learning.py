@@ -117,7 +117,9 @@ class PostgresLearningStore:
     def list_games(self, *, query: str = "", offset: int = 0, limit: int = 100) -> list[dict[str, Any]]:
         pattern = f"%{query}%"
         rows = self._all(
-            """SELECT * FROM archived_games WHERE %s='' OR game_hash ILIKE %s OR serial ILIKE %s OR game_id ILIKE %s OR COALESCE(label,'') ILIKE %s
+            """SELECT game_hash,serial,game_id,parent_game_hash,bundle_hash,
+                          engine_version,state_hash,public_json,status,label,created_at
+               FROM archived_games WHERE %s='' OR game_hash ILIKE %s OR serial ILIKE %s OR game_id ILIKE %s OR COALESCE(label,'') ILIKE %s
                ORDER BY created_at DESC LIMIT %s OFFSET %s""",
             (
                 query, pattern, pattern, pattern, pattern,
