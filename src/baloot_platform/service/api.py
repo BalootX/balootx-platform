@@ -17,10 +17,11 @@ from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime
 import uuid
+import yaml
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from typing import Annotated, Any, Literal, Mapping
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Mapping
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import (
@@ -45,7 +46,7 @@ from pydantic import (
 )
 from pydantic.json_schema import SkipJsonSchema
 
-from baloot_platform.config import build_bundle
+from baloot_platform.config import build_bundle, data_root, platform_root
 from baloot_platform.service.foundry_copy import load_foundry_settings_copy
 from baloot_platform.configuration.schedule import (
     ConfigurationIntegrityError,
@@ -112,7 +113,8 @@ from baloot_platform.service.routes import (
     build_platform_v19_router,
     build_foundry_admin_v2_router,
 )
-from baloot_platform.service.container import PlatformContainer, build_container
+if TYPE_CHECKING:
+    from baloot_platform.service.container import PlatformContainer
 from baloot_platform.identity.ownership import SERVICE_SUBJECT_OWNER
 from baloot_platform.security import Scope
 from baloot_platform.service.authorization import (
@@ -181,7 +183,76 @@ from baloot_platform.research.result_authority import (
     RuntimeCompatibilityV1 as RuntimeCompatibilityContractV1,
 )
 
-CONTAINER: PlatformContainer = build_container(allow_unavailable_configuration=True)
+class _LazyContainer:
+    """Resolve the service graph on first use instead of during module import.
+
+    Importing this module is also the path used by OpenAPI tooling and by code
+    that only needs request models.  Building every research adapter at import
+    time creates CP-SAT models and bootstraps SQLite configuration before an
+    application has started.  The lifespan and the first request both resolve
+    the same singleton container, so runtime behavior remains unchanged.
+    """
+
+    def __init__(self) -> None:
+        self._value: PlatformContainer | None = None
+        self._lock = threading.Lock()
+
+    def resolve(self) -> PlatformContainer:
+        value = self._value
+        if value is None:
+            # Keep construction single-shot.  Route assembly may touch a
+            # service proxy for metadata, which is safe but should be visible
+            # during debugging if it regresses import laziness.
+            with self._lock:
+                value = self._value
+                if value is None:
+                    from baloot_platform.service.container import build_container
+
+                    value = build_container(allow_unavailable_configuration=True)
+                    self._value = value
+        return value
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.resolve(), name)
+
+    def shutdown(self) -> None:
+        value = self._value
+        if value is not None:
+            value.shutdown()
+
+
+class _LazyAttribute:
+    def __init__(self, container: _LazyContainer, name: str) -> None:
+        self._container = container
+        self._name = name
+
+    def resolve(self) -> Any:
+        return getattr(self._container.resolve(), self._name)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.resolve(), name)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self.resolve()(*args, **kwargs)
+
+    def __iter__(self):
+        return iter(self.resolve())
+
+    def __getitem__(self, key: Any) -> Any:
+        return self.resolve()[key]
+
+    def __len__(self) -> int:
+        return len(self.resolve())
+
+    def __bool__(self) -> bool:
+        return bool(self.resolve())
+
+
+CONTAINER = _LazyContainer()
+
+
+def _container_attr(name: str) -> _LazyAttribute:
+    return _LazyAttribute(CONTAINER, name)
 
 
 def require_verified_configuration() -> None:
@@ -190,43 +261,48 @@ def require_verified_configuration() -> None:
         raise error
 
 
-ROOT = CONTAINER.root
-DATA_ROOT = CONTAINER.data_root
-OUTPUTS = CONTAINER.outputs
-RUNTIME = CONTAINER.runtime
-DATABASE_URL = CONTAINER.database_url
-STORE = CONTAINER.jobs
-EXECUTOR = CONTAINER.executor
-REGISTRY = CONTAINER.registry
-GAME_STORE = CONTAINER.game_store
-LEARNING_STORE = CONTAINER.learning_store
-AGENT_REGISTRY = CONTAINER.agent_registry
-GAMES = CONTAINER.games
-LEARNING = CONTAINER.learning
-IDENTITY_PROFILE = CONTAINER.identity_profile
-IDENTITY = CONTAINER.identity
-SAKKA = CONTAINER.sakka
-AUDIT = CONTAINER.audit
-DIFFICULTY = CONTAINER.difficulty
-CHALLENGE_MINER = CONTAINER.challenge_miner
-FOUNDRY_CAMPAIGNS = CONTAINER.campaign_control
-CHALLENGE_LOCATORS = CONTAINER.challenge_locators
-CHALLENGE_PUBLICATION = CONTAINER.challenge_publication
-FOUNDRY_CATALOGS = CONTAINER.foundry_catalogs
-FOUNDRY_DEEP_ANALYSIS = CONTAINER.deep_analysis
-FOUNDRY_ANALYSIS_CANDIDATES = CONTAINER.analysis_candidates
-FOUNDRY_FINALIST_VALIDATIONS = CONTAINER.finalist_validations
-FOUNDRY_CAMPAIGN_PROOFS = CONTAINER.campaign_proofs
-FOUNDRY_PROFILE = CONTAINER.foundry_profile
-RENDER_BATCHES = CONTAINER.render_batches
-CONTEXT_SEARCHES = CONTAINER.context_searches
-SAKKA_GENERATIONS = CONTAINER.sakka_generations
-RESEARCH = CONTAINER.research
-RESEARCH_RENDERS = CONTAINER.research_renders
+ROOT = platform_root()
+DATA_ROOT = data_root()
+OUTPUTS = Path(os.environ.get("BALOOT_OUTPUTS", DATA_ROOT / "outputs")).expanduser().resolve()
+RUNTIME = Path(os.environ.get("BALOOT_RUNTIME", DATA_ROOT / "runtime")).expanduser().resolve()
+DATABASE_URL = os.environ.get("BALOOT_DATABASE_URL", "").strip()
+OUTPUTS.mkdir(parents=True, exist_ok=True)
+RUNTIME.mkdir(parents=True, exist_ok=True)
+STORE = _container_attr("jobs")
+EXECUTOR = _container_attr("executor")
+REGISTRY = _container_attr("registry")
+GAME_STORE = _container_attr("game_store")
+LEARNING_STORE = _container_attr("learning_store")
+AGENT_REGISTRY = _container_attr("agent_registry")
+GAMES = _container_attr("games")
+LEARNING = _container_attr("learning")
+IDENTITY_PROFILE = _container_attr("identity_profile")
+IDENTITY = _container_attr("identity")
+SAKKA = _container_attr("sakka")
+AUDIT = _container_attr("audit")
+DIFFICULTY = _container_attr("difficulty")
+CHALLENGE_MINER = _container_attr("challenge_miner")
+FOUNDRY_CAMPAIGNS = _container_attr("campaign_control")
+CHALLENGE_LOCATORS = _container_attr("challenge_locators")
+CHALLENGE_PUBLICATION = _container_attr("challenge_publication")
+FOUNDRY_CATALOGS = _container_attr("foundry_catalogs")
+FOUNDRY_DEEP_ANALYSIS = _container_attr("deep_analysis")
+FOUNDRY_ANALYSIS_CANDIDATES = _container_attr("analysis_candidates")
+FOUNDRY_FINALIST_VALIDATIONS = _container_attr("finalist_validations")
+FOUNDRY_CAMPAIGN_PROOFS = _container_attr("campaign_proofs")
+FOUNDRY_PROFILE = _container_attr("foundry_profile")
+RENDER_BATCHES = _container_attr("render_batches")
+CONTEXT_SEARCHES = _container_attr("context_searches")
+SAKKA_GENERATIONS = _container_attr("sakka_generations")
+RESEARCH = _container_attr("research")
+RESEARCH_RENDERS = _container_attr("research_renders")
 _LOCAL_FOUNDRY_LOCK = threading.Lock()
 _LOCAL_FOUNDRY_CAMPAIGNS: set[str] = set()
 _LOCAL_ANALYSIS_WORKER_ACTIVE = False
-ACTIVE_BUNDLE = CONTAINER.runtime_bundle
+# The packaged bundle supplies request-model defaults without constructing the
+# runtime service graph.  Runtime handlers resolve the governed container via
+# their service proxies, while the API contract stays sourced from config.
+ACTIVE_BUNDLE = build_bundle(ROOT)
 LAFFA_LIBRARY = LaffaLibraryServiceV1(
     learning_store=LEARNING_STORE,
     research=RESEARCH,
@@ -336,34 +412,40 @@ BELIEF_POLICY = BeliefPolicy.from_profile(
     root=ROOT,
 )
 _FOUNDRY_JOB_POLICY = dict(ACTIVE_BUNDLE.component("database")["jobs"])
-_CHALLENGE_REQUEST_DEFAULTS = dict(CHALLENGE_MINER.profile["request_defaults"])
+_CHALLENGE_REQUEST_DEFAULTS = dict(
+    ACTIVE_BUNDLE.component("challenge")["request_defaults"]
+)
 _CHALLENGE_CONTENT_CONTRACTS = {
     "auto",
     "any",
-    *CHALLENGE_MINER.contract_profile.raw["contracts"],
+    *ACTIVE_BUNDLE.component("challenge_contracts")["contracts"],
 }
-_CHALLENGE_PUBLICATION_POLICY = dict(CHALLENGE_MINER.profile["publication"])
-EXPLANATIONS = CONTAINER.explanations
-REVIEWS = CONTAINER.reviews
-CANONICAL_HISTORY = CONTAINER.canonical_history
-ADJUDICATION = CONTAINER.adjudication
-LIVE = CONTAINER.live
-AUTHORIZATION_POLICY = CONTAINER.authorization_policy
-ACCESS_TOKENS = CONTAINER.access_tokens
-SECURITY_STATE = CONTAINER.security_state
-PASSKEYS = CONTAINER.passkeys
-WEBSOCKET_TICKETS = CONTAINER.websocket_tickets
-HITL = CONTAINER.hitl
-HITL_REVIEW_RENDERER = CONTAINER.hitl_review_renderer
-HITL_PROFILE = CONTAINER.hitl_profile
-CERTIFICATION_PROFILE = CONTAINER.certification_profile
-BENCHMARK_PROFILE = CONTAINER.benchmark_profile
-OPERATIONS_PROFILE = CONTAINER.operations_profile
-CONFIGURATION = CONTAINER.configuration
-CONFIGURATION_PROFILE = CONTAINER.configuration_profile
-PERFORMANCE_PROFILE = CONTAINER.performance_profile
-PERFORMANCE = CONTAINER.performance
-CAPABILITY_MATRIX = CONTAINER.capability_matrix
+_CHALLENGE_PUBLICATION_POLICY = dict(
+    ACTIVE_BUNDLE.component("challenge")["publication"]
+)
+EXPLANATIONS = _container_attr("explanations")
+REVIEWS = _container_attr("reviews")
+CANONICAL_HISTORY = _container_attr("canonical_history")
+ADJUDICATION = _container_attr("adjudication")
+LIVE = _container_attr("live")
+AUTHORIZATION_POLICY = _container_attr("authorization_policy")
+ACCESS_TOKENS = _container_attr("access_tokens")
+SECURITY_STATE = _container_attr("security_state")
+PASSKEYS = _container_attr("passkeys")
+WEBSOCKET_TICKETS = _container_attr("websocket_tickets")
+HITL = _container_attr("hitl")
+HITL_REVIEW_RENDERER = _container_attr("hitl_review_renderer")
+HITL_PROFILE = ACTIVE_BUNDLE.component("hitl")
+CERTIFICATION_PROFILE = ACTIVE_BUNDLE.component("certification")
+BENCHMARK_PROFILE = ACTIVE_BUNDLE.component("benchmark")
+OPERATIONS_PROFILE = ACTIVE_BUNDLE.component("operations")
+CONFIGURATION = _container_attr("configuration")
+CONFIGURATION_PROFILE = ACTIVE_BUNDLE.component("configuration")
+PERFORMANCE_PROFILE = ACTIVE_BUNDLE.component("performance")
+PERFORMANCE = _container_attr("performance")
+CAPABILITY_MATRIX = yaml.safe_load(
+    (ROOT / "configs/capabilities/platform_v20.yaml").read_text(encoding="utf-8")
+)
 CARD_PACKS = CardPackRegistry.from_yaml("configs/assets/card_packs.yaml", root=ROOT)
 
 _RATE_LOCK = threading.RLock()
@@ -375,7 +457,7 @@ _METRICS: dict[tuple[str, str, int], int] = defaultdict(int)
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     try:
-        if CONTAINER.configuration_error is not None:
+        if CONTAINER.resolve().configuration_error is not None:
             yield
             return
         initialize_service_subject_ownership()
@@ -586,7 +668,7 @@ def unified_app():
     )
 
 
-app.include_router(build_auth_router(IDENTITY, pagination=CONTAINER.identity_pagination, policy=AUTHORIZATION_POLICY))
+app.include_router(build_auth_router(IDENTITY, pagination=_container_attr("identity_pagination"), policy=AUTHORIZATION_POLICY))
 app.include_router(build_sakka_router(SAKKA, IDENTITY))
 app.include_router(build_shared_router(SAKKA, IDENTITY, EXPLANATIONS, REVIEWS))
 app.include_router(build_live_router(LIVE, IDENTITY, GAMES, WEBSOCKET_TICKETS))
@@ -958,17 +1040,20 @@ async def platform_security(request: Request, call_next):
     return response
 
 
-if CONTAINER.configuration_error is not None:
-    def unavailable_configuration(app):
-        async def guarded(scope, receive, send):
-            if scope["type"] == "websocket":
-                await send({"type": "websocket.close", "code": 1013})
-                return
-            await app(scope, receive, send)
+def unavailable_configuration(app):
+    async def guarded(scope, receive, send):
+        if (
+            scope["type"] == "websocket"
+            and CONTAINER.resolve().configuration_error is not None
+        ):
+            await send({"type": "websocket.close", "code": 1013})
+            return
+        await app(scope, receive, send)
 
-        return guarded
+    return guarded
 
-    app.add_middleware(unavailable_configuration)
+
+app.add_middleware(unavailable_configuration)
 
 
 app.add_middleware(RequestLoggingMiddleware)
@@ -8955,24 +9040,39 @@ def _schedule_local_analysis_worker() -> None:
         raise
 
 
-_VIDEO_PRODUCTION_EXECUTOR = ThreadPoolExecutor(
-    max_workers=1,
-    thread_name_prefix="baloot-video-production",
-)
-FOUNDRY_VIDEO_PRODUCTION = FoundryVideoBatchServiceV1(
-    jobs=STORE,
-    background_executor=_VIDEO_PRODUCTION_EXECUTOR,
-    campaign_store=FOUNDRY_CAMPAIGNS,
-    deep_analysis=FOUNDRY_DEEP_ANALYSIS,
-    candidates=FOUNDRY_ANALYSIS_CANDIDATES,
-    finalist_validations=FOUNDRY_FINALIST_VALIDATIONS,
-    render_batches=RENDER_BATCHES,
-    runtime_profile=FOUNDRY_PROFILE,
-    schedule_campaign=_schedule_local_foundry_batch_campaign,
-    schedule_analysis=_schedule_local_analysis_worker,
-    qualified_library=FOUNDRY_CATALOGS,
-    maximum_attempts=int(_FOUNDRY_JOB_POLICY["maximum_attempts"]),
-)
+class _LazyFoundryVideoProduction:
+    def __init__(self) -> None:
+        self._value: FoundryVideoBatchServiceV1 | None = None
+        self._lock = threading.Lock()
+
+    def _resolve(self) -> FoundryVideoBatchServiceV1:
+        if self._value is None:
+            with self._lock:
+                if self._value is None:
+                    self._value = FoundryVideoBatchServiceV1(
+                        jobs=STORE,
+                        background_executor=ThreadPoolExecutor(
+                            max_workers=1,
+                            thread_name_prefix="baloot-video-production",
+                        ),
+                        campaign_store=FOUNDRY_CAMPAIGNS,
+                        deep_analysis=FOUNDRY_DEEP_ANALYSIS,
+                        candidates=FOUNDRY_ANALYSIS_CANDIDATES,
+                        finalist_validations=FOUNDRY_FINALIST_VALIDATIONS,
+                        render_batches=RENDER_BATCHES,
+                        runtime_profile=FOUNDRY_PROFILE,
+                        schedule_campaign=_schedule_local_foundry_batch_campaign,
+                        schedule_analysis=_schedule_local_analysis_worker,
+                        qualified_library=FOUNDRY_CATALOGS,
+                        maximum_attempts=int(_FOUNDRY_JOB_POLICY["maximum_attempts"]),
+                    )
+        return self._value
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._resolve(), name)
+
+
+FOUNDRY_VIDEO_PRODUCTION = _LazyFoundryVideoProduction()
 
 
 def _recover_local_foundry_work() -> None:
