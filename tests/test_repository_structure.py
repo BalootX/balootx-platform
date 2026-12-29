@@ -729,14 +729,25 @@ def test_ci_runtime_installs_project_wheel_with_checkout_metadata_on_pythonpath(
         archive.writestr(f"{dist}/RECORD", "")
 
     runtime = tmp_path / "ci-venv"
-    subprocess.run([sys.executable, "-I", "-m", "venv", str(runtime)], check=True, timeout=60)
+    subprocess.run(
+        [sys.executable, "-I", "-m", "venv", "--without-pip", str(runtime)],
+        check=True,
+        timeout=60,
+    )
     python = runtime / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     env = {**os.environ, "PYTHONPATH": str(source), "PIP_CONFIG_FILE": os.devnull,
            "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
     missing = subprocess.run([python, *verify_args], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
     assert missing.returncode and "PackageNotFoundError" in missing.stderr
-    installed = subprocess.run([python, *install_args, wheel], cwd=tmp_path, env=env,
-                               capture_output=True, text=True, timeout=30)
+    assert install_args[:3] == ["-I", "-m", "pip"]
+    installed = subprocess.run(
+        [sys.executable, "-m", "pip", "--python", str(python), *install_args[3:], wheel],
+        cwd=tmp_path,
+        env={**env, "PYTHONPATH": ""},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
     assert installed.returncode == 0, installed.stdout + installed.stderr
     verified = subprocess.run([python, *verify_args], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
     assert verified.returncode == 0, installed.stdout + verified.stderr

@@ -70,10 +70,16 @@ def _snapshot_packaging_inputs(destination: Path) -> None:
 
 def _install_wheel(python: Path, wheel: Path, *, cwd: Path) -> None:
     _run(
-        [str(python), "-m", "pip", "install", str(wheel)],
+        [sys.executable, "-m", "pip", "--python", str(python), "install", str(wheel)],
         cwd=cwd,
         environment={"PYTHONPATH": "", "BALOOT_ROOT": ""},
     )
+
+
+def _create_runtime(path: Path) -> Path:
+    """Create an isolated interpreter without requiring the distro ensurepip package."""
+    _run([sys.executable, "-I", "-m", "venv", "--without-pip", str(path)])
+    return path / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
 def _probe_stdout(completed: subprocess.CompletedProcess[str]) -> str:
@@ -147,8 +153,7 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="baloot-wheel-install-") as temporary:
         venv = Path(temporary) / "venv"
-        _run([sys.executable, "-m", "venv", str(venv)])
-        python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        python = _create_runtime(venv)
         _install_wheel(python, published, cwd=Path(temporary))
         runtime_probe = (
             "import hashlib, importlib.resources, json; "
