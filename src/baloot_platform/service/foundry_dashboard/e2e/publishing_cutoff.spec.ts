@@ -879,7 +879,8 @@ test('latches a sparse rollback across fractional monotonic samples', async ({pa
   await arm(page, frame);
   await setClock(frame, anchor, 0.10);
   expect(await frame.evaluate(() => window.__balootCutoffGuard!.read().armed)).toBe(true);
-  await setClock(frame, anchor + 1999, 2000);
+  // Stalled-clock fixtures must exceed the 1 ms tolerance used for real-clock quantization jitter.
+  await setClock(frame, anchor + 1997, 2000);
   await click(frame);
   expect(await events(frame)).toEqual([]);
   expect(await observations(frame)).toContainEqual(expect.objectContaining({
@@ -890,7 +891,8 @@ test('latches a sparse rollback across fractional monotonic samples', async ({pa
 for (const [reason, wall, elapsed] of [
   ['CLOCK_DISCONTINUITY', anchor - 1, 1],
   ['CLOCK_DISCONTINUITY', anchor + 1500, 2000],
-  ['CLOCK_DISCONTINUITY', anchor + 1999, 2000],
+  // Keep synthetic wall lag beyond the 1 ms quantization tolerance, rather than matching healthy jitter.
+  ['CLOCK_DISCONTINUITY', anchor + 1998, 2000],
   ['CLOCK_DRIFT', anchor + 2001, 1000],
 ] as const) {
   test(`latches ${reason} at wall offset ${wall - anchor} ms`, async ({page}) => {
