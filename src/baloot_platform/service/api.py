@@ -1313,6 +1313,7 @@ class ChallengeMiningRequest(BaseModel):
         default=dict(_CHALLENGE_REQUEST_DEFAULTS["player_profiles"])
     )
     contentContract: str = str(_CHALLENGE_REQUEST_DEFAULTS["content_contract"])
+    workers: int = Field(1, ge=1, le=64)
 
     @model_validator(mode="after")
     def validate_ranges(self):
@@ -7137,6 +7138,7 @@ def _execute_challenge_job(job_id: str, request_data: dict[str, Any]) -> None:
                 exact_allocation_limit=request.exactAllocationLimit,
                 exact_search_remaining=request.exactSearchRemaining,
                 content_contract=request.contentContract,
+                workers=request.workers,
             )
             try:
                 items = miner.mine(lane)

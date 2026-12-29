@@ -14,6 +14,7 @@ from baloot_platform.challenge.interestingness_v4 import (
     score_interestingness,
 )
 from baloot_platform.challenge.miner import ProgressiveChallengeMiner
+from baloot_platform.challenge.miner import MiningRequest
 from baloot_platform.challenge.quality_diversity import QualityDiversityProfileV1
 from baloot_platform.core.models import Project
 from baloot_platform.core.scenario import ScenarioRequest, generate_episode
@@ -128,3 +129,30 @@ def test_hidden_undeclared_project_does_not_change_observer_miner_features(root:
     restored = replace(altered, state_before_pause=restored_state)
     assert ProgressiveChallengeMiner._observer_motifs(restored) == baseline_motifs
     assert ProgressiveChallengeMiner._vector(restored) == baseline_vector
+
+
+def test_mining_request_worker_count_is_optional_and_bounded() -> None:
+    request = MiningRequest(
+        source="simulation",
+        decision_kind="play",
+        seed_start=1,
+        seeds=2,
+        contract="hokum",
+        buyer_relationship="any",
+        archetype="any",
+        difficulty_min=0,
+        difficulty_max=100,
+        minimum_publishability=0.0,
+        maximum_results=1,
+        require_project=False,
+        pause_trick_min=1,
+        pause_trick_max=7,
+        maximum_seconds=1.0,
+        player_profiles=(),
+        shallow_samples=None,
+        deep_samples=None,
+        exact_allocation_limit=None,
+        exact_search_remaining=None,
+        content_contract="any",
+    )
+    assert request.workers is None
