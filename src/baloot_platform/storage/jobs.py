@@ -79,6 +79,12 @@ class JobStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS jobs_claim ON jobs(status,priority,created_at)"
             )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS jobs_list ON jobs(tenant_id,status,created_at DESC,id DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS job_events_job ON job_events(job_id,id)"
+            )
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:

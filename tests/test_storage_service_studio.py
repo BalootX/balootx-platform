@@ -1,4 +1,10 @@
+import asyncio
+import inspect
 import subprocess
+import threading
+
+import pytest
+from fastapi import HTTPException
 from service_test_client import OperatorClient as TestClient
 
 from baloot_platform.service import api
@@ -27,6 +33,69 @@ def test_job_listing_is_filtered_bounded_and_newest_first(tmp_path):
     items = store.list_jobs(kinds=("foundry_deep_analysis_v1",), limit=1)
     assert [item["jobId"] for item in items] == ["newer"]
     assert store.list_jobs(kinds=("video",), status="queued")[0]["jobId"] == "other"
+
+
+def test_job_listing_decodes_rows_without_per_item_get_queries(tmp_path, monkeypatch):
+    store = JobStore(tmp_path / "set-based-list.sqlite3")
+    for index in range(12):
+        store.create(f"job-{index}", {"index": index})
+
+    calls = []
+    original_get = store.get
+
+    def counted_get(job_id):
+        calls.append(job_id)
+        return original_get(job_id)
+
+    monkeypatch.setattr(store, "get", counted_get)
+    items = store.list_jobs(limit=12)
+
+    assert len(items) == 12
+    assert calls == []
+
+
+def test_research_sse_stream_is_async_and_honors_disconnect(monkeypatch):
+    class DisconnectedRequest:
+        headers = {}
+        calls = 0
+
+        async def is_disconnected(self):
+            self.calls += 1
+            return True
+
+    request = DisconnectedRequest()
+    monkeypatch.setattr(api, "_require_trusted", lambda _request: None)
+    monkeypatch.setattr(api.RESEARCH, "get_run", lambda _run_code: {"status": "running"})
+    events_called = []
+    monkeypatch.setattr(
+        api.RESEARCH,
+        "events",
+        lambda _run_code: events_called.append(True) or [],
+    )
+
+    response = asyncio.run(api.stream_research_run_events("RUN-1", request))
+
+    assert inspect.isasyncgen(response.body_iterator)
+
+    async def consume():
+        return [item async for item in response.body_iterator]
+
+    assert asyncio.run(consume()) == []
+
+    assert request.calls == 1
+    assert events_called == []
+
+
+def test_heavy_compute_admission_returns_retryable_503(monkeypatch):
+    admission = threading.BoundedSemaphore(1)
+    admission.acquire()
+    monkeypatch.setattr(api, "_HEAVY_COMPUTE_ADMISSION", admission)
+
+    with pytest.raises(HTTPException) as error:
+        api.run_analysis(request=object(), http_request=object())
+
+    assert error.value.status_code == 503
+    assert error.value.headers == {"Retry-After": "1"}
 
 
 def test_completed_retry_clears_stale_error(tmp_path):
