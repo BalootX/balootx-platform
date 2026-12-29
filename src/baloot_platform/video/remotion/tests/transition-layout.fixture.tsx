@@ -164,6 +164,7 @@ const SyntheticDecisionClip = ({overlapFrame, tailOverlapFrame, ...props}: Fixtu
           const tail = element.querySelector(":scope > .call-tail");
           const tailRect = tail && clipped.get(tail);
           return [{...normalize(rect), visible: true, id: `${role}:${index}`, role, seat,
+            classes: element.getAttribute("class"),
             projectAnnouncement: element.classList.contains("call-proj"),
             balootCall: element.classList.contains("call-baloot"),
             setupCall: element.classList.contains("call-setup"),

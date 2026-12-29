@@ -67,10 +67,10 @@ CASES = {
         Seat.EAST: "SJ S8 S10 HJ DJ CJ HK DA",
     },
     "trump-siri-pause": {
-        Seat.NORTH: "D7 S9 D8 D10 HQ C8 C10 CK",
+        Seat.NORTH: "D7 C7 D8 D10 HQ C8 C10 CK",
         Seat.WEST: "H7 H8 H9 H10 HJ SK SQ SA",
         Seat.SOUTH: "S7 D9 DQ DK HA C9 CQ CA",
-        Seat.EAST: "S8 S10 SJ DJ CJ HK DA C7",
+        Seat.EAST: "S8 S10 SJ DJ CJ HK DA S9",
     },
 }
 
@@ -100,7 +100,7 @@ def replay_round(rules, hand_codes, *, case):
     assert engine.complete_deal_from_bid_result(state, auction.result)
     engine.prepare_projects(state)
     if trump_siri:
-        opening = ((Seat.SOUTH, "S7"), (Seat.EAST, "S8"), (Seat.NORTH, "S9"), (Seat.WEST, "SK"))
+        opening = ((Seat.SOUTH, "S7"), (Seat.EAST, "S8"), (Seat.NORTH, "D7"), (Seat.WEST, "SK"))
     elif dealer_buys:
         opening = ((Seat.SOUTH, "S7"), (Seat.EAST, "SJ"), (Seat.NORTH, "S9"), (Seat.WEST, "SK"))
     else:
@@ -118,9 +118,8 @@ def replay_round(rules, hand_codes, *, case):
         play(seat, code)
     assert not any(project.revealed for project in state.projects)
     if trump_siri:
-        while state.current_player != Seat.WEST:
-            play(state.current_player, min(engine.legal_moves(state), key=lambda card: card.id).code)
-        play(Seat.WEST, min(engine.legal_moves(state), key=lambda card: card.id).code)
+        play(Seat.WEST, "SQ")
+        assert state.current_player == Seat.SOUTH
         assert not state.played_cards[-1].baloot
     elif hokum:
         for seat, code in ((Seat.EAST, "S8"), (Seat.NORTH, "SA"), (Seat.WEST, "SQ")):

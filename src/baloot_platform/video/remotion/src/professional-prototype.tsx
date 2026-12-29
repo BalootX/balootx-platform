@@ -311,7 +311,8 @@ const SeatDock: React.FC<{
   count: number;
   active: boolean;
   name: string;
-}> = ({actualSeat, seat, count, active, name}) => (
+  children?: React.ReactNode;
+}> = ({actualSeat, seat, count, active, name, children}) => (
   <section
     className={`seat-dock dock-${seat} ${active ? "is-active" : ""}`}
     data-seat={actualSeat}
@@ -319,7 +320,10 @@ const SeatDock: React.FC<{
     data-card-back-count={Math.min(6, Math.max(0, count))}
   >
     <BackStack count={count} seat={seat} />
-    <div className={`seat-row row-${seat}`}><SeatPill count={count} name={name} active={active} /></div>
+    <div className={`seat-row row-${seat}`}>
+      <SeatPill count={count} name={name} active={active} />
+      {children}
+    </div>
   </section>
 );
 
@@ -1050,8 +1054,6 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
           {visualSeat !== "north" ? projectsFor(visualSeat) : null}
         </SeatDock>;
       })}
-      {(["west", "east"] as const).map((visualSeat) => <React.Fragment key={visualSeat}>{tagsFor(visualSeat)}</React.Fragment>)}
-
       <main className="play-table">
         {capturePlaybackDom ? <PlaybackDomArtifact frame={frame} /> : null}
         <MajlisRug />

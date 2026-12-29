@@ -223,6 +223,12 @@ function measureRoleClearance({pairedRoles, bounds, trickState, sideNameLines}, 
     assert.ok(gap(northBuyer, westReplayCall.callTail) >= minimumSeatClearancePx,
       "the north buyer card clears the west replay-call tail by 12 px");
   }
+  const southPill = pairedRoles.find(box => box.seat === "south" && box.role === "namePill");
+  for (const badge of pairedRoles.filter(box => box.seat === "south" && box.role === "roleBadge")) {
+    assert.ok(badge.left >= 290, "south role badges stay out of the west column");
+    if (southPill) assert.ok(gap(badge, southPill) >= minimumSeatClearancePx,
+      "south role badges clear the viewer pill by 12 px");
+  }
   if (checkpoint.projectSample) {
     const {seat, nameLines, badges, simultaneous} = checkpoint.projectSample;
     assert.deepEqual(sideNameLines, [nameLines, nameLines]);
@@ -249,6 +255,17 @@ function measureRoleClearance({pairedRoles, bounds, trickState, sideNameLines}, 
       const edges = calls.flatMap(box => [box.left, box.right, box.callTail?.left, box.callTail?.right].filter(Number.isFinite));
       const span = Math.max(...edges) - Math.min(...edges);
       assert.ok(span <= railWidth, `${seat} concurrent replay calls fit within ${railWidth}px: ${span}px`);
+      const gaps = [];
+      for (let index = 0; index < calls.length; index += 1) {
+        const firstPainted = [calls[index].callBody, calls[index].callTail].filter(Boolean);
+        for (const secondCall of calls.slice(index + 1)) {
+          const secondPainted = [secondCall.callBody, secondCall.callTail].filter(Boolean);
+          for (const first of firstPainted) for (const second of secondPainted) gaps.push(gap(first, second));
+        }
+      }
+      assert.ok(gaps.every(value => value >= minimumSeatClearancePx),
+        `${seat} concurrent call bodies and tails clear by 12 px: ${JSON.stringify(gaps)}`);
+      console.log(`Chromium ${seat} concurrent call painted gaps: ${gaps.map(value => value.toFixed(2)).join(", ")} px`);
     }
     const bottomOf = roles => roles.length ? Math.max(...roles.map(box => box.bottom)) : null;
     lane = {seat, callsBottomPx: bottomOf(seatRoles.filter(box => box.role === "announcement")),

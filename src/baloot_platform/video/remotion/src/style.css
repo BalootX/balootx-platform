@@ -710,10 +710,6 @@
 
 .lane-south {
   z-index: 31;
-  /* Keep south role badges outboard of the west seat column. The shifted grid
-     still leaves enough center width for a buyer card and a two-line name. */
-  left: calc(var(--safe-left) + var(--side-row-width) + var(--replay-callout-gap));
-  --viewer-pill-max-width: calc(100% - 2 * (var(--side-row-width) + var(--seat-lane-gap)));
   top: calc(var(--viewer-reveal-bottom) - 40px);
   grid-template-rows: 40px;
 }
@@ -735,8 +731,16 @@
   align-self: end;
 }
 
+.lane-south.is-reveal .lane-start {
+  align-self: start;
+  transform: translateY(calc(-1 * (var(--seat-pill-height) + var(--replay-callout-gap))));
+}
+
 .lane-south .lane-start {
   max-width: 100%;
+  justify-self: start;
+  margin-left: calc(var(--side-row-width) + var(--replay-callout-gap));
+  margin-top: -42px;
 }
 
 .lane-south .seat-tags {
@@ -1157,7 +1161,7 @@
 }
 
 .canvas:has(.replay-calls-north) .lane-north .lane-start {
-  translate: 0 calc(var(--replay-callout-gap) / 2);
+  translate: 0 var(--replay-callout-gap);
 }
 
 /* The side bubbles sit between the north row and the two side fans. */
@@ -1175,7 +1179,7 @@
 }
 
 .replay-call-stack:not(.replay-calls-south):has(> .call + .call) {
-  gap: 8px;
+  gap: 24px;
 }
 
 .replay-call-stack:not(.replay-calls-south):has(> .call + .call) > .call {
@@ -1350,13 +1354,17 @@
 }
 
 .tray-at-west {
-  top: 1040px;
+  top: 1044px;
   left: 72px;
 }
 
 .tray-at-east {
-  top: 1040px;
+  top: 1044px;
   right: 72px;
+}
+
+:is(.row-west, .row-east) .ptray {
+  margin-top: 1px;
 }
 
 .project-badge {
