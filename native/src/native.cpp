@@ -1,5 +1,6 @@
 #define BALOOT_NATIVE_BUILD
 #include "baloot/native.h"
+#include "search_cache.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -387,10 +388,9 @@ public:
         const baloot_search_limits_v3& limits,
         const volatile uint32_t* cancelled)
         : rules_(rules), limits_(limits), cancelled_(cancelled),
-          started_(std::chrono::steady_clock::now()) {
-        cache_.reserve(std::min<uint32_t>(limits.maximum_cache_entries, 1000000u));
-        preferred_.reserve(std::min<uint32_t>(limits.maximum_cache_entries, 1000000u));
-    }
+          started_(std::chrono::steady_clock::now()),
+          cache_(limits.maximum_cache_entries),
+          preferred_(limits.maximum_cache_entries) {}
 
     uint64_t nodes() const noexcept { return nodes_; }
 
@@ -427,9 +427,11 @@ private:
         if (depth == 0u) return rollout(state);
         const auto position = position_of_v3(state);
         const search_cache_key_v3 cache_key{position, depth};
-        if (const auto found = cache_.find(cache_key); found != cache_.end()) {
-            return found->second;
+        if (const auto hit = cache_.probe(cache_key, alpha, beta)) {
+            return *hit;
         }
+        const int32_t search_alpha = alpha;
+        const int32_t search_beta = beta;
         auto legal_mask = baloot_legal_moves_v2(&rules_.base, &state.base);
         if (legal_mask == 0u) throw std::runtime_error("native search found no legal move");
         std::vector<uint8_t> cards;
@@ -438,15 +440,13 @@ private:
             legal_mask &= legal_mask - 1u;
             cards.push_back(card);
         }
-        if (const auto found = preferred_.find(position); found != preferred_.end()) {
-            const auto preferred = found->second;
-            const auto item = std::find(cards.begin(), cards.end(), preferred);
+        if (const auto preferred = preferred_.find(position)) {
+            const auto item = std::find(cards.begin(), cards.end(), *preferred);
             if (item != cards.end()) std::rotate(cards.begin(), item, item + 1);
         }
         const bool maximizing = team_of(state.base.current_player) == limits_.team;
         node_result_v3 best{};
         bool have_best = false;
-        bool cutoff = false;
         uint8_t best_card = cards.front();
         for (const auto card : cards) {
             auto child = state;
@@ -471,16 +471,12 @@ private:
             if (maximizing) alpha = std::max(alpha, candidate.value);
             else beta = std::min(beta, candidate.value);
             if (beta <= alpha) {
-                cutoff = true;
                 break;
             }
         }
         if (!have_best) throw std::runtime_error("native search produced no result");
-        preferred_[position] = best_card;
-        if (!cutoff && limits_.maximum_cache_entries > 0u &&
-            cache_.size() < limits_.maximum_cache_entries) {
-            cache_.emplace(cache_key, best);
-        }
+        preferred_.store(position, best_card);
+        cache_.store(cache_key, best, search_alpha, search_beta);
         return best;
     }
 
@@ -489,8 +485,10 @@ private:
     const volatile uint32_t* cancelled_;
     std::chrono::steady_clock::time_point started_;
     uint64_t nodes_{0u};
-    std::unordered_map<search_cache_key_v3, node_result_v3, search_cache_hash_v3> cache_;
-    std::unordered_map<search_position_v3, uint8_t, search_position_hash_v3> preferred_;
+    baloot::native_search::bounded_transposition_table<
+        search_cache_key_v3, node_result_v3, search_cache_hash_v3> cache_;
+    baloot::native_search::bounded_preferred_table<
+        search_position_v3, uint8_t, search_position_hash_v3> preferred_;
 };
 
 void export_result_v3(

@@ -217,3 +217,41 @@ func TestResearchRecipeListCursorAndTypedPagePreserveLegacyCallers(t *testing.T)
 		t.Fatalf("invalid cursor variadics made requests: got %d, want 3", len(requests))
 	}
 }
+
+func TestClientDefaultsNilHTTPClient(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if got := request.Header.Get("Authorization"); got != "Bearer nil-http-token" {
+			t.Errorf("Authorization = %q, want Bearer nil-http-token", got)
+		}
+		switch request.URL.Path {
+		case "/api/v1/health":
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = writer.Write([]byte(`{"status":"ok"}`))
+		case "/api/v2/research-runs/RUN-NILHTTP/events":
+			writer.Header().Set("Content-Type", "text/event-stream")
+			_, _ = writer.Write([]byte("data: {\"type\":\"completed\"}\n\n"))
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	client := &Client{BaseURL: server.URL + "/", AccessToken: "nil-http-token"}
+	var health map[string]any
+	if err := client.Health(context.Background(), &health); err != nil {
+		t.Fatalf("Health with nil HTTP client failed: %v", err)
+	}
+	if health["status"] != "ok" {
+		t.Fatalf("health = %#v, want status=ok", health)
+	}
+	var events []map[string]any
+	if err := client.ResearchRunEvents(context.Background(), "RUN-NILHTTP", func(event map[string]any) error {
+		events = append(events, event)
+		return nil
+	}); err != nil {
+		t.Fatalf("ResearchRunEvents with nil HTTP client failed: %v", err)
+	}
+	if len(events) != 1 || events[0]["type"] != "completed" {
+		t.Fatalf("events = %#v, want one completed event", events)
+	}
+}

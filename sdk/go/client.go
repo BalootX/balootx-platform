@@ -34,6 +34,7 @@ const (
 	ResearchObserverEast  ResearchObserverSeat = "east"
 
 	ResearchBackendORToolsCPsatV2 ResearchBackendID              = "ortools_cp_sat_v2"
+	ResearchBackendORToolsCPsatV3 ResearchBackendID              = "ortools_cp_sat_v3"
 	ResearchQualificationCPsat    ResearchQualificationAuthority = "cp_sat"
 
 	RuntimeCompatibilityNotChecked RuntimeCompatibilityStatus = "not_checked"
@@ -844,6 +845,13 @@ func (c *Client) RunPerformanceQuick(ctx context.Context, out any) error {
 	return c.Post(ctx, "/api/v1/performance/quick", map[string]any{}, out)
 }
 
+func (c *Client) httpClient() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return http.DefaultClient
+}
+
 func (c *Client) do(ctx context.Context, method, path string, payload, out any) error {
 	return c.doWithHeaders(ctx, method, path, payload, out, nil)
 }
@@ -871,7 +879,7 @@ func (c *Client) doWithHeaders(ctx context.Context, method, path string, payload
 		}
 		body = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(c.BaseURL, "/")+path, body)
 	if err != nil {
 		return err
 	}
@@ -897,7 +905,7 @@ func (c *Client) doWithHeaders(ctx context.Context, method, path string, payload
 	for key, value := range customHeaders {
 		req.Header.Set(key, value)
 	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return err
 	}
@@ -913,7 +921,7 @@ func (c *Client) doWithHeaders(ctx context.Context, method, path string, payload
 }
 
 func (c *Client) streamEvents(ctx context.Context, path string, handle func(map[string]any) error) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+path, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.BaseURL, "/")+path, nil)
 	if err != nil {
 		return err
 	}
@@ -933,7 +941,7 @@ func (c *Client) streamEvents(ctx context.Context, path string, handle func(map[
 	if c.AccessToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.AccessToken)
 	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return err
 	}

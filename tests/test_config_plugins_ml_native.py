@@ -32,6 +32,30 @@ def test_mode_overlays_limit_contracts(root):
     with pytest.raises(ValueError):build_bundle(root,mode='unknown')
 
 
+def test_database_profile_validation_enforces_postgres_append_only_and_jobs(root):
+    import yaml
+    from baloot_platform.config import validate_profile_payload
+
+    profile = yaml.safe_load((root / "configs/database/postgresql_v1.yaml").read_text(encoding="utf-8"))
+    validate_profile_payload("database", profile, root=root)
+
+    non_pg = copy.deepcopy(profile)
+    non_pg["backend"]["authoritative"] = "sqlite"
+    with pytest.raises(ValueError, match="database authoritative backend must be postgresql"):
+        validate_profile_payload("database", non_pg, root=root)
+
+    mutable_events = copy.deepcopy(profile)
+    mutable_events["events"]["append_only"] = False
+    with pytest.raises(ValueError, match="database events must be append-only"):
+        validate_profile_payload("database", mutable_events, root=root)
+
+    slow_heartbeat = copy.deepcopy(profile)
+    slow_heartbeat["jobs"]["lease_seconds"] = 30
+    slow_heartbeat["jobs"]["heartbeat_seconds"] = 15
+    with pytest.raises(ValueError, match="database heartbeat must be no slower than one-third"):
+        validate_profile_payload("database", slow_heartbeat, root=root)
+
+
 def test_plugin_allowlist_and_duplicate_rejected():
     class P: descriptor=PluginDescriptor('x','test','1.0','x')
     policy=PluginPolicy.from_profile({

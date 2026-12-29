@@ -97,3 +97,29 @@ func TestResearchResultFiltersCoverV4SemanticFacets(t *testing.T) {
 		}
 	}
 }
+
+func TestResearchResultOperatorAuditSupportsORToolsCPsatV3(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{
+			"schemaVersion":1,
+			"resultCode":"LAF-V3BACKEND",
+			"researchAuthority":{"schemaVersion":1,"backendId":"ortools_cp_sat_v3","backendVersion":"3.0.0","qualificationAuthority":"cp_sat","solverVersion":"9.15","bundleRevisionId":"CBR-SDK-V4","bundleHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","domainIrHashes":{"rules":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"loweringManifestHash":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","constructionModelHash":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","proofModelHash":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","graphHash":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","traceHash":"1111111111111111111111111111111111111111111111111111111111111111","proofOutcomeHash":"2222222222222222222222222222222222222222222222222222222222222222","sha256":"3333333333333333333333333333333333333333333333333333333333333333"},
+			"runtimeCompatibility":{"schemaVersion":1,"status":"passed","engineVersion":"21.2.0","bundleHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","traceHash":"1111111111111111111111111111111111111111111111111111111111111111","evidenceHash":"4444444444444444444444444444444444444444444444444444444444444444","failureCodes":[],"sha256":"5555555555555555555555555555555555555555555555555555555555555555"},
+			"executionReceipt":{"schemaVersion":1,"semanticResultHash":"6666666666666666666666666666666666666666666666666666666666666666","stageTimings":{"proof":0.1},"cpuSeconds":0.1,"peakMemoryBytes":1024,"conflicts":1,"branches":2,"cacheBytes":256,"completedVariants":1,"machine":{"platform":"test"},"sha256":"7777777777777777777777777777777777777777777777777777777777777777"}
+		}`))
+	}))
+	defer server.Close()
+
+	var audit ResearchOperatorAuditV1Response
+	if err := New(server.URL).ResearchResultOperatorAudit(context.Background(), "LAF-V3BACKEND", &audit); err != nil {
+		t.Fatal(err)
+	}
+	if audit.ResearchAuthority.BackendID != ResearchBackendORToolsCPsatV3 {
+		t.Fatalf("backendId = %q, want %q", audit.ResearchAuthority.BackendID, ResearchBackendORToolsCPsatV3)
+	}
+	query := (ResearchResultFilters{ResearchBackend: string(ResearchBackendORToolsCPsatV3)}).Values()
+	if got := query.Get("researchBackend"); got != "ortools_cp_sat_v3" {
+		t.Fatalf("researchBackend query = %q, want ortools_cp_sat_v3", got)
+	}
+}

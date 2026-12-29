@@ -114,3 +114,38 @@ def test_generated_profile_schemas_use_canonical_lf(root):
         payload = schema.read_bytes()
         assert payload.endswith(b"\n"), schema
         assert b"\r\n" not in payload, schema
+
+
+def test_production_runtime_stage_installs_required_runtime_extras(root):
+    import re
+    import shlex
+
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    extras = project["optional-dependencies"]
+    expected_specs = {
+        *extras["postgres"],
+        *extras["s3"],
+        *extras["redis"],
+        *(spec for spec in extras["security"] if not spec.casefold().startswith("webauthn")),
+    }
+    assert expected_specs == {
+        "psycopg[binary,pool]>=3.2",
+        "boto3>=1.37",
+        "redis>=5.2",
+        "cryptography>=44",
+        "PyJWT[crypto]>=2.15.1",
+    }
+
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    stage = dockerfile.split("FROM runtime AS production-runtime\n", 1)[1].split("\nFROM ", 1)[0]
+    install_lines = [line for line in stage.splitlines() if "pip install" in line]
+    assert len(install_lines) == 1
+    installed = set(shlex.split(install_lines[0].split("pip install", 1)[1]))
+    assert expected_specs <= installed
+
+    pins = {
+        re.split(r"[=<>!~]", line, maxsplit=1)[0].strip().casefold()
+        for line in (root / "requirements-docker.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    assert {"psycopg", "psycopg-binary", "psycopg-pool", "boto3", "redis", "cryptography", "pyjwt"} <= pins

@@ -416,3 +416,76 @@ def test_python_and_typescript_sdks_cover_strict_result_semantic_filters() -> No
     assert "exact_state_available: bool | None = None" in python_source
     assert '"exactStateAvailable": exact_state_available' in python_source
     assert "exactStateAvailable?:boolean" in typescript_source
+
+
+def test_python_sdk_supports_bearer_access_token_and_auth_lifecycle() -> None:
+    observed_auth: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed_auth.append((request.url.path, request.headers.get("authorization")))
+        if request.url.path == "/api/v1/auth/login":
+            return httpx.Response(200, json={"accessToken": "login-token-2"})
+        if request.url.path == "/api/v1/auth/logout":
+            return httpx.Response(204)
+        return httpx.Response(200, json={"ok": True})
+
+    client = BalootClient(base_url="http://sdk.test", access_token="initial-token-1")
+    assert client.access_token == "initial-token-1"
+    assert client.client.headers.get("authorization") == "Bearer initial-token-1"
+    client.client._transport = httpx.MockTransport(handler)
+    try:
+        client.me()
+        client.login("alice", "secret")
+        assert client.access_token == "login-token-2"
+        client.me()
+        client.logout()
+        assert client.access_token is None
+        client.me()
+    finally:
+        client.close()
+
+    assert observed_auth == [
+        ("/api/v1/auth/me", "Bearer initial-token-1"),
+        ("/api/v1/auth/login", "Bearer initial-token-1"),
+        ("/api/v1/auth/me", "Bearer login-token-2"),
+        ("/api/v1/auth/logout", "Bearer login-token-2"),
+        ("/api/v1/auth/me", None),
+    ]
+
+    with BalootClient(base_url="http://sdk.test", access_token="") as anonymous:
+        assert anonymous.access_token is None
+        assert "authorization" not in anonymous.client.headers
+
+
+def test_python_sdk_plugins_method_is_single_and_preserves_public_behavior() -> None:
+    import ast
+
+    tree = ast.parse((ROOT / "sdk/python/client.py").read_text(encoding="utf-8"))
+    client_cls = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "BalootClient"
+    )
+    plugin_defs = [
+        node for node in client_cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == "plugins"
+    ]
+    assert len(plugin_defs) == 1
+
+    observed: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed.append((request.url.path, dict(request.url.params)))
+        return httpx.Response(200, json={"items": []})
+
+    with BalootClient(base_url="http://sdk.test") as client:
+        client.client._transport = httpx.MockTransport(handler)
+        assert client.plugins() == {"items": []}
+        assert client.plugins(kind="analysis") == {"items": []}
+        assert client.plugins(kind="") == {"items": []}
+        assert client.list_plugins() == {"items": []}
+
+    assert observed == [
+        ("/api/v1/plugins", {}),
+        ("/api/v1/plugins", {"kind": "analysis"}),
+        ("/api/v1/plugins", {}),
+        ("/api/v1/plugins", {}),
+    ]
