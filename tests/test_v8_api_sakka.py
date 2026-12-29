@@ -699,7 +699,6 @@ def test_http_operator_route_scopes(monkeypatch, role, operator_scope):
         ("POST", "/api/v1/challenges/{challenge_id}:recalibrate"): "baloot.config.admin",
         ("GET", research_runs): "baloot.config.admin",
         ("GET", f"{research_runs}/{{run_code}}"): "baloot.config.admin",
-        ("GET", f"{research_runs}/{{run_code}}/events"): "baloot.config.admin",
     }
     # Exercise dispatch through the policy while keeping the service operations inert.
     for method, path in operations:
@@ -741,6 +740,53 @@ def test_http_operator_route_scopes(monkeypatch, role, operator_scope):
                 expected = 204 if operator_scope == scope else 403
             response = client.request(method, path)
             assert response.status_code == expected, (method, path, response.text)
+
+
+@pytest.mark.parametrize(("role", "operator_scope", "expected"), [
+    ("anonymous", None, 401),
+    ("guest", None, 403),
+    ("player", None, 403),
+    ("admin", "baloot.model.admin", 403),
+    ("admin", "baloot.config.admin", 200),
+])
+def test_research_event_route_checks_scope_before_streaming(monkeypatch, role, operator_scope, expected):
+    from baloot_platform.service import api
+
+    class CompletedRun:
+        def get_run(self, run_code):
+            assert run_code == "RUN-FIXTURE"
+            return {"status": "completed"}
+
+        def events(self, run_code):
+            assert run_code == "RUN-FIXTURE"
+            return []
+
+    class DeniedRun:
+        def get_run(self, _run_code):
+            raise AssertionError("authorization must deny before the SSE route starts")
+
+    monkeypatch.setattr(api, "RESEARCH", CompletedRun() if expected == 200 else DeniedRun())
+    headers = {}
+    if role == "guest":
+        token = api.IDENTITY.create_guest("Policy fixture")["session"]["token"]
+    elif role == "player":
+        account = api.IDENTITY.register(f"fixture_{uuid.uuid4().hex[:8]}", "fixture-password")
+        token = account["session"]["token"]
+    elif operator_scope is not None:
+        token = api.ACCESS_TOKENS.issue(
+            subject_id="fixture-operator", role=role, scopes=[operator_scope],
+        )
+    else:
+        token = None
+    if token is not None:
+        headers["authorization"] = f"Bearer {token}"
+
+    with TestClient(api.app, headers=headers) as client:
+        response = client.get("/api/v2/research-runs/RUN-FIXTURE/events")
+    assert response.status_code == expected, response.text
+    if expected == 200:
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert response.text == ""
 
 
 @pytest.mark.parametrize(("path", "body", "role", "scope", "missing_detail"), [
