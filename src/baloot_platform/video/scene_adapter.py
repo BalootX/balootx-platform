@@ -111,6 +111,10 @@ def observer_safe_episode_payload(
 def _analysis_facts(episode: EpisodeSpec) -> dict[str, Any]:
     analysis = episode.analysis
     facts = {
+        # The prototype renderer consumes the governed action code at reveal.
+        # Keep it alongside the richer recommendation object so every
+        # canonical replay bundle has an explicit, non-empty answer panel.
+        "selectedAction": analysis.recommended_card.code,
         "recommendedAction": {
             "kind": "play_card",
             "card": analysis.recommended_card.to_dict(),

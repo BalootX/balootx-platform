@@ -887,7 +887,10 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
     if (showProjectReveal(project)) placed.push({visual, node: (
       <div key={`tray-${key}`} className={`ptray tray-at-${visual} ${cards.length > 3 ? "is-dense" : ""}`} style={{opacity: fade(revealAge, projectRevealFrames - revealAge)}}>
         <span className="ptray-label"><small>{localized("video.project.call_label")}</small><b>{projectLabel(project)}</b></span>
-        <span className="ptray-cards">{cards.map((card) => <Card key={card.id} size="small" card={card} className="tray-card" />)}</span>
+        <span className="ptray-cards">{cards.map((card) => <span key={card.id} className="tray-card-shell">
+          <Card size="small" card={card} className="tray-card" />
+          <span className={`tray-card-label ${redSuit(card.suit) ? "is-red" : ""}`} dir="ltr">{cardLabel(card)}</span>
+        </span>)}</span>
       </div>
     )});
     if (showProjectBadge(project)) placed.push({visual, node: (
@@ -916,37 +919,43 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
     throw new Error("Publishable video still has placeholder social handles");
   }
   // Answer-only reveal: the badge joins the south lane beside the name pill, clear of the raised card.
-  const answerOnlyReveal = showReveal && !showJustification;
+  const hasRevealAnswer = Boolean(selectedActionCode.trim());
+  const hasRevealContent = hasRevealAnswer || (showJustification && Boolean(reason.trim()));
+  const answerOnlyReveal = showReveal && hasRevealAnswer && !showJustification;
   const southLaneState = answerOnlyReveal ? " is-reveal" : showPrompt && decisionKind === "play" ? " is-play-prompt" : "";
+  // A reveal without a governed selected action is a missing contract. Do not
+  // paint a decorative empty panel that looks like an answer to viewers.
   const revealPanel = showReveal ? (
-    <section
-      className="reveal-reason"
-      data-selected-action={selectedActionCode || undefined}
-      data-winning-root-action-count={String(analysis.winningRootActionCount ?? "")}
-    >
-      <div className={showJustification ? "reason" : "reason is-answer-only"} role="status">
-        <svg className="reason-band" width="780" height="14" aria-hidden="true"><rect width="780" height="14" fill="url(#mj-tris)" /></svg>
-        <div className="reason-body">
-          {selectedActionCode ? <div className="pick">
-            <small>{localized("video.decision.best_move")}</small>
-            <strong className="winning-move-code" dir="auto" aria-label={decisionKind === "play" && recommended ? cardLabel(recommended) : undefined}>{
-              decisionKind === "play"
-                ? (recommended ? <Card size="small" card={recommended} className="pick-card" /> : selectedActionCode)
-                : actionLabel(legalChoices.find((action) => action.code === selectedActionCode) ?? {code: selectedActionCode})
-            }</strong>
-          </div> : null}
-          {showJustification ? <div className="reason-text">
-            <p>{reason}</p>
-            {proofScopeKey ? <p className="scope" data-proof-visibility={String(analysis.achievedVisibility ?? "none")}>
-              {localized(proofScopeKey)}
-            </p> : null}
-            {sunTieKey && bundle.localizations[sunTieKey] ? <p className="scope" data-sun-tie-outcome={String(analysis.sunTieOutcome)}>
-              {localized(sunTieKey)}
-            </p> : null}
-          </div> : null}
+    hasRevealContent ? (
+      <section
+        className="reveal-reason"
+        data-selected-action={selectedActionCode || undefined}
+        data-winning-root-action-count={String(analysis.winningRootActionCount ?? "")}
+      >
+        <div className={showJustification ? "reason" : "reason is-answer-only"} role="status">
+          <svg className="reason-band" width="780" height="14" aria-hidden="true"><rect width="780" height="14" fill="url(#mj-tris)" /></svg>
+          <div className="reason-body">
+            {selectedActionCode ? <div className="pick">
+              <small>{localized("video.decision.best_move")}</small>
+              <strong className="winning-move-code" dir="auto" aria-label={decisionKind === "play" && recommended ? cardLabel(recommended) : undefined}>{
+                decisionKind === "play"
+                  ? (recommended ? <Card size="small" card={recommended} className="pick-card" /> : selectedActionCode)
+                  : actionLabel(legalChoices.find((action) => action.code === selectedActionCode) ?? {code: selectedActionCode})
+              }</strong>
+            </div> : null}
+            {showJustification ? <div className="reason-text">
+              <p>{reason}</p>
+              {proofScopeKey ? <p className="scope" data-proof-visibility={String(analysis.achievedVisibility ?? "none")}>
+                {localized(proofScopeKey)}
+              </p> : null}
+              {sunTieKey && bundle.localizations[sunTieKey] ? <p className="scope" data-sun-tie-outcome={String(analysis.sunTieOutcome)}>
+                {localized(sunTieKey)}
+              </p> : null}
+            </div> : null}
+          </div>
         </div>
-      </div>
-    </section>
+      </section>
+    ) : null
   ) : null;
 
   return (
@@ -1129,7 +1138,9 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
           const isRecommended = isActorChallenge && recommended?.id === card.id && showReveal;
           return <Card key={card.id} card={card} className={isRecommended ? "is-recommended" : ""} style={{
             transform: `translateX(${offset * spacing}px) rotate(${offset * 1.8}deg) translateY(${isRecommended ? -34 : Math.abs(offset) * 4}px)`,
-            zIndex: index + 1,
+            // Keep the recommendation above the fan so its rank, suit and
+            // highlight remain legible on a phone-sized 360px rendition.
+            zIndex: isRecommended ? 100 : index + 1,
           }} />;
         })}
       </section>

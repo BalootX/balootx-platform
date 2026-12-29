@@ -2,7 +2,7 @@ import {mkdir, readFile} from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import {bundle} from "@remotion/bundler";
-import {renderMedia, renderStill, selectComposition} from "@remotion/renderer";
+import {openBrowser, renderMedia, renderStill, selectComposition} from "@remotion/renderer";
 import {bt709FfmpegOverride} from "./ffmpeg-profile.mjs";
 import {governedH264Options} from "./render-options.mjs";
 
@@ -21,13 +21,17 @@ await mkdir(outputDir, {recursive: true});
 const serveUrl = await bundle({
   entryPoint: path.join(rendererRoot, "src/index.ts"),
   publicDir: assetsRoot,
+  enableCaching: process.env.BALOOTX_DISABLE_BUNDLE_CACHE !== "1",
   onProgress: () => undefined,
 });
+const browser = await openBrowser("chrome", {chromiumOptions});
+try {
 const composition = await selectComposition({
   serveUrl,
   id: "MultiAngleComposition",
   inputProps,
   chromiumOptions,
+  puppeteerInstance: browser,
 });
 let start = 0;
 for (const segment of inputProps.plan.segments) {
@@ -42,6 +46,7 @@ for (const segment of inputProps.plan.segments) {
     frame: sample,
     overwrite: true,
     chromiumOptions,
+    puppeteerInstance: browser,
   });
   start += duration;
 }
@@ -58,4 +63,8 @@ await renderMedia({
   audioBitrate: "192k",
   overwrite: true,
   chromiumOptions,
+  puppeteerInstance: browser,
 });
+} finally {
+  await browser.close({silent: true});
+}

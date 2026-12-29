@@ -5,6 +5,7 @@
 
 .canvas {
   overflow: hidden;
+  contain: layout paint;
   color: var(--mj-sand);
   font-family: NotoSansArabic, Arial, sans-serif;
   background: radial-gradient(ellipse 80% 55% at 50% 46%, var(--mj-w1) 0%, var(--mj-w2) 48%, var(--mj-w3) 100%);
@@ -332,7 +333,12 @@
 
 .idnum b {
   max-width: var(--id-width);
-  font-family: ui-monospace, Menlo, monospace;
+  /* The bundled Arabic face plus tabular figures keeps code metrics stable
+     across Chromium hosts. */
+  font-family: NotoSansArabic, sans-serif;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+  direction: ltr;
   /* Codes over 5 chars wrap to 2 lines; shrink so --id-cols chars (~0.6em + 1px each) fit the box. */
   font-size: min(var(--id-font), calc((var(--id-width) / var(--id-cols, 4) - 1px) / 0.62));
   font-weight: 800;
@@ -505,7 +511,7 @@
   position: absolute;
   top: 6px;
   left: 68px;
-  filter: drop-shadow(0 6px 8px rgba(0, 0, 0, 0.45));
+  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.32);
 }
 
 .seat-row {
@@ -530,6 +536,22 @@
   top: 900px;
   left: 800px;
   width: 208px;
+}
+
+/* Side seats share the same visual rhythm as north and south. Long Arabic
+   names wrap inside the fixed pill instead of changing its row geometry. */
+.row-west .seat,
+.row-east .seat {
+  height: 64px;
+  min-height: 64px;
+}
+
+.row-west .name,
+.row-east .name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  line-height: 1.15;
 }
 
 .row-south {
@@ -737,7 +759,7 @@
   position: absolute;
   top: 0;
   left: 0;
-  filter: drop-shadow(0 26px 30px rgba(0, 0, 0, 0.55));
+  box-shadow: 0 16px 22px rgba(0, 0, 0, 0.42);
 }
 
 .watermark {
@@ -784,7 +806,7 @@
 
 .deck {
   position: absolute;
-  filter: drop-shadow(0 8px 10px rgba(0, 0, 0, 0.45));
+  box-shadow: 0 5px 8px rgba(0, 0, 0, 0.32);
 }
 
 .purchase-card {
@@ -1047,6 +1069,37 @@
   gap: 10px;
 }
 
+.tray-card-shell {
+  position: relative;
+  display: block;
+  width: 64px;
+  height: 90px;
+  flex: none;
+}
+
+/* A compact text index survives the 360px phone rendition. The source card
+   remains underneath for full-resolution viewers and observer-safe evidence. */
+.tray-card-label {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  z-index: 2;
+  min-width: 28px;
+  padding: 1px 3px;
+  border-radius: 4px;
+  background: var(--mj-sand);
+  color: var(--mj-ink-warm);
+  font-family: NotoSansArabic, sans-serif;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.15;
+  text-align: center;
+}
+
+.tray-card-label.is-red {
+  color: var(--mj-card-red);
+}
+
 .tray-card {
   width: 64px;
   height: 90px;
@@ -1054,7 +1107,7 @@
   box-shadow: 0 4px 10px rgba(0, 0, 0, 0.4);
 }
 
-.ptray.is-dense .tray-card + .tray-card {
+.ptray.is-dense .tray-card-shell + .tray-card-shell {
   margin-right: -40px;
 }
 
@@ -1223,6 +1276,7 @@
 .reason-band {
   display: block;
   height: 14px;
+  width: 100%;
 }
 
 /* No justification text: the panel shrinks to the answer box alone. */
@@ -1231,10 +1285,7 @@
 }
 
 /* The band's width attribute must not size the panel; it spans whatever the box needs. */
-.reason.is-answer-only .reason-band {
-  width: 0;
-  min-width: 100%;
-}
+.reason.is-answer-only .reason-band { min-width: 100%; }
 
 .reason-body {
   display: flex;
@@ -1460,7 +1511,6 @@
 .is-rewinding .observer-hand,
 .is-rewinding .seat-dock {
   opacity: 0.62;
-  filter: blur(1.5px);
 }
 
 /* ---- Research-only mode: header band, hazard tape (watermark lives in the rug) ---- */
@@ -1513,7 +1563,10 @@
 }
 
 .rhead-text .mono {
-  font-family: ui-monospace, Menlo, monospace;
+  font-family: NotoSansArabic, sans-serif;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+  direction: ltr;
   font-size: 16px;
   letter-spacing: 0.5px;
 }

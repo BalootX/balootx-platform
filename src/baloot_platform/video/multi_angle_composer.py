@@ -258,11 +258,15 @@ class MultiAngleComposerV1(RemotionProfessionalRenderer):
         source_identities: tuple[dict[str, Any], ...] = tuple(
             item[1] for item in unique_sources.values()
         )
+        majlis = bundles[request.segments[0].bundle_sha256].value["presentation"]["majlis"]
+        palette = dict(majlis["palette"])
         composition_core = {
             "schemaVersion": 1,
             "planSha256": request.sha256,
             "observerIsolation": "separately_rendered_media_only",
             "sourceIdentities": list(source_identities),
+            "palette": palette,
+            "fontFamily": "NotoSansArabic, sans-serif",
         }
         composition_sha = content_hash(composition_core)
         manifest = output_dir / f"{basename}-manifest.json"
@@ -320,11 +324,17 @@ class MultiAngleComposerV1(RemotionProfessionalRenderer):
                     "width": request.width,
                     "height": request.height,
                     "totalFrames": request.total_frames,
+                    "palette": palette,
+                    "fontFamily": "NotoSansArabic, sans-serif",
                     "segments": segments,
                 },
                 "render": {
+                    "codec": str(profile_render["codec"]),
+                    "pixel_format": str(profile_render["pixel_format"]),
+                    "preset": str(profile_render["preset"]),
                     "crf": int(profile_render["crf"]),
                     "concurrency": int(profile_render["concurrency"]),
+                    "audio_rate": int(profile_render["audio_rate"]),
                 },
             }
             input_path = work / "multi-angle-input.json"

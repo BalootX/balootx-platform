@@ -13,7 +13,9 @@ const Segment: React.FC<{
   segment: MultiAngleSegment;
   incomingFrames: number;
   outgoingFrames: number;
-}> = ({segment, incomingFrames, outgoingFrames}) => {
+  palette: Record<string, string>;
+  fontFamily: string;
+}> = ({segment, incomingFrames, outgoingFrames, palette, fontFamily}) => {
   const frame = useCurrentFrame();
   const duration = segment.sourceEndFrame - segment.sourceStartFrame;
   const incomingOpacity = incomingFrames === 0
@@ -34,7 +36,7 @@ const Segment: React.FC<{
   });
 
   return (
-    <AbsoluteFill style={{backgroundColor: "#041411", opacity: Math.min(incomingOpacity, outgoingOpacity)}}>
+    <AbsoluteFill style={{backgroundColor: palette.w3 ?? "#041411", opacity: Math.min(incomingOpacity, outgoingOpacity)}}>
       <OffthreadVideo
         src={staticFile(segment.sourceName)}
         trimBefore={segment.sourceStartFrame}
@@ -51,24 +53,24 @@ const Segment: React.FC<{
           minWidth: 176,
           height: 56,
           padding: "0 24px",
-          border: "1px solid rgba(224,182,83,0.72)",
+          border: `1px solid ${palette.brass ?? "#E0B653"}`,
           borderRadius: 28,
-          background: "rgba(4,20,17,0.88)",
-          color: "#FFF8E8",
+          background: palette.w3 ?? "#041411",
+          color: palette.sand ?? "#FFF8E8",
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
           gap: 12,
           direction: "rtl",
-          fontFamily: "Noto Sans Arabic, sans-serif",
+          fontFamily,
           fontSize: 28,
           fontWeight: 650,
           lineHeight: 1,
           opacity: markerOpacity,
-          boxShadow: "0 8px 24px rgba(0,0,0,0.22)",
+          boxShadow: `0 6px 14px ${palette.ink ?? "#000000"}66`,
         }}
       >
-        <span style={{color: "#E0B653", fontSize: 22}}>◉</span>
+        <span style={{color: palette.accent ?? palette.brass ?? "#E0B653", fontSize: 22}}>◉</span>
         <span>{segment.perspectiveName}</span>
       </div>
     </AbsoluteFill>
@@ -76,9 +78,12 @@ const Segment: React.FC<{
 };
 
 export const MultiAngleComposition: React.FC<MultiAngleProps> = ({plan}) => {
+  const palette = plan.palette ?? {};
+  const fontFamily = plan.fontFamily ?? "NotoSansArabic, sans-serif";
   let start = 0;
   return (
-    <AbsoluteFill style={{backgroundColor: "#041411"}}>
+    <AbsoluteFill style={{backgroundColor: palette.w3 ?? "#041411"}}>
+      <style>{`@font-face{font-family:NotoSansArabic;src:url('${staticFile("fonts/NotoSansArabic-Regular.ttf")}')}@font-face{font-family:NotoSansArabic;src:url('${staticFile("fonts/NotoSansArabic-Bold.ttf")}');font-weight:700}`}</style>
       {plan.segments.map((segment, index) => {
         const duration = segment.sourceEndFrame - segment.sourceStartFrame;
         const incoming = segment.transition === "fade" ? Math.floor(segment.transitionFrames / 2) : 0;
@@ -88,7 +93,7 @@ export const MultiAngleComposition: React.FC<MultiAngleProps> = ({plan}) => {
         start += duration;
         return (
           <Sequence key={`${segment.ordinal}-${segment.sourceName}`} from={from} durationInFrames={duration}>
-            <Segment segment={segment} incomingFrames={incoming} outgoingFrames={outgoing} />
+            <Segment segment={segment} incomingFrames={incoming} outgoingFrames={outgoing} palette={palette} fontFamily={fontFamily} />
           </Sequence>
         );
       })}
