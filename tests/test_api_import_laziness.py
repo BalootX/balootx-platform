@@ -66,3 +66,13 @@ def test_governed_bundle_is_shared_by_import_constants_runtime_and_publication(r
             validate_reviewer_role("expert", api._CHALLENGE_PUBLICATION_POLICY)
     finally:
         api.CONTAINER._value = None
+
+
+def test_lazy_container_attribute_forwards_call_arguments():
+    from baloot_platform.service import api
+
+    api.CONTAINER._value = SimpleNamespace(identity=SimpleNamespace(resolve=lambda token: (token, None)))
+    try:
+        assert api.IDENTITY.resolve("token") == ("token", None)
+    finally:
+        api.CONTAINER._value = None

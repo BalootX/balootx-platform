@@ -227,8 +227,14 @@ class _LazyAttribute:
         self._container = container
         self._name = name
 
-    def resolve(self) -> Any:
-        return getattr(self._container.resolve(), self._name)
+    def resolve(self, *args: Any, **kwargs: Any) -> Any:
+        value = getattr(self._container.resolve(), self._name)
+        if args or kwargs:
+            resolver = getattr(value, "resolve", None)
+            if callable(resolver):
+                return resolver(*args, **kwargs)
+            return value(*args, **kwargs)
+        return value
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.resolve(), name)
