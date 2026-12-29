@@ -1,0 +1,31 @@
+schemaVersion: 1
+id: interesting_saudi_baloot_v1
+revision: "1"
+motifWeights:
+  trump_sacrifice: 1.0
+  ashkal_sun_tension: 1.0
+  partner_finesse: 0.95
+  discard_squeeze: 1.0
+  project_baloot_timing: 1.0
+  kaboot_save: 1.0
+  kaboot_clinch: 1.0
+  late_trick_tempo: 0.95
+modeQuotas:
+  sun: 1
+  hokum: 1
+  ashkal: 1
+phaseQuotas:
+  early: 1
+  mid: 1
+  endgame: 1
+motifQuotas:
+  trump_sacrifice: 1
+  ashkal_sun_tension: 1
+  partner_finesse: 1
+  discard_squeeze: 1
+  project_baloot_timing: 1
+  kaboot_save: 1
+  kaboot_clinch: 1
+  late_trick_tempo: 1
+highDramaMinimum: 0.65
+uniquenessBonus: 0.15

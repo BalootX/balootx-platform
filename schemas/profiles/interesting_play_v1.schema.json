@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://baloot.local/schemas/profiles/interesting_play_v1.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "revision", "motifWeights", "modeQuotas", "phaseQuotas", "motifQuotas", "highDramaMinimum", "uniquenessBonus"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "id": {"type": "string", "minLength": 1},
+    "revision": {"type": "string", "minLength": 1},
+    "motifWeights": {
+      "type": "object",
+      "propertyNames": {"enum": ["trump_sacrifice", "ashkal_sun_tension", "partner_finesse", "discard_squeeze", "project_baloot_timing", "kaboot_save", "kaboot_clinch", "late_trick_tempo"]},
+      "additionalProperties": {"type": "number", "minimum": 0, "maximum": 1}
+    },
+    "modeQuotas": {
+      "type": "object",
+      "propertyNames": {"enum": ["sun", "hokum", "ashkal"]},
+      "additionalProperties": {"type": "integer", "minimum": 0}
+    },
+    "phaseQuotas": {
+      "type": "object",
+      "propertyNames": {"enum": ["early", "mid", "endgame"]},
+      "additionalProperties": {"type": "integer", "minimum": 0}
+    },
+    "motifQuotas": {
+      "type": "object",
+      "propertyNames": {"enum": ["trump_sacrifice", "ashkal_sun_tension", "partner_finesse", "discard_squeeze", "project_baloot_timing", "kaboot_save", "kaboot_clinch", "late_trick_tempo"]},
+      "additionalProperties": {"type": "integer", "minimum": 0}
+    },
+    "highDramaMinimum": {"type": "number", "minimum": 0, "maximum": 1},
+    "uniquenessBonus": {"type": "number", "minimum": 0, "maximum": 1}
+  }
+}

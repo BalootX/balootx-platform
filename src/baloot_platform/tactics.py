@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any, Mapping
+
+import yaml
 
 
 class TacticalKind(str, Enum):
@@ -22,6 +26,17 @@ class TacticalKind(str, Enum):
     PARTNER_ENABLEMENT = "partner_enablement"
     PROJECT_BIDDING = "project_bidding"
     DEBATE = "debate"
+
+
+class InterestingPlayMotif(str, Enum):
+    TRUMP_SACRIFICE = "trump_sacrifice"
+    ASHKAL_SUN_TENSION = "ashkal_sun_tension"
+    PARTNER_FINESSE = "partner_finesse"
+    DISCARD_SQUEEZE = "discard_squeeze"
+    PROJECT_BALOOT_TIMING = "project_baloot_timing"
+    KABOUT_SAVE = "kaboot_save"
+    KABOUT_CLINCH = "kaboot_clinch"
+    LATE_TRICK_TEMPO = "late_trick_tempo"
 
 
 DELAYED_PAYOFF_TACTIC_IDS = frozenset({
@@ -143,6 +158,7 @@ class TacticalDetectorProfileV1:
             "debateDisagreement": self.debate_disagreement,
             "sha256": self.sha256,
         }
+
         if self.native_delayed_gain_metric is not None or self.native_delayed_minimum_gain is not None:
             result["nativeDelayedPayoff"] = {
                 "gainMetric": self.native_delayed_gain_metric,
@@ -171,3 +187,170 @@ TACTICAL_LOCALIZATION_KEYS = {
     TacticalKind.PROJECT_BIDDING.value: "research_tactic_project",
     TacticalKind.DEBATE.value: "research_tactic_debate",
 }
+
+
+INTERESTING_PLAY_MOTIFS = frozenset(
+    item.value
+    for item in (
+        InterestingPlayMotif.TRUMP_SACRIFICE,
+        InterestingPlayMotif.ASHKAL_SUN_TENSION,
+        InterestingPlayMotif.PARTNER_FINESSE,
+        InterestingPlayMotif.DISCARD_SQUEEZE,
+        InterestingPlayMotif.PROJECT_BALOOT_TIMING,
+        InterestingPlayMotif.KABOUT_SAVE,
+        InterestingPlayMotif.KABOUT_CLINCH,
+        InterestingPlayMotif.LATE_TRICK_TEMPO,
+    )
+)
+
+
+@dataclass(frozen=True, slots=True)
+class InterestingPlayProfileV1:
+    """Versioned, observer-safe weighting and batch-coverage policy.
+
+    Motif names describe evidence already visible in a projected decision.
+    This profile never grants access to hidden hands or future actions.
+    """
+
+    profile_id: str
+    revision: str
+    motif_weights: tuple[tuple[str, float], ...]
+    mode_quotas: tuple[tuple[str, int], ...]
+    phase_quotas: tuple[tuple[str, int], ...]
+    motif_quotas: tuple[tuple[str, int], ...]
+    high_drama_minimum: float
+    uniqueness_bonus: float
+    sha256: str
+
+    @classmethod
+    def build(cls, value: Mapping[str, Any]) -> "InterestingPlayProfileV1":
+        if not isinstance(value, Mapping):
+            raise ValueError("interesting-play profile must be a mapping")
+        allowed = {
+            "schemaVersion", "id", "revision", "motifWeights", "modeQuotas",
+            "phaseQuotas", "motifQuotas", "highDramaMinimum", "uniquenessBonus",
+        }
+        required = allowed
+        missing = required - set(value)
+        if missing:
+            raise ValueError(
+                f"interesting-play profile is missing keys: {sorted(missing)}"
+            )
+        unknown = set(value) - allowed
+        if unknown:
+            raise ValueError(f"unknown interesting-play profile keys: {sorted(unknown)}")
+        if type(value["schemaVersion"]) is not int or value["schemaVersion"] != 1:
+            raise ValueError("unsupported interesting-play profile schema")
+        profile_id, revision = value["id"], value["revision"]
+        if type(profile_id) is not str or type(revision) is not str:
+            raise ValueError("interesting-play profile identity must be strings")
+        if not profile_id or not revision:
+            raise ValueError("interesting-play profile identity is required")
+
+        def pairs(raw: Any, *, numeric: bool, name: str) -> tuple[tuple[str, Any], ...]:
+            if not isinstance(raw, Mapping):
+                raise ValueError(f"{name} must be a mapping")
+            result = []
+            for key, item in sorted(raw.items(), key=lambda pair: str(pair[0])):
+                if type(key) is not str or not key:
+                    raise ValueError(f"{name} keys must be non-empty strings")
+                if numeric:
+                    if isinstance(item, bool) or not isinstance(item, (int, float)):
+                        raise ValueError(f"{name}.{key} must be a finite number")
+                    number = float(item)
+                    if not math.isfinite(number) or not 0 <= number <= 1:
+                        raise ValueError(f"{name}.{key} must be between zero and one")
+                else:
+                    if type(item) is not int or item < 0:
+                        raise ValueError(f"{name}.{key} must be non-negative")
+                    number = item
+                result.append((key, number))
+            return tuple(result)
+
+        weights = pairs(value["motifWeights"], numeric=True, name="motifWeights")
+        unsupported = {key for key, _ in weights} - INTERESTING_PLAY_MOTIFS
+        if unsupported:
+            raise ValueError(f"unsupported interesting-play motifs: {sorted(unsupported)}")
+        modes = pairs(value["modeQuotas"], numeric=False, name="modeQuotas")
+        unsupported = {key for key, _ in modes} - {"sun", "hokum", "ashkal"}
+        if unsupported:
+            raise ValueError(f"unsupported interesting-play modes: {sorted(unsupported)}")
+        phases = pairs(value["phaseQuotas"], numeric=False, name="phaseQuotas")
+        unsupported = {key for key, _ in phases} - {"early", "mid", "endgame"}
+        if unsupported:
+            raise ValueError(f"unsupported interesting-play phases: {sorted(unsupported)}")
+        motifs = pairs(value["motifQuotas"], numeric=False, name="motifQuotas")
+        unsupported = {key for key, _ in motifs} - INTERESTING_PLAY_MOTIFS
+        if unsupported:
+            raise ValueError(f"unsupported interesting-play motif quotas: {sorted(unsupported)}")
+        for name in ("highDramaMinimum", "uniquenessBonus"):
+            item = value[name]
+            if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(float(item)):
+                raise ValueError(f"{name} must be a finite number")
+        drama = float(value["highDramaMinimum"])
+        bonus = float(value["uniquenessBonus"])
+        if not 0 <= drama <= 1 or not 0 <= bonus <= 1:
+            raise ValueError("interesting-play thresholds must be between zero and one")
+        core = {
+            "schemaVersion": 1, "id": profile_id, "revision": revision,
+            "motifWeights": dict(weights), "modeQuotas": dict(modes),
+            "phaseQuotas": dict(phases), "motifQuotas": dict(motifs),
+            "highDramaMinimum": drama, "uniquenessBonus": bonus,
+        }
+        return cls(
+            profile_id, revision, weights, modes, phases, motifs, drama, bonus,
+            hashlib.sha256(json.dumps(core, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+        )
+
+    @classmethod
+    def defaults(cls) -> "InterestingPlayProfileV1":
+        return cls.build({
+            "schemaVersion": 1,
+            "id": "interesting_saudi_baloot_v1",
+            "revision": "1",
+            "motifWeights": {
+                "ashkal_sun_tension": 1.0,
+                "discard_squeeze": 1.0,
+                "kaboot_clinch": 1.0,
+                "kaboot_save": 1.0,
+                "late_trick_tempo": 0.95,
+                "partner_finesse": 0.95,
+                "project_baloot_timing": 1.0,
+                "trump_sacrifice": 1.0,
+            },
+            "modeQuotas": {"sun": 1, "hokum": 1, "ashkal": 1},
+            "phaseQuotas": {"early": 1, "mid": 1, "endgame": 1},
+            "motifQuotas": {motif: 1 for motif in sorted(INTERESTING_PLAY_MOTIFS)},
+            "highDramaMinimum": 0.65,
+            "uniquenessBonus": 0.15,
+        })
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schemaVersion": 1, "id": self.profile_id, "revision": self.revision,
+            "motifWeights": dict(self.motif_weights), "modeQuotas": dict(self.mode_quotas),
+            "phaseQuotas": dict(self.phase_quotas), "motifQuotas": dict(self.motif_quotas),
+            "highDramaMinimum": self.high_drama_minimum,
+            "uniquenessBonus": self.uniqueness_bonus, "sha256": self.sha256,
+        }
+
+    def validate(self) -> None:
+        raw = self.to_dict()
+        raw.pop("sha256")
+        if self != self.build(raw):
+            raise ValueError("interesting-play profile content or hash mismatch")
+
+
+def load_interesting_play_profile(path: str | Path | None = None) -> InterestingPlayProfileV1:
+    """Load the governed profile, falling back only when no file is present."""
+    if path is None:
+        return InterestingPlayProfileV1.defaults()
+    candidate = Path(path)
+    if candidate.is_dir():
+        candidate = candidate / "configs/challenge/interesting_play_v1.yaml"
+    if not candidate.is_file():
+        raise FileNotFoundError(f"interesting-play profile does not exist: {candidate}")
+    raw = yaml.safe_load(candidate.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping):
+        raise ValueError("interesting-play profile YAML root must be a mapping")
+    return InterestingPlayProfileV1.build(raw)

@@ -25,6 +25,12 @@ from .shuffle import ShuffledDeck, governed_preordered_deck, shuffle_and_cut
 from .structural_ir import StructuralDomainIRV1
 
 
+_SUIT_MASKS = tuple(
+    sum(1 << (int(suit) * 8 + rank) for rank in range(8))
+    for suit in range(4)
+)
+
+
 @dataclass(frozen=True, slots=True)
 class _PlayUndoSnapshot:
     hands: tuple[int, int, int, int]
@@ -99,6 +105,36 @@ class BalootEngine:
         self.escalation_domain = EscalationDomainIRV1.from_rules(rules.data)
         self.project_domain = rules.project_domain
         self.scoring_domain = ScoringDomainIRV1.from_rules(rules.data)
+        self._strength_tables = {
+            (contract, trump): tuple(
+                rules.strength(Card(card_id), contract, trump)
+                for card_id in range(32)
+            )
+            for contract, trump in (
+                (Contract.SUN, None),
+                (Contract.ASHKAL, None),
+                *tuple((Contract.HOKUM, suit) for suit in range(4)),
+            )
+        }
+
+    def _higher_cards_mask(
+        self,
+        hand_mask: int,
+        winning_card: Card,
+        contract: Contract,
+        trump: Any,
+    ) -> int:
+        strengths = self._strength_tables[(contract, trump)]
+        winning_strength = strengths[winning_card.id]
+        higher_mask = 0
+        remaining = hand_mask
+        while remaining:
+            bit = remaining & -remaining
+            card_id = bit.bit_length() - 1
+            if strengths[card_id] > winning_strength:
+                higher_mask |= bit
+            remaining ^= bit
+        return higher_mask
 
     def legal_actions(self, state: RoundState) -> tuple[Card, ...]:
         """Return legacy card-only legal plays in stable card order."""
@@ -132,10 +168,13 @@ class BalootEngine:
         ekka: bool = False,
         verify_identity: bool = True,
         emit_events: bool = True,
+        validate: bool = True,
     ) -> EngineUndoToken:
         """Apply one legal play and return a bounded reversible delta."""
         if type(ekka) is not bool:
             raise TypeError("ekka must be a boolean")
+        if type(validate) is not bool:
+            raise TypeError("validate must be a boolean")
         before_sha256 = self.state_hash(state) if verify_identity else None
         snapshot = _PlayUndoSnapshot(
             hands=tuple(state.hands),
@@ -158,6 +197,7 @@ class BalootEngine:
                 Card.parse(action),
                 ekka=ekka,
                 emit_events=emit_events,
+                validate=validate,
             )
         except Exception:
             self._restore_play_snapshot(state, snapshot)
@@ -885,7 +925,7 @@ class BalootEngine:
         seat = state.current_player if seat is None else seat
         if seat is None or seat != state.current_player:
             return ()
-        hand = tuple(iter_mask(state.hands[int(seat)]))
+        hand_mask = state.hands[int(seat)]
         trick = state.current_trick
         if not trick.plays:
             if (
@@ -895,37 +935,32 @@ class BalootEngine:
                 and state.locked
                 and state.trump_suit is not None
             ):
-                non_trump = tuple(c for c in hand if c.suit != state.trump_suit)
-                if non_trump:
-                    return non_trump
-            return hand
+                non_trump_mask = hand_mask & ~_SUIT_MASKS[int(state.trump_suit)]
+                if non_trump_mask:
+                    return tuple(iter_mask(non_trump_mask))
+            return tuple(iter_mask(hand_mask))
         led = trick.led_suit
         assert led is not None
-        followers = tuple(c for c in hand if c.suit == led)
+        followers_mask = hand_mask & _SUIT_MASKS[int(led)]
         trump = state.trump_suit if state.contract == Contract.HOKUM else None
-        if followers and self.play_domain.must_follow_suit:
+        if followers_mask and self.play_domain.must_follow_suit:
             if self.play_domain.must_overtrump_when_possible and trump is not None and led == trump:
                 current_winner = self._current_winner(trick, state)
                 if current_winner.team != seat.team:
                     winning_card = next(
                         p.card for p in trick.plays if p.seat == current_winner
                     )
-                    higher = tuple(
-                        c
-                        for c in followers
-                        if self.rules.strength(c, state.contract, trump)
-                        > self.rules.strength(
-                            winning_card, state.contract, trump
-                        )
+                    higher_mask = self._higher_cards_mask(
+                        followers_mask, winning_card, state.contract, trump
                     )
-                    if higher:
-                        return higher
-            return followers
+                    if higher_mask:
+                        return tuple(iter_mask(higher_mask))
+            return tuple(iter_mask(followers_mask))
         if state.contract in (Contract.SUN, Contract.ASHKAL) or trump is None:
-            return hand
-        trumps = tuple(c for c in hand if c.suit == trump)
-        if not self.play_domain.must_trump_when_void or not trumps:
-            return hand
+            return tuple(iter_mask(hand_mask))
+        trumps_mask = hand_mask & _SUIT_MASKS[int(trump)]
+        if not self.play_domain.must_trump_when_void or not trumps_mask:
+            return tuple(iter_mask(hand_mask))
         current_winner = self._current_winner(trick, state)
         winning_play = next(p for p in trick.plays if p.seat == current_winner)
         if (
@@ -940,26 +975,23 @@ class BalootEngine:
             partner_ekka = trick.plays[0].ekka
             partner_ace = trick.plays[0].card.rank == Rank.ACE
             if position == 2 and partner_led and not (partner_ekka or partner_ace):
-                return trumps
-            return hand
+                return tuple(iter_mask(trumps_mask))
+            return tuple(iter_mask(hand_mask))
         if (
             winning_play.card.suit == trump
             and self.play_domain.must_overtrump_when_possible
         ):
-            higher = tuple(
-                c
-                for c in trumps
-                if self.rules.strength(c, state.contract, trump)
-                > self.rules.strength(winning_play.card, state.contract, trump)
+            higher_mask = self._higher_cards_mask(
+                trumps_mask, winning_play.card, state.contract, trump
             )
-            if higher:
-                return higher
+            if higher_mask:
+                return tuple(iter_mask(higher_mask))
             return (
-                hand
+                tuple(iter_mask(hand_mask))
                 if self.play_domain.allow_discard_when_cannot_overtrump
-                else trumps
+                else tuple(iter_mask(trumps_mask))
             )
-        return trumps
+        return tuple(iter_mask(trumps_mask))
 
     def _determine_match_winner(self, state: RoundState) -> Team | None:
         round_winner = (
@@ -981,6 +1013,7 @@ class BalootEngine:
         *,
         ekka: bool | None = None,
         emit_events: bool = True,
+        validate: bool = True,
     ) -> PlayedCard:
         if ekka is not None and type(ekka) is not bool:
             raise TypeError("ekka must be a boolean or null")
@@ -1155,5 +1188,6 @@ class BalootEngine:
                 state.current_player = winner
         else:
             state.current_player = self.structural_domain.offset(seat, 1)
-        state.validate_conservation()
+        if validate:
+            state.validate_conservation()
         return played

@@ -12,6 +12,8 @@ from math import exp, log
 from statistics import fmean, pstdev
 from typing import Iterable, Mapping, Sequence
 
+from baloot_platform.tactics import InterestingPlayProfileV1
+
 
 class ChallengeArchetype(str, Enum):
     CLIFF = "cliff"
@@ -51,6 +53,7 @@ class ContextFeatures:
     project_relevant: bool = False
     escalation_relevant: bool = False
     tags: tuple[str, ...] = ()
+    motifs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,8 @@ class InterestingnessVector:
     publishability_score: float
     archetype_scores: Mapping[str, float] = field(default_factory=dict)
     reasons: tuple[str, ...] = ()
+    high_drama_score: float = 0.0
+    motif_scores: Mapping[str, float] = field(default_factory=dict)
 
 
 def _clip01(value: float) -> float:
@@ -126,6 +131,7 @@ def _deal_disagreement(actions: Sequence[ActionOutcome]) -> float:
 def score_interestingness(
     outcomes: Iterable[ActionOutcome],
     context: ContextFeatures | None = None,
+    profile: InterestingPlayProfileV1 | None = None,
 ) -> InterestingnessVector:
     """Score one decision point using evaluator outputs.
 
@@ -135,6 +141,7 @@ def score_interestingness(
     outputs.
     """
     context = context or ContextFeatures()
+    profile = profile or InterestingPlayProfileV1.defaults()
     actions = sorted(
         list(outcomes),
         key=lambda a: (a.expected_match_utility, a.match_win_probability, a.expected_round_margin),
@@ -178,6 +185,22 @@ def score_interestingness(
         + 0.20 * (1.0 if context.counterintuitive else 0.0)
         + 0.15 * (1.0 if best.action_id != getattr(obvious, "action_id", best.action_id) else 0.0)
     )
+
+    # High drama is explicitly tied to the tempting heuristic losing to the
+    # best legal action. Callers provide the heuristic marker from the
+    # observer-safe evaluator, so this never inspects hidden cards.
+    high_drama_score = _clip01(
+        0.45 * surprise_score
+        + 0.35 * _sigmoid((best.match_win_probability - worst.match_win_probability - 0.20) * 10.0)
+        + 0.20 * (1.0 if context.counterintuitive else 0.0)
+    )
+
+    motif_weights = dict(profile.motif_weights)
+    motif_scores = {
+        motif: _clip01(float(motif_weights.get(motif, 0.0)))
+        for motif in sorted(set(context.motifs))
+        if motif in motif_weights
+    }
 
     hidden_information_score = _clip01(
         0.65 * deal_disagreement
@@ -249,6 +272,10 @@ def score_interestingness(
         reasons.append("the decision can reverse an opponent-bought or score-pressure position")
     if surprise_score >= 0.65:
         reasons.append("the strongest action differs from the obvious heuristic choice")
+    if high_drama_score >= profile.high_drama_minimum:
+        reasons.append("the tempting line gives up a decisive swing to the optimal line")
+    for motif in motif_scores:
+        reasons.append(f"observer-visible motif: {motif}")
     if context.depends_on_signal:
         reasons.append("interpretation depends on optional playing-pattern evidence")
     if not reasons:
@@ -272,4 +299,6 @@ def score_interestingness(
         publishability_score=publishability,
         archetype_scores=archetypes,
         reasons=tuple(reasons),
+        high_drama_score=high_drama_score,
+        motif_scores=motif_scores,
     )

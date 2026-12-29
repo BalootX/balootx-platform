@@ -564,6 +564,7 @@ class UnifiedScenarioProofServiceV1:
                 action.card,
                 ekka=action.ekka,
                 verify_identity=False,
+                validate=False,
                 emit_events=False,
             )
             try:
@@ -655,6 +656,7 @@ class UnifiedScenarioProofServiceV1:
                 action.card,
                 ekka=action.ekka,
                 verify_identity=False,
+                validate=False,
                 emit_events=False,
             )
             try:
@@ -2224,6 +2226,7 @@ class UnifiedScenarioProofServiceV1:
                                 action.card,
                                 ekka=action.ekka,
                                 verify_identity=False,
+                                validate=False,
                                 emit_events=False,
                             )
                             try:

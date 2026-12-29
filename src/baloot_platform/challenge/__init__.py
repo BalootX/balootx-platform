@@ -43,6 +43,11 @@ _EXPORT_GROUPS = {
         "TacticalDetectorProfileV1",
         "detect_tactical_evidence",
     ),
+    "interesting_play": (
+        "InterestingPlayMotif",
+        "InterestingPlayProfileV1",
+        "load_interesting_play_profile",
+    ),
     "foundry": (
         "MultiPerspectiveFoundryV1",
     ),
@@ -246,6 +251,9 @@ _EXPORT_MODULES = {
 }
 
 __all__ = [
+    "InterestingPlayMotif",
+    "InterestingPlayProfileV1",
+    "load_interesting_play_profile",
     "DecisionLedgerRecordV1",
     "DecisionLedgerV1",
     "DecisionPerspectiveEvidenceV3",

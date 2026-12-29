@@ -43,6 +43,7 @@ class HeuristicBot:
                         card,
                         ekka=False,
                         verify_identity=False,
+                        validate=False,
                         emit_events=False,
                     )
                 except Exception:
