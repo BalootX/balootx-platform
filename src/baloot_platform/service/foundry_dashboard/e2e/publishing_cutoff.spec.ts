@@ -361,6 +361,23 @@ test('arms the checked-in guard bytes before the first input', async ({page}) =>
   }));
 });
 
+test('keeps repeated real-clock samples healthy while clock faults fail closed', async ({page}) => {
+  await page.goto('about:blank');
+  await page.addScriptTag({path: fileURLToPath(checkedInGuard)});
+  const result = await page.evaluate(({deadline_ms, deadline_sha256, uncertainty_ms, admit_margin_ms, authorization_token}) => {
+    const install = (window as unknown as {installCutoffGuard: (config: Record<string, unknown>) => void}).installCutoffGuard;
+    install({deadline_ms, deadline_sha256, uncertainty_ms, admit_margin_ms, authorization_token});
+    const samples = Array.from({length: 5000}, () => window.__balootCutoffGuard!.read());
+    return {armed: samples.every(sample => sample.armed), observations: window.__balootCutoffGuard!.observations()};
+  }, {
+    deadline_ms: Date.now() + 60_000, deadline_sha256: digest, uncertainty_ms: margin + 25,
+    admit_margin_ms: margin, authorization_token: token,
+  });
+  expect(result.armed).toBe(true);
+  expect(result.observations).toEqual([]);
+  // The synthetic rollback and stalled-clock cases below remain fail-closed regressions.
+});
+
 test('keeps pre-handshake input closed and blocks the margin and deadline ticks', async ({page}) => {
   const frame = await openFixture(page);
   await click(frame);

@@ -39,8 +39,8 @@ function installCutoffGuard(config) {
     const monotonic_ms = monotonicNow();
     const elapsed = monotonic_ms - monotonicAnchor;
     const remaining_ms = deadline_ms - Math.max(wall_ms, epochAnchor + elapsed);
-    // Quantize the two projected instants, preserving the phase of each wall-clock tick.
-    const elapsedWallTicks = Math.floor(rendererOrigin + before) - Math.floor(rendererOrigin + previousMonotonic);
+    // Bound elapsed wall-clock ticks from monotonic time without depending on the renderer epoch phase.
+    const elapsedWallTicks = Math.floor(before - previousMonotonic) - 1;
     if (!Number.isFinite(remaining_ms) || wall_ms < previousWall || before < previousMonotonic
         || wall_ms - previousWall < elapsedWallTicks) {
       clockFault ??= "CLOCK_DISCONTINUITY";
