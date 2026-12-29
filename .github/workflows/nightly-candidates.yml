@@ -13,7 +13,98 @@ permissions:
   contents: read
 
 jobs:
+  nightly-runtime:
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: balootx-hosted-1
+      queue: max
+    timeout-minutes: 12
+    env:
+      PYTHONPATH: src:.
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        timeout-minutes: 2
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 2
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Project source and install the locked Remotion dependencies
+        id: project-source
+        timeout-minutes: 3
+        run: |
+          git --no-replace-objects show "$GITHUB_SHA:scripts/render_kickoff.py" > "$RUNNER_TEMP/nightly-projector.py"
+          python -I -B "$RUNNER_TEMP/nightly-projector.py" project-nightly "$GITHUB_SHA" "$GITHUB_WORKSPACE" "$GITHUB_OUTPUT"
+          source=$(sed -n 's/^source=//p' "$GITHUB_OUTPUT")
+          root=$(sed -n 's/^root=//p' "$GITHUB_OUTPUT")
+          runtime="$RUNNER_TEMP/nightly-remotion"
+          mkdir "$runtime"
+          cp "$source"/src/baloot_platform/video/remotion/package{,-lock}.json "$runtime/"
+          cd "$runtime"
+          npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+          sudo -n ln -s "$runtime/node_modules" "$root/node_modules"
+      - &ffmpeg-cache
+        id: ffmpeg-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 2
+        with:
+          path: ${{ runner.temp }}/ffmpeg-debs
+          key: ${{ runner.os }}-${{ runner.arch }}-ffmpeg-6.1.1-3ubuntu5-${{ hashFiles('.github/ffmpeg/noble-amd64.sha256') }}
+      - &ffmpeg-install
+        name: Install and stage the pinned media tools
+        timeout-minutes: 3
+        env:
+          CACHE_HIT: ${{ steps.ffmpeg-cache.outputs.cache-hit }}
+          SOURCE_ROOT: ${{ steps.project-source.outputs.source }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ffmpeg-debs"
+          cd "$RUNNER_TEMP/ffmpeg-debs"
+          lock="$SOURCE_ROOT/.github/ffmpeg/noble-amd64.sha256"
+          if [[ "$CACHE_HIT" != 'true' ]]; then
+            xargs -r -P 4 -n 2 bash -euo pipefail -c '
+              mkdir -p "$(dirname "$2")"
+              curl --fail --silent --show-error --location --connect-timeout 5 --max-time 25 --output "$2" \
+                "https://snapshot.ubuntu.com/ubuntu/20261120T000000Z/$2" || exit 255
+            ' bash < "$lock"
+          fi
+          sha256sum --check --strict "$lock"
+          mapfile -t packages < <(awk '{print "./" $2}' "$lock")
+          sudo env DEBIAN_FRONTEND=noninteractive dpkg --skip-same-version --install "${packages[@]}"
+      - name: Build the native exact solver and package the shared runtime
+        timeout-minutes: 4
+        env:
+          SOURCE_ROOT: ${{ steps.project-source.outputs.source }}
+        run: |
+          runtime="$RUNNER_TEMP/nightly-runtime"
+          rm -rf "$runtime"
+          mkdir -p "$runtime/python" "$runtime/native" "$runtime/ffmpeg"
+          cd "$SOURCE_ROOT"
+          python -m pip install --target "$runtime/python" .
+          cmake -S native -B "$RUNNER_TEMP/native-release" -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/native-release" --target baloot_native
+          cp "$RUNNER_TEMP/native-release/libbaloot_native.so" "$runtime/native/"
+          cp -a "$RUNNER_TEMP/nightly-remotion/node_modules" "$runtime/"
+          while IFS= read -r package; do
+            dpkg-deb -x "$RUNNER_TEMP/ffmpeg-debs/$package" "$runtime/ffmpeg"
+          done < <(awk '{print $2}' .github/ffmpeg/noble-amd64.sha256)
+          printf '%s\n' "${GITHUB_SHA}" > "$runtime/source-commit"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-runtime-assets
+          path: ${{ runner.temp }}/nightly-runtime/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
   nightly-candidates:
+    needs: nightly-runtime
     runs-on: ubuntu-24.04
     concurrency:
       group: balootx-hosted-${{ fromJSON('[1,2,3,4,1,2,3,4]')[strategy.job-index] || 4 }}
@@ -24,6 +115,7 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3]
     env:
+      PYTHONPATH: src:.
       SOURCE_DATE_EPOCH: '315532800'
       BALOOT_RENDER_TIMEOUT_SECONDS: '300'
       CMAKE_BUILD_PARALLEL_LEVEL: '4'
@@ -46,61 +138,31 @@ jobs:
         with:
           node-version: '22'
           package-manager-cache: false
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        timeout-minutes: 2
-        with:
-          path: ~/.npm
-          key: ${{ runner.os }}-node22-remotion-${{ hashFiles('src/baloot_platform/video/remotion/package-lock.json') }}
-      - &ffmpeg-cache
-        id: ffmpeg-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        timeout-minutes: 2
-        with:
-          path: ${{ runner.temp }}/ffmpeg-debs
-          key: ${{ runner.os }}-${{ runner.arch }}-ffmpeg-6.1.1-3ubuntu5-${{ hashFiles('.github/ffmpeg/noble-amd64.sha256') }}
-      - name: Project source and install the locked Remotion dependencies
+      - name: Project the verified source checkout
         id: project-source
         timeout-minutes: 3
         run: |
           git --no-replace-objects show "$GITHUB_SHA:scripts/render_kickoff.py" > "$RUNNER_TEMP/nightly-projector.py"
           python -I -B "$RUNNER_TEMP/nightly-projector.py" project-nightly "$GITHUB_SHA" "$GITHUB_WORKSPACE" "$GITHUB_OUTPUT"
-          source=$(sed -n 's/^source=//p' "$GITHUB_OUTPUT")
-          root=$(sed -n 's/^root=//p' "$GITHUB_OUTPUT")
+      - name: Download the immutable nightly runtime
+        timeout-minutes: 2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-runtime-assets
+          path: ${{ runner.temp }}/nightly-runtime
+          digest-mismatch: error
+      - name: Verify runtime source identity
+        timeout-minutes: 1
+        run: test "$(cat "$RUNNER_TEMP/nightly-runtime/source-commit")" = "$GITHUB_SHA"
+      - name: Use the staged Remotion dependencies
+        timeout-minutes: 1
+        env:
+          SOURCE_ROOT: ${{ steps.project-source.outputs.source }}
+        run: |
           runtime="$RUNNER_TEMP/nightly-remotion"
           mkdir "$runtime"
-          cp "$source"/src/baloot_platform/video/remotion/package{,-lock}.json "$runtime/"
-          cd "$runtime"
-          npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-          sudo -n ln -s "$runtime/node_modules" "$root/node_modules"
-      - &ffmpeg-install
-        name: Install the pinned media tools
-        timeout-minutes: 3
-        env:
-          CACHE_HIT: ${{ steps.ffmpeg-cache.outputs.cache-hit }}
-          SOURCE_ROOT: ${{ steps.project-source.outputs.source }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/ffmpeg-debs"
-          cd "$RUNNER_TEMP/ffmpeg-debs"
-          lock="$SOURCE_ROOT/.github/ffmpeg/noble-amd64.sha256"
-          if [[ "$CACHE_HIT" != 'true' ]]; then
-            xargs -r -P 4 -n 2 bash -euo pipefail -c '
-              mkdir -p "$(dirname "$2")"
-              curl --fail --silent --show-error --location --connect-timeout 5 --max-time 25 --output "$2" \
-                "https://snapshot.ubuntu.com/ubuntu/20261120T000000Z/$2" || exit 255
-            ' bash < "$lock"
-          fi
-          sha256sum --check --strict "$lock"
-          mapfile -t packages < <(awk '{print "./" $2}' "$lock")
-          sudo env DEBIAN_FRONTEND=noninteractive dpkg --skip-same-version --install "${packages[@]}"
-      - name: Build the native exact solver
-        timeout-minutes: 4
-        env:
-          SOURCE_ROOT: ${{ steps.project-source.outputs.source }}
-        run: |
-          cd "$SOURCE_ROOT"
-          python -I -B scripts/render_kickoff.py install-nightly-dependencies
-          cmake -S native -B "$RUNNER_TEMP/native-release" -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build "$RUNNER_TEMP/native-release" --target baloot_native
+          cp "$SOURCE_ROOT"/src/baloot_platform/video/remotion/package{,-lock}.json "$runtime/"
+          cp -a "$RUNNER_TEMP/nightly-runtime/node_modules" "$runtime/"
       - name: Generate and qualify synthetic candidates
         id: qualify
         env:
@@ -110,14 +172,16 @@ jobs:
           SOURCE_MANIFEST_SHA256: ${{ steps.project-source.outputs.sha256 }}
         run: |
           cd "$SOURCE_ROOT"
-          export PYTHONPATH="$SOURCE_ROOT/src:$SOURCE_ROOT"
+          export PATH="$RUNNER_TEMP/nightly-runtime/ffmpeg/usr/bin:$PATH"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/nightly-runtime/ffmpeg/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           export BALOOTX_REMOTION_RUNTIME="$RUNNER_TEMP/nightly-remotion"
           remaining=$(( BALOOT_NIGHTLY_JOB_DEADLINE - $(date +%s) ))
           (( remaining > 0 ))
-          timeout --kill-after=10s "${remaining}s" python -B -P scripts/nightly_candidates.py \
+          PYTHONPATH="$SOURCE_ROOT/src:$SOURCE_ROOT:$RUNNER_TEMP/nightly-runtime/python" \
+            timeout --kill-after=10s "${remaining}s" python -B -P scripts/nightly_candidates.py \
             --run-id "$GITHUB_RUN_ID" --source "$GITHUB_SHA" \
             --source-projection "$SOURCE_MANIFEST" "$SOURCE_MANIFEST_SHA256" \
-            --native-library "$RUNNER_TEMP/native-release/libbaloot_native.so" \
+            --native-library "$RUNNER_TEMP/nightly-runtime/native/libbaloot_native.so" \
             --rounds 144 --target 5 --shard "$SHARD" --out "$RUNNER_TEMP/nightly-candidates"
       - name: Ensure an index exists after an early failure
         if: ${{ !cancelled() }}
@@ -152,6 +216,8 @@ jobs:
       group: balootx-hosted-2
       queue: max
     timeout-minutes: 6
+    env:
+      PYTHONPATH: src:.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -159,13 +225,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - *ffmpeg-cache
-      - name: Project and bind the verified source
+      - name: Project the verified source checkout
         id: project-source
         run: |
           git --no-replace-objects show "$GITHUB_SHA:scripts/render_kickoff.py" > "$RUNNER_TEMP/nightly-projector.py"
           python -I -B "$RUNNER_TEMP/nightly-projector.py" project-nightly "$GITHUB_SHA" "$GITHUB_WORKSPACE" "$GITHUB_OUTPUT"
-      - *ffmpeg-install
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: nightly-candidate-shard-*
