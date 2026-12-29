@@ -10,6 +10,7 @@
   },
   "additionalSources": {
     "tests/test_approval_authority.py": "PR #406 run 48411649014, python-fast-run (3.13, 3), artifact 16346291455: completed per-file wall seconds from results.json.",
+    "tests/test_postgres_learning_list_games.py": "Scheduling weight: focused local pytest receipt on the PR branch, 1 test in 1.665s; pending a completed hosted file receipt.",
     "tests/test_research_profile_publication_parity.py": "Scheduling weight: median completed file duration across Python 3.12 and 3.13 receipts from main runs 45405321120 and 45401279200.",
     "tests/test_research_scenario_v4_api_estimate.py": "Scheduling weight: median completed file duration across Python 3.12 and 3.13 receipts from main runs 45405321120 and 45401279200.",
     "tests/test_v9_shared_explain_review.py": "Scheduling weight: median completed file duration across Python 3.12 and 3.13 receipts from main runs 45405321120 and 45401279200.",
@@ -32,8 +33,7 @@
     "tests/test_outcome_search.py": "PR15 run 40356050071, head c61700a67ad8901cff85c6fb7c55f4492d2b91b5: maximum completed per-file wall seconds across successful Python 3.12 and 3.13 receipts; used for scheduling weights only, with unchanged test and file deadlines.",
     "tests/test_outcome_spec.py": "PR15 run 40356050071, head c61700a67ad8901cff85c6fb7c55f4492d2b91b5: maximum completed per-file wall seconds across successful Python 3.12 and 3.13 receipts; used for scheduling weights only, with unchanged test and file deadlines.",
     "tests/test_search_timeout_boundaries.py": "PR17 completed local focused file on merged dev 9b276553 plus head 442ca08b, Python 3.13: 43.013s; scheduling weight only, unchanged test and file deadlines. Evidence: pr17-dev-merge-20261027-t3-63fea615/search-timeouts.log.",
-    "tests/test_time_censored_service_boundaries.py": "PR17 completed local focused file on merged dev 9b276553 plus head 442ca08b, Python 3.13: 21.176s; scheduling weight only, unchanged test and file deadlines. Evidence: pr17-dev-merge-20261027-t3-63fea615/service-boundaries.log.",
-    "tests/test_server_budget_boundaries.py": "Scheduling weight: focused local pytest receipt on the PR branch pending a completed hosted file receipt."
+    "tests/test_time_censored_service_boundaries.py": "PR17 completed local focused file on merged dev 9b276553 plus head 442ca08b, Python 3.13: 21.176s; scheduling weight only, unchanged test and file deadlines. Evidence: pr17-dev-merge-20261027-t3-63fea615/service-boundaries.log."
   },
   "splitFileLimitSources": {
     "tests/test_research_scenario_v4_api_estimate.py": "tests/test_research_scenario_v4.py",
@@ -193,15 +193,14 @@
     "tests/test_outcome_search.py": 18.826,
     "tests/test_outcome_spec.py": 2.631,
     "tests/test_publishing_contracts.py": 1.0,
-    "tests/test_publishing_gate.py": 30.0,
+    "tests/test_postgres_learning_list_games.py": 1.665,
     "tests/test_research_ortools_backend_service.py": 900.305,
     "tests/test_research_ortools_real_executor_predicate_matrix.py": 900.125,
     "tests/test_research_ortools_unified_executor.py": 900.087,
     "tests/test_research_scenario_v4.py": 900.199,
     "tests/test_search_timeout_boundaries.py": 43.013,
     "tests/test_slot_sequencer.py": 4.11,
-    "tests/test_time_censored_service_boundaries.py": 21.176,
-    "tests/test_server_budget_boundaries.py": 0.49
+    "tests/test_time_censored_service_boundaries.py": 21.176
   },
   "shardTimingSourceRun": 44812185812,
   "shardSeconds": {
@@ -342,13 +341,13 @@
     "tests/test_play_card_domain_ir.py": 20.09,
     "tests/test_play_compiler_v1.py": 172.125,
     "tests/test_play_obligations.py": 0.652,
+    "tests/test_postgres_learning_list_games.py": 1.665,
     "tests/test_plugin_contracts_v1.py": 2.977,
     "tests/test_policy_preanalysis.py": 1.984,
     "tests/test_post_trace_parallel_analysis.py": 72.636,
     "tests/test_project_compiler_v1.py": 134.568,
     "tests/test_projects_scoring_extended.py": 0.673,
     "tests/test_publishing_contracts.py": 1.0,
-    "tests/test_publishing_gate.py": 30.0,
     "tests/test_recorded_scenario_opportunities.py": 19.239,
     "tests/test_reference_play_v1.py": 2.852,
     "tests/test_reference_project_v1.py": 2.742,
@@ -543,8 +542,7 @@
     "tests/test_video_batch_executor.py": 24.773,
     "tests/test_video_motion_release.py": 6.911,
     "tests/test_video_visual_qa.py": 3.429,
-    "tests/test_viewer_seat_proof.py": 1.61,
-    "tests/test_server_budget_boundaries.py": 0.49
+    "tests/test_viewer_seat_proof.py": 1.61
   },
   "shardTimingRationale": "Maximum completed per-file elapsed duration across Python 3.12 and 3.13 in run 44812185812. Retained times for node-sharded files and original timeout and isolation tiers. The 1.61-second weight for tests/test_viewer_seat_proof.py comes from hosted run 44954624725. The three split suites use the maximum of per-file sums of hosted setup, call and teardown seconds from the 3.12 and 3.13 lanes in exact-main run 45004129083 (artifacts 14748045821, 14748155497, 14747751611, 14747302797) and 3.13 in PR run 44990504500 (artifacts 14741752226, 14741901992). The PR source test blobs match main cf107e4502c525c1354a09b025c0deec9c552848. These weights exclude time outside the reported phases. For split scenario files, the historical source sets execution limits only.",
   "versionedNodeShardedFiles": [
