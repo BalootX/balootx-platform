@@ -61,6 +61,11 @@
         },
         "worker_batch_size": {
           "type": "integer"
+        },
+        "interactive_maximum_seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 55
         }
       },
       "required": [

@@ -7,7 +7,10 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator, model_serializer
 from pydantic.json_schema import SkipJsonSchema
 
-from baloot_platform.configuration import VersionedConfigurationService
+from baloot_platform.configuration import (
+    ConfigurationCompileBudgetExceeded,
+    VersionedConfigurationService,
+)
 from baloot_platform.configuration.models import (
     TRANSITION_REASON_MAX_LENGTH,
     TRANSITION_REASON_MIN_LENGTH,
@@ -490,6 +493,8 @@ def build_configuration_router(service: VersionedConfigurationService, identitie
             return service.compile_bundle(revision_id)
         except KeyError as exc:
             raise HTTPException(404, "configuration bundle revision not found") from exc
+        except ConfigurationCompileBudgetExceeded as exc:
+            raise HTTPException(504, str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(503, str(exc)) from exc
         except (TypeError, ValueError) as exc:

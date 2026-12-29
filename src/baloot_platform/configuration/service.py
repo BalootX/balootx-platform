@@ -61,6 +61,19 @@ _BUNDLE_LINK_FIELDS = (
 )
 
 
+class ConfigurationCompileBudgetExceeded(RuntimeError):
+    """Raised when a synchronous bundle preview exceeds its server budget."""
+
+    def __init__(self, *, elapsed_seconds: float, maximum_seconds: float) -> None:
+        self.elapsed_seconds = float(elapsed_seconds)
+        self.maximum_seconds = float(maximum_seconds)
+        super().__init__(
+            "configuration bundle compilation exceeded its server budget "
+            f"({self.elapsed_seconds:.3f}s > {self.maximum_seconds:.3f}s); "
+            "refresh and retry the preview"
+        )
+
+
 class VersionedConfigurationService:
     """Validated, immutable, multi-scope V20 configuration control plane."""
 
@@ -107,6 +120,13 @@ class VersionedConfigurationService:
             OrderedDict()
         )
         self._cache_lock = threading.RLock()
+        compile_budget = governance.get("maximum_compile_seconds", 25.0)
+        if isinstance(compile_budget, bool) or not isinstance(compile_budget, (int, float)):
+            raise TypeError("governance.maximum_compile_seconds must be numeric")
+        self.maximum_compile_seconds = float(compile_budget)
+        if not 0.1 <= self.maximum_compile_seconds <= 55.0:
+            raise ValueError("governance.maximum_compile_seconds is outside the safe range")
+        self._compiled_bundle_cache: dict[tuple[str, int], dict[str, Any]] = {}
         self._seen_epoch = -1
         self._bundle_compiler: Callable[[Mapping[str, Any]], Any] | None = None
 
@@ -114,10 +134,13 @@ class VersionedConfigurationService:
         """Attach the compiler used for draft previews and publication gates."""
 
         self._bundle_compiler = compiler
+        with self._cache_lock:
+            self._compiled_bundle_cache.clear()
 
     def _invalidate_cache(self) -> None:
         with self._cache_lock:
             self._cache.clear()
+            self._compiled_bundle_cache.clear()
         self._seen_epoch = (
             self.store.get_invalidation_epoch()
             if hasattr(self.store, "get_invalidation_epoch")
@@ -133,6 +156,7 @@ class VersionedConfigurationService:
         if epoch != self._seen_epoch:
             with self._cache_lock:
                 self._cache.clear()
+                self._compiled_bundle_cache.clear()
             self._seen_epoch = epoch
         return epoch
 
@@ -804,9 +828,15 @@ class VersionedConfigurationService:
     def compile_bundle(self, revision_id: str) -> dict[str, Any]:
         """Compile an exact bundle revision without applying it to runtime."""
 
+        started = time.monotonic()
         current = self.store.get_bundle(revision_id)
         if current is None:
             raise KeyError(revision_id)
+        cache_key = (str(revision_id), int(current.etag))
+        with self._cache_lock:
+            cached = self._compiled_bundle_cache.get(cache_key)
+            if cached is not None:
+                return copy.deepcopy(cached)
         if self._bundle_compiler is None:
             raise RuntimeError("configuration domain compiler is unavailable")
         resolved = self.resolve(revision_id=revision_id, allow_draft=True)
@@ -823,7 +853,13 @@ class VersionedConfigurationService:
         compiled_domain = dict(value.get("compiledDomain") or value)
         coverage = dict(compiled_domain.get("coverage") or {})
         publishable = bool(compiled_domain.get("publishable", False))
-        return {
+        elapsed = time.monotonic() - started
+        if elapsed > self.maximum_compile_seconds:
+            raise ConfigurationCompileBudgetExceeded(
+                elapsed_seconds=elapsed,
+                maximum_seconds=self.maximum_compile_seconds,
+            )
+        result = {
             "bundle": current.to_dict(),
             "domainSpecHash": value.get("sha256"),
             "compilationHash": compiled_domain.get("sha256"),
@@ -832,7 +868,12 @@ class VersionedConfigurationService:
             "compilerVersion": compiled_domain.get("compilerVersion"),
             "automaticProductionApply": False,
             "previewOnly": current.status != RevisionStatus.PUBLISHED.value,
+            "elapsedSeconds": elapsed,
+            "maximumSeconds": self.maximum_compile_seconds,
         }
+        with self._cache_lock:
+            self._compiled_bundle_cache[cache_key] = copy.deepcopy(result)
+        return result
 
     def publish_bundle(
         self, revision_id: str, *, expected_etag: int, actor_id: str

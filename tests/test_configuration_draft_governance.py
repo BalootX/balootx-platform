@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -21,6 +22,7 @@ from tzdata import IANA_VERSION
 
 from baloot_platform.config import build_bundle
 from baloot_platform.configuration import (
+    ConfigurationCompileBudgetExceeded,
     PostgresConfigurationStore,
     SQLiteConfigurationStore,
     VersionedConfigurationService,
@@ -442,6 +444,80 @@ def test_draft_bundle_compile_is_preview_only_and_publication_is_gated(
         draft["revisionId"], expected_etag=1, actor_id="TEST"
     )
     assert published["status"] == "published"
+
+
+def test_bundle_compile_cache_reuses_immutable_revision(root: Path, tmp_path: Path) -> None:
+    service = _service(root, tmp_path)
+    current = service.resolve()
+    calls = 0
+
+    def compiler(_resolved: dict[str, Any]) -> _Compiled:
+        nonlocal calls
+        calls += 1
+        return _Compiled(True)
+
+    service.set_bundle_compiler(compiler)
+    draft = service.create_bundle(
+        bundle_id="compile_cache_test",
+        version="1.0.0",
+        mode="full",
+        component_revisions={
+            family: item["revisionId"]
+            for family, item in current["profileRevisions"].items()
+        },
+        created_by="TEST",
+        force_new_revision=True,
+    )
+    first = service.compile_bundle(draft["revisionId"])
+    second = service.compile_bundle(draft["revisionId"])
+    assert calls == 1
+    assert first == second
+
+
+def test_bundle_compile_budget_fails_closed(root: Path, tmp_path: Path) -> None:
+    service = _service(root, tmp_path)
+    current = service.resolve()
+    service.maximum_compile_seconds = 0.01
+    service.set_bundle_compiler(lambda _: (time.sleep(0.03), _Compiled(True))[1])
+    draft = service.create_bundle(
+        bundle_id="compile_budget_test",
+        version="1.0.0",
+        mode="full",
+        component_revisions={
+            family: item["revisionId"]
+            for family, item in current["profileRevisions"].items()
+        },
+        created_by="TEST",
+        force_new_revision=True,
+    )
+    with pytest.raises(ConfigurationCompileBudgetExceeded, match="server budget"):
+        service.compile_bundle(draft["revisionId"])
+
+
+def test_bundle_compile_route_returns_safe_budget_next_step(root: Path, tmp_path: Path) -> None:
+    service = _service(root, tmp_path)
+    current = service.resolve()
+    service.maximum_compile_seconds = 0.01
+    service.set_bundle_compiler(lambda _: (time.sleep(0.03), _Compiled(True))[1])
+    draft = service.create_bundle(
+        bundle_id="compile_route_budget_test",
+        version="1.0.0",
+        mode="full",
+        component_revisions={
+            family: item["revisionId"]
+            for family, item in current["profileRevisions"].items()
+        },
+        created_by="TEST",
+        force_new_revision=True,
+    )
+    headers = {"x-api-key": "test", "x-baloot-role": "admin"}
+    with _configuration_client(service, tmp_path) as client:
+        response = client.post(
+            f"/api/v2/configuration/bundles/{draft['revisionId']}:compile",
+            headers=headers,
+        )
+    assert response.status_code == 504
+    assert response.json()["detail"].endswith("refresh and retry the preview")
 
 
 def _configuration_client(service: VersionedConfigurationService, tmp_path: Path) -> TestClient:
