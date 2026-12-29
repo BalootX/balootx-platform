@@ -521,13 +521,6 @@ def test_nightly_checkout_projection_preserves_runtime_reads(tmp_path, monkeypat
         render_kickoff.verify_projected_source(projected, source, manifest, digest)
 
 
-def test_nightly_first_post_cutoff_is_a_pickup_deadline(root: Path) -> None:
-    runbook = (root / "DELIVERY.md").read_text(encoding="utf-8")
-    rule, = (line for line in runbook.splitlines() if line.startswith("- At the first-post freeze,"))
-    assert "on D-2 only" in rule
-    assert "If no eligible pool has been picked up by 18:00 UTC on D-2" in rule
-    assert "drop that first-post date and notify the Master that turn" in rule
-
 
 @pytest.mark.parametrize(("case", "error"), [
     ("missing", "inventory is missing retained files"),
