@@ -109,6 +109,31 @@ def test_resource_sync_retains_pinned_receipts_and_localization_history(tmp_path
         assert (tmp_path / "src/baloot_platform/resources" / relative).read_bytes() == payload
 
 
+def test_resource_sync_reports_missing_required_sources_before_mutating_target(tmp_path, monkeypatch):
+    from scripts import sync_package_resources
+
+    monkeypatch.setattr(sync_package_resources, "__file__", str(tmp_path / "scripts/sync.py"))
+    missing = sync_package_resources.AUTHORITY_RECEIPTS[0]
+    for name in sync_package_resources.AUTHORITY_RECEIPTS[1:]:
+        path = tmp_path / "release" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(name.encode())
+    for name in sync_package_resources.KICKOFF_AUTHORITY:
+        path = tmp_path / "scripts" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(name.encode())
+    target = tmp_path / "src/baloot_platform/resources"
+    marker = target / "previous.txt"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("keep this until preflight passes", encoding="utf-8")
+
+    with pytest.raises(FileNotFoundError, match="required source files are missing") as error:
+        sync_package_resources.main()
+
+    assert f"release/{missing}" in str(error.value)
+    assert marker.read_text(encoding="utf-8") == "keep this until preflight passes"
+
+
 def test_generated_profile_schemas_use_canonical_lf(root):
     for schema in sorted((root / "schemas/profiles").glob("*.schema.json")):
         payload = schema.read_bytes()
