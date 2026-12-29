@@ -1545,6 +1545,9 @@ def test_foundry_retains_localization_repair_without_masking_drift(root):
     assert upload["with"]["name"] == "localization-usage-candidate-${{ github.sha }}-${{ github.run_attempt }}"
     assert upload["with"]["if-no-files-found"] == "error"
     assert "foundry" in jobs["ci-gate"]["needs"]
+    assert "tests/test_localization_usage_manifest.py" in next(
+        step["run"] for step in steps if step.get("name") == "Run localization usage manifest tests with the Node runtime"
+    )
 
 
 def test_foundry_reuses_the_locked_browser_and_system_packages(root):
@@ -2762,6 +2765,45 @@ def test_only_exact_pr_merge_diff_can_select_scoped_work(tmp_path, monkeypatch):
     assert ci_scope.current_plan("merge_group", base, head) == full
     monkeypatch.setattr(ci_scope, "git", lambda *_: git("diff", "absent-ref"))
     assert ci_scope.current_plan("pull_request", base, head) == full
+
+
+def test_foundry_bundle_replacements_allow_safe_deletions_and_keep_the_lean_scope():
+    paths = {
+        ci_scope.FOUNDRY + "main.tsx",
+        "src/baloot_platform/service/foundry_dashboard/dist/assets/index-new.js",
+        "src/baloot_platform/service/static/foundry/assets/index-new.js",
+        "src/baloot_platform/service/static/foundry/assets/index-old.js",
+        "generated/localization-usage-ortools-v4.json",
+        "src/baloot_platform/resources/generated/localization-usage-ortools-v4.json",
+    }
+    plan = ci_scope.scoped_plan(paths)
+    assert plan and not plan["full"]
+    assert plan["foundry"]
+    assert set(plan["tests"]) >= ci_scope.FOUNDRY_TESTS | ci_scope.SAFETY_TESTS
+
+
+def test_changed_paths_accepts_only_regular_foundry_deletions(tmp_path, monkeypatch):
+    def read_git(*args):
+        if args[0] == "rev-list":
+            return f"{'c' * 40} {'a' * 40} {'b' * 40}\n".encode()
+        return b":100644 000000 1111111 0000000 D\0src/baloot_platform/service/static/foundry/assets/index-old.js\0"
+
+    monkeypatch.setattr(ci_scope, "git", read_git)
+    assert ci_scope.changed_paths("a" * 40, "b" * 40) == {
+        "src/baloot_platform/service/static/foundry/assets/index-old.js"
+    }
+
+
+def test_changed_paths_rejects_unsafe_regular_deletions(monkeypatch):
+    base, head = "a" * 40, "b" * 40
+    parents = f"{'c' * 40} {base} {head}\n".encode()
+
+    def read_git(command, *args):
+        return parents if command == "rev-list" else b":100644 000000 1111111 0000000 D\0src/baloot_platform/core/rules.py\0"
+
+    monkeypatch.setattr(ci_scope, "git", read_git)
+    with pytest.raises(ValueError, match="removal"):
+        ci_scope.changed_paths(base, head)
 
 
 def test_merge_group_plan_binds_checkout_and_event_context(tmp_path, monkeypatch):
