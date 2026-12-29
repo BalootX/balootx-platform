@@ -76,7 +76,12 @@ class ContextSearchJobServiceV1:
             existing = self.jobs.get(actual_id)
             if existing is None:
                 raise RuntimeError("context search idempotency record was not persisted")
-            if existing.get("request") != request:
+            existing_request = existing.get("request")
+            if not isinstance(existing_request, Mapping):
+                raise ValueError("context search idempotency key was reused with a different payload")
+            existing_request = dict(existing_request)
+            existing_request.pop("idempotencyKey", None)
+            if existing_request != request:
                 raise ValueError("context search idempotency key was reused with a different payload")
         if actual_id == job_id:
             self.background_executor.submit(self._execute, job_id, request)

@@ -469,14 +469,62 @@ def test_mcp_tool_failures_keep_safe_refusals_and_task_errors(monkeypatch, caplo
 def test_mcp_tool_metadata_is_explicit_and_audits_are_mutations():
     names = {item["name"] for item in mcp.TOOL_DEFINITIONS}
     assert names == set(mcp._TOOL_DEFINITIONS_BY_NAME)
+    assert mcp._MUTATING_TOOL_NAMES.isdisjoint(mcp._READ_ONLY_TOOL_NAMES)
+    assert mcp._MUTATING_TOOL_NAMES | mcp._READ_ONLY_TOOL_NAMES == names
     assert all(set(item["annotations"]) == {
         "readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"
     } for item in mcp.TOOL_DEFINITIONS)
-    annotations = {item["name"]: item["annotations"] for item in mcp.TOOL_DEFINITIONS}
-    assert annotations["audit_game"]["readOnlyHint"] is False
-    assert annotations["explain_decision"]["readOnlyHint"] is False
-    assert annotations["get_current_bundle"]["readOnlyHint"] is True
-    assert annotations["verify_certification_candidate"]["readOnlyHint"] is True
+    for item in mcp.TOOL_DEFINITIONS:
+        name = item["name"]
+        annotations = item["annotations"]
+        assert annotations["readOnlyHint"] is (name in mcp._READ_ONLY_TOOL_NAMES)
+        assert annotations["idempotentHint"] is (name in mcp._READ_ONLY_TOOL_NAMES)
+    assert all(not mcp._TOOL_DEFINITIONS_BY_NAME[name]["annotations"]["readOnlyHint"] for name in {
+        "audit_game", "explain_decision", "continue_trusted_game", "run_performance_quick",
+        "verify_certification_candidate", "evaluate_intelligence_benchmark",
+    })
+
+
+def test_mcp_mutation_validation_gates_and_schema_errors(monkeypatch):
+    protocol = MCPProtocol(initialized=True)
+    monkeypatch.setenv("BALOOT_MCP_ALLOW_MUTATIONS", "false")
+    refused = mcp._process_request(protocol, {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "create_configuration_profile", "arguments": {}},
+    })
+    assert refused["result"] == {
+        "isError": True,
+        "content": [{"type": "text", "text": "MCP mutation tools are disabled"}],
+    }
+
+    monkeypatch.setenv("BALOOT_MCP_ALLOW_MUTATIONS", "true")
+    scope = mcp._REQUEST_SCOPES.set(frozenset({"baloot.config.admin"}))
+    try:
+        missing = mcp._process_request(protocol, {
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "create_configuration_profile", "arguments": {}},
+        })
+        wrong_type = mcp._process_request(protocol, {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "create_configuration_profile", "arguments": {"family": "x", "payload": []}},
+        })
+    finally:
+        mcp._REQUEST_SCOPES.reset(scope)
+    assert missing["error"] == {"code": -32602, "message": "missing required argument: family"}
+    assert wrong_type["error"]["code"] == -32602
+    assert "payload" in wrong_type["error"]["message"]
+    bad_enum = mcp._process_request(protocol, {
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "submit_challenge_publication_review", "arguments": {
+            "challenge_id": "x", "decision": "maybe", "evidence_sha256": "0" * 64,
+        }},
+    })
+    assert bad_enum["error"]["code"] == -32602
+    assert "decision" in bad_enum["error"]["message"]
+    with pytest.raises(mcp.MCPError, match="payload"):
+        mcp._validate_tool_arguments(
+            "create_configuration_profile", {"payload": []}, check_required=False
+        )
 
 
 def test_mcp_invalid_params_and_urls_are_safe(monkeypatch):
@@ -496,4 +544,12 @@ def test_mcp_invalid_params_and_urls_are_safe(monkeypatch):
     calls = []
     monkeypatch.setattr(mcp, "_api", lambda method, path, payload=None, *, extra_headers=None: calls.append(path) or {})
     mcp._call_tool("get_game", {"game_id": "room/id?unsafe value"})
-    assert calls == ["/api/v1/games/room%2Fid%3Funsafe%20value"]
+    mcp._call_tool("list_challenges", {"limit": 10, "status": "review&unsafe"})
+    mcp._call_tool("adaptive_next_challenge", {
+        "recent_ids": ["a,b", "x&y"], "player_id": "player/id?unsafe value",
+    })
+    assert calls == [
+        "/api/v1/games/room%2Fid%3Funsafe%20value",
+        "/api/v1/challenges?limit=10&status=review%26unsafe",
+        "/api/v1/adaptive/challenges/next?recent=a%2Cb%2Cx%26y&playerId=player%2Fid%3Funsafe+value",
+    ]

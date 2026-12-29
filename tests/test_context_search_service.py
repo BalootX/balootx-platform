@@ -9,6 +9,15 @@ from baloot_platform.challenge.context_search_service import ContextSearchJobSer
 from baloot_platform.storage.jobs import JobStore
 
 
+class PostgresShapedJobStore(JobStore):
+    def get(self, job_id):
+        item = super().get(job_id)
+        if item is not None:
+            item = dict(item)
+            item["request"] = {**item["request"], "idempotencyKey": "same"}
+        return item
+
+
 class Catalogs:
     def __init__(self):
         self.persisted = []
@@ -52,10 +61,11 @@ def reference():
     }
 
 
-def test_context_search_job_is_idempotent_and_persists_result(tmp_path):
+@pytest.mark.parametrize("jobs_type", [JobStore, PostgresShapedJobStore])
+def test_context_search_job_is_idempotent_and_persists_result(tmp_path, jobs_type):
     catalogs = Catalogs()
     service = ContextSearchJobServiceV1(
-        jobs=JobStore(tmp_path / "jobs.sqlite3"),
+        jobs=jobs_type(tmp_path / "jobs.sqlite3"),
         background_executor=InlineExecutor(),
         search_engine=SearchEngine(),
         catalogs=catalogs,

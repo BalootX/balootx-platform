@@ -835,11 +835,36 @@ _MUTATING_TOOL_NAMES = frozenset({
     "play_live_action", "open_adjudication_case", "create_hitl_case", "assign_hitl_review", "submit_hitl_review",
     "compute_hitl_consensus", "set_hitl_consent", "create_hitl_training_candidate", "record_hitl_challenger_evaluation",
     "create_engine_improvement_proposal", "evaluate_engine_improvement", "render_hitl_review_clip",
+    "continue_trusted_game", "run_performance_quick", "verify_certification_candidate",
+    "evaluate_intelligence_benchmark",
+})
+_READ_ONLY_TOOL_NAMES = frozenset({
+    "adaptive_next_challenge", "analyze_position", "compare_configuration_profiles", "compare_decision_versions", "compare_sakka_runs",
+    "compare_shared_runs", "explain_shared_decision", "get_adjudication_case", "get_archived_game", "get_benchmark_profile",
+    "get_certification_profile", "get_challenge_difficulty", "get_challenge_publication_reviews", "get_configuration_capabilities", "get_context_search",
+    "get_current_bundle", "get_current_rules", "get_decision_difficulty", "get_foundry_sakka", "get_game",
+    "get_game_versions", "get_hitl_case", "get_hitl_profile", "get_live_room", "get_natural_sakka_generation",
+    "get_operations_profile", "get_performance_profile", "get_platform_health", "get_render_batch", "get_replay_package",
+    "get_sakka_leaderboard", "get_sakka_room", "get_security_capabilities", "get_shared_decision_reviews", "get_shared_leaderboard",
+    "get_shared_room", "get_shared_run_review", "get_video_audit_map", "get_video_job", "get_video_record",
+    "get_video_timeline", "health_check", "list_adjudication_cases", "list_challenges", "list_configuration_bundles",
+    "list_configuration_profiles", "list_foundry_sakkas", "list_game_decisions", "list_games", "list_hitl_cases",
+    "list_learning_datasets", "list_live_rooms", "list_models", "list_platform_capabilities", "list_plugins",
+    "list_sakka_boards", "list_shared_boards", "recommend_adjudication_ruling", "reopen_sakka_run", "reopen_shared_run",
+    "resolve_configuration_bundle", "resolve_configuration_profile", "resolve_effective_runtime_config_v2", "validate_context", "verify_live_room",
+    "verify_sakka_board", "verify_sakka_run", "verify_shared_board", "verify_shared_run",
+})
+_CONFIG_ADMIN_TOOL_NAMES = frozenset({
+    "create_configuration_profile", "publish_configuration_profile", "reject_configuration_profile",
+    "retire_configuration_profile", "create_configuration_bundle", "publish_configuration_bundle",
+    "reject_configuration_bundle", "retire_configuration_bundle", "rollback_configuration_bundle",
+    "approve_challenge_publication", "publish_challenge", "retire_challenge",
+    "run_performance_quick", "verify_certification_candidate", "evaluate_intelligence_benchmark",
 })
 _DESTRUCTIVE_TOOL_NAMES = frozenset({
     "cancel_video_job", "cancel_render_batch", "cancel_context_search", "cancel_natural_sakka_generation",
     "reject_configuration_profile", "retire_configuration_profile", "reject_configuration_bundle",
-    "retire_configuration_bundle", "reject_challenge_publication", "retire_challenge",
+    "retire_configuration_bundle", "retire_challenge",
 })
 _OPEN_WORLD_TOOL_NAMES = frozenset({
     "create_video", "render_challenge", "create_render_batch", "render_game_replay", "run_performance_quick",
@@ -849,13 +874,15 @@ _OPEN_WORLD_TOOL_NAMES = frozenset({
 
 def _tool_annotations(definition: dict[str, Any]) -> dict[str, Any]:
     value = dict(definition); name = str(value.get("name") or "")
-    known_names = {str(item.get("name") or "") for item in (
+    known_names = frozenset(str(item.get("name") or "") for item in (
         BASE_TOOL_DEFINITIONS + EXTRA_TOOL_DEFINITIONS + SHARED_TOOL_DEFINITIONS + SAKKA_TOOL_DEFINITIONS
         + V17_TOOL_DEFINITIONS + V18_TOOL_DEFINITIONS + V19_TOOL_DEFINITIONS
-    )}
+    ))
+    if _MUTATING_TOOL_NAMES | _READ_ONLY_TOOL_NAMES != known_names or _MUTATING_TOOL_NAMES & _READ_ONLY_TOOL_NAMES:
+        raise RuntimeError("MCP tool mutability metadata must be explicit and disjoint")
     if name not in known_names:
         raise RuntimeError(f"MCP tool has no explicit mutability metadata: {name}")
-    read_only = name not in _MUTATING_TOOL_NAMES
+    read_only = name in _READ_ONLY_TOOL_NAMES
     destructive = name in _DESTRUCTIVE_TOOL_NAMES
     value["annotations"] = {
         "readOnlyHint": read_only, "destructiveHint": destructive,
@@ -876,15 +903,23 @@ def _validate_tool_arguments(name: str, arguments: dict[str, Any], *, check_requ
     if definition is None:
         raise MCPError(-32602, f"unknown tool: {name}")
     errors = sorted(Draft202012Validator(definition["inputSchema"]).iter_errors(arguments), key=lambda item: list(item.path))
-    if errors:
-        error = errors[0]
+    required_error = None
+    for error in errors:
         if error.validator == "required":
-            if not check_required:
-                return
-            missing = next((item for item in error.validator_value if item not in arguments), "argument")
-            raise MCPError(-32602, f"missing required argument: {missing}")
+            required_error = error
+            continue
         path = ".".join(str(item) for item in error.path) or "arguments"
         raise MCPError(-32602, f"invalid {path}: {error.message}")
+    if required_error is not None and check_required:
+        missing = next((item for item in required_error.validator_value if item not in arguments), "argument")
+        raise MCPError(-32602, f"missing required argument: {missing}")
+
+
+def _require_tool_authorization(name: str) -> None:
+    if name in _CONFIG_ADMIN_TOOL_NAMES:
+        _require_config_admin()
+    elif name in _MUTATING_TOOL_NAMES:
+        _require_mutations()
 
 
 def _require_argument(arguments: dict[str, Any], name: str) -> Any:
@@ -906,6 +941,9 @@ def _query_path(path: str, **params: Any) -> str:
 
 def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     _validate_tool_arguments(name, arguments, check_required=False)
+    if name in _MUTATING_TOOL_NAMES:
+        _require_tool_authorization(name)
+        _validate_tool_arguments(name, arguments)
     if name == "get_platform_health":
         return _api("GET", "/healthz")
     if name == "health_check":
@@ -1120,10 +1158,9 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return _api("POST", "/api/v1/challenge-jobs", _require_argument(arguments, "request"))
     if name == "list_challenges":
         status = arguments.get("status")
-        path = f"/api/v1/challenges?limit={int(arguments.get('limit', 100))}"
-        if status:
-            path += f"&status={status}"
-        return _api("GET", path)
+        return _api("GET", _query_path(
+            "/api/v1/challenges", limit=int(arguments.get("limit", 100)), status=status
+        ))
     if name == "start_challenge_publication_review":
         _require_mutations()
         return _api("POST", f"/api/v1/challenges/{_path_argument(arguments, 'challenge_id')}:status", {"status": "review"})
@@ -1299,10 +1336,9 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "adaptive_next_challenge":
         player_id = arguments.get("player_id")
         recent = ",".join(str(value) for value in arguments.get("recent_ids", []))
-        path = f"/api/v1/adaptive/challenges/next?recent={recent}"
-        if player_id:
-            path += f"&playerId={player_id}"
-        return _api("GET", path)
+        return _api("GET", _query_path(
+            "/api/v1/adaptive/challenges/next", recent=recent, playerId=player_id
+        ))
     if name == "list_shared_boards":
         return _api("GET", f"/api/v1/shared/boards?limit={int(arguments.get('limit', 100))}")
     if name == "verify_shared_board":
