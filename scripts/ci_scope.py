@@ -65,10 +65,8 @@ DOCKER_CONSTRAINT_INPUTS = {
     ".github/workflows/ci.yml", "scripts/ci_scope.py",
 }
 SAFE_DELETION_PREFIXES = (
-    "src/baloot_platform/service/foundry_dashboard/src/",
-    "src/baloot_platform/service/foundry_dashboard/dist/",
-    "src/baloot_platform/service/foundry_dashboard/e2e/",
-    "src/baloot_platform/service/static/foundry/",
+    "src/baloot_platform/service/foundry_dashboard/dist/assets/",
+    "src/baloot_platform/service/static/foundry/assets/",
 )
 SAFE_DELETION_FILES = {
     "generated/localization-usage-ortools-v4.json",
@@ -142,7 +140,6 @@ FOUNDRY_TESTS = {
     "tests/test_configuration_draft_governance.py",
     "tests/test_foundry_dashboard.py",
 }
-SCOPED_PYTHON_SCRIPTS = {"scripts/pick_nightly_candidates.py"}
 SCOPED_PYTHON_FIXTURE_PREFIXES = ("tests/fixtures/publishing/",)
 FOUNDRY_PYTHON_PATHS = {"src/baloot_platform/service/foundry_copy.py"}
 VIDEO_TESTS = {
@@ -331,8 +328,6 @@ def scoped_plan(paths: set[str]) -> dict | None:
         elif path.startswith("src/baloot_platform/resources/configs/product/foundry_settings_copy_") and path.endswith(".yaml"):
             foundry = True
             tests.update(FOUNDRY_TESTS)
-        elif path in SCOPED_PYTHON_SCRIPTS:
-            python_changed = True
         elif any(path.startswith(prefix) for prefix in SCOPED_PYTHON_FIXTURE_PREFIXES):
             continue
         elif path == ".github/python-test-durations.json":
@@ -392,6 +387,8 @@ def scoped_plan(paths: set[str]) -> dict | None:
                 or sum(seconds[path] for path in tests) > MAX_SCOPED_TEST_SECONDS):
             return None
     if media_render:
+        video_worker = True
+    if foundry:
         video_worker = True
     # Keep the selected profile explicit for the workflow producer predicates.
     return {

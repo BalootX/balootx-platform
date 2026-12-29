@@ -2213,7 +2213,7 @@ def test_nightly_rollup_retains_exact_source_and_available_producer_results(tmp_
 
 @pytest.mark.parametrize(("paths", "producers"), [
     ({f"docs/{__name__}.md"}, set()),
-    ({ci_scope.FOUNDRY + "main.tsx"}, {"foundry", "python-affected"}),
+    ({ci_scope.FOUNDRY + "main.tsx"}, {"foundry", "remotion-image-parity", "python-affected"}),
     ({"sdk/go/client.go"}, {"sdks"}),
     ({"sdk/go/go.mod"}, {"sdks"}),
     ({"sdk/go/go.sum"}, {"sdks"}),
@@ -2779,6 +2779,7 @@ def test_foundry_bundle_replacements_allow_safe_deletions_and_keep_the_lean_scop
     plan = ci_scope.scoped_plan(paths)
     assert plan and not plan["full"]
     assert plan["foundry"]
+    assert plan["video_worker"] is True
     assert set(plan["tests"]) >= ci_scope.FOUNDRY_TESTS | ci_scope.SAFETY_TESTS
 
 
@@ -2786,24 +2787,33 @@ def test_changed_paths_accepts_only_regular_foundry_deletions(tmp_path, monkeypa
     def read_git(*args):
         if args[0] == "rev-list":
             return f"{'c' * 40} {'a' * 40} {'b' * 40}\n".encode()
-        return b":100644 000000 1111111 0000000 D\0src/baloot_platform/service/static/foundry/assets/index-old.js\0"
+        return b":100644 000000 1111111 0000000 D\0src/baloot_platform/service/foundry_dashboard/dist/assets/index-old-abc123.js\0"
 
     monkeypatch.setattr(ci_scope, "git", read_git)
     assert ci_scope.changed_paths("a" * 40, "b" * 40) == {
-        "src/baloot_platform/service/static/foundry/assets/index-old.js"
+        "src/baloot_platform/service/foundry_dashboard/dist/assets/index-old-abc123.js"
     }
 
 
-def test_changed_paths_rejects_unsafe_regular_deletions(monkeypatch):
+@pytest.mark.parametrize("path", [
+    ci_scope.FOUNDRY + "main.tsx",
+    ci_scope.FOUNDRY_E2E + "foundry_settings_recovery.spec.ts",
+])
+def test_foundry_source_and_e2e_deletions_fail_closed(monkeypatch, path):
     base, head = "a" * 40, "b" * 40
     parents = f"{'c' * 40} {base} {head}\n".encode()
 
     def read_git(command, *args):
-        return parents if command == "rev-list" else b":100644 000000 1111111 0000000 D\0src/baloot_platform/core/rules.py\0"
+        return parents if command == "rev-list" else f":100644 000000 1111111 0000000 D\0{path}\0".encode()
 
     monkeypatch.setattr(ci_scope, "git", read_git)
     with pytest.raises(ValueError, match="removal"):
         ci_scope.changed_paths(base, head)
+    assert ci_scope.current_plan("pull_request", base, head) == ci_scope.current_plan()
+
+
+def test_nightly_candidate_script_fails_closed_to_full_ci():
+    assert ci_scope.scoped_plan({"scripts/pick_nightly_candidates.py"}) is None
 
 
 def test_merge_group_plan_binds_checkout_and_event_context(tmp_path, monkeypatch):
