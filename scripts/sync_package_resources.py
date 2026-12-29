@@ -18,8 +18,30 @@ def write_marker(path: Path) -> None:
     path.write_text(MARKER_TEXT, encoding="utf-8", newline="\n")
 
 
+def required_source_paths(root: Path) -> tuple[Path, ...]:
+    return tuple(
+        root / relative
+        for relative in (
+            *(f"release/{name}" for name in AUTHORITY_RECEIPTS),
+            *(f"scripts/{name}" for name in KICKOFF_AUTHORITY),
+        )
+    )
+
+
+def validate_required_sources(root: Path) -> None:
+    missing = [path.relative_to(root).as_posix() for path in required_source_paths(root) if not path.is_file()]
+    if missing:
+        details = "\n".join(f"  - {relative}" for relative in missing)
+        raise FileNotFoundError(
+            "Cannot sync packaged resources because required source files are missing:\n"
+            f"{details}\n"
+            "Restore or generate these files, then rerun scripts/sync_package_resources.py."
+        )
+
+
 def main() -> None:
     root = Path(__file__).resolve().parents[1]
+    validate_required_sources(root)
     target = root / "src/baloot_platform/resources"
     if target.exists():
         shutil.rmtree(target)
