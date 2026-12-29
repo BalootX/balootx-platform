@@ -4,10 +4,8 @@ import hashlib
 import math
 import unicodedata
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence
 
-import numpy as np
 from PIL import Image, ImageDraw, ImageFont, features
 
 
@@ -255,24 +253,8 @@ def draw_arabic_fit(
     raise ValueError(f"Arabic text does not fit box {box}: {text!r}")
 
 
-def foreground_occupancy(image: Image.Image, box: Rect, *, background: tuple[int, int, int] | None = None) -> float:
-    crop = np.asarray(image.crop((box.left, box.top, box.right, box.bottom)).convert("RGB"), dtype=np.int16)
-    if crop.size == 0:
-        return 0.0
-    if background is None:
-        border = np.concatenate((crop[0], crop[-1], crop[:, 0], crop[:, -1]), axis=0)
-        background = tuple(int(value) for value in np.median(border, axis=0))
-    delta = np.max(np.abs(crop - np.asarray(background, dtype=np.int16)), axis=2)
-    return float(np.mean(delta > 24))
-
-
 def image_sha256(image: Image.Image) -> str:
     return hashlib.sha256(image.convert("RGBA").tobytes()).hexdigest()
-
-
-def image_file_sha256(path: str | Path) -> str:
-    value = Path(path)
-    return hashlib.sha256(value.read_bytes()).hexdigest()
 
 
 def balanced_grid(
@@ -304,7 +286,3 @@ def balanced_grid(
             boxes.append(Rect(left, y, left + tile_width, y + image_height))
     height = top + rows * row_height + max(0, rows - 1) * gap + bottom_margin
     return boxes, height
-
-
-def cards_unique_hashes(card_art, card_ids: Iterable[int]) -> dict[int, str]:
-    return {int(card_id): image_sha256(card_art.face(int(card_id))) for card_id in card_ids}

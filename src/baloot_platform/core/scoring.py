@@ -6,10 +6,6 @@ from .project_ir import ProjectDomainIRV1
 from .scoring_ir import ScoringDomainIRV1
 
 
-def _round_half_down_to_ten(value: int) -> int:
-    return ScoringDomainIRV1.round_half_down_to_ten(value)
-
-
 def _sun_game_points(raw: int) -> int:
     return ScoringDomainIRV1.sun_game_points(raw)
 

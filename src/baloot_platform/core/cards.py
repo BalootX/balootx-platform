@@ -99,7 +99,3 @@ def iter_mask(mask: int) -> Iterator[Card]:
 
 def mask_to_cards(mask: int) -> tuple[Card, ...]:
     return tuple(iter_mask(mask))
-
-
-def sorted_hand(cards: Iterable[Card]) -> tuple[Card, ...]:
-    return tuple(sorted((Card.parse(c) for c in cards), key=lambda c: (int(c.suit), int(c.rank))))

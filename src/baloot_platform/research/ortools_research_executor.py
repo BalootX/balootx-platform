@@ -497,11 +497,6 @@ _INPUT_PROJECTION_DEFERRED_STAGES = frozenset({"playPrefix", "outcome", "proof",
 _V3_BACKEND_VERSION = "3.1.144"
 _KABOUT_TACTIC_IDS_V3 = frozenset({"kabout_creation", "kabout_preservation", "kabout_prevention"})
 _ROOT_VALUE_TACTIC_IDS_V3 = frozenset({"only_winning_move", "contract_rescue", "debate", "project_bidding"}) | _KABOUT_TACTIC_IDS_V3
-_SEMANTIC_COMPILER_CALLBACKS = (
-    "candidate_compiler",
-    "context_compiler",
-    "graph_compiler",
-)
 
 
 def _reject_v3_semantic_callback_injection(

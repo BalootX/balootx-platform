@@ -205,7 +205,6 @@ GAMES = CONTAINER.games
 LEARNING = CONTAINER.learning
 IDENTITY_PROFILE = CONTAINER.identity_profile
 IDENTITY = CONTAINER.identity
-_DUPLICATE_PROFILE = CONTAINER.duplicate_profile
 SAKKA = CONTAINER.sakka
 AUDIT = CONTAINER.audit
 DIFFICULTY = CONTAINER.difficulty
@@ -1982,17 +1981,6 @@ class ResearchRecipeV3CreateRequest(BaseModel):
         default_factory=ResearchRenderPolicyRequest
     )
     status: Literal["draft", "published", "retired"] = "published"
-
-
-class ScenarioPredicateV1Request(BaseModel):
-    model_config = {"extra": "forbid", "strict": True, "allow_inf_nan": False}
-
-    predicateId: str = Field(pattern=r"^PRED-[A-Z0-9][A-Z0-9_-]{2,63}$")
-    kind: str = Field(min_length=1, max_length=120)
-    version: int = Field(ge=1)
-    hardness: Literal["hard", "prefer", "report"]
-    arguments: dict[str, Any]
-    sha256: str | None = Field(None, pattern=r"^[0-9a-f]{64}$")
 
 
 class ScenarioExpressionV1Request(BaseModel):

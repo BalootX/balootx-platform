@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import itertools
-import math
 from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -65,15 +64,6 @@ def _public_bid_history(info: InformationState) -> list[BidRecord]:
         )
         for item in info.bid_history
     ]
-
-
-def allocation_count(total: int, sizes: list[int]) -> int:
-    remaining = total
-    result = 1
-    for size in sizes[:-1]:
-        result *= math.comb(remaining, size)
-        remaining -= size
-    return result
 
 
 def _public_project_signature(state: RoundState, observer: Seat) -> tuple[tuple, ...]:

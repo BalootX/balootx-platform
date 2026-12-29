@@ -8,16 +8,6 @@ from baloot_platform.core.enums import Suit
 from .models import ReasonEvidence, action_key, canonical_action
 
 
-_LABELS = {
-    "forced": ("إجباري", "Forced"),
-    "excellent": ("ممتاز", "Excellent"),
-    "good": ("جيد", "Good"),
-    "inaccuracy": ("غير دقيق", "Inaccuracy"),
-    "mistake": ("خطأ", "Mistake"),
-    "blunder": ("خطأ حاسم", "Blunder"),
-}
-
-
 def quality_label(
     *,
     forced: bool,

@@ -840,6 +840,17 @@ def test_dataclass_default_inventory_is_current_and_explicit(
     )
     assert inventory["summary"]["total"] == len(inventory["entries"])
     assert inventory["summary"]["migrationRequired"] == 0
+    assert not any(
+        "public_belief_v7.py" in str(item["key"])
+        or "public_belief_v7.py" in str(item["owner"])
+        for item in inventory["entries"]
+    )
+    for retired in (
+        "src/baloot_platform/analysis/public_belief_v7.py",
+        "src/baloot_platform/ml/active_learning_v7.py",
+        "src/baloot_platform/plugins/builtin.py",
+    ):
+        assert not (root / retired).exists(), retired
     assert all(
         item["classification"]
         in {

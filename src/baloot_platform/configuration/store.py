@@ -32,7 +32,6 @@ from .profile_families import PROFILE_FAMILY_DEFINITIONS
 from .schedule import ConfigurationIntegrityError, ConfigurationScheduleConflict, normalize_schedule, valid_schedule_link, verify_revision_schedule
 
 
-_UNSET = object()
 Revision = TypeVar("Revision", ProfileRevision, BundleRevision)
 BundleDimensions = tuple[str | None, str, str, str | None, str | None]
 _SQLITE_OIDC_ROLLBACK_TABLE = "configuration_oidc_rollback"

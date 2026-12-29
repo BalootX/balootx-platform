@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Protocol
+from typing import Any, Iterable, Mapping
 
 import yaml
 
@@ -27,16 +27,6 @@ class ChallengeContract(str, Enum):
     @classmethod
     def parse(cls, value: str | "ChallengeContract") -> "ChallengeContract":
         return value if isinstance(value, cls) else cls(str(value).strip().lower())
-
-
-class _ActionLike(Protocol):
-    match_win_probability: float
-    expected_round_margin: float
-    confidence_low: float
-    confidence_high: float
-    exact_share: float
-    deal_margins: tuple[float, ...]
-    best_share: float
 
 
 @dataclass(frozen=True, slots=True)

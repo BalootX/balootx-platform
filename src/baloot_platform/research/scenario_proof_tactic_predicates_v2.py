@@ -204,17 +204,6 @@ TACTICAL_DETECTOR_PREREQUISITES_V1 = MappingProxyType(
 if set(TACTICAL_DETECTOR_PREREQUISITES_V1) != TACTICAL_DETECTOR_IDS_V1:
     raise RuntimeError("tactical detector prerequisite coverage is incomplete")
 
-
-def tactical_detector_prerequisite_catalog_v1() -> dict[str, Any]:
-    core = {
-        "schemaVersion": 1,
-        "detectors": [
-            TACTICAL_DETECTOR_PREREQUISITES_V1[tactic_id].to_dict()
-            for tactic_id in sorted(TACTICAL_DETECTOR_PREREQUISITES_V1)
-        ],
-    }
-    return {**core, "sha256": canonical_sha256(core)}
-
 PROOF_TACTIC_PREDICATE_REGISTRATIONS_V2 = MappingProxyType(
     {
         "proof.winning_root_action_count": "cp_sat.proof_root_count_evidence_v2",

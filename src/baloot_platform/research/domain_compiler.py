@@ -39,8 +39,6 @@ _HARD_SECTIONS = {
     "disputed_options",
 }
 
-_DIRECT_CP_SAT_SECTIONS = {"deck", "seating", "dealing"}
-
 _RUNTIME_OWNERS = {
     "contracts": "runtime.bidding_v1",
     "seating": "runtime.dealing_v1",
