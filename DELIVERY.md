@@ -6,7 +6,7 @@
 
 | Event or lane | Checks |
 | --- | --- |
-| Pull request | Preflight (lint, compile, contract and resource parity tests), dependency review, and [affected checks](scripts/ci_scope.py). Scoped inputs cover docs, isolated tests, Foundry UI, and Go/TypeScript SDKs; unrecognized or shared changes run the full profile. |
+| Pull request | Preflight (lint, compile, contract and resource parity tests), dependency review, and [affected checks](scripts/ci_scope.py). Scoped inputs cover unreferenced docs, isolated tests, Foundry UI, and Go/TypeScript SDKs. Referenced docs, Remotion source, and Python dependency manifests select the full profile. Add the `full-ci` label for the complete profile. |
 | Main push and merge group | Full profile: Python 3.12/3.13 wheelhouse and fast/backend/heavy shards with coverage verification, native C++ build and ASan/UBSan sanitizers, Windows-only pytest nodes, PostgreSQL configuration and identity migrations, Foundry Vitest + Playwright + bundle parity, SDK tests, Remotion checks, video-worker image parity, media render and release smoke, and dev-runtime container smoke test. |
 | Scheduled full suite (every 6 h) | Full profile on `main` under `Nightly full suite result`, followed by managed CodeQL and attested runtime provenance checks (`ci/tier3.py`) for last-known-good (LKGR) qualification. |
 | Manual dispatch | Full diagnostics (`CI diagnostic result`), [viewer-seat proof cohort](.github/workflows/viewer-seat-proof.yml), or one [hosted QA journey](ci/TIMINGS.md#hosted-qa-journeys) (`foundry`, `api-sdk`, `replay-adjudication`, `clip-render-bundle`). |

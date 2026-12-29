@@ -48,6 +48,27 @@ DOCKER_CONSTRAINT_INPUTS = {
     "Dockerfile", ".dockerignore", "Dockerfile.dockerignore", "pyproject.toml", "requirements-docker.txt",
     ".github/workflows/ci.yml", "scripts/ci_scope.py",
 }
+DEPENDENCY_INPUTS = {
+    "pyproject.toml",
+    "requirements-docker.txt",
+    "src/baloot_platform/service/foundry_dashboard/package.json",
+    "src/baloot_platform/service/foundry_dashboard/package-lock.json",
+    "src/baloot_platform/video/remotion/package.json",
+    "src/baloot_platform/video/remotion/package-lock.json",
+    "sdk/typescript/package.json",
+    "sdk/typescript/package-lock.json",
+    "sdk/go/go.mod",
+    "sdk/go/go.sum",
+}
+PYTHON_DEPENDENCY_INPUTS = {"pyproject.toml", "requirements-docker.txt"}
+FOUNDRY_DEPENDENCY_INPUTS = {
+    "src/baloot_platform/service/foundry_dashboard/package.json",
+    "src/baloot_platform/service/foundry_dashboard/package-lock.json",
+}
+REMOTION_DEPENDENCY_INPUTS = {
+    "src/baloot_platform/video/remotion/package.json",
+    "src/baloot_platform/video/remotion/package-lock.json",
+}
 TEST_SETUP = {"ffmpeg-packages", "native-build"}
 FOUNDRY = "src/baloot_platform/service/foundry_dashboard/src/"
 FOUNDRY_TESTS = {
@@ -127,15 +148,39 @@ def has_repository_reference(documents: set[str], changed_tests: set[str]) -> bo
 def scoped_plan(paths: set[str]) -> dict | None:
     if not paths:
         return None
-    sdk = foundry = False
+    # Python dependency changes must exercise the complete compatibility and
+    # security matrix, including the pinned Docker constraints and wheelhouse.
+    if paths & PYTHON_DEPENDENCY_INPUTS:
+        return None
+    # Remotion source and manifests feed the worker image, parity checks and
+    # release media. Keep every owning suite together for these changes.
+    if any(path.startswith("src/baloot_platform/video/remotion/") for path in paths):
+        return None
+    npm_dependency_inputs = FOUNDRY_DEPENDENCY_INPUTS | REMOTION_DEPENDENCY_INPUTS | {
+        "sdk/typescript/package.json", "sdk/typescript/package-lock.json",
+    }
+    third_party_is_paired = "THIRD-PARTY-NOTICES" in paths and bool(paths & npm_dependency_inputs)
+    sdk = foundry = remotion = video_worker = dependency = False
     documents = set()
     changed_tests = set()
     tests = set()
     for path in paths:
-        if path in {"README.md", "SECURITY.md"} or (path.startswith("docs/") and path.endswith(".md")):
+        if path in {"AGENTS.md", "DELIVERY.md", "README.md", "SECURITY.md"}:
+            continue
+        elif path == "THIRD-PARTY-NOTICES" and third_party_is_paired:
+            continue
+        elif path.startswith("docs/") and path.endswith(".md"):
             documents.add(path)
+        elif path in DEPENDENCY_INPUTS:
+            if path in FOUNDRY_DEPENDENCY_INPUTS:
+                foundry = True
+                video_worker = True
+                tests.update(FOUNDRY_TESTS)
+            elif path.startswith("sdk/"):
+                sdk = True
+                tests.update(SDK_TESTS)
         elif path.startswith(FOUNDRY) and path.endswith((".ts", ".tsx", ".css")):
-            foundry = True
+            foundry = video_worker = True
             tests.update(FOUNDRY_TESTS)
         elif (path in SDK_BUILD_INPUTS
               or (path.startswith("sdk/go/") and path.endswith(".go"))
@@ -158,17 +203,19 @@ def scoped_plan(paths: set[str]) -> dict | None:
             return None
     # Foundry UI is the scoped change class included in the worker's COPY src.
     return {
-        "full": False, "sdk": sdk, "foundry": foundry, "remotion": False, "video_worker": foundry,
-        "docker_constraints": False, "tests": sorted(tests),
+        "full": False, "sdk": sdk, "foundry": foundry, "remotion": remotion, "video_worker": video_worker,
+        "dependencies": dependency, "docker_constraints": False, "tests": sorted(tests),
     }
 
 
-def current_plan(event: str = "", base: str = "", head: str = "") -> dict:
+def current_plan(event: str = "", base: str = "", head: str = "", labels: str = "") -> dict:
     """Only pull requests can narrow work. A known diff scopes Docker constraint resolution independently."""
-    full = {"full": True, **dict.fromkeys(SCOPED.values(), True), "tests": []}
+    full = {"full": True, **dict.fromkeys(SCOPED.values(), True), "dependencies": False, "tests": []}
     if event == "pull_request":
         try:
             paths = changed_paths(base, head)
+            if "full-ci" in {label.strip() for label in labels.split(",") if label.strip()}:
+                return full
             resolve_docker = not paths or bool(paths & DOCKER_CONSTRAINT_INPUTS)
             return {**(scoped_plan(paths) or full), "docker_constraints": resolve_docker}
         except (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError):
@@ -182,7 +229,7 @@ def validate_results(event: str, results: dict) -> None:
     selection = plan.get("outputs")
     if plan.get("result") != "success" or not isinstance(selection, dict):
         raise ValueError("CI plan did not succeed or its outputs are unavailable")
-    for key in ("full", *SCOPED.values()):
+    for key in ("full", *SCOPED.values(), "dependencies"):
         if selection.get(key) not in ("true", "false"):
             raise ValueError(f"invalid CI plan output: {key}")
     tests = json.loads(selection["tests"])
@@ -193,7 +240,7 @@ def validate_results(event: str, results: dict) -> None:
         "plan": "success",
         "preflight": "success",
         "dependency-review": "success" if event == "pull_request" else "skipped",
-        "python-version-smoke": "success" if event == "pull_request" and (full or tests) else "skipped",
+        "python-version-smoke": "success" if event == "pull_request" and (full or selection["dependencies"] == "true") else "skipped",
         "python-affected": "success" if tests else "skipped",
         **{job: "success" if selection[key] == "true" else "skipped" for job, key in SCOPED.items()},
         **{job: "success" if full or (tests and job in TEST_SETUP) else "skipped" for job in FULL},
@@ -308,7 +355,12 @@ def main() -> None:
                 raise ValueError("nightly checkout does not match the event head")
         pr_slot_setting = os.getenv("PR_HOSTED_SLOT_COUNT", "") if event == "pull_request" else None
         slots = hosted_job_slots(pr_slot_setting)
-        outputs = current_plan(event, os.getenv("PR_BASE", ""), os.getenv("PR_HEAD", ""))
+        outputs = current_plan(
+            event,
+            os.getenv("PR_BASE", ""),
+            os.getenv("PR_HEAD", ""),
+            os.getenv("PR_LABELS", ""),
+        )
         outputs["hosted-job-slots"] = slots
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
             for key, value in outputs.items():

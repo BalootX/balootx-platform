@@ -60,6 +60,7 @@ jobs:
       remotion: ${{ steps.plan.outputs.remotion }}
       video_worker: ${{ steps.plan.outputs.video_worker }}
       docker_constraints: ${{ steps.plan.outputs.docker_constraints }}
+      dependencies: ${{ steps.plan.outputs.dependencies }}
       tests: ${{ steps.plan.outputs.tests }}
       hosted-group-prefix: balootx-hosted-${{ github.event_name == 'merge_group' && 'merge-' || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-' || '' }}
       hosted-job-slots: ${{ steps.plan.outputs.hosted-job-slots }}
@@ -72,6 +73,7 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           # Standing PR budget is 5. Restore it when pending PR jobs stay under 20 for 2 h or by 2026-12-11T10:00Z.
           # Restore it immediately if the release-cut CI queues.
           PR_HOSTED_SLOT_COUNT: '10'
@@ -126,9 +128,7 @@ jobs:
 
   python-version-smoke:
     needs: plan
-    if: >-
-      github.event_name == 'pull_request' &&
-      (needs.plan.outputs.full == 'true' || needs.plan.outputs.tests != '[]')
+    if: github.event_name == 'pull_request' && (needs.plan.outputs.full == 'true' || needs.plan.outputs.dependencies == 'true')
     runs-on: ubuntu-24.04
     concurrency:
       group: ${{ needs.plan.outputs.hosted-group-prefix }}${{ fromJSON(needs.plan.outputs.hosted-job-slots).single['python-version-smoke'] }}
@@ -521,7 +521,7 @@ jobs:
         id: cache
         with: &pip-cache
           path: ~/.cache/pip
-          key: ${{ runner.os }}-${{ runner.arch }}-pip-${{ matrix.python }}-${{ hashFiles('pyproject.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-pip-${{ matrix.python }}-${{ hashFiles('pyproject.toml', 'requirements-docker.txt') }}
       - name: Build wheels and install the run-local Python runtime
         shell: bash
         run: |
@@ -643,6 +643,16 @@ jobs:
     steps:
       - *checkout
       - *py313
+      - name: Fingerprint the native toolchain
+        id: toolchain
+        run: |
+          identity="$( { cmake --version; ninja --version; c++ --version; ldd --version; cat /etc/os-release; printf '%s\n' "$GITHUB_WORKSPACE"; } | sha256sum | cut -d ' ' -f 1)"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: sanitizer-cache
+        with:
+          path: ${{ env.SANITIZER_BUILD_DIR }}
+          key: ${{ runner.os }}-${{ runner.arch }}-native-sanitizer-${{ matrix.sanitizer }}-${{ steps.toolchain.outputs.identity }}-${{ matrix.extra }}-${{ hashFiles('native/**') }}
       - env:
           SANITIZER: ${{ matrix.sanitizer }}
           EXTRA: ${{ matrix.extra }}
@@ -657,6 +667,11 @@ jobs:
           cmake --build "$SANITIZER_BUILD_DIR"
           env -u LD_PRELOAD -u ASAN_OPTIONS timeout 180s \
             ctest --test-dir "$SANITIZER_BUILD_DIR" --output-on-failure --timeout 150
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sanitizer-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.SANITIZER_BUILD_DIR }}
+          key: ${{ runner.os }}-${{ runner.arch }}-native-sanitizer-${{ matrix.sanitizer }}-${{ steps.toolchain.outputs.identity }}-${{ matrix.extra }}-${{ hashFiles('native/**') }}
       - name: Run ASan verifier pytest nodes
         if: matrix.sanitizer == 'address'
         run: |
@@ -899,9 +914,7 @@ jobs:
       - *ffmpeg
       - *native-download
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-${{ runner.arch }}-pip-${{ matrix.python }}-${{ hashFiles('pyproject.toml') }}
+        with: *pip-cache
       - run: python -m pip install -e '.[dev,grpc,security]'
       - env:
           AFFECTED_TESTS: ${{ needs.plan.outputs.tests }}
@@ -1531,7 +1544,7 @@ jobs:
       tier3-jobs: ${{ needs.preflight.outputs.tier3-jobs }}
     name: *ci-gate-name
     needs: [plan, preflight, dependency-review, python-version-smoke, docker-constraints, identity-postgres, postgres-configuration, foundry, sdks, python-affected, python-wheelhouse, ffmpeg-packages, native-build, native-sanitizers, python-windows, python-fast-run, python-backend-run, python-heavy, python-coverage, media-inputs, remotion-checks, remotion-image-parity, media-render, media-release-smoke]
-    if: ${{ always() && !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
+    if: ${{ !cancelled() && !inputs.viewer-seat-proof && (!inputs.qa-journey || inputs.qa-journey == 'none') }}
     runs-on: ubuntu-24.04
     concurrency: *hosted-gate
     timeout-minutes: 5
