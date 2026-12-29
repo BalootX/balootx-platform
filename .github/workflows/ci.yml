@@ -934,8 +934,10 @@ jobs:
           retention-days: 7
 
   python-backend-run:
-    # Let the short producers clear capacity before the widest matrix starts.
-    needs: [plan, python-wheelhouse, native-build, ffmpeg-packages, preflight, sdks, foundry, remotion-checks, native-sanitizers, python-windows, identity-postgres, postgres-configuration]
+    # Identity-Postgres is independently covered by ci-gate and does not produce
+    # an artifact consumed here. Keep the PostgreSQL configuration proof as the
+    # final database gate while allowing this matrix to start after its inputs.
+    needs: [plan, python-wheelhouse, native-build, ffmpeg-packages, preflight, sdks, foundry, remotion-checks, native-sanitizers, python-windows, postgres-configuration]
     if: needs.plan.outputs.full == 'true'
     runs-on: ubuntu-24.04
     concurrency: *hosted-matrix
