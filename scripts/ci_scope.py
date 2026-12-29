@@ -18,6 +18,7 @@ VERSIONS = ("3.12", "3.13")
 MAX_MATRIX_JOBS = 256  # GitHub Actions limit per matrix.
 # BalootX PR CI row in TEMPORARY-BUDGETS.md. The workflow setting controls rollback to the standing budget.
 MAX_PR_HOSTED_SLOTS = 10
+MAX_SCOPED_TEST_SECONDS = 600
 # Preserve the previous assignments outside PRs. Order the heaviest independent PR jobs first.
 HOSTED_SINGLE_JOB_SLOTS = {
     "foundry": 3,
@@ -91,24 +92,30 @@ SAFETY_TESTS = {
     "tests/test_openapi_drift.py",
 }
 AUTHORITY_PATHS = (
+    "src/baloot_platform/core/",
+    "src/baloot_platform/service/api.py",
+    "src/baloot_platform/service/authorization.py",
+    "src/baloot_platform/service/routes/auth.py",
+    "src/baloot_platform/service/routes/security.py",
+    "src/baloot_platform/service/routes/configuration.py",
     "migrations/",
     "src/baloot_platform/identity/",
     "src/baloot_platform/security/",
     "src/baloot_platform/configuration/",
     "src/baloot_platform/storage/",
 )
-NATIVE_PATH = "native/"
+NATIVE_PATHS = ("native/", "src/baloot_platform/native/")
 VIDEO_PATHS = ("src/baloot_platform/video/", "configs/video/")
 REMOTION_MEDIA_PATHS = (
     "src/baloot_platform/video/remotion/scripts/",
     "src/baloot_platform/video/remotion/src/",
     "src/baloot_platform/video/render_bundle.py",
+    "src/baloot_platform/video/remotion_renderer.py",
 )
 FOUNDRY = "src/baloot_platform/service/foundry_dashboard/src/"
 FOUNDRY_TESTS = {
     "tests/test_configuration_draft_governance.py",
     "tests/test_foundry_dashboard.py",
-    "tests/test_localization_usage_manifest.py",
 }
 VIDEO_TESTS = {
     "tests/test_media_render_artifact.py",
@@ -123,6 +130,15 @@ CI_TESTS = {
     "tests/test_combined_finalist_policy_pilot.py", "tests/test_local_cpu_launcher.py",
     "tests/test_v18_hitl_governance.py", "tests/test_v20_asan_verifier_portability.py", "tests/test_verifier_preflight.py",
     "tests/test_v8_identity_sakka.py",
+}
+NATIVE_TESTS = {"tests/test_config_plugins_ml_native.py"} | {
+    f"tests/{path.name}" for path in (ROOT / "tests").glob("test_native_*.py")
+}
+RUNTIME_DEPENDENT_TESTS = NATIVE_TESTS | {
+    "tests/test_audio_postprocess.py", "tests/test_media_validation_seek.py",
+    "tests/test_nightly_candidates.py", "tests/test_release_media.py",
+    "tests/test_render_bundle.py", "tests/test_v18_hitl_governance.py",
+    "tests/test_video_motion_release.py",
 }
 
 
@@ -161,12 +177,14 @@ def changed_paths(base: str, head: str) -> set[str]:
 
 
 def has_repository_reference(documents: set[str], changed_tests: set[str]) -> bool:
-    # Basenames also catch split paths; test module names catch imports and node IDs.
-    names = set(documents) | {Path(path).stem for path in changed_tests}
+    # Search basenames as well as literal and Path-style references.
+    names = {Path(path).name for path in documents} | {Path(path).stem for path in changed_tests}
     for path in documents:
-        if "/" in path:
-            parent, leaf = path.rsplit("/", 1)
-            names.update({f'{parent}" / "{leaf}', f"{parent}' / '{leaf}"})
+        parts = Path(path).parts
+        names.add(path)
+        for quote in ('"', "'"):
+            joined = " / ".join(f"{quote}{part}{quote}" for part in parts)
+            names.update({joined, f"Path({joined})"})
     if not names:
         return False
     args = [arg for name in sorted(names) for arg in ("-e", name)]
@@ -181,7 +199,7 @@ def has_repository_reference(documents: set[str], changed_tests: set[str]) -> bo
     return True
 
 
-def _python_affected_tests(paths: set[str]) -> set[str]:
+def _python_affected_tests(paths: set[str]) -> set[str] | None:
     changed_tests = {path for path in paths if re.fullmatch(r"tests/test_[a-zA-Z0-9_]+\.py", path)}
     source = {path for path in paths if path.startswith("src/") and path.endswith(".py")}
     names = set()
@@ -190,6 +208,10 @@ def _python_affected_tests(paths: set[str]) -> set[str]:
         stem = source_path.stem
         parent = source_path.parent.name
         names.update({f"test_{stem}", f"test_{parent}"})
+        if path.startswith(VIDEO_PATHS):
+            names.add("test_render_bundle")
+        if path.startswith(NATIVE_PATHS):
+            names.update(Path(test).stem for test in NATIVE_TESTS)
     inventory = {
         path.relative_to(ROOT).as_posix()
         for path in ROOT.glob("tests/test_*.py")
@@ -200,6 +222,8 @@ def _python_affected_tests(paths: set[str]) -> set[str]:
             Path(path).stem.startswith(f"{name}_") for name in names
         )
     }
+    if source and not mapped:
+        return None
     return changed_tests | mapped
 
 
@@ -210,6 +234,8 @@ def scoped_plan(paths: set[str]) -> dict | None:
     if paths & DOCKER_CONSTRAINT_INPUTS:
         return None
     if paths & PYTHON_DEPENDENCY_INPUTS:
+        return None
+    if any(path.startswith(prefix) for path in paths for prefix in AUTHORITY_PATHS):
         return None
     npm_dependency_inputs = FOUNDRY_DEPENDENCY_INPUTS | REMOTION_DEPENDENCY_INPUTS | {
         "sdk/typescript/package.json", "sdk/typescript/package-lock.json",
@@ -248,13 +274,14 @@ def scoped_plan(paths: set[str]) -> dict | None:
             identity_postgres |= path.startswith(("migrations/", "src/baloot_platform/identity/", "src/baloot_platform/security/"))
             postgres_configuration |= path.startswith(("migrations/", "src/baloot_platform/configuration/", "src/baloot_platform/storage/"))
             identity_postgres |= path.startswith(("src/baloot_platform/configuration/", "src/baloot_platform/storage/"))
-        elif path.startswith(NATIVE_PATH):
+        elif path.startswith(NATIVE_PATHS):
             native = sanitizers = True
+            python_changed = True
         elif path.startswith(VIDEO_PATHS):
             remotion = True
             if path.startswith(("src/baloot_platform/video/remotion/", "configs/video/")):
                 video_worker = True
-            media_render |= path.startswith("configs/video/") or any(
+            media_render |= path.startswith(("src/baloot_platform/video/", "configs/video/")) or any(
                 path.startswith(prefix) for prefix in REMOTION_MEDIA_PATHS
             )
             if path.endswith(".py"):
@@ -273,19 +300,27 @@ def scoped_plan(paths: set[str]) -> dict | None:
             return None
     if has_repository_reference(documents, changed_tests):
         return None
+    if changed_tests & RUNTIME_DEPENDENT_TESTS:
+        return None
     if python_changed or tests or foundry or remotion:
-        tests.update(_python_affected_tests(paths))
+        mapped_tests = _python_affected_tests(paths)
+        if mapped_tests is None:
+            return None
+        tests.update(mapped_tests)
         if python_changed or foundry or remotion:
             tests.update(SAFETY_TESTS)
         if remotion:
             tests.update(VIDEO_TESTS)
+        tests.difference_update(RUNTIME_DEPENDENT_TESTS)
     if tests:
         history = json.loads((ROOT / HISTORY).read_bytes())
         seconds = history["shardSeconds"]
         if (not tests <= set(fast_files(history)) or not tests <= seconds.keys()
-                or sum(seconds[path] for path in tests) > 600):
+                or sum(seconds[path] for path in tests) > MAX_SCOPED_TEST_SECONDS):
             return None
-    # Foundry UI is the scoped change class included in the worker's COPY src.
+    if media_render:
+        video_worker = True
+    # Keep the selected profile explicit for the workflow producer predicates.
     return {
         "full": False, "sdk": sdk, "foundry": foundry, "remotion": remotion, "video_worker": video_worker,
         "dependencies": dependency, "identity_postgres": identity_postgres,

@@ -1777,7 +1777,7 @@ def test_docker_constraint_job_resolves_the_shared_target(root):
     check = jobs["docker-constraints"]
     assert check["needs"] == "plan"
     assert check["if"] == (
-        "${{ !cancelled() && needs.plan.result == 'success' && (needs.plan.outputs.full == 'true' || needs.plan.outputs.docker_constraints == 'true') }}"
+        "${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.docker_constraints == 'true' }}"
     )
     assert jobs["plan"]["outputs"]["docker_constraints"] == "${{ steps.plan.outputs.docker_constraints }}"
     assert check["steps"][-1]["run"] == "docker build --progress=plain --target docker-constraints ."
@@ -2336,7 +2336,7 @@ def test_reference_scan_error_forces_full(monkeypatch):
     assert ci_scope.current_plan("pull_request") == ci_scope.current_plan()
 
 
-def test_plan_runs_selected_tests_on_all_python_versions(root):
+def test_plan_runs_selected_tests_on_configured_python_version(root):
     selection = ci_scope.scoped_plan({ci_scope.FOUNDRY + "main.tsx"})
     assert selection and not selection["full"] and selection["tests"]
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
@@ -2349,6 +2349,105 @@ def test_plan_runs_selected_tests_on_all_python_versions(root):
     assert any(step.get("env", {}).get("AFFECTED_TESTS") == "${{ needs.plan.outputs.tests }}"
                for step in affected["steps"])
     assert "python-affected" in jobs["ci-gate"]["needs"]
+
+
+def _evaluate_workflow_if(job, jobs, outputs, event, results):
+    raw = str(jobs[job].get("if", "success()"))
+    dependencies = jobs[job].get("needs", [])
+    if isinstance(dependencies, str):
+        dependencies = [dependencies]
+    if not re.search(r"\b(?:always|success|failure|cancelled)\s*\(", raw) and any(
+        results[name] != "success" for name in dependencies
+    ):
+        return False
+    expression = raw.strip()
+    if expression.startswith("${{") and expression.endswith("}}"):
+        expression = expression[3:-2].strip()
+    expression = re.sub(
+        r"needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)",
+        lambda match: repr(outputs[match.group(2)]), expression,
+    )
+    expression = re.sub(
+        r"needs\.([A-Za-z0-9_-]+)\.result",
+        lambda match: repr(results[match.group(1)]), expression,
+    )
+    expression = expression.replace("github.event_name", repr(event))
+    expression = expression.replace("github.ref", repr("refs/heads/main" if event == "push" else "refs/pull/1/merge"))
+    expression = expression.replace("inputs.viewer-seat-proof", "False")
+    expression = expression.replace("inputs.qa-journey", repr("none"))
+    expression = expression.replace("!cancelled()", "True")
+    expression = expression.replace("cancelled()", "False")
+    expression = expression.replace("success()", "True")
+    expression = expression.replace("&&", " and ").replace("||", " or ")
+    expression = re.sub(r"!(?!=)", " not ", expression)
+    return bool(eval(expression, {"__builtins__": {}}, {}))
+
+
+@pytest.mark.parametrize(("label", "paths"), [
+    ("docs", {"docs/guide.md"}),
+    ("python", {"src/baloot_platform/analysis/models.py"}),
+    ("foundry", {ci_scope.FOUNDRY + "main.tsx"}),
+    ("design", {"DESIGN.md"}),
+    ("schema", {"schemas/version.schema.json"}),
+    ("media bundle", {"src/baloot_platform/video/render_bundle.py"}),
+    ("media DAG", {"src/baloot_platform/video/render_bundle.py", "src/baloot_platform/video/remotion_renderer.py"}),
+    ("remotion", {"src/baloot_platform/video/remotion/src/index.ts"}),
+    ("native", {"native/solver.cpp"}),
+    ("postgres auth", {"src/baloot_platform/service/authorization.py"}),
+])
+def test_ci_workflow_dag_matches_scope_validation_for_every_pr_class(root, label, paths):
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
+    jobs = workflow["jobs"]
+    selection = ci_scope.scoped_plan(paths) or ci_scope.current_plan()
+    results = {job: {"result": "success"} for job in jobs["ci-gate"]["needs"]}
+    results["plan"] = {"result": "success", "outputs": {
+        key: json.dumps(value) for key, value in selection.items()
+    }}
+    full = selection["full"]
+    results["dependency-review"]["result"] = "success"
+    results["python-version-smoke"]["result"] = "success" if full or selection["dependencies"] else "skipped"
+    results["python-affected"]["result"] = "success" if selection["tests"] else "skipped"
+    for job, key in ci_scope.SCOPED.items():
+        results[job]["result"] = "success" if full or selection[key] else "skipped"
+    for job, key in ci_scope.PATH_SCOPED.items() | ci_scope.MEDIA_SCOPED.items():
+        results[job]["result"] = "success" if full or selection[key] else "skipped"
+    for job in ci_scope.FULL - set(ci_scope.PATH_SCOPED) - set(ci_scope.MEDIA_SCOPED):
+        results[job]["result"] = "success" if full else "skipped"
+    if not selection["docker_constraints"]:
+        results["docker-constraints"]["result"] = "skipped"
+    ci_scope.validate_results("pull_request", results)
+    statuses = {name: details["result"] for name, details in results.items()}
+    outputs = {
+        key: (json.dumps(value) if key == "tests" else str(value).lower() if isinstance(value, bool) else value)
+        for key, value in selection.items()
+    }
+    for job in jobs["ci-gate"]["needs"]:
+        assert _evaluate_workflow_if(job, jobs, outputs, "pull_request", statuses) == (
+            statuses[job] == "success"
+        ), (label, job, jobs[job].get("if"), statuses)
+    for job, details in results.items():
+        if job == "plan":
+            continue
+        predicate = str(jobs[job].get("if", ""))
+        if details["result"] == "success":
+            assert "needs.plan" in predicate or job in {"preflight", "dependency-review"}, (label, job)
+    assert "needs.identity-postgres.result == 'success'" in jobs["postgres-configuration"]["if"]
+    assert "needs.python-wheelhouse.result == 'success'" in jobs["media-inputs"]["if"]
+    assert "needs.ffmpeg-packages.result == 'success'" in jobs["media-inputs"]["if"]
+    assert "media-inputs" in jobs["media-render"]["needs"]
+    assert "remotion-image-parity" in jobs["media-render"]["needs"]
+
+
+def test_full_ci_label_and_main_push_use_full_dag(root, monkeypatch):
+    workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
+    monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: {"docs/guide.md"})
+    full = ci_scope.current_plan("pull_request", labels="full-ci")
+    push = ci_scope.current_plan("push")
+    assert full["full"] and push["full"]
+    assert set(workflow["jobs"]["ci-gate"]["needs"]) == (
+        ci_scope.FULL | ci_scope.SCOPED.keys() | ci_scope.PATH_SCOPED.keys() | ci_scope.MEDIA_SCOPED.keys()
+        | {"plan", "preflight", "dependency-review", "python-version-smoke", "python-affected"}
+    )
 
 
 @pytest.mark.parametrize("phase", ["setup", "call", "teardown"])
