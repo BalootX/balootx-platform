@@ -887,3 +887,31 @@ def test_remotion_subprocess_kills_child_that_ignores_termination(
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=5)
+
+
+def test_remotion_batch_api_uses_one_manifest_process(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    renderer = _renderer(root)
+    bundle = renderer.build_render_request(_episode(root), export_preset="decision_clip")
+    calls: list[tuple[Path, tuple[str, ...]]] = []
+
+    def fake_run(*, script, arguments=(), environment, cancel_event):
+        calls.append((script, tuple(arguments)))
+        manifest = Path(arguments[1])
+        items = json.loads(manifest.read_text(encoding="utf-8"))
+        timing = Path(items[0]["outputDir"]) / "batch-render-timings.json"
+        timing.parent.mkdir(parents=True)
+        timing.write_text(json.dumps({"itemCount": len(items), "stillCount": len(items)}))
+        for item in items:
+            output = Path(item["outputDir"]) / f"{item['basename']}.png"
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.touch()
+
+    monkeypatch.setattr(renderer, "_run_renderer", fake_run)
+    report = renderer.render_batch([bundle, bundle], output_root=tmp_path)
+
+    assert report["itemCount"] == 2
+    assert len(calls) == 1
+    assert calls[0][1][0] == "--batch-manifest"
+    assert all(Path(path).is_file() for path in report["outputs"])

@@ -9,6 +9,7 @@
     "render:prototypes": "node scripts/render-prototypes.mjs",
     "render:flagship": "node scripts/render-flagship.mjs",
     "render:decision": "node scripts/render-decision-clip.mjs",
+    "render:decision:batch": "node scripts/render-decision-clip.mjs --batch-manifest",
     "render:multi-angle": "node scripts/render-multi-angle.mjs"
   },
   "dependencies": {
