@@ -2215,7 +2215,6 @@ def test_nightly_rollup_retains_exact_source_and_available_producer_results(tmp_
     ({"sdk/go/go.mod"}, {"sdks"}),
     ({"sdk/go/go.sum"}, {"sdks"}),
     ({"sdk/typescript/tsconfig.json"}, {"sdks"}),
-    ({"src/baloot_platform/video/remotion/src/index.ts"}, {"remotion-checks", "remotion-image-parity", "media-render", "python-affected", "python-wheelhouse", "ffmpeg-packages", "media-inputs", "media-release-smoke"}),
 ])
 def test_gate_requires_exact_scoped_producers(root, paths, producers):
     selection = ci_scope.scoped_plan(paths)
@@ -2237,6 +2236,10 @@ def test_gate_requires_exact_scoped_producers(root, paths, producers):
     for event in ("push", "merge_group"):
         with pytest.raises(ValueError, match="full CI plan is required"):
             ci_scope.validate_results(event, results)
+
+
+def test_runtime_dependent_video_selection_falls_back_to_full_ci():
+    assert ci_scope.scoped_plan({"src/baloot_platform/video/remotion/src/index.ts"}) is None
 
 
 @pytest.mark.parametrize("path", [
@@ -2351,6 +2354,16 @@ def test_plan_runs_selected_tests_on_configured_python_version(root):
     assert "python-affected" in jobs["ci-gate"]["needs"]
 
 
+def test_scoped_python_sources_select_non_safety_non_runtime_tests(root):
+    for source in sorted((root / "src/baloot_platform").rglob("*.py")):
+        path = source.relative_to(root).as_posix()
+        plan = ci_scope.scoped_plan({path})
+        if plan is not None:
+            tests = set(plan["tests"])
+            assert bool(tests - ci_scope.SAFETY_TESTS), path
+            assert tests.isdisjoint(ci_scope.RUNTIME_DEPENDENT_TESTS), path
+
+
 def _evaluate_workflow_if(job, jobs, outputs, event, results):
     raw = str(jobs[job].get("if", "success()"))
     dependencies = jobs[job].get("needs", [])
@@ -2388,6 +2401,7 @@ def _evaluate_workflow_if(job, jobs, outputs, event, results):
     ("python", {"src/baloot_platform/analysis/models.py"}),
     ("foundry", {ci_scope.FOUNDRY + "main.tsx"}),
     ("design", {"DESIGN.md"}),
+    ("Docker constraints", {"Dockerfile"}),
     ("schema", {"schemas/version.schema.json"}),
     ("media bundle", {"src/baloot_platform/video/render_bundle.py"}),
     ("media DAG", {"src/baloot_platform/video/render_bundle.py", "src/baloot_platform/video/remotion_renderer.py"}),
@@ -2395,10 +2409,11 @@ def _evaluate_workflow_if(job, jobs, outputs, event, results):
     ("native", {"native/solver.cpp"}),
     ("postgres auth", {"src/baloot_platform/service/authorization.py"}),
 ])
-def test_ci_workflow_dag_matches_scope_validation_for_every_pr_class(root, label, paths):
+def test_ci_workflow_dag_matches_scope_validation_for_every_pr_class(root, label, paths, monkeypatch):
     workflow = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())
     jobs = workflow["jobs"]
-    selection = ci_scope.scoped_plan(paths) or ci_scope.current_plan()
+    monkeypatch.setattr(ci_scope, "changed_paths", lambda *_: paths)
+    selection = ci_scope.current_plan("pull_request")
     results = {job: {"result": "success"} for job in jobs["ci-gate"]["needs"]}
     results["plan"] = {"result": "success", "outputs": {
         key: json.dumps(value) for key, value in selection.items()

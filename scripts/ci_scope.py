@@ -102,6 +102,7 @@ AUTHORITY_PATHS = (
     "src/baloot_platform/identity/",
     "src/baloot_platform/security/",
     "src/baloot_platform/configuration/",
+    "src/baloot_platform/config.py",
     "src/baloot_platform/storage/",
 )
 NATIVE_PATHS = ("native/", "src/baloot_platform/native/")
@@ -131,14 +132,15 @@ CI_TESTS = {
     "tests/test_v18_hitl_governance.py", "tests/test_v20_asan_verifier_portability.py", "tests/test_verifier_preflight.py",
     "tests/test_v8_identity_sakka.py",
 }
-NATIVE_TESTS = {"tests/test_config_plugins_ml_native.py"} | {
+NATIVE_TESTS = {"tests/test_config_plugins_ml_native.py", "tests/test_v20_state_of_art_closure.py", "tests/test_exact_search.py"} | {
     f"tests/{path.name}" for path in (ROOT / "tests").glob("test_native_*.py")
 }
 RUNTIME_DEPENDENT_TESTS = NATIVE_TESTS | {
     "tests/test_audio_postprocess.py", "tests/test_media_validation_seek.py",
     "tests/test_nightly_candidates.py", "tests/test_release_media.py",
     "tests/test_render_bundle.py", "tests/test_v18_hitl_governance.py",
-    "tests/test_video_motion_release.py",
+    "tests/test_video_motion_release.py", "tests/test_localization_usage_manifest.py",
+    "tests/test_remotion_renderer.py", "tests/test_storage_service_studio.py",
 }
 
 
@@ -269,11 +271,6 @@ def scoped_plan(paths: set[str]) -> dict | None:
               or (path.startswith("sdk/go/") and path.endswith(".go"))
               or (path.startswith("sdk/typescript/src/") and path.endswith(".ts"))):
             sdk = True
-        elif any(path.startswith(prefix) for prefix in AUTHORITY_PATHS):
-            python_changed |= path.endswith(".py")
-            identity_postgres |= path.startswith(("migrations/", "src/baloot_platform/identity/", "src/baloot_platform/security/"))
-            postgres_configuration |= path.startswith(("migrations/", "src/baloot_platform/configuration/", "src/baloot_platform/storage/"))
-            identity_postgres |= path.startswith(("src/baloot_platform/configuration/", "src/baloot_platform/storage/"))
         elif path.startswith(NATIVE_PATHS):
             native = sanitizers = True
             python_changed = True
@@ -304,14 +301,15 @@ def scoped_plan(paths: set[str]) -> dict | None:
         return None
     if python_changed or tests or foundry or remotion:
         mapped_tests = _python_affected_tests(paths)
-        if mapped_tests is None:
+        if mapped_tests is None or mapped_tests & RUNTIME_DEPENDENT_TESTS:
             return None
         tests.update(mapped_tests)
         if python_changed or foundry or remotion:
             tests.update(SAFETY_TESTS)
         if remotion:
             tests.update(VIDEO_TESTS)
-        tests.difference_update(RUNTIME_DEPENDENT_TESTS)
+        if tests & RUNTIME_DEPENDENT_TESTS:
+            return None
     if tests:
         history = json.loads((ROOT / HISTORY).read_bytes())
         seconds = history["shardSeconds"]
