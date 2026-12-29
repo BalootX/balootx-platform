@@ -894,11 +894,11 @@ def test_remotion_batch_api_uses_one_manifest_process(
 ) -> None:
     renderer = _renderer(root)
     bundle = renderer.build_render_request(_episode(root), export_preset="decision_clip")
-    calls: list[tuple[Path, tuple[str, ...]]] = []
+    calls: list[tuple[Path, dict[str, str]]] = []
 
-    def fake_run(*, script, arguments=(), environment, cancel_event):
-        calls.append((script, tuple(arguments)))
-        manifest = Path(arguments[1])
+    def fake_run(*, script, environment, cancel_event):
+        calls.append((script, dict(environment)))
+        manifest = Path(environment["BALOOTX_BATCH_MANIFEST"])
         items = json.loads(manifest.read_text(encoding="utf-8"))
         timing = Path(items[0]["outputDir"]) / "batch-render-timings.json"
         timing.parent.mkdir(parents=True)
@@ -906,12 +906,12 @@ def test_remotion_batch_api_uses_one_manifest_process(
         for item in items:
             output = Path(item["outputDir"]) / f"{item['basename']}.png"
             output.parent.mkdir(parents=True, exist_ok=True)
-            output.touch()
+            output.write_bytes(b"synthetic-png")
 
     monkeypatch.setattr(renderer, "_run_renderer", fake_run)
     report = renderer.render_batch([bundle, bundle], output_root=tmp_path)
 
     assert report["itemCount"] == 2
     assert len(calls) == 1
-    assert calls[0][1][0] == "--batch-manifest"
+    assert "BALOOTX_BATCH_MANIFEST" in calls[0][1]
     assert all(Path(path).is_file() for path in report["outputs"])

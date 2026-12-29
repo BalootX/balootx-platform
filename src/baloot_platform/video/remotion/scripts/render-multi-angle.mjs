@@ -18,14 +18,17 @@ const inputProps = JSON.parse(await readFile(inputPath, "utf8"));
 const mediaRenderOptions = governedH264Options(inputProps.render);
 const chromiumOptions = process.platform === "linux" ? {enableMultiProcessOnLinux: true} : undefined;
 await mkdir(outputDir, {recursive: true});
-const {serveUrl} = await cachedRemotionBundle({
+const cachedBundle = await cachedRemotionBundle({
   rendererRoot,
   entryPoint: path.join(rendererRoot, "src/index.ts"),
   publicDir: assetsRoot,
+  disableCache: true,
   onProgress: () => undefined,
 });
-const browser = await openBrowser("chrome", {chromiumOptions});
+let browser;
 try {
+browser = await openBrowser("chrome", {chromiumOptions});
+const {serveUrl} = cachedBundle;
 const composition = await selectComposition({
   serveUrl,
   id: "MultiAngleComposition",
@@ -66,5 +69,6 @@ await renderMedia({
   puppeteerInstance: browser,
 });
 } finally {
-  await browser.close({silent: true});
+  await browser?.close({silent: true});
+  await cachedBundle.cleanup?.();
 }

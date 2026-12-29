@@ -6,8 +6,9 @@ import {bt709FfmpegOverride} from "./ffmpeg-profile.mjs";
 import {governedH264Options, parseValidatedRenderBundle, verifiedTypeScriptOverride} from "./render-options.mjs";
 import {createRenderOutput, writeRenderEvidence} from "./render-output.mjs";
 import {checkLayoutGeometry, fileSha256, layoutFrames, layoutMeasurementMarker, loadLayoutTable, pngHash, propsSha256, sha256} from "./layout-gate.mjs";
-import {cacheStill, cachedRemotionBundle, copyCachedStill} from "./remotion-bundle-cache.mjs";
+import {cacheStill, cachedRemotionBundle, copyCachedStill, sourceFingerprint} from "./remotion-bundle-cache.mjs";
 import {renderDecisionBatch} from "./render-decision-batch.mjs";
+import {canUseFastStill} from "./render-decision-clip-policy.mjs";
 
 const rendererRoot = process.cwd();
 const repositoryRoot = path.resolve(rendererRoot, "../../../..");
@@ -16,10 +17,12 @@ const assetsRoot = process.env.BALOOTX_ASSETS_ROOT ?? path.join(repositoryRoot, 
 const args = process.argv.slice(2);
 const startedAt = performance.now();
 const timings = {nodeStartupMs: Math.round(startedAt), bundleMs: 0, browserMs: 0, selectCompositionMs: 0, stillMs: 0, mediaMs: 0, stillCount: 0, bundleCacheHit: false};
-if (args[0] === "--batch-manifest") {
-  if (args.length !== 2) throw new Error("usage: render-decision-clip.mjs --batch-manifest manifest.json");
+const batchManifestPath = process.env.BALOOTX_BATCH_MANIFEST ?? (args[0] === "--batch-manifest" ? args[1] : undefined);
+if (batchManifestPath) {
+  if (process.env.BALOOTX_BATCH_MANIFEST && args.length !== 0) throw new Error("batch manifest environment mode does not accept command-line arguments");
+  if (!process.env.BALOOTX_BATCH_MANIFEST && (args.length !== 2 || args[0] !== "--batch-manifest")) throw new Error("usage: render-decision-clip.mjs --batch-manifest manifest.json");
   const report = await renderDecisionBatch({
-    manifestPath: path.resolve(args[1]),
+    manifestPath: path.resolve(batchManifestPath),
     rendererRoot,
     assetsRoot,
   });
@@ -42,6 +45,9 @@ const playbackEvidence = !layoutOnly && process.env.BALOOTX_PLAYBACK_EVIDENCE ==
 const chromiumOptions = process.platform === "linux" ? {enableMultiProcessOnLinux: true} : undefined;
 const inputBytes = await readFile(inputPath);
 const bundleData = parseValidatedRenderBundle(inputBytes);
+const entryPoint = path.join(rendererRoot, "src/index.ts");
+const bundleInputSha256 = sha256(inputBytes);
+const sourceHash = await sourceFingerprint({rendererRoot, entryPoint, publicDir: assetsRoot});
 const qualifyLayout = bundleData.presentation?.majlis?.research_notice === true;
 if (measure && (!qualifyLayout || stillsOnly)) throw new Error("layout measurement requires a red notice MP4");
 if (hookOnly && (!qualifyLayout || bundleData.exportPreset !== "decision_clip")) {
@@ -87,10 +93,11 @@ const timestamp = frames => {
 };
 
 await createRenderOutput(outputDir, outputBase);
-if (singleStill && stillsOnly && !layoutOnly && !playbackEvidence) {
+if (canUseFastStill({table, singleStill, stillsOnly, layoutOnly, playbackEvidence})) {
   const fastFrame = segment("question").startFrame + Math.floor(segment("question").durationFrames / 2);
   const fastStillPath = path.join(outputDir, "decision.png");
-  if (await copyCachedStill({bundleHash: sha256(inputBytes), frame: fastFrame, destination: fastStillPath})) {
+  const fastStillProps = {bundle: bundleData, reducedMotion: false};
+  if (await copyCachedStill({sourceHash, bundleInputSha256, frame: fastFrame, stillProps: fastStillProps, destination: fastStillPath})) {
     await writeRenderEvidence(path.join(outputDir, "render-timings.json"), `${JSON.stringify({
       ...timings,
       bundleMs: 0,
@@ -130,8 +137,9 @@ if (!hookOnly) {
 const bundleStartedAt = performance.now();
 const cachedBundle = await cachedRemotionBundle({
   rendererRoot,
-  entryPoint: path.join(rendererRoot, "src/index.ts"),
+  entryPoint,
   publicDir: assetsRoot,
+  sourceHash,
   rootDir: runtimeRoot,
   webpackOverride: runtimeRoot ? verifiedTypeScriptOverride(rendererRoot) : undefined,
   onProgress: () => undefined,
@@ -149,23 +157,6 @@ const browser = await (async () => {
   }
 })();
 timings.browserMs = Math.round(performance.now() - browserStartedAt);
-try {
-    return await openBrowser("chrome", {chromiumOptions});
-  } finally {
-    process.chdir(rendererRoot);
-  }
-})();
-=======
-  onProgress: () => undefined,
-});
-timings.bundleMs = Math.round(performance.now() - bundleStartedAt);
-timings.bundleCacheHit = cachedBundle.cached;
-const serveUrl = cachedBundle.serveUrl;
-const browserStartedAt = performance.now();
-const browser = await openBrowser("chrome", {chromiumOptions});
-timings.browserMs = Math.round(performance.now() - browserStartedAt);
->>>>>>> theirs
-try {
 const selectStartedAt = performance.now();
 const composition = await selectComposition({serveUrl, id: "ProfessionalDecisionClip", inputProps, chromiumOptions, puppeteerInstance: browser});
 timings.selectCompositionMs = Math.round(performance.now() - selectStartedAt);
@@ -236,8 +227,10 @@ for (const [name, frame, phase, completedPlayCount] of checkpoints) {
   const stillPath = path.join(outputDir, `${name}.png`);
   const useStillCache = !layoutOnly && !capturePlayback && !geometryFrame;
   const stillCacheHit = useStillCache && await copyCachedStill({
-    bundleHash: sha256(inputBytes),
+    sourceHash,
+    bundleInputSha256,
     frame,
+    stillProps,
     destination: stillPath,
   });
   if (!stillCacheHit) await renderStill({
@@ -255,7 +248,7 @@ for (const [name, frame, phase, completedPlayCount] of checkpoints) {
     chromiumOptions,
     puppeteerInstance: browser,
   });
-  if (!stillCacheHit && useStillCache) await cacheStill({bundleHash: sha256(inputBytes), frame, source: stillPath});
+  if (!stillCacheHit && useStillCache) await cacheStill({sourceHash, bundleInputSha256, frame, stillProps, source: stillPath});
   timings.stillMs += Math.round(performance.now() - stillStartedAt);
   timings.stillCount += 1;
   if (geometryFrame) {
@@ -320,5 +313,6 @@ if (hookOnly) {
 await writeRenderEvidence(path.join(outputDir, "render-timings.json"), `${JSON.stringify({...timings, totalMs: Math.round(performance.now() - startedAt)}, null, 2)}\n`);
 } finally {
   await browser.close({silent: true});
+  await browser?.close({silent: true});
   await cachedBundle.cleanup?.();
 }

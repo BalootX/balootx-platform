@@ -805,18 +805,14 @@ class RemotionProfessionalRenderer:
             return "", "reveal"
         return cls._reveal_reason(bundle), "reveal"
 
-    def _command(self, script: Path, arguments: Sequence[str] = ()) -> list[str]:
+    def _command(self, script: Path) -> list[str]:
         if os.name != "nt":
-            return ["node", str(script), *arguments]
+            return ["node", str(script)]
         wrapper = Path(os.environ.get("BALOOT_HIDDEN_NODE_WRAPPER", ""))
         if not wrapper.is_file():
-            return ["node", str(script), *arguments]
+            return ["node", str(script)]
         relative_script = script.relative_to(self.renderer_root).as_posix()
-        encoded = base64.b64encode(
-            ("node " + relative_script + " " + " ".join(arguments)).encode("utf-8")
-        ).decode(
-            "ascii"
-        )
+        encoded = base64.b64encode(("node " + relative_script).encode("utf-8")).decode("ascii")
         return [
             "powershell.exe",
             "-NoLogo",
@@ -838,7 +834,6 @@ class RemotionProfessionalRenderer:
         script: Path,
         environment: Mapping[str, str],
         cancel_event: Event | None,
-        arguments: Sequence[str] = (),
     ) -> None:
         process_environment = {**os.environ, "BALOOTX_PYTHON": sys.executable, **environment}
         render_temp = os.environ.get("BALOOT_RENDER_TEMP", "").strip()
@@ -856,7 +851,7 @@ class RemotionProfessionalRenderer:
             tempfile.TemporaryFile(dir=temp_root) as stderr,
         ):
             process = subprocess.Popen(
-                self._command(script, arguments) if arguments else self._command(script),
+                self._command(script),
                 cwd=self.renderer_root,
                 env=process_environment,
                 stdout=stdout,
@@ -949,7 +944,7 @@ class RemotionProfessionalRenderer:
                 raise ValueError("render_batch supports decision_clip bundles only")
         output_root = Path(output_root).resolve()
         output_root.mkdir(parents=True, exist_ok=True)
-        if not basename_prefix or any(character in basename_prefix for character in '\\/:*?"<>|'):
+        if not basename_prefix or basename_prefix in {".", ".."} or any(character in basename_prefix for character in '\\/:*?"<>|'):
             raise ValueError("render batch basename prefix is invalid")
         with tempfile.TemporaryDirectory(prefix=".baloot-remotion-batch-", dir=output_root) as temporary:
             scratch = Path(temporary)
@@ -968,10 +963,10 @@ class RemotionProfessionalRenderer:
             manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
             self._run_renderer(
                 script=self.renderer_root / "scripts" / "render-decision-clip.mjs",
-                arguments=("--batch-manifest", str(manifest_path)),
                 environment={
                     "BALOOTX_ASSETS_ROOT": str(self.repository_root / "assets"),
                     "BALOOTX_BATCH_RENDER": "1",
+                    "BALOOTX_BATCH_MANIFEST": str(manifest_path),
                 },
                 cancel_event=cancel_event,
             )
@@ -979,7 +974,14 @@ class RemotionProfessionalRenderer:
         if not timing_path.is_file():
             raise RuntimeError("batch renderer completed without timing evidence")
         report = json.loads(timing_path.read_text(encoding="utf-8"))
-        report["outputs"] = [str(output_root / f"{basename_prefix}-{index + 1}" / f"{basename_prefix}.png") for index in range(len(bundles))]
+        outputs = [output_root / f"{basename_prefix}-{index + 1}" / f"{basename_prefix}.png" for index in range(len(bundles))]
+        for output in outputs:
+            try:
+                if not output.is_file() or output.stat().st_size <= 0:
+                    raise RuntimeError(f"batch renderer produced an empty or missing output: {output}")
+            except OSError as error:
+                raise RuntimeError(f"batch renderer output cannot be verified: {output}") from error
+        report["outputs"] = [str(output) for output in outputs]
         return report
 
     def execute(self, request: Any, **kwargs: Any) -> RenderArtifacts:
