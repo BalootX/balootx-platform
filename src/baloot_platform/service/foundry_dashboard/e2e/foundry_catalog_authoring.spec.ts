@@ -693,3 +693,202 @@ test('hard continuation counts expose their required proof controls', async ({pa
     return (payload.proof as JsonObject)?.selectedAction;
   }).toBe(options[0]);
 });
+
+for (const mobile of [false, true]) {
+  test(`${mobile ? '@mobile ' : ''}Scenario keeps a same-bundle draft across workspace visits`, async ({page}, testInfo) => {
+    if (!mobile) await page.setViewportSize({width: 1280, height: 900});
+    await page.goto('/foundry?section=research');
+    const bundle = page.locator('#research-bundle-select');
+    await expect(page.locator('#scenario-studio-title')).toBeVisible();
+    const initialBundle = await bundle.inputValue();
+    const resetNotice = page.locator('#research-bundle-reset');
+    const resetCopy = await resetNotice.innerText();
+    const predicates = page.locator('[id^="scenario-PRED-"]');
+    const contract = page.locator('[data-field-path="PRED-0001.arguments.contract"] select');
+    const mode = page.locator('[data-field-path="proof.mode"] select');
+    const horizon = page.locator('[data-field-path="proof.horizon.value"] input');
+    const seat = page.locator('#research-decision-seat');
+    const validation = page.locator('.scenario-validation-status .context-proof');
+    const estimatePanel = page.locator('.scenario-estimate');
+    const estimateDigest = estimatePanel.locator(':scope > dl > div')
+      .filter({has: page.getByText('بصمة التقدير', {exact: true})}).locator('dd');
+    const [validate, estimate, launch] = await page.locator('.scenario-action-buttons button').all();
+    const activate = (locator: Locator) => mobile ? locator.tap() : locator.click();
+    const recipeResponse = (action: 'validate' | 'estimate') => page.waitForResponse(
+      (response) => new URL(response.url()).pathname === `/api/v2/research-recipes:${action}`,
+    );
+    const validateDraft = async () => {
+      const [response] = await Promise.all([recipeResponse('validate'), activate(validate)]);
+      expect(response.ok()).toBeTruthy();
+      expect((await response.json()).valid).toBe(true);
+      await expect(validation).toBeVisible();
+      return response.request().postDataJSON();
+    };
+    const estimateDraft = async () => {
+      const [response] = await Promise.all([recipeResponse('estimate'), activate(estimate)]);
+      expect(response.ok()).toBeTruthy();
+      expect((await response.json()).launchAdmissible).toBe(true);
+      await expect(estimatePanel).toBeVisible();
+      await expect(launch).toBeEnabled();
+      return response.request().postDataJSON();
+    };
+    const visitLibrary = async (expectedBundle = initialBundle) => {
+      const nav = page.locator('aside nav');
+      await activate(nav.getByRole('button', {name: /مكتبة اللفات/}));
+      await expect(page.locator('.laffa-library-panel table')).toBeVisible();
+      await expect(page.locator('#scenario-studio-title')).toHaveCount(0);
+      await activate(nav.getByRole('button', {name: /مختبر البحث/}));
+      await expect(page.locator('#scenario-studio-title')).toBeVisible();
+      await expect(bundle).toHaveValue(expectedBundle);
+    };
+
+    const recipeChecks: string[] = [];
+    page.on('request', (request) => {
+      const check = new URL(request.url()).pathname.match(/^\/api\/v2\/research-recipes:(validate|estimate)$/);
+      if (request.method() === 'POST' && check) recipeChecks.push(check[1]!);
+    });
+    const writes: string[] = [];
+    await page.route(/\/api\/v2\/research-(recipes|runs)$/, async (route) => {
+      if (route.request().method() === 'POST') {
+        writes.push(new URL(route.request().url()).pathname);
+        await route.abort();
+      } else {
+        await route.continue();
+      }
+    });
+    await addPredicate(page, 'auction.contract', 'EXPR-CONSTRAINTS', 1);
+    await contract.selectOption('sun');
+    await addPredicate(page, 'outcome.team_round', 'EXPR-OUTCOME', 2);
+    await seat.selectOption('south');
+    await mode.selectOption('bounded');
+    await horizon.fill('4');
+    const originalPayload = await validateDraft();
+    expect(await estimateDraft()).toEqual(originalPayload);
+    const originalEstimate = await estimateDigest.innerText();
+    expect(originalEstimate).toMatch(/^[a-f0-9]{64}$/);
+
+    await test.step('resume the draft and matching settled receipts without another request', async () => {
+      await visitLibrary();
+      await expect(predicates).toHaveCount(2, {timeout: 5_000});
+      await expect(contract).toHaveValue('sun');
+      await expect(seat).toHaveValue('south');
+      await expect(mode).toHaveValue('bounded');
+      await expect(horizon).toHaveValue('4');
+      await expect(validation).toBeVisible({timeout: 5_000});
+      await expect(estimateDigest).toHaveText(originalEstimate);
+      await expect(estimate).toBeEnabled();
+      await expect(launch).toBeEnabled();
+      await mode.scrollIntoViewIfNeeded();
+      await testInfo.attach('resumed-draft', {body: await page.screenshot(), contentType: 'image/png'});
+      expect(recipeChecks).toEqual(['validate', 'estimate']);
+    });
+
+    await test.step('re-estimate the resumed recipe before issuing a launch', async () => {
+      await page.route('**/api/v2/research-recipes:estimate', async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({response, json: {...await response.json(), launchAdmissible: false}});
+      }, {times: 1});
+      const [freshCheck] = await Promise.all([recipeResponse('estimate'), activate(launch)]);
+      expect(freshCheck.request().postDataJSON()).toEqual(originalPayload);
+      await expect(launch).toBeDisabled();
+      expect(recipeChecks).toEqual(['validate', 'estimate', 'estimate']);
+      expect(writes).toEqual([]);
+    });
+
+    const editedPayload = await test.step('discard receipts on an edit even if the old value is restored', async () => {
+      await horizon.fill('5');
+      await expect(validation).toHaveCount(0);
+      await expect(estimatePanel).toHaveCount(0);
+      await expect(estimate).toBeDisabled();
+      await expect(launch).toBeDisabled();
+      await horizon.fill('4');
+      await expect(validation).toHaveCount(0);
+      await expect(estimatePanel).toHaveCount(0);
+      await expect(launch).toBeDisabled();
+      await horizon.fill('5');
+      const edited = await validateDraft();
+      expect(edited).not.toEqual(originalPayload);
+      expect(edited.proof.horizon.value).toBe(5);
+      return edited;
+    });
+
+    await test.step('retain settled validation and discard an estimate pending at departure', async () => {
+      const fetched = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const handled = Promise.withResolvers<void>();
+      await page.route('**/api/v2/research-recipes:estimate', async (route) => {
+        try {
+          expect(route.request().postDataJSON()).toEqual(editedPayload);
+          const response = await route.fetch();
+          expect((await response.json()).launchAdmissible).toBe(true);
+          fetched.resolve();
+          await release.promise;
+          await route.fulfill({response});
+        } catch (error) {
+          fetched.reject(error);
+          throw error;
+        } finally {
+          handled.resolve();
+        }
+      }, {times: 1});
+      await activate(estimate);
+      await fetched.promise;
+      try {
+        await visitLibrary();
+        await expect(horizon).toHaveValue('5');
+      } finally {
+        release.resolve();
+      }
+      await handled.promise;
+      await expect(validate).toBeEnabled();
+      await expect(validation).toBeVisible();
+      await expect(estimatePanel).toHaveCount(0);
+      await expect(launch).toBeDisabled();
+      expect(recipeChecks).toEqual(['validate', 'estimate', 'estimate', 'validate', 'estimate']);
+      expect(await estimateDraft()).toEqual(editedPayload);
+    });
+
+    await test.step('discard the draft on an explicit bundle change', async () => {
+      const alternate = await bundle.locator('option').filter({hasText: 'optional_project'}).getAttribute('value');
+      expect(alternate).not.toBe(initialBundle);
+      await bundle.selectOption(alternate!);
+      await expect(bundle).toHaveValue(alternate!);
+      await expect(page.locator('#scenario-studio-title')).toBeVisible();
+      await expect(predicates).toHaveCount(0);
+      await expect(mode).toHaveValue('exact');
+      await expect(validation).toHaveCount(0);
+      await expect(estimatePanel).toHaveCount(0);
+      await expect(estimate).toBeDisabled();
+      await expect(launch).toBeDisabled();
+      await expect(bundle).toHaveAttribute('aria-describedby', 'research-bundle-reset');
+      await expect(resetNotice).toBeVisible();
+      await expect(resetNotice).toHaveText(resetCopy);
+      await addPredicate(page, 'auction.contract', 'EXPR-CONSTRAINTS', 1);
+      await visitLibrary(alternate!);
+      await expect(predicates).toHaveCount(1);
+      await bundle.selectOption(initialBundle);
+      await expect(page.locator('#scenario-studio-title')).toBeVisible();
+      await expect(predicates).toHaveCount(0);
+      await expect(validation).toHaveCount(0);
+      await expect(estimatePanel).toHaveCount(0);
+      await expect(launch).toBeDisabled();
+      expect(recipeChecks).toEqual(['validate', 'estimate', 'estimate', 'validate', 'estimate', 'estimate']);
+    });
+
+    await test.step('clear the draft and receipts on reload', async () => {
+      await addPredicate(page, 'auction.contract', 'EXPR-CONSTRAINTS', 1);
+      await contract.selectOption('sun');
+      await addPredicate(page, 'outcome.team_round', 'EXPR-OUTCOME', 2);
+      await mode.selectOption('bounded');
+      await horizon.fill('4');
+      await validateDraft();
+      await estimateDraft();
+      await page.reload();
+      await expect(page.locator('#scenario-studio-title')).toBeVisible();
+      await expect(predicates).toHaveCount(0);
+      await expect(validation).toHaveCount(0);
+      await expect(estimatePanel).toHaveCount(0);
+      expect(writes).toEqual([]);
+    });
+  });
+}
