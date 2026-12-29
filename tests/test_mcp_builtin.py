@@ -464,3 +464,36 @@ def test_mcp_tool_failures_keep_safe_refusals_and_task_errors(monkeypatch, caplo
         conn.execute("UPDATE mcp_tasks SET error = ?", ("synthetic older error",))
     listed = protocol.process({"jsonrpc": "2.0", "id": 2, "method": "tasks/list"})
     assert listed["result"]["tasks"][0]["error"] == safe_message
+
+
+def test_mcp_tool_metadata_is_explicit_and_audits_are_mutations():
+    names = {item["name"] for item in mcp.TOOL_DEFINITIONS}
+    assert names == set(mcp._TOOL_DEFINITIONS_BY_NAME)
+    assert all(set(item["annotations"]) == {
+        "readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"
+    } for item in mcp.TOOL_DEFINITIONS)
+    annotations = {item["name"]: item["annotations"] for item in mcp.TOOL_DEFINITIONS}
+    assert annotations["audit_game"]["readOnlyHint"] is False
+    assert annotations["explain_decision"]["readOnlyHint"] is False
+    assert annotations["get_current_bundle"]["readOnlyHint"] is True
+    assert annotations["verify_certification_candidate"]["readOnlyHint"] is True
+
+
+def test_mcp_invalid_params_and_urls_are_safe(monkeypatch):
+    protocol = MCPProtocol(initialized=True)
+    response = mcp._process_request(protocol, {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "get_game", "arguments": {}},
+    })
+    assert response["error"] == {"code": -32602, "message": "missing required argument: game_id"}
+    malformed = mcp._process_request(protocol, {
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "get_game", "arguments": []},
+    })
+    assert malformed["error"] == {"code": -32602, "message": "tools/call requires name and object arguments"}
+    assert "expanded" not in mcp._TOOL_DEFINITIONS_BY_NAME["resolve_configuration_bundle"]["inputSchema"]["properties"]
+
+    calls = []
+    monkeypatch.setattr(mcp, "_api", lambda method, path, payload=None, *, extra_headers=None: calls.append(path) or {})
+    mcp._call_tool("get_game", {"game_id": "room/id?unsafe value"})
+    assert calls == ["/api/v1/games/room%2Fid%3Funsafe%20value"]

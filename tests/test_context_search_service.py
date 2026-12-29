@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from job_executor_helpers import DeferredExecutor, InlineExecutor
+import pytest
 
 from baloot_platform.challenge.context_search_service import ContextSearchJobServiceV1
 from baloot_platform.storage.jobs import JobStore
@@ -79,6 +80,25 @@ def test_context_search_job_is_idempotent_and_persists_result(tmp_path):
     assert second["result"]["searchResultHash"] == "d" * 64
     assert catalogs.persisted == ["d" * 64]
     assert service.events(first["jobId"])[-1]["type"] == "completed"
+
+
+def test_context_search_rejects_idempotency_payload_mismatch(tmp_path):
+    service = ContextSearchJobServiceV1(
+        jobs=JobStore(tmp_path / "jobs.sqlite3"),
+        background_executor=InlineExecutor(),
+        search_engine=SearchEngine(),
+        catalogs=Catalogs(),
+        maximum_attempts=3,
+    )
+    service.submit(
+        parent_trace_reference=reference(), decision_id="DEC-1",
+        context_proof_hashes=["c" * 64], idempotency_key="same",
+    )
+    with pytest.raises(ValueError, match="different payload"):
+        service.submit(
+            parent_trace_reference=reference(), decision_id="DEC-2",
+            context_proof_hashes=["c" * 64], idempotency_key="same",
+        )
 
 
 def test_context_search_rejects_duplicate_proofs(tmp_path):

@@ -197,6 +197,8 @@ def test_render_batch_service_is_idempotent_and_content_addressed(
     assert second["jobId"] == first["jobId"]
     assert renderer.calls == ["decision"]
     assert renderer.playback_flags == [True]
+    with pytest.raises(ValueError, match="different payload"):
+        service.submit(request, idempotency_key="batch-1", playback_evidence=False)
     assert first["request"]["playbackEvidence"] is True
     assert first["request"]["items"][0]["source"]["code"] == "LAF-RENDERTEST01"
     assert [
