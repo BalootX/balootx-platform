@@ -245,10 +245,53 @@ def sample(rules, tmp_path_factory):
     )
 
 
+def test_public_pickup_holds_after_reverted_producer_change(tmp_path, monkeypatch):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+
+    def git(*args):
+        return render_kickoff.git(checkout, *args, timeout=10)
+
+    def commit(message):
+        git("add", "--", ".")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", message)
+        return git("rev-parse", "HEAD")
+
+    git("init", "--quiet", "--template=")
+    rule = checkout / "configs/rules/saudi_common_v1.yaml"
+    rule.parent.mkdir(parents=True)
+    rule.write_text("synthetic: original\n", encoding="utf-8")
+    design = checkout / "DESIGN.md"
+    design.write_text("Original design\n", encoding="utf-8")
+    source = commit("Pool source")
+    rule.write_text("synthetic: changed\n", encoding="utf-8")
+    commit("Change the producer input")
+    rule.write_text("synthetic: original\n", encoding="utf-8")
+    design.write_text("Updated design\n", encoding="utf-8")
+    main = commit("Restore input and update design")
+    assert git("diff", "--name-only", source, main) == "DESIGN.md"
+
+    def download(_repo, pool, _now):
+        pool.mkdir()
+        (pool / picker.SEAL).write_bytes(b"synthetic seal")
+        return {"headSha": source, "databaseId": 42, "createdAt": "2025-12-31T23:50:00Z"}
+
+    monkeypatch.setattr(picker, "download_pool", download)
+    monkeypatch.setattr(render_kickoff, "TRUSTED_ROOT", checkout)
+    monkeypatch.setattr(render_kickoff, "public_main_head", lambda _: main)
+    monkeypatch.setattr(render_kickoff, "verify_public_authority", lambda *_, **__: None)
+    output = tmp_path / "handoff"
+    with pytest.raises(picker.PlanError, match="PUBLIC_POOL_NOT_CURRENT_MAIN") as error:
+        picker.fetch_public_pool(output)
+    assert error.value.details["public_source_history"] == "PRODUCING_PATH_CHANGED"
+    assert not output.exists()
+
+
 @pytest.mark.parametrize(("override", "change", "error"), [
     ({}, None, None),
     ({"head_branch": "topic"}, None, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
-    ({"head_sha": "b" * 40}, None, "PUBLIC_POOL_NOT_CURRENT_MAIN"),
+    ({"head_sha": "topic"}, None, "PUBLIC_POOL_DISPATCH_SOURCE_INVALID"),
+    ({"head_sha": "b" * 40}, "diverged", "PUBLIC_POOL_NOT_CURRENT_MAIN"),
     ({"triggering_actor": None}, None, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
     ({"triggering_actor": {"id": 17, "type": "User"}}, None, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
     ({"triggering_actor": {"id": 18, "type": "Bot"}}, None, "PUBLIC_POOL_DISPATCH_ACTOR_INVALID"),
@@ -262,6 +305,7 @@ def sample(rules, tmp_path_factory):
     ({}, "missing-actor-config", "PUBLIC_POOL_DISPATCH_ACTOR_UNCONFIGURED"),
     ({}, "missing-attempt-on-readback", "PUBLIC_POOL_DISPATCH_ATTEMPT_INVALID"),
     ({}, "new-attempt", "PUBLIC_POOL_DISPATCH_CHANGED"),
+    ({}, "changed-head-on-readback", "PUBLIC_POOL_DISPATCH_CHANGED"),
     ({}, "main-moved", "PUBLIC_POOL_NOT_CURRENT_MAIN"),
 ])
 def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override, change, error):
@@ -271,7 +315,11 @@ def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override,
     policy = {**render_kickoff.load_policy(), "nightlyDispatchActorId": 17}
     if change == "missing-actor-config":
         del policy["nightlyDispatchActorId"]
-    after_download = change in {"missing-attempt-on-readback", "new-attempt", "main-moved"}
+    after_download = change in {
+        "missing-attempt-on-readback", "new-attempt", "changed-head-on-readback",
+        "main-moved", "diverged",
+    }
+    observed_main = "c" * 40 if change == "main-moved" else main
     run = {
         "id": 42,
         "run_attempt": 1,
@@ -298,6 +346,8 @@ def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override,
                     del snapshot["run_attempt"]
                 elif change == "new-attempt":
                     snapshot["run_attempt"] += 1
+                elif change == "changed-head-on-readback":
+                    snapshot["head_sha"] = "d" * 40
             return json.dumps(snapshot).encode()
         assert error is None or after_download
         assert args[:8] == (
@@ -313,10 +363,7 @@ def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override,
     )
     monkeypatch.setattr(picker, "gh", gh)
     monkeypatch.setattr(render_kickoff, "load_policy", lambda: policy)
-    monkeypatch.setattr(
-        render_kickoff, "public_main_head",
-        lambda _: "c" * 40 if change == "main-moved" and len(calls) == 3 else main,
-    )
+    monkeypatch.setattr(render_kickoff, "public_main_head", lambda _: observed_main)
     monkeypatch.setattr(render_kickoff, "git", lambda *_args, **_kwargs: tree)
     if error:
         with pytest.raises(picker.PlanError, match=error):
@@ -329,10 +376,9 @@ def test_public_pickup_checks_dispatch_metadata(tmp_path, monkeypatch, override,
         assert picker.main() == 0
         assert (output / "pool" / picker.SEAL).is_file()
         source = json.loads((output / picker.PUBLIC_SOURCE).read_bytes())
-        assert source["runId"] == 42 and source["mainHead"] == main and source["mainTree"] == tree
-    assert [call[0] for call in calls] == (
-        ["api", "run", "api"] if error is None or after_download else ["api"]
-    )
+        assert source["runId"] == 42 and source["mainHead"] == observed_main and source["mainTree"] == tree
+    expected = ["api", "run", "api"] if error is None or after_download else ["api"]
+    assert [call[0] for call in calls] == expected
 
 
 @pytest.mark.parametrize("args", [
@@ -1609,6 +1655,192 @@ def test_pick_uses_the_recorded_public_source_offline(tmp_path, monkeypatch, nig
         reason = "MISMATCH" if case == "tree-mismatch" else "STALE"
         assert (status, message) == (1, f"NIGHTLY_PICK_HELD PUBLIC_POOL_SOURCE_{reason}")
         assert not nightly_pick.handoff.exists()
+
+
+@pytest.mark.parametrize(("change", "dispatch", "tamper"), [
+    ("DESIGN.md", False, None),
+    ("src/baloot_platform/service/foundry_dashboard/e2e/foundry_ortools_operator.spec.ts", True, None),
+    ("DESIGN.md", False, "sourceTree"),
+    ("DESIGN.md", False, "sourceCommit"),
+    ("DESIGN.md", False, "mainTree"),
+])
+def test_public_pool_crosses_a_nonproducing_merge_and_is_picked_offline(
+    tmp_path, monkeypatch, nightly_pick, change, dispatch, tamper,
+):
+    checkout = tmp_path / "checkout"
+    scripts = checkout / "scripts"
+    scripts.mkdir(parents=True)
+    for path in (Path(picker.__file__), Path(render_kickoff.__file__),
+                 render_kickoff.POLICY, render_kickoff.POLICY_SCHEMA):
+        shutil.copyfile(path, scripts / path.name)
+    monkeypatch.setattr(picker, "__file__", str(scripts / "pick_nightly_candidates.py"))
+    monkeypatch.setattr(render_kickoff, "TRUSTED_ROOT", checkout)
+    monkeypatch.setattr(render_kickoff, "POLICY", scripts / "render-kickoff.json")
+    monkeypatch.setattr(render_kickoff, "POLICY_SCHEMA", scripts / "render-kickoff.schema.json")
+
+    def git(*args):
+        return render_kickoff.git(checkout, *args, timeout=10)
+
+    def commit(message):
+        git("add", "--", ".")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", message)
+        return git("rev-parse", "HEAD", "HEAD^{tree}").splitlines()
+
+    git("init", "--quiet", "--template=", "--initial-branch=main")
+    target = checkout / change
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("Original synthetic fixture\n", encoding="utf-8")
+    source, source_tree = commit("Pool source")
+    target.write_text("Revised synthetic fixture\n", encoding="utf-8")
+    main, main_tree = commit("Update nonproducing source")
+    assert main != source and main_tree != source_tree
+    monkeypatch.setattr(render_kickoff, "public_main_head", lambda _: main)
+
+    index_path = nightly_pick.artifact / picker.INDEX
+    seal = nightly_pick.artifact / picker.SEAL
+    old_digest = sha256(index_path.read_bytes()).hexdigest()
+    index = json.loads(index_path.read_bytes())
+    index.update(sourceCommit=source, sourceTree=source_tree)
+    new_digest = nightly.write_json(index_path, index)["sha256"]
+    seal.write_text(
+        seal.read_text(encoding="ascii").replace(
+            f"{old_digest}  {picker.INDEX}", f"{new_digest}  {picker.INDEX}",
+        ),
+        encoding="ascii",
+    )
+    run_id = nightly_pick.run["databaseId"]
+    created = "2025-12-31T23:50:00Z"
+    repo = f"{picker.PUBLIC_HOST}/{picker.PUBLIC_REPO}"
+
+    def gh(*args, **kwargs):
+        if args[0] == "api":
+            assert dispatch
+            assert args == (
+                "api", "--hostname", picker.PUBLIC_HOST,
+                f"repos/{picker.PUBLIC_REPO}/actions/runs/{run_id}",
+            )
+            return json.dumps({
+                "id": run_id, "run_attempt": 1, "event": "workflow_dispatch",
+                "path": f".github/workflows/{picker.WORKFLOW}", "head_branch": "main",
+                "head_sha": source, "status": "completed", "conclusion": "success",
+                "triggering_actor": {
+                    "id": render_kickoff.load_policy()["nightlyDispatchActorId"], "type": "Bot",
+                },
+                "created_at": created,
+            }).encode()
+        if args[:2] == ("run", "list"):
+            assert not dispatch
+            assert args[2:10] == (
+                "--repo", repo, "--workflow", picker.WORKFLOW, "--branch", "main", "--event", "schedule",
+            )
+            return json.dumps([{"databaseId": run_id, "headSha": source, "createdAt": created}]).encode()
+        assert args[:8] == ("run", "download", str(run_id), "--repo", repo, "--name", picker.ARTIFACT, "--dir")
+        shutil.copytree(nightly_pick.artifact, Path(args[8]))
+
+    monkeypatch.setattr(picker, "gh", gh)
+    handoff = tmp_path / "public-handoff"
+    picker.fetch_public_pool(handoff, dispatch_run_id=run_id if dispatch else None)
+    record_path = handoff / picker.PUBLIC_SOURCE
+    record = json.loads(record_path.read_bytes())
+    assert (record["schemaVersion"], record["runId"], record["poolSealSha256"]) == (
+        2, run_id, sha256(seal.read_bytes()).hexdigest(),
+    )
+    assert (record["sourceCommit"], record["sourceTree"]) == (source, source_tree)
+    assert (record["mainHead"], record["mainTree"]) == (main, main_tree)
+    if tamper:
+        record[tamper] = "invalid" if tamper == "mainTree" else "f" * 40
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+
+    def unexpected_network(*args, **kwargs):
+        pytest.fail("Offline pickup must not contact Git or GitHub")
+
+    monkeypatch.setattr(render_kickoff, "git", unexpected_network)
+    monkeypatch.setattr(render_kickoff, "public_main_head", unexpected_network)
+    monkeypatch.setattr(picker, "gh", unexpected_network)
+    status, message = nightly_pick.pick(verify_source=True, public_bundle=handoff)
+    if tamper:
+        reason = "RECORD_INVALID" if tamper == "mainTree" else "MISMATCH"
+        assert (status, message) == (1, f"NIGHTLY_PICK_HELD PUBLIC_POOL_SOURCE_{reason}")
+        assert not nightly_pick.handoff.exists()
+    else:
+        assert (status, message) == (0, "NIGHTLY_PICK_READY")
+        assert json.loads(nightly_pick.handoff.read_bytes())["status"] == "NEVER_POST"
+
+
+@pytest.mark.parametrize(("case", "diagnostic"), [
+    ("new-excluded-file", "PRODUCING_PATH_CHANGED"),
+    ("checkout-attributes", "PRODUCING_PATH_CHANGED"),
+    ("rename", "PRODUCING_PATH_CHANGED"),
+    ("missing", "UNAVAILABLE"),
+    ("shallow", "UNAVAILABLE"),
+    ("merge", "NONLINEAR_OR_NOT_ANCESTOR"),
+    ("non-ancestor", "NONLINEAR_OR_NOT_ANCESTOR"),
+])
+def test_public_pickup_holds_on_unsafe_or_unavailable_history(
+    tmp_path, monkeypatch, capsys, case, diagnostic,
+):
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+
+    def git(*args):
+        return render_kickoff.git(checkout, *args, timeout=10)
+
+    def commit(message):
+        git("add", "--", ".")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", message)
+        return git("rev-parse", "HEAD")
+
+    git("init", "--quiet", "--template=", "--initial-branch=main")
+    design = checkout / "DESIGN.md"
+    design.write_text("Original design", encoding="utf-8")
+    source = commit("Pool source")
+    if case in {"merge", "non-ancestor"}:
+        git("switch", "-qc", "side")
+        (checkout / "side.txt").touch()
+        side = commit("Side change")
+        git("switch", "-q", "main")
+    design.write_text("Revised design", encoding="utf-8")
+    if case == "new-excluded-file":
+        test_dir = checkout / "tests"
+        test_dir.mkdir()
+        (test_dir / "test_new.py").touch()
+    elif case == "checkout-attributes":
+        foundry = checkout / "src/baloot_platform/service/foundry_dashboard"
+        foundry.mkdir(parents=True)
+        (foundry / ".gitattributes").write_text("*.txt text eol=crlf\n", encoding="utf-8")
+    elif case == "rename":
+        path = checkout / "docs/ENGINE_GUIDE_AR.md"
+        path.parent.mkdir()
+        design.rename(path)
+    main = commit("Update design")
+    if case == "merge":
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "merge", "--no-ff", "--quiet", "side")
+        main = git("rev-parse", "HEAD")
+    elif case == "non-ancestor":
+        source = side
+    elif case == "missing":
+        source = "a" * 40
+    elif case == "shallow":
+        clone = tmp_path / "shallow"
+        git("clone", "--quiet", "--depth=1", checkout.as_uri(), str(clone))
+        checkout = clone
+
+    def download(_repo, pool, _now):
+        pool.mkdir()
+        (pool / picker.SEAL).write_bytes(b"synthetic seal")
+        return {"headSha": source, "databaseId": 42, "createdAt": "2025-12-31T23:50:00Z"}
+
+    monkeypatch.setattr(picker, "download_pool", download)
+    monkeypatch.setattr(render_kickoff, "TRUSTED_ROOT", checkout)
+    monkeypatch.setattr(render_kickoff, "public_main_head", lambda _: main)
+    monkeypatch.setattr(render_kickoff, "verify_public_authority", lambda *_, **__: None)
+    output = tmp_path / "handoff"
+    monkeypatch.setattr(sys, "argv", ["pick", "--fetch-public-pool", str(output)])
+    assert picker.main() == 1
+    assert not output.exists()
+    streams = capsys.readouterr()
+    assert streams.out.strip() == "PUBLIC_POOL_HELD PUBLIC_POOL_NOT_CURRENT_MAIN"
+    assert streams.err.strip() == f"PUBLIC_POOL_SOURCE_HISTORY {diagnostic}"
 
 
 def test_public_pickup_rejects_a_different_repository(tmp_path, monkeypatch, capsys):
