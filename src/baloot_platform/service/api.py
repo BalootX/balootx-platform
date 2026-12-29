@@ -4,6 +4,7 @@ import asyncio
 import copy
 import html
 import hashlib
+import inspect
 import math
 import hmac
 import json
@@ -785,8 +786,7 @@ def _heavy_compute_slot(request: Request):
 
 
 def _admit_heavy_compute(endpoint):
-    @wraps(endpoint)
-    def guarded(*args, **kwargs):
+    def find_request(args, kwargs):
         request = kwargs.get("request") or kwargs.get("http_request")
         if request is None:
             request = next(
@@ -795,8 +795,23 @@ def _admit_heavy_compute(endpoint):
             )
         if request is None:
             raise RuntimeError("heavy compute endpoint is missing its Request")
-        with _heavy_compute_slot(request):
-            return endpoint(*args, **kwargs)
+        return request
+
+    if inspect.iscoroutinefunction(endpoint):
+
+        @wraps(endpoint)
+        async def guarded(*args, **kwargs):
+            request = find_request(args, kwargs)
+            with _heavy_compute_slot(request):
+                return await endpoint(*args, **kwargs)
+
+    else:
+
+        @wraps(endpoint)
+        def guarded(*args, **kwargs):
+            request = find_request(args, kwargs)
+            with _heavy_compute_slot(request):
+                return endpoint(*args, **kwargs)
 
     return guarded
 
@@ -9692,7 +9707,7 @@ def render_selected_research_run(
 )
 async def stream_research_run_events(run_code: str, request: Request):
     _require_trusted(request)
-    if RESEARCH.get_run(run_code) is None:
+    if await asyncio.to_thread(RESEARCH.get_run, run_code) is None:
         raise HTTPException(404, "research run not found")
     try:
         initial_cursor = max(0, int(request.headers.get("last-event-id", "0")))
@@ -9710,7 +9725,9 @@ async def stream_research_run_events(run_code: str, request: Request):
         while True:
             if await request.is_disconnected():
                 return
-            events = _operator_research_run_v1({"events": RESEARCH.events(run_code)})["events"]
+            events = _operator_research_run_v1(
+                {"events": await asyncio.to_thread(RESEARCH.events, run_code)}
+            )["events"]
             current_legacy: set[str] = set()
             for event in events:
                 sequence = event.get("sequence")
@@ -9739,7 +9756,7 @@ async def stream_research_run_events(run_code: str, request: Request):
                 )
             previous_legacy = current_legacy
             initialize_legacy = False
-            item = RESEARCH.get_run(run_code)
+            item = await asyncio.to_thread(RESEARCH.get_run, run_code)
             if item is None or item["status"] in {"completed", "failed", "cancelled"}:
                 break
             now = time.monotonic()
@@ -9827,7 +9844,7 @@ def get_comparison_campaign(campaign_code: str, request: Request):
 @app.get("/api/v2/comparison-campaigns/{campaign_code}/events")
 async def stream_comparison_campaign_events(campaign_code: str, request: Request):
     _require_trusted(request)
-    if RESEARCH.get_comparison_campaign(campaign_code) is None:
+    if await asyncio.to_thread(RESEARCH.get_comparison_campaign, campaign_code) is None:
         raise HTTPException(404, "comparison campaign not found")
 
     poll_seconds, heartbeat_seconds, max_seconds = _stream_limits()
@@ -9839,7 +9856,9 @@ async def stream_comparison_campaign_events(campaign_code: str, request: Request
         while True:
             if await request.is_disconnected():
                 return
-            events = RESEARCH.comparison_campaign_events(campaign_code)
+            events = await asyncio.to_thread(
+                RESEARCH.comparison_campaign_events, campaign_code
+            )
             for index, event in enumerate(events[seen:], start=seen):
                 yield (
                     f"id: {index + 1}\n"
@@ -9847,7 +9866,9 @@ async def stream_comparison_campaign_events(campaign_code: str, request: Request
                     f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n"
                 )
             seen = len(events)
-            item = RESEARCH.get_comparison_campaign(campaign_code)
+            item = await asyncio.to_thread(
+                RESEARCH.get_comparison_campaign, campaign_code
+            )
             if item is None or item["status"] in {"completed", "failed", "cancelled"}:
                 break
             now = time.monotonic()
@@ -10692,7 +10713,7 @@ def cancel_foundry_render_batch(job_id: str, request: Request):
 @app.get("/api/v2/render-batches/{job_id}/events")
 async def stream_foundry_render_batch_events(job_id: str, request: Request):
     _require_trusted(request)
-    if RENDER_BATCHES.get(job_id) is None:
+    if await asyncio.to_thread(RENDER_BATCHES.get, job_id) is None:
         raise HTTPException(404, "render batch job not found")
 
     poll_seconds, heartbeat_seconds, max_seconds = _stream_limits()
@@ -10704,7 +10725,7 @@ async def stream_foundry_render_batch_events(job_id: str, request: Request):
         while True:
             if await request.is_disconnected():
                 return
-            events = RENDER_BATCHES.events(job_id) or []
+            events = await asyncio.to_thread(RENDER_BATCHES.events, job_id) or []
             for index, event in enumerate(events[seen:], start=seen):
                 yield (
                     f"id: {index + 1}\n"
@@ -10712,7 +10733,7 @@ async def stream_foundry_render_batch_events(job_id: str, request: Request):
                     f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n"
                 )
             seen = len(events)
-            item = RENDER_BATCHES.get(job_id)
+            item = await asyncio.to_thread(RENDER_BATCHES.get, job_id)
             if item is None or item["status"] in {"completed", "failed", "cancelled"}:
                 break
             now = time.monotonic()
