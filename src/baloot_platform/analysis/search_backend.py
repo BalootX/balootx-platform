@@ -192,7 +192,13 @@ class NativeExactSearchBackendV3:
                 if card is not None:
                     engine.play_card(child, card, ekka=False, emit_events=False)
                 fallback.append(
-                    heuristic_rollout_result(child, engine, team, int(seed))
+                    heuristic_rollout_result(
+                        child,
+                        engine,
+                        team,
+                        int(seed),
+                        state_isolated=True,
+                    )
                 )
             return tuple(fallback)
 

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from .cards import Card
 from .engine import BalootEngine
-from .models import RoundState
+from .models import PlayedCard, RoundState
 from .shuffle import SplitMix64
 
 
@@ -31,33 +31,30 @@ class HeuristicBot:
         if not legal:
             raise ValueError("no legal move")
         assert state.contract is not None
-        if state.current_trick and state.current_trick.plays:
+        if state.current_trick and len(state.current_trick.plays) == 3:
             winners: list[Card] = []
+            acting_seat = state.current_player
+            trick = state.current_trick
+            assert acting_seat is not None
             for card in legal:
-                token = None
-                completed_before = len(state.completed_tricks)
-                acting_seat = state.current_player
-                try:
-                    token = self.engine.apply(
-                        state,
+                # At the fourth position the winner depends only on the four
+                # visible plays. Avoid a full apply/undo transaction for every
+                # candidate. The transaction remains authoritative for the
+                # actual selected card below.
+                trick.plays.append(
+                    PlayedCard(
+                        acting_seat,
                         card,
-                        ekka=False,
-                        verify_identity=False,
-                        validate=False,
-                        emit_events=False,
+                        trick.index,
+                        len(trick.plays),
+                        legal,
                     )
-                except Exception:
-                    continue
+                )
                 try:
-                    if (
-                        len(state.completed_tricks)
-                        > completed_before
-                        and state.completed_tricks[-1].winner
-                        == acting_seat
-                    ):
+                    if self.engine._trick_winner(trick, state) == acting_seat:
                         winners.append(card)
                 finally:
-                    self.engine.undo(state, token)
+                    trick.plays.pop()
             if winners:
                 return min(
                     winners,

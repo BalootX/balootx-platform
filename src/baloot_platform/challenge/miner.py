@@ -933,9 +933,8 @@ class ProgressiveChallengeMiner:
         stats: Counter[str] = Counter()
         stability_rejections: list[dict[str, Any]] = []
 
-        def scenario_request(seed: int) -> ScenarioRequest:
-            return ScenarioRequest.governed(
-                seed=seed,
+        scenario_template = ScenarioRequest.governed(
+            seed=0,
                 contract=contract,
                 require_project=request.require_project,
                 pause_trick_min=request.pause_trick_min,
@@ -954,6 +953,13 @@ class ProgressiveChallengeMiner:
                 target_debate_score=65,
                 agent_profiles=request.player_profiles,
             )
+
+        def scenario_request(seed: int) -> ScenarioRequest:
+            # ScenarioRequest.governed validates and parses YAML defaults. Do
+            # that once per mining batch, then vary only the deterministic seed.
+            # Reusing the immutable template removes repeated config parsing
+            # from the per-seed hot path without changing any request values.
+            return replace(scenario_template, seed=seed)
 
         maximum_workers_limit = min(
             int(limits.get("maximum_workers", 16)),
