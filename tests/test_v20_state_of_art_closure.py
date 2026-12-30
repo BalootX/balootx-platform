@@ -1058,6 +1058,75 @@ def test_oidc_transport_error_returns_safe_reply_and_fresh_callback_recovers(oid
     assert before_retry[-1] == {"parse": "token", "verify": "jwks", "literal": "discovery", "construction": "jwks", "construction_error": "jwks"}.get(failure, failure)
 
 
+@pytest.mark.parametrize(("failure", "status", "event", "error_type"), [
+    ("status", 502, "oidc.exchange_failed", "HTTPStatusError"),
+    ("transport", 502, "oidc.exchange_failed", "ReadTimeout"),
+    ("signing", 400, "oidc.signing_keys_failed", "OidcSigningKeyError"),
+    ("claims", 400, None, None),
+])
+def test_oidc_restart_reply_keeps_state_consumed(caplog, capture_service_events, failure, status, event, error_type):
+    import logging
+
+    from fastapi import HTTPException, Request
+
+    from baloot_platform.observability import EVENT_LOGGER
+    from baloot_platform.security.oidc import OidcSigningKeyError
+    from baloot_platform.service.routes.security import _verify_oidc_callback
+
+    provider = OidcProviderConfig(
+        "demo", "https://issuer.example", "https://issuer.example/auth", "https://issuer.example/token",
+        "fixture-client", "https://app.example/callback", allowed_algorithms=("EdDSA",),
+    )
+    marker = "fixture-provider-only-detail"
+    store = PkceTransactionStore()
+    first = store.create("demo")
+    fresh = store.create("demo")
+    requests = []
+
+    def exchange(request):
+        code = parse_qs(request.read().decode())["code"][0]
+        requests.append(code)
+        if code == "first":
+            if failure == "status":
+                return _oidc_json({"detail": marker}, status=503)
+            if failure == "transport":
+                raise httpx.ReadTimeout(marker, request=request)
+        return _oidc_json({"id_token": code})
+
+    def verify(token, config, nonce):
+        if token == "first":
+            if failure == "signing":
+                raise OidcSigningKeyError(marker)
+            raise ValueError(marker)
+        return {"sub": "fixture", "nonce": nonce, "iss": config.issuer, "aud": config.client_id}
+
+    request = Request({"type": "http", "state": {"request_id": "fixture-request"}})
+    with httpx.MockTransport(exchange) as http:
+        service = OidcCallbackService({"demo": provider}, store, http_client=http, claims_verifier=verify)
+
+        def callback(state, code):
+            return _verify_oidc_callback(
+                lambda: service.complete(provider_id="demo", state=state, code=code), request, restart_reply=True,
+            )
+
+        with capture_service_events(), caplog.at_level(logging.INFO, logger=EVENT_LOGGER.name):
+            with pytest.raises(HTTPException) as reply:
+                callback(first.state, "first")
+        records = [record for record in caplog.records if record.name == EVENT_LOGGER.name]
+        expected = [] if event is None else [{"event": event, "request_id": "fixture-request", "error_type": error_type}]
+        assert [json.loads(record.getMessage()) for record in records] == expected
+        assert all(record.exc_info is None and record.stack_info is None for record in records)
+        assert reply.value.status_code == status and marker not in reply.value.detail
+        if status == 502:
+            assert reply.value.detail == "Sign-in is temporarily unavailable. Start a new sign-in and try again."
+        else:
+            assert reply.value.detail == "Unable to verify sign-in. Start a new sign-in and try again."
+        with pytest.raises(HTTPException) as replay:
+            callback(first.state, "first")
+        assert replay.value.status_code == 400 and requests == ["first"]
+        assert callback(fresh.state, "fresh")["externalSubject"] == "fixture"
+
+
 def test_v20_passkey_state_is_durable_and_replay_safe(tmp_path: Path):
     state = SQLiteSecurityStateStore(tmp_path / "security.sqlite3")
     passkeys = PasskeyChallengeService(rp_id="localhost", origin="https://localhost", backend=state)
