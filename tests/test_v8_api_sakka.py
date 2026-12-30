@@ -751,6 +751,9 @@ def test_http_operator_route_scopes(monkeypatch, role, operator_scope):
 ])
 def test_research_event_route_checks_scope_before_streaming(monkeypatch, role, operator_scope, expected):
     from baloot_platform.service import api
+    from baloot_platform.security import Scope
+
+    monkeypatch.setenv("BALOOT_ALLOW_TRUSTED_CONTEXT", "true")
 
     class CompletedRun:
         def get_run(self, run_code):
@@ -774,7 +777,8 @@ def test_research_event_route_checks_scope_before_streaming(monkeypatch, role, o
         token = account["session"]["token"]
     elif operator_scope is not None:
         token = api.ACCESS_TOKENS.issue(
-            subject_id="fixture-operator", role=role, scopes=[operator_scope],
+            subject_id="fixture-operator", role=role,
+            scopes=[operator_scope, Scope.HIDDEN_READ],
         )
     else:
         token = None
