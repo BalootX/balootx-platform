@@ -388,12 +388,18 @@ test('keeps pre-handshake input closed and blocks the margin and deadline ticks'
   await arm(page, frame);
   await setClock(frame, deadline - margin - 1);
   await click(frame);
-  expect(await events(frame)).toEqual(['window:click', 'post', 'window:submit']);
+  expect(await events(frame)).toEqual([
+    'window:pointerdown', 'window:mousedown', 'window:pointerup', 'window:mouseup',
+    'window:click', 'post', 'window:submit',
+  ]);
   for (const time of [deadline - margin, deadline - 1, deadline, deadline + 1]) {
     await setClock(frame, time);
     await click(frame);
   }
-  expect(await events(frame)).toEqual(['window:click', 'post', 'window:submit']);
+  expect(await events(frame)).toEqual([
+    'window:pointerdown', 'window:mousedown', 'window:pointerup', 'window:mouseup',
+    'window:click', 'post', 'window:submit',
+  ]);
   expect((await observations(frame)).filter(event => event.type === 'click' && event.state === 'NEAR_CUTOFF'))
     .toMatchObject([
       {remaining_ms: margin + 1, blocked: false},
@@ -724,7 +730,10 @@ test('rejects another Post control in the same document', async ({page}) => {
   await other.evaluate((node: HTMLButtonElement) => node.click());
   expect(await events(frame)).toEqual([]);
   await click(frame);
-  expect(await events(frame)).toEqual(['window:click', 'post', 'window:submit']);
+  expect(await events(frame)).toEqual([
+    'window:pointerdown', 'window:mousedown', 'window:pointerup', 'window:mouseup',
+    'window:click', 'post', 'window:submit',
+  ]);
 });
 
 for (const method of ['requestSubmit', 'submit'] as const) {
@@ -813,7 +822,10 @@ test('refuses at the margin and holds the day for a real synchronous listener ov
   await testInfo.attach('publishing-cutoff-overrun', {body: receipt, contentType: 'application/json'});
   console.log(`Publishing cutoff overrun ${receipt}`);
   // The guard re-checks at submit, even though the earlier click already passed its listener.
-  expect(await events(frame)).toEqual(['window:click', 'post']);
+  expect(await events(frame)).toEqual([
+    'window:pointerdown', 'window:mousedown', 'window:pointerup', 'window:mouseup',
+    'window:click', 'post',
+  ]);
   expect(submissions).toEqual(['POST']);
   expect(await host.readCutoffOutcome(postButton(frame), current, {
     acknowledged: true, completion_utc_ms: null, observed_utc_ms: deadline - margin - 100,
