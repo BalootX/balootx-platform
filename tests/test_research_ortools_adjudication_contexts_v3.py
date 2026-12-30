@@ -4,6 +4,7 @@ from dataclasses import dataclass, replace
 
 from ortools.sat.python import cp_model
 import pytest
+from research_cp_sat_helpers import _solve
 
 from baloot_platform.adjudication.research import AuthoredAdjudicationEventV1
 from baloot_platform.core.enums import Seat
@@ -37,13 +38,6 @@ def _predicate(kind: str, arguments: dict, predicate_id: str) -> ScenarioPredica
             "arguments": arguments,
         }
     )
-
-
-def _solve(model: cp_model.CpModel) -> cp_model.CpSolver:
-    solver = cp_model.CpSolver()
-    solver.parameters.num_search_workers = 1
-    assert solver.solve(model) == cp_model.OPTIMAL
-    return solver
 
 
 def test_purchase_attempt_uses_selected_current_actor_and_live_token_table(rules):

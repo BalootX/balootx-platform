@@ -178,17 +178,34 @@ def test_public_guide_shell_contains_no_embedded_arabic_product_copy(root):
 
 
 def test_public_guide_api_page_and_markdown_share_one_document(root):
-    guide = build_engine_guide(
-        build_bundle(root, bundle_path=ACTIVE_GUIDE_BUNDLE)
+    api_bundle_guide = build_engine_guide(api.ACTIVE_BUNDLE, root=root)
+    active_guide = build_engine_guide(
+        build_bundle(root, bundle_path=ACTIVE_GUIDE_BUNDLE),
+        root=root,
     )
+    markdown_doc = (root / "docs/ENGINE_GUIDE_AR.md").read_text(encoding="utf-8")
+
+    # API runtime bundle and published research guide bundle are distinct sources.
+    assert api_bundle_guide["audit"]["bundleHash"] == api.ACTIVE_BUNDLE.sha256
+    assert api_bundle_guide["guideHash"] != active_guide["guideHash"]
+    assert markdown_doc == render_markdown(active_guide)
+    assert active_guide["guideHash"] in markdown_doc
+    assert render_markdown(api_bundle_guide) != markdown_doc
 
     with TestClient(api.app) as client:
         response = client.get("/api/v1/engine-guide")
         assert response.status_code == 200
-        assert response.json() == api.ENGINE_GUIDE
+        assert response.json() == api_bundle_guide
         page = client.get("/guide")
         assert page.status_code == 200
-        assert api.ENGINE_GUIDE["pageTitle"] in page.text
-        assert api.ENGINE_GUIDE["guideHash"] in page.text
+        assert api_bundle_guide["pageTitle"] in page.text
+        assert api_bundle_guide["guideHash"] in page.text
         assert "{{engine_guide_json}}" not in page.text
         assert "{{guide_asset_version}}" not in page.text
+        embedded = re.search(
+            r'<script id="engine-guide" type="application/json">(.*?)</script>',
+            page.text,
+            re.DOTALL,
+        )
+        assert embedded is not None
+        assert json.loads(embedded.group(1)) == api_bundle_guide

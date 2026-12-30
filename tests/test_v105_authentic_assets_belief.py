@@ -11,7 +11,7 @@ from baloot_platform.analysis.team_public_search_v10 import analyze_team_public_
 from baloot_platform.config import build_bundle
 from baloot_platform.core.engine import BalootEngine
 from baloot_platform.core.episode_io import load_episode_spec
-from baloot_platform.shared import verify_shared_environment
+from baloot_platform.shared import public_shared_environment, verify_shared_environment
 from baloot_platform.video.card_assets import RasterCardArt, create_card_art
 from baloot_platform.video.cards import PremiumCardArt
 from baloot_platform.video.remotion_renderer import RemotionProfessionalRenderer
@@ -121,9 +121,16 @@ def test_shared_environment_freezes_visual_contract(root: Path, tmp_path: Path):
     assert visual["cardAssets"]["pack_id"] == "goodall_modern_baloot_32"
     assert visual["cardAssets"]["freeze_in_shared_environment"] is True
     assert visual["pacingProfile"] in {"premium_motion_baloot_v19"}
-    public = service.board_public(board.board_id) if hasattr(service, "board_public") else None
-    if public is not None:
-        assert public["sharedEnvironment"]["visualContractHash"] == environment["visualContractHash"]
+    verified = service.verify_board(board.board_id)
+    assert verified["valid"], verified
+    assert verified["sharedEnvironment"]["visualContractHash"] == environment["visualContractHash"]
+    public = public_shared_environment(environment)
+    assert public["visualContractHash"] == environment["visualContractHash"]
+    assert public["visualContract"] == visual
+    assert public["redaction"]["playerSafe"] is True
+    from baloot_platform.service.routes.shared import _board_payload
+    board_public = _board_payload(service, board, owner=False)
+    assert board_public["sharedEnvironment"]["visualContractHash"] == environment["visualContractHash"]
 
 
 def test_sequential_belief_filters_on_public_card(root: Path):

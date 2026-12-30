@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from ortools.sat.python import cp_model
+from research_cp_sat_helpers import _solve
 
 from baloot_platform.core.dealing import DealLayoutV1
 from baloot_platform.core.enums import Seat
@@ -63,13 +64,6 @@ def _context(rules, *, bind_remaining: bool = True):
         remaining,
         "identity-deal",
     )
-
-
-def _solve(model: cp_model.CpModel) -> cp_model.CpSolver:
-    solver = cp_model.CpSolver()
-    solver.parameters.num_search_workers = 1
-    assert solver.solve(model) == cp_model.OPTIMAL
-    return solver
 
 
 TRUE_DEAL_PREDICATES = (

@@ -209,6 +209,7 @@ def test_v19_migration_and_protocol_contracts(root: Path) -> None:
     } <= names
 
 
+@pytest.mark.real_clock
 def test_v19_plugin_host_enforces_timeout(tmp_path: Path) -> None:
     import sys
     from baloot_platform.plugins.host import PluginHostPolicy, SubprocessPluginHost
@@ -220,12 +221,12 @@ def test_v19_plugin_host_enforces_timeout(tmp_path: Path) -> None:
         " req=json.loads(line);print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{}}),flush=True)\n",
         encoding="utf-8",
     )
-    host = SubprocessPluginHost([sys.executable, str(worker)], policy=PluginHostPolicy(
+    with SubprocessPluginHost([sys.executable, str(worker)], policy=PluginHostPolicy(
         timeout_seconds=0.1, maximum_response_bytes=1048576,
         maximum_memory_mb=128, maximum_cpu_seconds=2,
         allow_network=False, allow_filesystem=False,
         maximum_stderr_bytes=65536,
-    ))
-    with pytest.raises(TimeoutError):
-        host.call("choose")
-    host.close()
+    )) as host:
+        with pytest.raises(TimeoutError, match="timed out"):
+            host.call("choose")
+    assert host.process.poll() is not None

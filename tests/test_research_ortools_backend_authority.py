@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from research_cp_sat_helpers import _policy_templates
 from baloot_platform.core.rules import RuleBook
 from baloot_platform.research.ortools_exact_state import _effective_prefix_hash
 from baloot_platform.research.recipe_v4 import _validate_selected_action
@@ -1642,23 +1643,6 @@ def _tactic_recipe(tactic: str, *, decision_kind: str, utility: str) -> dict:
     }
     recipe["proof"]["utility"] = utility
     return recipe
-
-
-def _policy_templates() -> dict:
-    result = {}
-    for seed, seat in enumerate(("north", "west", "south", "east"), start=1):
-        core = {
-            "schemaVersion": 1,
-            "seat": seat,
-            "policyId": "fixed_action_map_v1",
-            "version": "1.0.0",
-            "seed": seed,
-            "choices": [],
-            "materialization": "seeded_legal_action_order_v1",
-        }
-        result[seat] = {key: value for key, value in core.items() if key != "seat"}
-        result[seat]["profileHash"] = canonical_sha256(core)
-    return result
 
 
 def _quality_policy(mode="budgeted", budget="late_game_exact_v1"):

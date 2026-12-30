@@ -2,23 +2,12 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from job_executor_helpers import DeferredExecutor, InlineExecutor
+
 from baloot_platform.challenge.sakka_generation_service import (
     NaturalSakkaGenerationJobServiceV1,
 )
 from baloot_platform.storage.jobs import JobStore
-
-
-class InlineExecutor:
-    def submit(self, operation, *args):
-        operation(*args)
-
-
-class DeferredExecutor:
-    def __init__(self):
-        self.tasks = []
-
-    def submit(self, operation, *args):
-        self.tasks.append((operation, args))
 
 
 class Generator:

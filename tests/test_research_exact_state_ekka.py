@@ -4,6 +4,7 @@ import copy
 import json
 
 import pytest
+from research_cp_sat_helpers import _predicate
 
 from baloot_platform.core.cards import Card
 from baloot_platform.research.exact_state import ExactStateNormalizerV1
@@ -209,16 +210,6 @@ def test_exact_state_rejects_illegal_ekka_declaration(rules):
         match="Ekka may only be declared on the highest remaining non-trump lead",
     ):
         ExactStateNormalizerV1(rules).normalize(illegal_ekka)
-
-
-def _predicate(predicate_id: str, kind: str, arguments: dict) -> dict:
-    return {
-        "predicateId": predicate_id,
-        "kind": kind,
-        "version": 1,
-        "hardness": "hard",
-        "arguments": arguments,
-    }
 
 
 def _scenario(*constraints: dict) -> ResearchScenarioV1:

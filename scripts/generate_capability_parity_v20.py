@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -14,9 +16,9 @@ from baloot_platform.service.mcp_server import TOOL_DEFINITIONS
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def grpc_operations() -> set[str]:
+def grpc_operations(root: Path = ROOT) -> set[str]:
     values: set[str] = set()
-    for path in sorted((ROOT / "proto/baloot").rglob("*.proto")):
+    for path in sorted((root / "proto/baloot").rglob("*.proto")):
         text = path.read_text(encoding="utf-8")
         package_match = re.search(r"^package\s+([A-Za-z0-9_.]+)\s*;", text, re.M)
         if not package_match:
@@ -29,10 +31,10 @@ def grpc_operations() -> set[str]:
     return values
 
 
-def sdk_operations() -> dict[str, set[str]]:
-    python_source = (ROOT / "sdk/python/client.py").read_text(encoding="utf-8")
-    typescript_source = (ROOT / "sdk/typescript/src/client.ts").read_text(encoding="utf-8")
-    go_source = (ROOT / "sdk/go/client.go").read_text(encoding="utf-8")
+def sdk_operations(root: Path = ROOT) -> dict[str, set[str]]:
+    python_source = (root / "sdk/python/client.py").read_text(encoding="utf-8")
+    typescript_source = (root / "sdk/typescript/src/client.ts").read_text(encoding="utf-8")
+    go_source = (root / "sdk/go/client.go").read_text(encoding="utf-8")
     return {
         "python": set(re.findall(r"^\s+def\s+(\w+)\s*\(", python_source, re.M)),
         "typescript": set(re.findall(r"^\s+(\w+)\s*\(", typescript_source, re.M)),
@@ -40,13 +42,13 @@ def sdk_operations() -> dict[str, set[str]]:
     }
 
 
-def main() -> None:
-    matrix = yaml.safe_load((ROOT / "configs/capabilities/platform_v20.yaml").read_text(encoding="utf-8"))
+def build_payload(root: Path = ROOT) -> tuple[dict[str, Any], bool]:
+    matrix = yaml.safe_load((root / "configs/capabilities/platform_v20.yaml").read_text(encoding="utf-8"))
     schema = app.openapi()
     rest = {f"{method.upper()} {path}" for path, value in schema.get("paths", {}).items() for method in value if method.lower() in {"get","post","put","patch","delete"}}
     mcp = {str(item["name"]): item for item in TOOL_DEFINITIONS}
-    grpc = grpc_operations()
-    sdk = sdk_operations()
+    grpc = grpc_operations(root)
+    sdk = sdk_operations(root)
     required_fields = set(matrix["requirements"]["semantic_fields_required"])
     results = {}
     passed = True
@@ -72,7 +74,19 @@ def main() -> None:
                "declaredOperations": len(results), "restOperations": len(rest), "mcpTools": len(mcp), "grpcOperations": len(grpc),
                "semanticParity": True, "operations": results}
     payload["manifestHash"] = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
-    output = ROOT / "generated/capability-parity-v20.json"
+    return payload, passed
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=ROOT / "generated/capability-parity-v20.json",
+    )
+    args = parser.parse_args(argv)
+    payload, passed = build_payload(ROOT)
+    output = args.output
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",

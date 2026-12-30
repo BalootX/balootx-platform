@@ -4,6 +4,7 @@ import itertools
 
 import pytest
 from ortools.sat.python import cp_model
+from research_cp_sat_helpers import _predicate, _solve
 
 from baloot_platform.core.cards import Card
 from baloot_platform.core.enums import Rank, Seat, Suit, Team
@@ -26,16 +27,6 @@ from baloot_platform.research.scenario_registry_v2 import (
     flagship_predicate_definitions_v2,
     scenario_predicate_definitions_v2,
 )
-
-
-def _predicate(predicate_id: str, kind: str, arguments: dict) -> dict:
-    return {
-        "predicateId": predicate_id,
-        "kind": kind,
-        "version": 1,
-        "hardness": "hard",
-        "arguments": arguments,
-    }
 
 
 def _action(
@@ -112,13 +103,6 @@ def _context(
         root_actions,
         model.new_constant(int(proof_complete)),
     )
-
-
-def _solve(model: cp_model.CpModel) -> cp_model.CpSolver:
-    solver = cp_model.CpSolver()
-    solver.parameters.num_search_workers = 1
-    assert solver.solve(model) == cp_model.OPTIMAL
-    return solver
 
 
 def _independent_selector_oracle(
