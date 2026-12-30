@@ -1,10 +1,10 @@
 import {mkdir, readFile} from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
-import {bundle} from "@remotion/bundler";
 import {openBrowser, renderMedia, renderStill, selectComposition} from "@remotion/renderer";
 import {bt709FfmpegOverride} from "./ffmpeg-profile.mjs";
 import {governedH264Options} from "./render-options.mjs";
+import {cachedRemotionBundle} from "./remotion-bundle-cache.mjs";
 
 const rendererRoot = process.cwd();
 const inputPath = process.env.BALOOTX_MULTI_ANGLE_INPUT;
@@ -18,14 +18,17 @@ const inputProps = JSON.parse(await readFile(inputPath, "utf8"));
 const mediaRenderOptions = governedH264Options(inputProps.render);
 const chromiumOptions = process.platform === "linux" ? {enableMultiProcessOnLinux: true} : undefined;
 await mkdir(outputDir, {recursive: true});
-const serveUrl = await bundle({
+const cachedBundle = await cachedRemotionBundle({
+  rendererRoot,
   entryPoint: path.join(rendererRoot, "src/index.ts"),
   publicDir: assetsRoot,
-  enableCaching: process.env.BALOOTX_DISABLE_BUNDLE_CACHE !== "1",
+  disableCache: true,
   onProgress: () => undefined,
 });
-const browser = await openBrowser("chrome", {chromiumOptions});
+let browser;
 try {
+browser = await openBrowser("chrome", {chromiumOptions});
+const {serveUrl} = cachedBundle;
 const composition = await selectComposition({
   serveUrl,
   id: "MultiAngleComposition",
@@ -66,5 +69,6 @@ await renderMedia({
   puppeteerInstance: browser,
 });
 } finally {
-  await browser.close({silent: true});
+  await browser?.close({silent: true});
+  await cachedBundle.cleanup?.();
 }

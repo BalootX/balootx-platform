@@ -1,18 +1,34 @@
 import {readFile} from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
-import {bundle} from "@remotion/bundler";
 import {openBrowser, renderMedia, renderStill, selectComposition} from "@remotion/renderer";
 import {bt709FfmpegOverride} from "./ffmpeg-profile.mjs";
 import {governedH264Options, parseValidatedRenderBundle, verifiedTypeScriptOverride} from "./render-options.mjs";
 import {createRenderOutput, writeRenderEvidence} from "./render-output.mjs";
 import {checkLayoutGeometry, fileSha256, layoutFrames, layoutMeasurementMarker, loadLayoutTable, pngHash, propsSha256, sha256} from "./layout-gate.mjs";
+import {cacheStill, cachedRemotionBundle, copyCachedStill, sourceFingerprint} from "./remotion-bundle-cache.mjs";
+import {renderDecisionBatch} from "./render-decision-batch.mjs";
+import {canUseFastStill} from "./render-decision-clip-policy.mjs";
 
 const rendererRoot = process.cwd();
 const repositoryRoot = path.resolve(rendererRoot, "../../../..");
 const runtimeRoot = process.env.BALOOTX_REMOTION_RUNTIME;
 const assetsRoot = process.env.BALOOTX_ASSETS_ROOT ?? path.join(repositoryRoot, "assets");
 const args = process.argv.slice(2);
+const startedAt = performance.now();
+const timings = {nodeStartupMs: Math.round(startedAt), bundleMs: 0, browserMs: 0, selectCompositionMs: 0, stillMs: 0, mediaMs: 0, stillCount: 0, bundleCacheHit: false};
+const batchManifestPath = process.env.BALOOTX_BATCH_MANIFEST ?? (args[0] === "--batch-manifest" ? args[1] : undefined);
+if (batchManifestPath) {
+  if (process.env.BALOOTX_BATCH_MANIFEST && args.length !== 0) throw new Error("batch manifest environment mode does not accept command-line arguments");
+  if (!process.env.BALOOTX_BATCH_MANIFEST && (args.length !== 2 || args[0] !== "--batch-manifest")) throw new Error("usage: render-decision-clip.mjs --batch-manifest manifest.json");
+  const report = await renderDecisionBatch({
+    manifestPath: path.resolve(batchManifestPath),
+    rendererRoot,
+    assetsRoot,
+  });
+  process.stdout.write(`${JSON.stringify(report)}\n`);
+  process.exit(0);
+}
 const measure = args[0] === "--measure-layout";
 const hookOnly = args[0] === "--check-hook";
 const layoutOnly = measure || hookOnly;
@@ -24,10 +40,14 @@ const outputDir = layoutOnly ? args[2] : process.env.BALOOTX_RENDER_OUTPUT ?? ar
 const outputBase = measure ? "NEVER_POST-layout-measurement" : process.env.BALOOTX_RENDER_BASENAME ?? "balootx-decision-clip";
 const outputPath = path.join(outputDir, `${outputBase}.mp4`);
 const stillsOnly = process.env.BALOOTX_STILLS_ONLY === "1";
+const singleStill = process.env.BALOOTX_SINGLE_STILL === "1";
 const playbackEvidence = !layoutOnly && process.env.BALOOTX_PLAYBACK_EVIDENCE === "1";
 const chromiumOptions = process.platform === "linux" ? {enableMultiProcessOnLinux: true} : undefined;
 const inputBytes = await readFile(inputPath);
 const bundleData = parseValidatedRenderBundle(inputBytes);
+const entryPoint = path.join(rendererRoot, "src/index.ts");
+const bundleInputSha256 = sha256(inputBytes);
+const sourceHash = await sourceFingerprint({rendererRoot, entryPoint, publicDir: assetsRoot});
 const qualifyLayout = bundleData.presentation?.majlis?.research_notice === true;
 if (measure && (!qualifyLayout || stillsOnly)) throw new Error("layout measurement requires a red notice MP4");
 if (hookOnly && (!qualifyLayout || bundleData.exportPreset !== "decision_clip")) {
@@ -73,6 +93,26 @@ const timestamp = frames => {
 };
 
 await createRenderOutput(outputDir, outputBase);
+if (canUseFastStill({table, singleStill, stillsOnly, layoutOnly, playbackEvidence})) {
+  const fastFrame = segment("question").startFrame + Math.floor(segment("question").durationFrames / 2);
+  const fastStillPath = path.join(outputDir, "decision.png");
+  const fastStillProps = {bundle: bundleData, reducedMotion: false};
+  if (await copyCachedStill({sourceHash, bundleInputSha256, frame: fastFrame, stillProps: fastStillProps, destination: fastStillPath})) {
+    await writeRenderEvidence(path.join(outputDir, "render-timings.json"), `${JSON.stringify({
+      ...timings,
+      bundleMs: 0,
+      browserMs: 0,
+      selectCompositionMs: 0,
+      stillMs: 1,
+      stillCount: 1,
+      bundleCacheHit: true,
+      stillCacheHit: true,
+      totalMs: Math.round(performance.now() - startedAt),
+    }, null, 2)}\n`);
+    process.stdout.write(`${fastStillPath}\n`);
+    process.exit(0);
+  }
+}
 if (table) {
   await writeRenderEvidence(path.join(outputDir, "layout-table.json"), table.bytes);
   await saveLayout();
@@ -94,14 +134,20 @@ if (!hookOnly) {
       : "WEBVTT\n\n",
   );
 }
-const serveUrl = await bundle({
-  entryPoint: path.join(rendererRoot, "src/index.ts"),
+const bundleStartedAt = performance.now();
+const cachedBundle = await cachedRemotionBundle({
+  rendererRoot,
+  entryPoint,
   publicDir: assetsRoot,
+  sourceHash,
   rootDir: runtimeRoot,
   webpackOverride: runtimeRoot ? verifiedTypeScriptOverride(rendererRoot) : undefined,
-  enableCaching: process.env.BALOOTX_DISABLE_BUNDLE_CACHE !== "1",
   onProgress: () => undefined,
 });
+timings.bundleMs = Math.round(performance.now() - bundleStartedAt);
+timings.bundleCacheHit = cachedBundle.cached;
+const serveUrl = cachedBundle.serveUrl;
+const browserStartedAt = performance.now();
 const browser = await (async () => {
   if (runtimeRoot) process.chdir(runtimeRoot);
   try {
@@ -110,8 +156,11 @@ const browser = await (async () => {
     process.chdir(rendererRoot);
   }
 })();
+timings.browserMs = Math.round(performance.now() - browserStartedAt);
 try {
+const selectStartedAt = performance.now();
 const composition = await selectComposition({serveUrl, id: "ProfessionalDecisionClip", inputProps, chromiumOptions, puppeteerInstance: browser});
+timings.selectCompositionMs = Math.round(performance.now() - selectStartedAt);
 const middleFrame = stage => segment(stage).startFrame + Math.floor(segment(stage).durationFrames / 2);
 const continuationScene = bundleData.scenes.find(scene => scene.stage === "continuation");
 const lifecycle = continuationScene?.layers.find(layer => layer.id === "public-lifecycle")?.content;
@@ -149,7 +198,7 @@ const continuation = completeReplay || layoutOnly ? undefined : segment("continu
 const firstContinuationFrame = continuation ? continuation.startFrame + Math.min(continuation.durationFrames - 1,
   Math.max(0, Math.ceil(continuation.durationFrames / Math.max(1, allPlays.length - pause)) - 1)) : 0;
 const layoutStills = geometryFrames.map(({phase, frame}) => [`layout-${phase}`, frame, phase]);
-const checkpoints = layoutOnly ? layoutStills : completeReplay ? replayCheckpoints() : [
+const checkpoints = singleStill ? [["decision", middleFrame("question"), "question", pause]] : layoutOnly ? layoutStills : completeReplay ? replayCheckpoints() : [
   ["01-hook", 0],
   ["02-rewind", middleFrame("rewind")],
   ["03-context", segment("context").startFrame + segment("context").durationFrames - 1, "context", pause],
@@ -166,6 +215,7 @@ if (!layoutOnly) {
     !checkpoints.some(([, existingFrame, existingPhase]) => frame === existingFrame && phase === existingPhase)));
 }
 for (const [name, frame, phase, completedPlayCount] of checkpoints) {
+  const stillStartedAt = performance.now();
   let renderedDom;
   let geometry;
   const geometryFrame = geometryFrames.find(row => row.frame === frame && row.phase === phase);
@@ -176,7 +226,15 @@ for (const [name, frame, phase, completedPlayCount] of checkpoints) {
     ...(geometryFrame ? {layoutBinding} : {}),
   };
   const stillPath = path.join(outputDir, `${name}.png`);
-  await renderStill({
+  const useStillCache = !layoutOnly && !capturePlayback && !geometryFrame;
+  const stillCacheHit = useStillCache && await copyCachedStill({
+    sourceHash,
+    bundleInputSha256,
+    frame,
+    stillProps,
+    destination: stillPath,
+  });
+  if (!stillCacheHit) await renderStill({
     composition: {...composition, props: {...composition.props, ...stillProps}},
     serveUrl,
     output: stillPath,
@@ -191,6 +249,9 @@ for (const [name, frame, phase, completedPlayCount] of checkpoints) {
     chromiumOptions,
     puppeteerInstance: browser,
   });
+  if (!stillCacheHit && useStillCache) await cacheStill({sourceHash, bundleInputSha256, frame, stillProps, source: stillPath});
+  timings.stillMs += Math.round(performance.now() - stillStartedAt);
+  timings.stillCount += 1;
   if (geometryFrame) {
     const {width, height} = bundleData.render;
     const row = {...geometry, source: `${name}.png`, pngSha256: pngHash(await readFile(stillPath), width, height)};
@@ -222,6 +283,7 @@ if (playbackEvidence) await writeRenderEvidence(path.join(outputDir, "playback-e
 if (hookOnly) {
   process.stdout.write(`${layoutPath}\n`);
 } else if (!stillsOnly) {
+  const mediaStartedAt = performance.now();
   await renderMedia({
     composition,
     serveUrl,
@@ -240,6 +302,7 @@ if (hookOnly) {
     chromiumOptions,
     puppeteerInstance: browser,
   });
+  timings.mediaMs = Math.round(performance.now() - mediaStartedAt);
   if (table) {
     const videoSha256 = await fileSha256(outputPath);
     if (!measure && table.forbidden.includes(videoSha256)) throw new Error("layout measurement MP4 is permanently NEVER_POST");
@@ -248,6 +311,8 @@ if (hookOnly) {
   }
   process.stdout.write(`${outputPath}\n`);
 }
+await writeRenderEvidence(path.join(outputDir, "render-timings.json"), `${JSON.stringify({...timings, totalMs: Math.round(performance.now() - startedAt)}, null, 2)}\n`);
 } finally {
-  await browser.close({silent: true});
+  await browser?.close({silent: true});
+  await cachedBundle.cleanup?.();
 }

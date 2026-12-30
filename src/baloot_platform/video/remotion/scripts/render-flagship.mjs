@@ -2,12 +2,12 @@ import {availableParallelism, cpus} from "node:os";
 import path from "node:path";
 import process from "node:process";
 import {setTimeout as delay} from "node:timers/promises";
-import {bundle} from "@remotion/bundler";
 import {openBrowser, renderMedia, renderStill, selectComposition} from "@remotion/renderer";
 import {bt709FfmpegOverride} from "./ffmpeg-profile.mjs";
 import {trickCollectionSampleFrameRange} from "../src/playback-timing.mjs";
 import {cgroupCpuLimit, governedH264Options, hostSafeConcurrency, readValidatedRenderBundle} from "./render-options.mjs";
 import {createRenderOutput, writeRenderEvidence} from "./render-output.mjs";
+import {cachedRemotionBundle} from "./remotion-bundle-cache.mjs";
 
 const rendererRoot = process.cwd();
 const repositoryRoot = path.resolve(rendererRoot, "../../../..");
@@ -79,14 +79,17 @@ await writeRenderEvidence(
     ? `WEBVTT\n\n${timestamp(captionStart)} --> ${timestamp(captionStart + 240)}\n${captionText}\n`
     : "WEBVTT\n\n",
 );
-const serveUrl = await bundle({
+let cachedBundle;
+let browser;
+try {
+cachedBundle = await cachedRemotionBundle({
+  rendererRoot,
   entryPoint: path.join(rendererRoot, "src/index.ts"),
   publicDir: assetsRoot,
-  enableCaching: process.env.BALOOTX_DISABLE_BUNDLE_CACHE !== "1",
   onProgress: () => undefined,
 });
-const browser = await openBrowser("chrome", {chromiumOptions});
-try {
+browser = await openBrowser("chrome", {chromiumOptions});
+const {serveUrl} = cachedBundle;
 const composition = await selectComposition({serveUrl, id: "ProfessionalFlagship", inputProps, chromiumOptions, puppeteerInstance: browser});
 const replaySegment = timeline.segments.find(item => item.stage === "replay");
 const openingPlaybackSegment = replaySegment ?? segment("continuation");
@@ -242,5 +245,6 @@ if (!stillsOnly && !collectionOnly) {
   process.stdout.write(`${outputPath}\n`);
 }
 } finally {
-  await browser.close({silent: true});
+  await browser?.close({silent: true});
+  await cachedBundle?.cleanup?.();
 }

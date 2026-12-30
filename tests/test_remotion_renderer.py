@@ -733,6 +733,32 @@ def test_remotion_subprocess_honors_cancellation(
         )
 
 
+def test_remotion_worker_renderer_disables_bundle_cache(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    renderer = _renderer(root)
+    renderer.use_worker_renderer = True
+    captured: dict[str, str] = {}
+
+    class CompletedProcess:
+        returncode = 0
+
+        @staticmethod
+        def poll() -> int:
+            return 0
+
+    def start_process(*_args, **kwargs):
+        captured.update(kwargs["env"])
+        return CompletedProcess()
+
+    monkeypatch.setattr(renderer, "_command", lambda script: ["node", str(script)])
+    monkeypatch.setattr(subprocess, "Popen", start_process)
+
+    renderer._run_renderer(script=Path("ignored"), environment={}, cancel_event=None)
+
+    assert captured["BALOOTX_DISABLE_BUNDLE_CACHE"] == "1"
+
+
 def test_remotion_subprocess_honors_timeout(
     root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -887,3 +913,31 @@ def test_remotion_subprocess_kills_child_that_ignores_termination(
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=5)
+
+
+def test_remotion_batch_api_uses_one_manifest_process(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    renderer = _renderer(root)
+    bundle = renderer.build_render_request(_episode(root), export_preset="decision_clip")
+    calls: list[tuple[Path, dict[str, str]]] = []
+
+    def fake_run(*, script, environment, cancel_event):
+        calls.append((script, dict(environment)))
+        manifest = Path(environment["BALOOTX_BATCH_MANIFEST"])
+        items = json.loads(manifest.read_text(encoding="utf-8"))
+        timing = Path(items[0]["outputDir"]) / "batch-render-timings.json"
+        timing.parent.mkdir(parents=True)
+        timing.write_text(json.dumps({"itemCount": len(items), "stillCount": len(items)}))
+        for item in items:
+            output = Path(item["outputDir"]) / f"{item['basename']}.png"
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(b"synthetic-png")
+
+    monkeypatch.setattr(renderer, "_run_renderer", fake_run)
+    report = renderer.render_batch([bundle, bundle], output_root=tmp_path)
+
+    assert report["itemCount"] == 2
+    assert len(calls) == 1
+    assert "BALOOTX_BATCH_MANIFEST" in calls[0][1]
+    assert all(Path(path).is_file() for path in report["outputs"])

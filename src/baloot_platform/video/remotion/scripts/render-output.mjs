@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import {randomUUID} from "node:crypto";
 import path from "node:path";
 
 export async function createRenderOutput(directory, basename) {
@@ -11,7 +12,11 @@ export async function createRenderOutput(directory, basename) {
 }
 
 export async function writeRenderEvidence(file, data) {
-  const temporary = path.join(path.dirname(file), `.${path.basename(file)}.tmp`);
-  await fs.writeFile(temporary, data, {flag: "wx"});
-  await fs.rename(temporary, file);
+  const temporary = path.join(path.dirname(file), `.${path.basename(file)}.tmp-${randomUUID()}`);
+  try {
+    await fs.writeFile(temporary, data, {flag: "wx"});
+    await fs.rename(temporary, file);
+  } finally {
+    await fs.rm(temporary, {force: true});
+  }
 }
