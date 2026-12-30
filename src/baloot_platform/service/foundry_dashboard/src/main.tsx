@@ -2832,7 +2832,9 @@ function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpe
     if (!item || item.revisionId === selected?.revisionId) return;
     requestNavigation(async () => {
       // Keep the outgoing revision read-only while a replacement is loading.
-      const read = openProfile(item, profileIntent.current);
+      // Route picker reads through the recovery state machine so a refused or
+      // transient detail read exposes the same retry path as the initial read.
+      const read = readRevision(item);
       setPendingRevisionRead(read);
       await read;
       setPendingRevisionRead((current) => current === read ? null : current);
