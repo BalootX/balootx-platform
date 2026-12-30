@@ -99,6 +99,17 @@ def test_handwritten_sdks_expose_strict_v4_operator_audit_models() -> None:
     assert "researchResultOperatorAudit(code:string):Promise<ResearchOperatorAuditV1Response>" in typescript_source
     assert ") ResearchResultOperatorAudit(" in go_source
 
+    from typing import get_args, get_type_hints
+    import sdk.python.client as python_sdk
+
+    assert python_sdk.RESEARCH_BACKEND_ORTOOLS_CP_SAT_V2 == "ortools_cp_sat_v2"
+    assert python_sdk.RESEARCH_BACKEND_ORTOOLS_CP_SAT_V3 == "ortools_cp_sat_v3"
+    backend_hints = get_type_hints(python_sdk.ResearchAuthorityV1)["backendId"]
+    assert set(get_args(backend_hints)) == {"ortools_cp_sat_v2", "ortools_cp_sat_v3"}
+    assert 'ResearchBackendORToolsCPsatV2 ResearchBackendID' in go_source
+    assert 'ResearchBackendORToolsCPsatV3 ResearchBackendID' in go_source
+    assert '= "ortools_cp_sat_v3"' in go_source
+
 
 def test_openapi_operator_audit_contract_matches_the_handwritten_sdk_models() -> None:
     document = json.loads((ROOT / "api/openapi.json").read_text(encoding="utf-8"))

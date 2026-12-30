@@ -121,9 +121,36 @@ struct workspace {
         std::lock_guard guard(statistics);
         used += new_entries; hits += new_hits; lookups += new_lookups;
     }
+    template <typename T>
+    static void append_field(std::string& out, const T& value) {
+        out.append(reinterpret_cast<const char*>(&value), sizeof(T));
+    }
     uint8_t bind(const baloot_rules_v2& rules, const baloot_state_v2& state,
             const int32_t* payoffs, uint32_t count, uint16_t total) {
-        std::string signature(reinterpret_cast<const char*>(&rules),sizeof(rules));
+        std::string signature;
+        signature.reserve(sizeof(rules) + count*sizeof(int32_t) + sizeof(total) + 3);
+        // Serialize explicit semantic fields rather than raw struct bytes so
+        // reserved/trailing padding bytes cannot perturb context identity.
+        append_field(signature, rules.abi_version);
+        append_field(signature, rules.strengths);
+        append_field(signature, rules.points);
+        append_field(signature, rules.sequence_values_sun);
+        append_field(signature, rules.sequence_values_hokum);
+        append_field(signature, rules.four_kind_values_sun);
+        append_field(signature, rules.four_kind_values_hokum);
+        append_field(signature, rules.last_trick_bonus_raw);
+        append_field(signature, rules.baloot_game_points);
+        append_field(signature, rules.kabout_sun);
+        append_field(signature, rules.kabout_hokum);
+        append_field(signature, rules.match_target);
+        append_field(signature, rules.must_follow_suit);
+        append_field(signature, rules.must_trump_when_void);
+        append_field(signature, rules.must_overtrump_when_possible);
+        append_field(signature, rules.allow_discard_when_cannot_overtrump);
+        append_field(signature, rules.partner_winning_exception);
+        append_field(signature, rules.locked_hokum_blocks_trump_lead);
+        append_field(signature, rules.ekka_enabled);
+        append_field(signature, rules.projects_enabled);
         signature.append(reinterpret_cast<const char*>(payoffs),count*sizeof(int32_t));
         signature.append(reinterpret_cast<const char*>(&total),sizeof(total));
         signature.push_back(static_cast<char>(state.contract));
@@ -584,8 +611,15 @@ extern "C" int32_t baloot_double_dummy_batch_v1(void* cache,const baloot_rules_v
         const auto worker_count = std::min<uint32_t>(threads,count);
         for (uint32_t worker = 0; worker < worker_count; ++worker) workers.emplace_back([&] {
             for (auto i = next.fetch_add(1); i < count; i = next.fetch_add(1)) {
+                if (cancelled && *cancelled) {
+                    results[i].status = BALOOT_NATIVE_SEARCH_CANCELLED;
+                    continue;
+                }
                 const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline-std::chrono::steady_clock::now()).count();
-                if (left <= 0 || (cancelled && *cancelled)) continue;
+                if (left <= 0) {
+                    results[i].status = BALOOT_NATIVE_SEARCH_BUDGET_EXHAUSTED;
+                    continue;
+                }
                 auto bound = *limits;
                 bound.maximum_milliseconds = static_cast<uint32_t>(left);
                 const auto& t = tasks[i];

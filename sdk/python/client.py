@@ -52,9 +52,14 @@ class PendingRequestPage(TypedDict):
     nextCursor: str | None
 
 
+RESEARCH_BACKEND_ORTOOLS_CP_SAT_V2: Literal["ortools_cp_sat_v2"] = "ortools_cp_sat_v2"
+RESEARCH_BACKEND_ORTOOLS_CP_SAT_V3: Literal["ortools_cp_sat_v3"] = "ortools_cp_sat_v3"
+ResearchBackendId = Literal["ortools_cp_sat_v2", "ortools_cp_sat_v3"]
+
+
 class ResearchAuthorityV1(TypedDict):
     schemaVersion: Literal[1]
-    backendId: Literal["ortools_cp_sat_v2"]
+    backendId: ResearchBackendId
     backendVersion: str
     qualificationAuthority: Literal["cp_sat"]
     solverVersion: str
@@ -118,6 +123,7 @@ class BalootClient:
         trusted_key: str | None = None,
         subject_id: str | None = None,
         subject_name: str | None = None,
+        access_token: str | None = None,
         timeout: float = 30.0,
     ):
         headers: dict[str, str] = {}
@@ -129,7 +135,17 @@ class BalootClient:
             headers["x-baloot-subject-id"] = subject_id
         if subject_name:
             headers["x-baloot-subject-name"] = subject_name
+        self.access_token: str | None = access_token or None
+        if self.access_token:
+            headers["authorization"] = f"Bearer {self.access_token}"
         self.client = httpx.Client(base_url=base_url.rstrip("/"), headers=headers, timeout=timeout)
+
+    def _apply_access_token(self, access_token: str | None) -> None:
+        self.access_token = access_token or None
+        if self.access_token:
+            self.client.headers["authorization"] = f"Bearer {self.access_token}"
+        else:
+            self.client.headers.pop("authorization", None)
 
     def __enter__(self) -> "BalootClient":
         return self
@@ -146,8 +162,8 @@ class BalootClient:
     def health(self) -> dict[str, Any]:
         return self._get("/api/v1/health")
 
-    def plugins(self) -> dict[str, Any]:
-        return self._get("/api/v1/plugins")
+    def plugins(self, *, kind: str | None = None) -> dict[str, Any]:
+        return self._get("/api/v1/plugins", params={"kind": kind} if kind else None)
 
     def list_plugins(self) -> dict[str, Any]:
         return self.plugins()
@@ -156,19 +172,29 @@ class BalootClient:
         return self._get("/api/v1/auth/me")
 
     def guest(self, display_name: str | None = None) -> dict[str, Any]:
-        return self._post("/api/v1/auth/guest", {"displayName": display_name})
+        result = self._post("/api/v1/auth/guest", {"displayName": display_name})
+        if isinstance(result.get("accessToken"), str) and result["accessToken"]:
+            self._apply_access_token(result["accessToken"])
+        return result
 
     def register(self, username: str, password: str, *, display_name: str | None = None) -> dict[str, Any]:
-        return self._post("/api/v1/auth/register", {
+        result = self._post("/api/v1/auth/register", {
             "username": username, "password": password, "displayName": display_name,
         })
+        if isinstance(result.get("accessToken"), str) and result["accessToken"]:
+            self._apply_access_token(result["accessToken"])
+        return result
 
     def login(self, username: str, password: str) -> dict[str, Any]:
-        return self._post("/api/v1/auth/login", {"username": username, "password": password})
+        result = self._post("/api/v1/auth/login", {"username": username, "password": password})
+        if isinstance(result.get("accessToken"), str) and result["accessToken"]:
+            self._apply_access_token(result["accessToken"])
+        return result
 
     def logout(self) -> None:
         response = self.client.post("/api/v1/auth/logout")
         response.raise_for_status()
+        self._apply_access_token(None)
 
     def friends(self) -> dict[str, Any]:
         """Deprecated. Use friends_page() and follow nextCursor for additional pages."""
@@ -1030,9 +1056,6 @@ class BalootClient:
             tenant_id=tenant_id,
             allow_draft=allow_draft,
         )
-
-    def plugins(self, *, kind: str | None = None) -> dict[str, Any]:
-        return self._get("/api/v1/plugins", params={"kind": kind} if kind else None)
 
     def platform_capabilities(self) -> dict[str, Any]:
         return self._get("/api/v1/platform/capabilities")

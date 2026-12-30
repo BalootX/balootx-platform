@@ -1129,6 +1129,10 @@ def _semantic_validate(family: str, data: dict[str, Any]) -> None:
         if abs(total - 1.0) > 1e-6:
             raise ValueError("learning dataset split fractions must sum to 1")
     elif family == "database":
+        if data.get("backend", {}).get("authoritative") != "postgresql":
+            raise ValueError("database authoritative backend must be postgresql")
+        if not bool(data.get("events", {}).get("append_only", False)):
+            raise ValueError("database events must be append-only")
         jobs = data.get("jobs", {})
         lease = int(jobs.get("lease_seconds", 0))
         heartbeat = int(jobs.get("heartbeat_seconds", 0))
@@ -1458,11 +1462,6 @@ def _semantic_validate(family: str, data: dict[str, Any]) -> None:
             model.get("discrimination_min", 0.0)
         ):
             raise ValueError("difficulty discrimination bounds are invalid")
-    elif family == "database":
-        if data.get("backend", {}).get("authoritative") != "postgresql":
-            raise ValueError("database authoritative backend must be postgresql")
-        if not bool(data.get("events", {}).get("append_only", False)):
-            raise ValueError("database events must be append-only")
     elif family == "duplicate":
         modes = set(data.get("modes", []))
         if data.get("default_mode") not in modes:

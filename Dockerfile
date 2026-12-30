@@ -74,7 +74,7 @@ CMD ["baloot-api"]
 
 FROM runtime AS production-runtime
 USER root
-RUN --mount=type=cache,target=/root/.cache/pip pip install "psycopg[binary,pool]>=3.2" "boto3>=1.37"
+RUN --mount=type=cache,target=/root/.cache/pip pip install "psycopg[binary,pool]>=3.2" "boto3>=1.37" "redis>=5.2" "cryptography>=44" "PyJWT[crypto]>=2.15.1"
 USER 10001
 
 FROM production-runtime AS video-worker
