@@ -115,7 +115,7 @@ def test_notice_writes_governed_artifacts_after_provenance_check(tmp_path, monke
         lambda bundle, engine_result, *, fixture=None: gate_calls.append("validation"),
     )
     monkeypatch.setattr(notice, "timeline_outline", lambda value: [])
-    monkeypatch.setattr(notice, "notice_sentence_fit", lambda text: {"widthPx": 1, "availablePx": 1})
+    monkeypatch.setattr(notice, "notice_sentence_fit", lambda value: {"widthPx": 1, "availablePx": 1})
 
     class FakeRenderer:
         renderer_root = root
@@ -668,7 +668,7 @@ def test_notice_selected_main_reaches_gates_with_selected_fixture(
 
     monkeypatch.setattr(notice, "validate_notice_bundle", validate)
     monkeypatch.setattr(notice, "timeline_outline", lambda value: [])
-    monkeypatch.setattr(notice, "notice_sentence_fit", lambda text: {"widthPx": 1, "availablePx": 1})
+    monkeypatch.setattr(notice, "notice_sentence_fit", lambda value: {"widthPx": 1, "availablePx": 1})
 
     class FakeRenderer:
         def __init__(self, *args, use_worker_renderer, **kwargs):
