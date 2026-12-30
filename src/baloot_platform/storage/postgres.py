@@ -196,6 +196,10 @@ class PostgresJobStore(_PostgresBase):
             ).fetchone()
         if not row:
             return None
+        return self._job_from_row(row)
+
+    @staticmethod
+    def _job_from_row(row: tuple[Any, ...]) -> dict[str, Any]:
         return {
             "jobId": row[0],
             "tenantId": row[1],
@@ -238,10 +242,12 @@ class PostgresJobStore(_PostgresBase):
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.pool.connection() as conn:
             rows = conn.execute(
-                f"SELECT job_id FROM jobs{where} ORDER BY created_at DESC,job_id DESC LIMIT %s",
+                f"""SELECT job_id,tenant_id,kind,status,priority,progress,request_json,result_json,error,
+                   attempts,max_attempts,lease_owner,lease_until,cancel_requested,created_at,updated_at
+                   FROM jobs{where} ORDER BY created_at DESC,job_id DESC LIMIT %s""",
                 (*values, size),
             ).fetchall()
-        return [item for row in rows if (item := self.get(str(row[0]))) is not None]
+        return [self._job_from_row(row) for row in rows]
 
     def events(self, job_id: str) -> list[dict[str, Any]]:
         with self.pool.connection() as conn:

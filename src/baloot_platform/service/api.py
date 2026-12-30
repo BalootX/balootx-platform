@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import html
 import hashlib
+import inspect
 import math
 import hmac
 import json
@@ -14,8 +16,9 @@ import threading
 import time
 import traceback
 from collections import defaultdict, deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
+from functools import wraps
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -226,6 +229,9 @@ RESEARCH_RENDERS = CONTAINER.research_renders
 _LOCAL_FOUNDRY_LOCK = threading.Lock()
 _LOCAL_FOUNDRY_CAMPAIGNS: set[str] = set()
 _LOCAL_ANALYSIS_WORKER_ACTIVE = False
+_HEAVY_COMPUTE_ADMISSION = threading.BoundedSemaphore(
+    max(1, int(os.environ.get("BALOOT_HEAVY_COMPUTE_CONCURRENCY", "2")))
+)
 ACTIVE_BUNDLE = CONTAINER.runtime_bundle
 LAFFA_LIBRARY = LaffaLibraryServiceV1(
     learning_store=LEARNING_STORE,
@@ -763,6 +769,69 @@ def _require_trimmed_idempotency_key(
             f"Idempotency-Key must not exceed {maximum_length} characters",
         )
     return value
+
+
+@contextmanager
+def _heavy_compute_slot():
+    if not _HEAVY_COMPUTE_ADMISSION.acquire(blocking=False):
+        raise HTTPException(
+            status_code=503,
+            detail="compute capacity is temporarily exhausted",
+            headers={"Retry-After": "1"},
+        )
+    try:
+        yield
+    finally:
+        _HEAVY_COMPUTE_ADMISSION.release()
+
+
+def _admit_heavy_compute(endpoint):
+    if inspect.iscoroutinefunction(endpoint):
+
+        @wraps(endpoint)
+        async def guarded(*args, **kwargs):
+            with _heavy_compute_slot():
+                return await endpoint(*args, **kwargs)
+
+    else:
+
+        @wraps(endpoint)
+        def guarded(*args, **kwargs):
+            with _heavy_compute_slot():
+                return endpoint(*args, **kwargs)
+
+    return guarded
+
+
+def _stream_limits() -> tuple[float, float, float]:
+    def read(name: str, default: float, minimum: float) -> float:
+        try:
+            value = float(os.environ.get(name, str(default)))
+        except (TypeError, ValueError):
+            value = default
+        return max(minimum, value)
+
+    return (
+        read("BALOOT_SSE_POLL_SECONDS", 0.25, 0.05),
+        read("BALOOT_SSE_HEARTBEAT_SECONDS", 15.0, 1.0),
+        read("BALOOT_SSE_MAX_SECONDS", 900.0, 1.0),
+    )
+
+
+async def _stream_wait(
+    request: Request,
+    *,
+    delay: float,
+    started: float,
+    max_seconds: float,
+) -> bool:
+    if await request.is_disconnected():
+        return False
+    remaining = max_seconds - (time.monotonic() - started)
+    if remaining <= 0:
+        return False
+    await asyncio.sleep(min(delay, remaining))
+    return not await request.is_disconnected()
 
 
 app.include_router(
@@ -7855,6 +7924,7 @@ def annul_game_deal(game_id: str, request: AnnulRequest):
 
 
 @app.post("/api/v1/analyses")
+@_admit_heavy_compute
 def run_analysis(request: AnalysisRequest, http_request: Request):
     _require_trusted(http_request)
     from baloot_platform.analysis.evaluator import analyze
@@ -8199,6 +8269,7 @@ def history_decision(decision_id: str, request: Request):
 
 
 @app.post("/api/v1/history/decisions/{decision_id}:reanalyze")
+@_admit_heavy_compute
 def reanalyze_history_decision(
     decision_id: str,
     body: ReanalysisRequest,
@@ -8358,6 +8429,7 @@ def render_history_decision(
 
 
 @app.post(HISTORY_GAME_AUDIT_PATH)
+@_admit_heavy_compute
 def audit_history_game(identifier: str, request: ReplayAuditRequest):
     _require_private_history_game(identifier)
     try:
@@ -8404,6 +8476,7 @@ def get_replay_audit(audit_id: str, request: Request):
 
 
 @app.post("/api/v1/history/decisions/{decision_id}:explain")
+@_admit_heavy_compute
 def explain_history_decision(
     decision_id: str,
     body: DecisionAuditRequest,
@@ -9619,21 +9692,29 @@ def render_selected_research_run(
         },
     },
 )
-def stream_research_run_events(run_code: str, request: Request):
+async def stream_research_run_events(run_code: str, request: Request):
     _require_trusted(request)
-    if RESEARCH.get_run(run_code) is None:
+    if await asyncio.to_thread(RESEARCH.get_run, run_code) is None:
         raise HTTPException(404, "research run not found")
     try:
         initial_cursor = max(0, int(request.headers.get("last-event-id", "0")))
     except ValueError:
         initial_cursor = 0
 
-    def stream():
+    poll_seconds, heartbeat_seconds, max_seconds = _stream_limits()
+
+    async def stream():
+        started = time.monotonic()
+        last_heartbeat = started
         cursor = initial_cursor
         previous_legacy: set[str] = set()
         initialize_legacy = cursor > 0
         while True:
-            events = _operator_research_run_v1({"events": RESEARCH.events(run_code)})["events"]
+            if await request.is_disconnected():
+                return
+            events = _operator_research_run_v1(
+                {"events": await asyncio.to_thread(RESEARCH.events, run_code)}
+            )["events"]
             current_legacy: set[str] = set()
             for event in events:
                 sequence = event.get("sequence")
@@ -9662,15 +9743,32 @@ def stream_research_run_events(run_code: str, request: Request):
                 )
             previous_legacy = current_legacy
             initialize_legacy = False
-            item = RESEARCH.get_run(run_code)
+            item = await asyncio.to_thread(RESEARCH.get_run, run_code)
             if item is None or item["status"] in {"completed", "failed", "cancelled"}:
                 break
-            time.sleep(0.25)
+            now = time.monotonic()
+            if now - started >= max_seconds:
+                yield ": stream timeout\n\n"
+                return
+            if now - last_heartbeat >= heartbeat_seconds:
+                yield ": heartbeat\n\n"
+                last_heartbeat = now
+            if not await _stream_wait(
+                request,
+                delay=poll_seconds,
+                started=started,
+                max_seconds=max_seconds,
+            ):
+                return
 
     return StreamingResponse(
         stream(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Stream-Max-Seconds": str(max_seconds),
+        },
     )
 
 
@@ -9731,15 +9829,23 @@ def get_comparison_campaign(campaign_code: str, request: Request):
 
 
 @app.get("/api/v2/comparison-campaigns/{campaign_code}/events")
-def stream_comparison_campaign_events(campaign_code: str, request: Request):
+async def stream_comparison_campaign_events(campaign_code: str, request: Request):
     _require_trusted(request)
-    if RESEARCH.get_comparison_campaign(campaign_code) is None:
+    if await asyncio.to_thread(RESEARCH.get_comparison_campaign, campaign_code) is None:
         raise HTTPException(404, "comparison campaign not found")
 
-    def stream():
+    poll_seconds, heartbeat_seconds, max_seconds = _stream_limits()
+
+    async def stream():
+        started = time.monotonic()
+        last_heartbeat = started
         seen = 0
         while True:
-            events = RESEARCH.comparison_campaign_events(campaign_code)
+            if await request.is_disconnected():
+                return
+            events = await asyncio.to_thread(
+                RESEARCH.comparison_campaign_events, campaign_code
+            )
             for index, event in enumerate(events[seen:], start=seen):
                 yield (
                     f"id: {index + 1}\n"
@@ -9747,15 +9853,34 @@ def stream_comparison_campaign_events(campaign_code: str, request: Request):
                     f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n"
                 )
             seen = len(events)
-            item = RESEARCH.get_comparison_campaign(campaign_code)
+            item = await asyncio.to_thread(
+                RESEARCH.get_comparison_campaign, campaign_code
+            )
             if item is None or item["status"] in {"completed", "failed", "cancelled"}:
                 break
-            time.sleep(0.25)
+            now = time.monotonic()
+            if now - started >= max_seconds:
+                yield ": stream timeout\n\n"
+                return
+            if now - last_heartbeat >= heartbeat_seconds:
+                yield ": heartbeat\n\n"
+                last_heartbeat = now
+            if not await _stream_wait(
+                request,
+                delay=poll_seconds,
+                started=started,
+                max_seconds=max_seconds,
+            ):
+                return
 
     return StreamingResponse(
         stream(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Stream-Max-Seconds": str(max_seconds),
+        },
     )
 
 
@@ -10573,15 +10698,21 @@ def cancel_foundry_render_batch(job_id: str, request: Request):
 
 
 @app.get("/api/v2/render-batches/{job_id}/events")
-def stream_foundry_render_batch_events(job_id: str, request: Request):
+async def stream_foundry_render_batch_events(job_id: str, request: Request):
     _require_trusted(request)
-    if RENDER_BATCHES.get(job_id) is None:
+    if await asyncio.to_thread(RENDER_BATCHES.get, job_id) is None:
         raise HTTPException(404, "render batch job not found")
 
-    def stream():
+    poll_seconds, heartbeat_seconds, max_seconds = _stream_limits()
+
+    async def stream():
+        started = time.monotonic()
+        last_heartbeat = started
         seen = 0
         while True:
-            events = RENDER_BATCHES.events(job_id) or []
+            if await request.is_disconnected():
+                return
+            events = await asyncio.to_thread(RENDER_BATCHES.events, job_id) or []
             for index, event in enumerate(events[seen:], start=seen):
                 yield (
                     f"id: {index + 1}\n"
@@ -10589,15 +10720,32 @@ def stream_foundry_render_batch_events(job_id: str, request: Request):
                     f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n"
                 )
             seen = len(events)
-            item = RENDER_BATCHES.get(job_id)
+            item = await asyncio.to_thread(RENDER_BATCHES.get, job_id)
             if item is None or item["status"] in {"completed", "failed", "cancelled"}:
                 break
-            time.sleep(0.25)
+            now = time.monotonic()
+            if now - started >= max_seconds:
+                yield ": stream timeout\n\n"
+                return
+            if now - last_heartbeat >= heartbeat_seconds:
+                yield ": heartbeat\n\n"
+                last_heartbeat = now
+            if not await _stream_wait(
+                request,
+                delay=poll_seconds,
+                started=started,
+                max_seconds=max_seconds,
+            ):
+                return
 
     return StreamingResponse(
         stream(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Stream-Max-Seconds": str(max_seconds),
+        },
     )
 
 

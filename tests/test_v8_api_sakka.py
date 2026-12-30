@@ -1063,7 +1063,14 @@ def tenant_jobs(request, tmp_path):
         if "ORDER BY created_at" in sql:
             assert "WHERE tenant_id=%s" in sql
             tenant, limit = params
-            rows = [(job_id,) for job_id, owner in tenants.items() if owner == tenant][:limit]
+            rows = [
+                (
+                    job_id, owner, "video", "queued", 100, 0, {}, None, None,
+                    0, 3, None, None, False, created, created,
+                )
+                for job_id, owner in tenants.items()
+                if owner == tenant
+            ][:limit]
             return SimpleNamespace(fetchall=lambda: rows)
         assert "WHERE job_id=%s AND tenant_id=%s" in sql
         job_id, tenant = params
