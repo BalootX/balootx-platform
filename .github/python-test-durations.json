@@ -10,6 +10,7 @@
   },
   "additionalSources": {
     "tests/test_approval_authority.py": "PR #406 run 48411649014, python-fast-run (3.13, 3), artifact 16346291455: completed per-file wall seconds from results.json.",
+    "tests/test_postgres_learning_list_games.py": "Scheduling weight: focused local pytest receipt on the PR branch, 1 test in 1.94s; pending a completed hosted file receipt.",
     "tests/test_research_profile_publication_parity.py": "Scheduling weight: median completed file duration across Python 3.12 and 3.13 receipts from main runs 45405321120 and 45401279200.",
     "tests/test_research_scenario_v4_api_estimate.py": "Scheduling weight: median completed file duration across Python 3.12 and 3.13 receipts from main runs 45405321120 and 45401279200.",
     "tests/test_v9_shared_explain_review.py": "Scheduling weight: median completed file duration across Python 3.12 and 3.13 receipts from main runs 45405321120 and 45401279200.",
@@ -195,6 +196,7 @@
     "tests/test_outcome_spec.py": 2.631,
     "tests/test_publishing_contracts.py": 1.0,
     "tests/test_publishing_gate.py": 30.0,
+    "tests/test_postgres_learning_list_games.py": 1.94,
     "tests/test_research_ortools_backend_service.py": 900.305,
     "tests/test_research_ortools_real_executor_predicate_matrix.py": 900.125,
     "tests/test_research_ortools_unified_executor.py": 900.087,
@@ -344,6 +346,7 @@
     "tests/test_play_card_domain_ir.py": 20.09,
     "tests/test_play_compiler_v1.py": 172.125,
     "tests/test_play_obligations.py": 0.652,
+    "tests/test_postgres_learning_list_games.py": 1.94,
     "tests/test_plugin_contracts_v1.py": 2.977,
     "tests/test_policy_preanalysis.py": 1.984,
     "tests/test_post_trace_parallel_analysis.py": 72.636,
