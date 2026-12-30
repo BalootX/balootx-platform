@@ -785,7 +785,14 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
 
   const majlis = asRecord(bundle.presentation.majlis);
   const palette = asRecord(majlis.palette);
-  const paletteStyle = majlisPaletteStyle(palette);
+  const safe = asRecord(bundle.presentation.safe_areas);
+  const compositionStyle: React.CSSProperties = {
+    ...majlisPaletteStyle(palette),
+    ...Object.fromEntries(Object.entries({top: safe.top_px, right: safe.right_px, bottom: safe.bottom_px, left: safe.left_px})
+      .filter(([, inset]) => typeof inset === "number")
+      .map(([edge, inset]) => [`--safe-${edge}`, `${inset}px`])),
+    ...({"--canvas-width": `${bundle.render.width}px`} as React.CSSProperties),
+  };
   const hudStyle = governedChoice(majlis.hud, ["plaque", "slim", "cushions"] as const, "hud");
   const idBox = governedChoice(majlis.id_box, ["qr", "number"] as const, "id_box");
   // Publishable research notice: the design's red header band and a red code box, without audit marks.
@@ -920,6 +927,7 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
       )});
     }
   }
+
   if (showBaloot && lastTablePlay) {
     const visual = visualOfActual(lastTablePlay.seat);
     playCalls.push({visual, node: (
@@ -992,7 +1000,7 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
   ) : null;
 
   return (
-    <AbsoluteFill className={`canvas majlis ${rewinding || activeTimelineSegment?.stage === "rewind" ? "is-rewinding" : ""}`} dir="rtl" style={paletteStyle}>
+    <AbsoluteFill className={`canvas majlis${researchNotice ? " has-research-notice" : ""}${rewinding || activeTimelineSegment?.stage === "rewind" ? " is-rewinding" : ""}`} dir="rtl" style={compositionStyle}>
       <style>{`
         @font-face{font-family:NotoSansArabic;src:url('${staticFile("fonts/NotoSansArabic-Regular.ttf")}')}
         @font-face{font-family:NotoSansArabic;src:url('${staticFile("fonts/NotoSansArabic-Bold.ttf")}');font-weight:700}
@@ -1104,17 +1112,21 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
         </div>
       </main>
 
+      {(["west", "east"] as const).map(seat => <React.Fragment key={seat}>{callsFor(seat)}</React.Fragment>)}
+
       {setupAction ? <section className="call-layer" data-setup-action-index={setupActionIndex} data-setup-action-kind={String(setupAction.kind)} data-setup-actor={String(setupAction.seat)}>
         {setupCalls.filter((item) => item.visual !== "north").map((item) => item.node)}
       </section> : null}
-      {(["north", "west", "east"] as const).map(seat => <React.Fragment key={seat}>{callsFor(seat)}</React.Fragment>)}
       {southCalls || southProjects ? <div className="south-callouts" dir="ltr">
         {southCalls}
         {southProjects}
       </div> : null}
 
       <div className="seat-lane lane-north" dir="ltr">
-        <div className="lane-side lane-start" dir="rtl">{tagsFor("north")}</div>
+        <div className="lane-side lane-start" dir="rtl">
+          {callsFor("north")}
+          {tagsFor("north")}
+        </div>
         <div className="lane-spacer" aria-hidden="true"><SeatPill count={counts[northActual]} name={playerNames[northActual]} active={false} /></div>
         <div className="lane-side lane-end" dir="rtl">
           {setupCalls.filter((item) => item.visual === "north").map((item) => item.node)}
@@ -1178,10 +1190,10 @@ export const ProfessionalPrototypeFrame: React.FC<PrototypeProps & {compositionF
           if (!isFlagship && frame > 0 && index === 0) return null;
           const middle = (hand.length - 1) / 2;
           const offset = index - middle;
-          const spacing = Math.min(102, 720 / Math.max(1, hand.length - 1));
+          const spacing = `calc(${offset} * min(102px, var(--hand-fan-span) / ${Math.max(1, hand.length - 1)}))`;
           const isRecommended = isActorChallenge && recommended?.id === card.id && showReveal;
           return <Card key={card.id} card={card} className={isRecommended ? "is-recommended" : ""} style={{
-            transform: `translateX(${offset * spacing}px) rotate(${offset * 1.8}deg) translateY(${isRecommended ? -34 : Math.abs(offset) * 4}px)`,
+            transform: `translateX(${spacing}) rotate(${offset * 1.8}deg) translateY(${isRecommended ? -34 : Math.abs(offset) * 4}px)`,
             // Keep the recommendation above the fan so its rank, suit and
             // highlight remain legible on a phone-sized 360px rendition.
             zIndex: isRecommended ? 100 : index + 1,

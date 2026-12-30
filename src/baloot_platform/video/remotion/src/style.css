@@ -22,6 +22,7 @@
   --side-fan-top: 772px;
   --call-tail-size: 16px;
   --replay-callout-gap: 12px;
+  --replay-rail-clearance: 2px;
   --call-tail-gap: calc(var(--call-tail-size) + var(--replay-callout-gap));
   --replay-call-rail-width: calc((var(--canvas-width) - var(--safe-left) - var(--safe-right)
     - var(--seat-fan-width)) / 2 + var(--seat-lane-gap));
@@ -48,6 +49,7 @@
   /* Allow for the widest card's rotated corners and translated center. */
   --hand-fan-span: calc(var(--canvas-width) - 2 * max(var(--safe-left), var(--safe-right)) - 248px);
   overflow: hidden;
+  contain: layout paint;
   color: var(--mj-sand);
   font-family: NotoSansArabic, Arial, sans-serif;
   background: radial-gradient(ellipse 80% 55% at 50% 46%, var(--mj-w1) 0%, var(--mj-w2) 48%, var(--mj-w3) 100%);
@@ -379,7 +381,12 @@
 
 .idnum b {
   max-width: var(--id-width);
-  font-family: ui-monospace, Menlo, monospace;
+  /* The bundled Arabic face plus tabular figures keeps code metrics stable
+     across Chromium hosts. */
+  font-family: NotoSansArabic, sans-serif;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+  direction: ltr;
   /* Codes over 5 chars wrap to 2 lines; shrink so --id-cols chars (~0.6em + 1px each) fit the box. */
   font-size: min(var(--id-font), calc((var(--id-width) / var(--id-cols, 4) - 1px) / 0.62));
   font-weight: 800;
@@ -552,7 +559,7 @@
   position: absolute;
   top: 6px;
   left: 68px;
-  filter: drop-shadow(0 6px 8px rgba(0, 0, 0, 0.45));
+  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.32);
 }
 
 .seat-row {
@@ -592,6 +599,22 @@
 
 .seat-dock :is(.row-west, .row-east) .name {
   line-height: 1.4;
+}
+
+/* Side seats share the same visual rhythm as north and south. Long Arabic
+   names wrap inside the fixed pill instead of changing its row geometry. */
+.row-west .seat,
+.row-east .seat {
+  height: 64px;
+  min-height: 64px;
+}
+
+.row-west .name,
+.row-east .name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  line-height: 1.15;
 }
 
 .row-south {
@@ -689,6 +712,7 @@
   align-items: flex-end;
 }
 
+
 /* North and south side items sit in a lane around an invisible copy of the name pill,
    so long names push them outward instead of overlapping. */
 .seat-lane {
@@ -708,44 +732,207 @@
   grid-template-rows: 64px;
 }
 
+.lane-north .lane-start {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--replay-callout-gap);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.lane-north .lane-start:has(> .replay-calls-north) {
+  width: 100%;
+  align-self: end;
+}
+
+.lane-north .replay-calls-north {
+  position: relative;
+  inset: auto;
+  width: auto;
+  max-width: calc(100% - var(--call-tail-size));
+  flex: none;
+  margin-right: var(--call-tail-size);
+}
+
+.lane-north .replay-calls-north:has(> .call + .call) {
+  width: calc(100% - var(--call-tail-size));
+}
+
+.lane-north .replay-calls-north .call-proj {
+  padding: 2px 18px 4px;
+  font-size: 30px;
+  line-height: 1.15;
+}
+
+.lane-north .replay-calls-north .project-call-labels {
+  font-size: 20px;
+  line-height: 1.1;
+}
+
+.lane-north .replay-calls-north .call-baloot {
+  padding: 2px 12px 2px 18px;
+  font-size: 34px;
+  line-height: 1.15;
+}
+
+.lane-north .seat-tags {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+}
+
+.lane-north .tag.buyer:has(.pcard) {
+  height: auto;
+  padding-block: 3px;
+}
+
+.lane-north .pcard {
+  flex: none;
+  width: 44px;
+  height: 61px;
+  margin: 0;
+}
+
+/* South role tags occupy the clear corridor left of the south played card and
+   above the viewer pill, avoiding the west seat column across all pill widths. */
 .lane-south {
   z-index: 31;
-  top: calc(var(--viewer-reveal-bottom) - 40px);
-  grid-template-rows: 40px;
+  top: auto;
+  bottom: calc(100% - var(--viewer-pill-top) + var(--replay-callout-gap));
+  left: calc(var(--safe-left) + var(--side-row-width) + var(--replay-callout-gap));
+  right: auto;
+  width: calc((var(--canvas-width) - 182px) / 2 - var(--safe-left) - var(--side-row-width) - 2 * var(--replay-callout-gap));
+  display: flex;
+  align-items: flex-end;
+}
+
+.lane-south:not(.is-reveal) > :is(.lane-spacer, .lane-end) {
+  display: none;
+}
+
+.lane-south:not(.is-reveal):not(.is-play-prompt) .lane-start {
+  width: 100%;
+  min-width: 0;
+  justify-content: flex-end;
+}
+
+.lane-south:not(.is-reveal):not(.is-play-prompt) .seat-tags {
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--seat-lane-gap);
+  width: 100%;
+}
+
+.lane-south:not(.is-reveal):not(.is-play-prompt) .tag {
+  max-width: 100%;
+  height: auto;
+  min-height: 40px;
+  padding: 0 10px;
+  white-space: normal;
+  line-height: 1.15;
+}
+
+.lane-south:not(.is-reveal):not(.is-play-prompt) .tag.buyer:has(.pcard) {
+  padding-block: 4px;
+}
+
+.lane-south:not(.is-reveal):not(.is-play-prompt) .pcard {
+  flex: none;
+  margin: 0;
 }
 
 /* Leave room above the play prompt for the tilted card. */
 .lane-south.is-play-prompt {
   top: calc(var(--prompt-top) - 82px);
+  bottom: auto;
+  left: calc(var(--safe-left) + var(--side-row-width) + var(--replay-callout-gap));
+  right: calc(var(--safe-right) + var(--side-row-width) + var(--replay-callout-gap));
+  width: auto;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 40px;
 }
 
-/* Answer-only reveal: tags, name pill and choice badge share the lane bottom,
-   badge beside the pill (column gap), all clear of the raised card below. */
+.lane-south.is-play-prompt .seat-tags {
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+/* Answer-only reveal: tags sit in the reserved upper row above the viewer pill,
+   while the pill spacer and answer panel share the lane bottom clear of the
+   raised hand card below. */
 .lane-south.is-reveal {
   z-index: 55;
+  top: auto;
+  bottom: calc(100% - var(--viewer-reveal-bottom));
   left: var(--safe-left);
   right: calc(var(--safe-right) + 2 * var(--reveal-center-shift));
-}
-
-.lane-south.is-reveal .lane-end {
-  align-self: end;
+  width: auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-rows: auto var(--seat-pill-height);
+  row-gap: var(--replay-callout-gap);
+  column-gap: var(--seat-lane-gap);
+  align-items: end;
 }
 
 .lane-south.is-reveal .lane-start {
-  align-self: start;
-  transform: translateY(calc(-1 * (var(--seat-pill-height) + var(--replay-callout-gap))));
-}
-
-.lane-south .lane-start {
-  max-width: 100%;
+  grid-column: 1 / 3;
+  grid-row: 1;
+  width: 100%;
+  min-width: 0;
+  contain: inline-size;
+  align-self: end;
   justify-self: start;
-  margin-left: calc(var(--side-row-width) + var(--replay-callout-gap));
-  margin-top: -42px;
+  padding-left: calc(var(--side-row-width) + var(--replay-callout-gap));
 }
 
-.lane-south .seat-tags {
+.lane-south.is-reveal .seat-tags {
   flex-wrap: wrap;
-  justify-content: flex-start;
+  justify-content: flex-end;
+  gap: var(--seat-lane-gap);
+}
+
+.lane-south.is-reveal .tag {
+  height: auto;
+  min-height: 40px;
+  padding: 0 10px;
+  white-space: normal;
+  line-height: 1.15;
+}
+
+.lane-south.is-reveal .tag.buyer {
+  max-width: 140px;
+}
+
+.lane-south.is-reveal .tag.buyer:has(.pcard) {
+  padding-block: 4px;
+}
+
+.lane-south.is-reveal .pcard {
+  flex: none;
+  margin: 0;
+}
+
+.lane-south.is-reveal .lane-spacer {
+  grid-column: 2;
+  grid-row: 2;
+  height: var(--seat-pill-height);
+  min-width: 0;
+  visibility: hidden;
+}
+
+.lane-south.is-reveal .lane-end {
+  grid-column: 3;
+  grid-row: 1 / 3;
+  min-width: 0;
+  align-self: end;
+  justify-self: start;
+}
+
+.lane-south .reveal-reason {
+  width: var(--answer-panel-width);
 }
 
 .seat-lane .reveal-reason {
@@ -884,7 +1071,7 @@
   left: 0;
   width: 100%;
   height: 100%;
-  filter: drop-shadow(0 26px 30px rgba(0, 0, 0, 0.55));
+  box-shadow: 0 16px 22px rgba(0, 0, 0, 0.42);
 }
 
 .watermark {
@@ -937,7 +1124,7 @@
 
 .deck {
   position: absolute;
-  filter: drop-shadow(0 8px 10px rgba(0, 0, 0, 0.45));
+  box-shadow: 0 5px 8px rgba(0, 0, 0, 0.32);
 }
 
 .purchase-card {
@@ -1160,15 +1347,11 @@
   width: min(var(--replay-call-rail-width), 379px);
 }
 
-.canvas:has(.replay-calls-north) .lane-north .lane-start {
-  translate: 0 var(--replay-callout-gap);
-}
-
 /* The side bubbles sit between the north row and the two side fans. */
 .replay-calls-west,
 .replay-calls-east {
   /* The upward tails need a full reserve below the north pill row. */
-  top: calc(var(--north-row-top) + var(--seat-pill-height) + var(--call-tail-gap));
+  top: calc(var(--north-row-top) + var(--seat-pill-height) + var(--call-tail-gap) + var(--replay-rail-clearance));
   width: min(var(--replay-call-rail-width), 363px);
 }
 
@@ -1330,9 +1513,40 @@
 }
 
 .ptray-cards {
-  --tray-card-step: min(var(--tray-max-step), calc((100cqi - var(--tray-card-width)) / max(1, var(--tray-steps))));
+  --tray-card-step: round(down, min(var(--tray-max-step), calc((100cqi - var(--tray-card-width)) / max(1, var(--tray-steps)))), 0.015625px);
   display: flex;
   direction: ltr;
+}
+
+.tray-card-shell {
+  position: relative;
+  display: block;
+  width: 64px;
+  height: 90px;
+  flex: none;
+}
+
+/* A compact text index survives the 360px phone rendition. The source card
+   remains underneath for full-resolution viewers and observer-safe evidence. */
+.tray-card-label {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  z-index: 2;
+  min-width: 28px;
+  padding: 1px 3px;
+  border-radius: 4px;
+  background: var(--mj-sand);
+  color: var(--mj-ink-warm);
+  font-family: NotoSansArabic, sans-serif;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.15;
+  text-align: center;
+}
+
+.tray-card-label.is-red {
+  color: var(--mj-card-red);
 }
 
 .tray-card {
@@ -1346,6 +1560,7 @@
 
 .tray-card + .tray-card {
   margin-inline-start: calc(var(--tray-card-step) - var(--tray-card-width));
+
 }
 
 .tray-at-north {
@@ -1512,6 +1727,7 @@
 .reason-band {
   display: block;
   height: 14px;
+  width: 100%;
 }
 
 /* No justification text: the panel shrinks to the answer box alone. */
@@ -1749,7 +1965,6 @@
 .is-rewinding .observer-hand,
 .is-rewinding .seat-dock {
   opacity: 0.62;
-  filter: blur(1.5px);
 }
 
 /* ---- Research-only mode: header band, hazard tape (watermark lives in the rug) ---- */
@@ -1811,7 +2026,10 @@
 }
 
 .rhead-text .mono {
-  font-family: ui-monospace, Menlo, monospace;
+  font-family: NotoSansArabic, sans-serif;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+  direction: ltr;
   font-size: 16px;
   letter-spacing: 0.5px;
 }
