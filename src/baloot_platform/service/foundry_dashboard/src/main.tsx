@@ -1,4 +1,4 @@
-import {CSSProperties, FormEvent, Fragment, ReactNode, SetStateAction, useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState} from 'react';
+import {CSSProperties, FormEvent, Fragment, ReactNode, Ref, SetStateAction, useCallback, useEffect, useEffectEvent, useId, useImperativeHandle, useMemo, useRef, useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {
   createColumnHelper,
@@ -372,11 +372,12 @@ type JsonSchema = JsonObject & {
   items?: JsonSchema;
   $ref?: string;
 };
-type ProfileValidation = {
-  revisionId: string;
+type ConfigurationProfileIdentity = Pick<ConfigProfile, 'revisionId' | 'etag' | 'payloadSha256'>;
+function matchesConfigurationProfile(expected: ConfigurationProfileIdentity, received: ConfigurationProfileIdentity): boolean {
+  return expected.revisionId === received.revisionId && expected.etag === received.etag && expected.payloadSha256 === received.payloadSha256;
+}
+type ProfileValidation = ConfigurationProfileIdentity & {
   valid: boolean;
-  etag: number;
-  payloadSha256: string;
   automaticProductionApply: boolean;
 };
 type BundleCompilation = {
@@ -433,6 +434,7 @@ type DomainCapabilitiesResponse = {
   compilerV3?: {compiledDomain?: {coverage?: CompilerCoverageSummary}};
 };
 type DrawerState = {kind: string; title: string; subtitle?: string; content: ReactNode; audit?: JsonObject} | null;
+type SettingsNavigationRequest = (navigate: () => void, trigger?: HTMLElement) => void;
 
 function assertPreparedObserver(prepared: ResearchPreparedRender, requested: SeatName): ResearchPreparedRender {
   const source=prepared.source;
@@ -1163,6 +1165,7 @@ function App() {
     const requested = new URLSearchParams(window.location.search).get('section') as FoundrySection | null;
     return requested && foundrySectionIds.includes(requested) ? requested : 'overview';
   });
+  const requestSettingsNavigation = useRef<SettingsNavigationRequest>(null);
   const [profile, setProfile] = useState<FoundryProfile | null>(null);
   const [readinessLoaded, setReadinessLoaded] = useState(false);
   const [researchBundles, setResearchBundles] = useState<ConfigBundle[]>([]);
@@ -1705,12 +1708,19 @@ function App() {
     {section: 'renders', label: t("workflow.nav_renders"), description: t("workflow.nav_renders_help")},
     {section: 'settings', label: t("workflow.nav_settings"), description: t("workflow.nav_settings_help")},
   ] as const;
-  const selectView = (next: FoundrySection) => {
-    setMessage('');
-    setView(next);
-    const url = next === 'overview' ? '/foundry' : `/foundry?section=${next}`;
-    window.history.replaceState(null, '', url);
-    window.scrollTo({top: 0});
+  const selectView = (next: FoundrySection, trigger?: HTMLElement) => {
+    const navigate = () => {
+      setMessage('');
+      setView(next);
+      const url = next === 'overview' ? '/foundry' : `/foundry?section=${next}`;
+      window.history.replaceState(null, '', url);
+      window.scrollTo({top: 0, behavior: 'smooth'});
+    };
+    if (next !== 'settings' && requestSettingsNavigation.current) {
+      requestSettingsNavigation.current(navigate, trigger);
+    } else {
+      navigate();
+    }
   };
 
   const ensureGuest = async () => {
@@ -2310,7 +2320,7 @@ function App() {
         <div className="sidebar-heading"><span>{t("workflow.workspace_nav_kicker")}</span><b>{t("workflow.workspace_nav_title")}</b><small>{t("workflow.workspace_nav_help")}</small></div>
         <nav className="workspace-nav" aria-label={t("workflow.workspace_nav_title")}>
           {workspaceLinks.map(({section, label, description}, index) => (
-            <button key={section} type="button" aria-current={view === section ? 'page' : undefined} onClick={() => selectView(section)}>
+            <button key={section} type="button" aria-current={view === section ? 'page' : undefined} onClick={(event) => selectView(section, event.currentTarget)}>
               <i aria-hidden="true">{String(index + 1).padStart(2, '0')}</i>
               <span><b>{label}</b><small>{description}</small></span>
             </button>
@@ -2560,7 +2570,7 @@ function App() {
         <div className="publishing-lock"><span>🔒</span><div><b>{t("settings.m_2382f4a3fe95")}</b><small>{t("settings.m_12c8c831be2c")}</small></div><a href={renderJob?.status === 'completed' ? '#render-output' : '#video-workflow'}>{t("settings.m_94d1f1049135")}</a></div>
       </section>
       </>}
-    </main> : <ConfigurationWorkspace runtimeProfile={profile} openHelp={openHelp} setOpenHelp={setOpenHelp} setDrawer={setDrawer} setMessage={setMessage} />}
+    </main> : <ConfigurationWorkspace navigationRef={requestSettingsNavigation} runtimeProfile={profile} openHelp={openHelp} setOpenHelp={setOpenHelp} setDrawer={setDrawer} setMessage={setMessage} />}
       </div>
     </div>
 
@@ -2594,7 +2604,7 @@ function ArchivedLaffaDetails({item,renders,busy,onPrepare}:{item:ArchivedLaffa;
   </>;
 }
 
-function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawer, setMessage}: {runtimeProfile:FoundryProfile|null; openHelp:string|null; setOpenHelp:(value:string|null)=>void; setDrawer:(value:DrawerState)=>void; setMessage:(value:SetStateAction<string>)=>void}) {
+function ConfigurationWorkspace({navigationRef, runtimeProfile, openHelp, setOpenHelp, setDrawer, setMessage}: {navigationRef:Ref<SettingsNavigationRequest>; runtimeProfile:FoundryProfile|null; openHelp:string|null; setOpenHelp:(value:string|null)=>void; setDrawer:(value:SetStateAction<DrawerState>)=>()=>boolean; setMessage:(value:SetStateAction<string>)=>void}) {
   const [registryState, setRegistryState] = useState<SettingsReadState>('loading');
   const [schemaState, setSchemaState] = useState<SettingsReadState>('loading');
   const [revisionRead, setRevisionRead] = useState<{state: SettingsReadState; item: ConfigProfile} | null>(null);
@@ -2611,6 +2621,8 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   const [profileValidation, setProfileValidation] = useState<ProfileValidation | null>(null);
   const [profileCompilation, setProfileCompilation] = useState<BundleCompilation | null>(null);
   const [profileCompilationError, setProfileCompilationError] = useState('');
+  const [proofIdentity, setProofIdentity] = useState('');
+  const [proofCompilationIdentity, setProofCompilationIdentity] = useState('');
   const [previewBundle, setPreviewBundle] = useState<ConfigBundle | null>(null);
   const [previewBaseRevision, setPreviewBaseRevision] = useState('');
   const [family, setFamily] = useState('rules');
@@ -2620,9 +2632,17 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   const selected = loadedProfile?.family === family ? loadedProfile : null;
   const familyRevisionRead = revisionRead?.item.family === family ? revisionRead : null;
   const [draft, setDraft] = useState<JsonObject | null>(null);
+  const [rawInput, setRawInput] = useState<{revisionId: string; text: string} | null>(null);
+  // An in-flight revision read can contain a snapshot from before this save.
+  const lastSaved = useRef<(ConfigProfile & {payload:JsonObject}) | null>(null);
   // A mutation's follow-up read keeps the intent that started the mutation.
   const profileIntent = useRef(0);
+  const [pendingRevisionRead, setPendingRevisionRead] = useState<Promise<void> | null>(null);
+  const [pendingNavigation, setPendingNavigation] = useState<{navigate: () => void; trigger?: HTMLElement} | null>(null);
   const [saving, setSaving] = useState(false);
+  const [compiling, setCompiling] = useState(false);
+  const settingsBusy = saving || compiling;
+  const [savingRevisionId, setSavingRevisionId] = useState<string | null>(null);
   const clonePending = useRef(false);
   const scheduleForm = useRef<HTMLFormElement>(null);
   const [schedule, setSchedule] = useState(blankProfileSchedule);
@@ -2695,20 +2715,15 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   const families = useMemo(() => [...new Set(profiles.map((item) => item.family))].sort((a,b) => (familyMeta[a]?.label || a).localeCompare(familyMeta[b]?.label || b, 'ar')), [profiles]);
   const latest = useMemo(() => profiles.filter((item) => item.family === family && item.status === 'published').sort((a,b) => b.sequence - a.sequence)[0] || profiles.find((item) => item.family === family), [profiles, family]);
   useEffect(() => () => { ++profileIntent.current; }, []);
-  const selectFamily = (nextFamily: string) => {
-    if (nextFamily === family && !selected) return;
-    familyIntent.current = nextFamily;
-    ++profileIntent.current;
-    if (nextFamily !== family) {
-      setProfileSchema(null);
-      setSchemaState('loading');
-    }
-    setRevisionRead(null);
-    setFamily(nextFamily); setLoadedProfile(null); setDraft(null);
-  };
   const applyProfile = useCallback((full: ConfigProfile, nextDraft: JsonObject) => {
     if (full.family !== familyIntent.current) return;
-    setLoadedProfile(full); setDraft(nextDraft); setProfileValidation(null); setProfileCompilation(null); setProfileCompilationError(''); setPreviewBundle(null);
+    const saved = lastSaved.current;
+    const newer = saved?.revisionId === full.revisionId && saved.etag > full.etag ? saved : null;
+    const profile = newer ?? full;
+    setLoadedProfile(profile); setDraft(newer ? copyJson(newer.payload) : nextDraft);
+    setProfileValidation(null); setProfileCompilation(null); setProfileCompilationError(''); setPreviewBundle(null);
+    setProofIdentity(''); setProofCompilationIdentity('');
+    setRawInput((current) => current?.revisionId === full.revisionId ? current : null);
     setSchedule(blankProfileSchedule); setScheduleError(null);
   }, []);
   const openProfile = useCallback((item: ConfigProfile, intent?: number) => openConfigurationRevision(
@@ -2775,8 +2790,62 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
   const visibleSiblingRevisions = showAllRevisions ? siblingRevisions : siblingRevisions.slice(0, 12);
   useEffect(() => { setCompareRevision(siblingRevisions[0]?.revisionId || ''); }, [selected?.revisionId, siblingRevisions[0]?.revisionId]);
   useEffect(() => { setShowAllRevisions(false); }, [selected?.revisionId]);
+  const profileProofIdentity = selected ? `${selected.revisionId}:${selected.etag}:${selected.payloadSha256}` : '';
+  const changed = useMemo(() => diffPaths((selected?.payload || {}) as JsonValue, (draft || {}) as JsonValue), [selected, draft]);
+  const draftText = useMemo(() => draft ? JSON.stringify(draft, null, 2) : '', [draft]);
+  const rawText = rawInput && rawInput.revisionId === selected?.revisionId ? rawInput.text : draftText;
+  const rawChanged = rawText !== draftText;
+  const dirty = changed.length > 0 || rawChanged;
+  const canUseSavedConfiguration = !dirty && !settingsBusy && !pendingRevisionRead;
+  const canValidateDraft = canUseSavedConfiguration && selected?.status === 'draft';
+  const canPublishProfile = canValidateDraft && Boolean(profileValidation?.valid && profileCompilation?.publishable);
+  const requestNavigation: SettingsNavigationRequest = (navigate, trigger) => {
+    setDrawer(null);
+    // A newer navigation choice supersedes a revision read already in flight.
+    if (pendingRevisionRead) {
+      ++profileIntent.current;
+      setPendingRevisionRead(null);
+    }
+    const proceed = () => {
+      ++profileIntent.current;
+      navigate();
+    };
+    if (dirty) setPendingNavigation({navigate:proceed, trigger});
+    else proceed();
+  };
+  useImperativeHandle(navigationRef, () => requestNavigation);
+  const selectFamily = (nextFamily: string, trigger: HTMLElement) => {
+    if (nextFamily === family) return;
+    requestNavigation(() => {
+      familyIntent.current = nextFamily;
+      if (nextFamily !== family) {
+        setProfileSchema(null);
+        setSchemaState('loading');
+      }
+      setPendingRevisionRead(null);
+      setRevisionRead(null);
+      setFamily(nextFamily); setLoadedProfile(null); setDraft(null); setRawInput(null);
+    }, trigger);
+  };
+  const selectRevision = (revisionId: string, trigger: HTMLSelectElement) => {
+    const item = profiles.find((profile) => profile.revisionId === revisionId);
+    if (!item || item.revisionId === selected?.revisionId) return;
+    requestNavigation(async () => {
+      // Keep the outgoing revision read-only while a replacement is loading.
+      // Route picker reads through the recovery state machine so a refused or
+      // transient detail read exposes the same retry path as the initial read.
+      const read = readRevision(item);
+      setPendingRevisionRead(read);
+      await read;
+      setPendingRevisionRead((current) => current === read ? null : current);
+    }, trigger);
+  };
+  const savingDraft = selected?.revisionId === savingRevisionId;
+  const draftEditable = selected?.status === 'draft' && !pendingRevisionRead && !savingDraft;
   const updateAt = (path: (string | number)[], value: JsonValue) => {
+    if (!draftEditable) return;
     setProfileValidation(null); setProfileCompilation(null); setProfileCompilationError(''); setPreviewBundle(null);
+    setProofIdentity(''); setProofCompilationIdentity('');
     setDraft((current) => {
       if (path.length === 0 && value && typeof value === 'object' && !Array.isArray(value)) return copyJson(value);
       const next = copyJson(current || {}); let cursor: any = next;
@@ -2784,19 +2853,38 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
       cursor[path[path.length - 1]] = value; return next;
     });
   };
-  const changed = useMemo(() => diffPaths((selected?.payload || {}) as JsonValue, (draft || {}) as JsonValue), [selected, draft]);
   const saveDraft = async () => {
-    if (!selected || selected.status !== 'draft' || !draft || !changed.length) return; setSaving(true);
-    const intent = ++profileIntent.current;
+    if (!selected || !draftEditable || saving || !draft || !changed.length) return;
+    const {revisionId, etag} = selected;
+    setSaving(true);
+    setSavingRevisionId(revisionId);
+    ++profileIntent.current;
+    const report = (saveNotice:string) => {
+      if (selected?.revisionId === revisionId) setMessage(saveNotice);
+    };
     try {
-      const result = await api<ConfigProfile>(`/api/v2/configuration/profiles/${selected.revisionId}`, {method:'PATCH', headers:adminHeaders(), body:JSON.stringify({payload:draft, expectedEtag:selected.etag})});
-      if (intent === profileIntent.current) setMessage(t("settings.m_257862e1d0ee"));
-      await load(); await openProfile(result, intent);
-    } catch (error) { if (intent === profileIntent.current) setMessage((error as Error).message); } finally { setSaving(false); }
+      const saved = await api<ConfigProfile & {payload:JsonObject}>(`/api/v2/configuration/profiles/${revisionId}`, {
+        method:'PATCH', headers:adminHeaders(), body:JSON.stringify({payload:draft, expectedEtag:etag}),
+      });
+      lastSaved.current = saved;
+      const saveNotice = t("settings.m_257862e1d0ee");
+      if (selected?.revisionId === revisionId && selected.etag <= saved.etag) {
+        setLoadedProfile(saved);
+        setDraft(copyJson(saved.payload));
+        setMessage(saveNotice);
+      }
+      setProfiles((current) => current.map((profile) => profile.revisionId === revisionId && profile.etag <= saved.etag ? saved : profile));
+      await load().catch(() => report(t("settings.unsaved_changes_refresh_failed")));
+    } catch (error) {
+      report((error as Error).message);
+    } finally {
+      setSavingRevisionId(null);
+      setSaving(false);
+    }
   };
   const adminHeaders = () => ({'x-baloot-role':'admin', ...(adminKey ? {'x-api-key':adminKey} : {})});
   const cloneDraft = async () => {
-    if (!selected?.payload || saving || clonePending.current) return;
+    if (!selected?.payload || settingsBusy || clonePending.current) return;
     const badBound = scheduleForm.current?.querySelector<HTMLInputElement>('input[type="datetime-local"]:invalid');
     if (badBound?.name === 'effectiveFrom' || badBound?.name === 'effectiveUntil') {
       setScheduleError({field: badBound.name, message: t("settings.profile_schedule_time_error")});
@@ -2868,7 +2956,7 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
     return <div className="field-label">
       <label htmlFor={id}>{label}</label>
       <input id={id} name={field} dir="ltr" type={zone ? 'text' : 'datetime-local'}
-        required={zone && scheduleHasBounds} disabled={saving}
+        required={zone && scheduleHasBounds} disabled={settingsBusy}
         autoComplete={zone ? 'off' : undefined} spellCheck={zone ? false : undefined}
         value={schedule[field]} aria-invalid={Boolean(error)} aria-describedby={description || undefined}
         onChange={event => {
@@ -2881,21 +2969,47 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
     </div>;
   };
   const validateDraft = async () => {
-    if (!selected || selected.status !== 'draft' || changed.length) return; setSaving(true);
+    if (!selected || !canValidateDraft) return;
+    setSaving(true);
     try {
       const result=await api<ProfileValidation>(`/api/v2/configuration/profiles/${selected.revisionId}:validate`, {method:'POST',headers:adminHeaders()});
-      setProfileValidation(result); setMessage(t("settings.rules_validation_ready"));
-    } catch(error) { setProfileValidation(null); setMessage((error as Error).message); } finally { setSaving(false); }
+      if (!matchesConfigurationProfile(selected, result)) {
+        throw new Error(t("settings.unsaved_changes_proof_mismatch"));
+      }
+      setProfileValidation(result); setProofIdentity(profileProofIdentity); setMessage(t("settings.rules_validation_ready"));
+    } catch(error) { setProfileValidation(null); setProofIdentity(''); setMessage(configurationErrorCopy(error)); } finally { setSaving(false); }
   };
+  const beginDrawerRequest = () => {
+    const ownsDrawer = setDrawer(null);
+    const intent = profileIntent.current;
+    return () => ownsDrawer() && intent === profileIntent.current;
+  };
+  const compared = visibleSiblingRevisions.find((item) => item.revisionId === compareRevision);
+  const comparisonPair = selected && compared ? JSON.stringify([selected.revisionId, selected.etag, compared.revisionId, compared.etag]) : null;
+  const [comparisonError, setComparisonError] = useState<{pair:string; message:string} | null>(null);
+  const visibleComparisonPair = useRef<string | null>(null);
+  useEffect(() => {
+    visibleComparisonPair.current = comparisonPair;
+    setComparisonError(null);
+    return () => { visibleComparisonPair.current = null; };
+  }, [comparisonPair]);
+  const canCompare = Boolean(comparisonPair && !familyRevisionRead);
   const compareProfile = async () => {
-    if (!selected || !compareRevision) return;
+    if (!selected || !compared || !comparisonPair || !canCompare) return;
+    const ownsDrawer = beginDrawerRequest();
+    const ownsResult = () => ownsDrawer() && visibleComparisonPair.current === comparisonPair;
+    setComparisonError(null);
     try {
-      const result = await api<JsonObject>(`/api/v1/configuration-registry/profiles:compare?left=${encodeURIComponent(compareRevision)}&right=${encodeURIComponent(selected.revisionId)}`);
+      const result = await api<JsonObject>(`/api/v1/configuration-registry/profiles:compare?left=${encodeURIComponent(compared.revisionId)}&right=${encodeURIComponent(selected.revisionId)}`);
+      if (!ownsResult()) return;
       setDrawer({kind:'config-compare', title:t("settings.m_98653333fd6a"), subtitle:`${familyMeta[selected.family]?.label || selected.family}`, content:<ConfigComparison value={result} />, audit:result});
-    } catch (error) { setMessage((error as Error).message); }
+    } catch (error) {
+      if (ownsResult()) setComparisonError({pair:comparisonPair, message:(error as Error).message});
+    }
   };
   const transitionProfile = async (action: 'publish' | 'reject' | 'retire') => {
-    if (!selected) return;
+    if (!selected || settingsBusy) return;
+    if (action === 'publish' && !canPublishProfile) return;
     if (action !== 'publish' && transitionReason.trim().length < 2) { setMessage(t("settings.m_5c725248e82f")); return; }
     setSaving(true);
     const intent = ++profileIntent.current;
@@ -2940,31 +3054,57 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
     compilerCoverage?.rows.forEach((row) => row.missingTargets.forEach((target) => counts.set(target, (counts.get(target) || 0) + 1)));
     return [...counts.entries()].sort((left, right) => right[1] - left[1]);
   }, [compilerCoverage]);
+  const previewBase = bundles.find((item) => item.revisionId === previewBaseRevision && item.status === 'published');
+  const canCompilePreview = canUseSavedConfiguration && Boolean(previewBase && (selected?.status === 'published' || profileValidation?.valid));
   const compileDraftPreview = async () => {
-    const base = bundles.find((item) => item.revisionId === previewBaseRevision && item.status === 'published');
+    const base = previewBase;
     const componentRevisions = configurationPreviewComponents(base, selected);
-    if (!selected || !base || !componentRevisions || changed.length || (selected.status === 'draft' && !profileValidation?.valid)) return; setSaving(true);
+    if (!selected || !base || !componentRevisions || !canCompilePreview) return;
+    setCompiling(true);
     try {
       const created=await api<ConfigBundle>('/api/v2/configuration/bundles', {method:'POST',headers:adminHeaders(),body:JSON.stringify({bundleId:base.bundleId,version:nextPatchVersion(base.version),mode:base.mode||'full',componentRevisions,scope:'global',rolloutPercentage:100,rolloutSeed:'default',supersedesRevisionId:base.revisionId,publish:false,allowDraftComponents:selected.status==='draft'})});
       const compilation=await longApi<BundleCompilation>(`/api/v2/configuration/bundles/${created.revisionId}:compile`, {method:'POST',headers:adminHeaders()});
-      setPreviewBundle(created); setProfileCompilation(compilation); setProfileCompilationError(''); setMessage(compilation.publishable?t("settings.rules_compile_ready"):t("settings.rules_compile_blocked")); await load();
-    } catch(error) { const message=configurationErrorCopy(error); setProfileCompilation(null); setProfileCompilationError(message); setPreviewBundle(null); setMessage(''); } finally { setSaving(false); }
+      await load();
+      const confirmed = await api<ConfigProfile>(`/api/v1/configuration-registry/profiles/${selected.revisionId}?includePayload=false`, {cache:'no-store'}).catch(() => null);
+      if (!confirmed || confirmed.status !== selected.status || !matchesConfigurationProfile(selected, confirmed)) {
+        const message = confirmed ? t("settings.unsaved_changes_proof_mismatch") : t("settings.unsaved_changes_proof_check_failed");
+        setProfileCompilation(null); setProofCompilationIdentity(''); setProfileCompilationError(message); setPreviewBundle(null); setMessage('');
+        return;
+      }
+      setPreviewBundle(created); setProfileCompilation(compilation); setProfileCompilationError(''); setProofCompilationIdentity(profileProofIdentity); setMessage(compilation.publishable?t("settings.rules_compile_ready"):t("settings.rules_compile_blocked"));
+    } catch(error) { const message=configurationErrorCopy(error); setProfileCompilation(null); setProofCompilationIdentity(''); setProfileCompilationError(message); setPreviewBundle(null); setMessage(''); } finally { setCompiling(false); }
   };
-  const composeBundle = async () => {
-    if (!publishedBundle || !pendingFamilies.length) return;
+  const runBundleDrawerMutation = async (mutate: () => Promise<ConfigBundle>, message:string, drawer: (result:ConfigBundle) => NonNullable<DrawerState>) => {
+    const ownsDrawer = beginDrawerRequest();
     setSaving(true);
     try {
-      const componentRevisions = Object.fromEntries(Object.keys(publishedBundle.componentRevisions).map((item) => [item, latestPublishedProfiles.get(item)?.revisionId || publishedBundle.componentRevisions[item]]));
-      const result = await api<ConfigBundle>('/api/v1/configuration-registry/bundles', {method:'POST', headers:adminHeaders(), body:JSON.stringify({
+      const result = await mutate();
+      await load();
+      if (ownsDrawer()) {
+        setMessage(message);
+        setDrawer(drawer(result));
+      }
+    } catch (error) {
+      if (ownsDrawer()) setMessage((error as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  const composeBundle = () => {
+    if (!publishedBundle || !pendingFamilies.length) return;
+    const componentRevisions = Object.fromEntries(Object.keys(publishedBundle.componentRevisions).map((item) => [item, latestPublishedProfiles.get(item)?.revisionId || publishedBundle.componentRevisions[item]]));
+    return runBundleDrawerMutation(
+      () => api<ConfigBundle>('/api/v1/configuration-registry/bundles', {method:'POST', headers:adminHeaders(), body:JSON.stringify({
         bundleId:publishedBundle.bundleId, version:nextPatchVersion(publishedBundle.version), mode:publishedBundle.mode || 'full', componentRevisions,
         scope:'global', rolloutPercentage:100, rolloutSeed:'default', supersedesRevisionId:publishedBundle.revisionId, publish:false,
-      })});
-      setMessage(t("settings.m_9cc38353308a")); await load();
-      setDrawer({kind:'bundle-draft', title:t("settings.m_42ce07b1fcee"), subtitle:(t("settings.m_507e5fe82beb") + result.version + ""), content:<ConfigBundleDetails bundle={result} profiles={profiles} />, audit:result as unknown as JsonObject});
-    } catch (error) { setMessage((error as Error).message); } finally { setSaving(false); }
+      })}),
+      t("settings.m_9cc38353308a"),
+      (result) => ({kind:'bundle-draft', title:t("settings.m_42ce07b1fcee"), subtitle:t("settings.m_507e5fe82beb") + result.version, content:<ConfigBundleDetails bundle={result} profiles={profiles} />, audit:result as unknown as JsonObject}),
+    );
   };
   const publishBundle = async (target: ConfigBundle | null = bundleDraft || null) => {
-    if (!target || target.status !== 'draft') return;
+    if (!target || target.status !== 'draft' || !canUseSavedConfiguration) return;
+    if (target === previewBundle && !profileCompilation?.publishable) return;
     setSaving(true);
     try {
       await api<ConfigBundle>(`/api/v1/configuration-registry/bundles/${target.revisionId}:publish`, {method:'POST', headers:adminHeaders(), body:JSON.stringify({expectedEtag:target.etag})});
@@ -2972,14 +3112,11 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
       setMessage(t("settings.m_4e5fba8d5afd")); await load();
     } catch (error) { setMessage((error as Error).message); } finally { setSaving(false); }
   };
-  const rollbackBundle = async (source:ConfigBundle) => {
-    setSaving(true);
-    try {
-      const result=await api<ConfigBundle>(`/api/v1/configuration-registry/bundles/${source.revisionId}:rollback`, {method:'POST',headers:adminHeaders(),body:JSON.stringify({newVersion:nextPatchVersion(publishedBundle?.version||source.version)})});
-      setMessage(t("settings.rules_rollback_ready")); await load();
-      setDrawer({kind:'bundle-rollback',title:t("settings.rules_rollback_title"),subtitle:t("settings.rules_rollback_help"),content:<ConfigBundleDetails bundle={result} profiles={profiles}/>,audit:result as unknown as JsonObject});
-    } catch(error) { setMessage((error as Error).message); } finally { setSaving(false); }
-  };
+  const rollbackBundle = (source:ConfigBundle) => runBundleDrawerMutation(
+    () => api<ConfigBundle>(`/api/v1/configuration-registry/bundles/${source.revisionId}:rollback`, {method:'POST',headers:adminHeaders(),body:JSON.stringify({newVersion:nextPatchVersion(publishedBundle?.version||source.version)})}),
+    t("settings.rules_rollback_ready"),
+    (result) => ({kind:'bundle-rollback',title:t("settings.rules_rollback_title"),subtitle:t("settings.rules_rollback_help"),content:<ConfigBundleDetails bundle={result} profiles={profiles}/>,audit:result as unknown as JsonObject}),
+  );
   const selectedFamilyLabel = familyMeta[family]?.label || t("settings.m_5fd9563e6846");
   return <main className="settings-layout" ref={workspace}>
     <div className={`settings-load-feedback${editorUnavailable || (retrying && editorLoading) ? ' panel' : ''}`}>
@@ -2995,8 +3132,8 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
     <aside ref={settingsSidebar} className="settings-sidebar panel" tabIndex={-1} aria-label={t("settings.m_3988d2354c99")}>
       <PanelTitle kicker={t("settings.m_d817347b32c4")} title={t("settings.m_3988d2354c99")} help={t("settings.m_8f3cb700222e")} example={t("settings.m_925d63afaf43")} openHelp={openHelp} setOpenHelp={setOpenHelp} />
       <label className="search-box"><span>{t("settings.m_f7a9f4607a42")}</span><input disabled={!registryReady} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("settings.m_6c744321c488")} /></label>
-      <label className="family-select"><span>{t("settings.label_family_picker")}</span><select disabled={!registryReady} value={family} onChange={(event) => selectFamily(event.target.value)}>{filteredFamilies.map((item) => <option key={item} value={item}>{familyMeta[item]?.label || t("settings.m_f224d86b5a90")}</option>)}</select></label>
-      <div className="family-nav">{filteredFamilies.map((item) => <button key={item} className={family === item ? 'active' : ''} onClick={() => selectFamily(item)}><span>{familyMeta[item]?.label || t("settings.m_f224d86b5a90")}</span><small>{familyMeta[item]?.description || t("settings.m_097648632423")}</small></button>)}</div>
+      <label className="family-select"><span>{t("settings.label_family_picker")}</span><select disabled={!registryReady} value={family} onChange={(event) => selectFamily(event.currentTarget.value, event.currentTarget)}>{filteredFamilies.map((item) => <option key={item} value={item}>{familyMeta[item]?.label || t("settings.m_f224d86b5a90")}</option>)}</select></label>
+      <div className="family-nav">{filteredFamilies.map((item) => <button key={item} className={family === item ? 'active' : ''} onClick={(event) => selectFamily(item, event.currentTarget)}><span>{familyMeta[item]?.label || t("settings.m_f224d86b5a90")}</span><small>{familyMeta[item]?.description || t("settings.m_097648632423")}</small></button>)}</div>
     </aside>
     <section className="settings-main">
       {(registryReady || registryState === 'loading') && <>
@@ -3031,16 +3168,17 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
         <div className="config-header"><div><span className="eyebrow">{familyMeta[family]?.label || t("settings.m_f224d86b5a90")}</span><h2>{editorReady ? (t("settings.m_e2b40627f00d") + selectedFamilyLabel + "") : editorUnavailable ? t("settings.profile_load_editor_unavailable") : t("settings.m_8acf4eccc2e7")}</h2><p>{familyMeta[family]?.description}</p></div>{editorReady && selected && <div className="config-status"><span className={`status ${selected.status}`}>{statusLabel[selected.status] || selected.status}</span><small>{t("settings.m_f14158b9c061")}{selected.version}</small></div>}</div>
         <FieldLabel label={t("settings.m_654f70bad2c9")} help={t("settings.m_16f5c65b587c")} example={t("settings.m_8e3e081eae03")} id="admin-key" openHelp={openHelp} setOpenHelp={setOpenHelp}><input type="password" disabled={!editorReady} value={adminKey} onChange={(event)=>setAdminKey(event.target.value)} placeholder={t("settings.m_b6dabbc23e59")} autoComplete="off" /></FieldLabel>
         {selected && <div className="config-governance">
-          <label className="revision-picker"><span>{t("settings.rules_revision_picker")}</span><select value={familyRevisionRead && familyRevisionRead.state !== 'ready' ? familyRevisionRead.item.revisionId : selected.revisionId} onChange={(event)=>{const item=profiles.find((profile)=>profile.revisionId===event.target.value);if(item) void readRevision(item);}}>{profiles.filter((item)=>item.family===family&&item.profileId===selected.profileId).sort((left,right)=>right.sequence-left.sequence).map((item)=><option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {statusLabel[item.status]||item.status}</option>)}</select></label>
+          <label className="revision-picker"><span>{t("settings.rules_revision_picker")}</span><select disabled={!editorReady} value={familyRevisionRead && familyRevisionRead.state !== 'ready' ? familyRevisionRead.item.revisionId : selected.revisionId} onChange={(event) => selectRevision(event.currentTarget.value, event.currentTarget)}>{profiles.filter((item)=>item.family===family&&item.profileId===selected.profileId).sort((left,right)=>right.sequence-left.sequence).map((item)=><option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {statusLabel[item.status]||item.status}</option>)}</select></label>
           {editorReady && <>
-          <div className="config-compare"><label><span>{t("settings.m_6dd224c3be6a")}</span><select value={compareRevision} onChange={(event)=>setCompareRevision(event.target.value)}><option value="">{t("settings.m_b8dbfafadb8e")}</option>{visibleSiblingRevisions.map((item) => <option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {date.format(new Date(item.updatedAt))} · {statusLabel[item.status] || item.status}</option>)}</select></label><button className="quiet" disabled={!compareRevision} onClick={compareProfile}>{t("settings.m_f40dce86288e")}</button>{siblingRevisions.length > 12 && <button className="quiet" type="button" onClick={() => setShowAllRevisions((current) => !current)}>{showAllRevisions ? t("workflow.revision_history_recent") : t("workflow.revision_history_all")}</button>}</div>
+          <div className="config-compare"><label><span>{t("settings.m_6dd224c3be6a")}</span><select value={compareRevision} disabled={Boolean(familyRevisionRead)} onChange={(event)=>{setDrawer(null);setCompareRevision(event.target.value);}}><option value="">{t("settings.m_b8dbfafadb8e")}</option>{visibleSiblingRevisions.map((item) => <option key={item.revisionId} value={item.revisionId}>{t("settings.m_f14158b9c061")}{item.version} · {date.format(new Date(item.updatedAt))} · {statusLabel[item.status] || item.status}</option>)}</select></label><button className="quiet" disabled={!canCompare} onClick={compareProfile}>{t("settings.m_f40dce86288e")}</button>{siblingRevisions.length > 12 && <button className="quiet" type="button" onClick={() => setShowAllRevisions((current) => !current)}>{showAllRevisions ? t("workflow.revision_history_recent") : t("workflow.revision_history_all")}</button>}</div>
+          {comparisonError && comparisonError.pair === comparisonPair && <div className="configuration-incompatibility" role="alert">{comparisonError.message}</div>}
           {selected.localSchedule && <dl className="profile-schedule-fields profile-schedule-saved" aria-label={t("settings.profile_schedule_saved")}>
             {selected.localSchedule.effectiveFrom && <div><dt>{t("settings.profile_schedule_start")}</dt><dd><bdi dir="ltr">{selected.localSchedule.effectiveFrom}</bdi></dd></div>}
             {selected.localSchedule.effectiveUntil && <div><dt>{t("settings.profile_schedule_end")}</dt><dd><bdi dir="ltr">{selected.localSchedule.effectiveUntil}</bdi></dd></div>}
             <div><dt>{t("settings.profile_schedule_zone")}</dt><dd><bdi dir="ltr">{selected.localSchedule.timeZone}</bdi></dd></div>
           </dl>}
           {selected.status !== 'draft' && <form key={selected.revisionId} ref={scheduleForm} className="profile-schedule-form"
-            aria-busy={saving} noValidate onSubmit={event => {event.preventDefault(); void cloneDraft();}}>
+            aria-busy={settingsBusy} noValidate onSubmit={event => {event.preventDefault(); void cloneDraft();}}>
             <details>
               <summary>{t("settings.profile_schedule_optional")}</summary>
               <div className="profile-schedule-fields">
@@ -3051,22 +3189,47 @@ function ConfigurationWorkspace({runtimeProfile, openHelp, setOpenHelp, setDrawe
             </details>
             {scheduleError && !scheduleError.field && <p data-profile-create-error tabIndex={-1} className="profile-schedule-error">{scheduleError.message}</p>}
             <div className="governance-actions">
-              <button className="primary" type="submit" disabled={saving || !selected.payload}>{t("settings.rules_clone_draft")}</button>
+              <button className="primary" type="submit" disabled={settingsBusy || !selected.payload}>{t("settings.rules_clone_draft")}</button>
               <InfoBadge id="clone-profile-draft" text={t("settings.rules_clone_help")} example={t("settings.rules_clone_example")} openHelp={openHelp} setOpenHelp={setOpenHelp}/>
             </div>
           </form>}
-          {['draft','published'].includes(selected.status)&&<div className="config-compare"><label><span>{t("settings.rules_preview_bundle")} · {t("workflow.research_bundle_label")}</span><select value={previewBaseRevision} disabled={saving} onChange={(event)=>{setPreviewBaseRevision(event.target.value);setPreviewBundle(null);setProfileCompilation(null);setProfileCompilationError('');}}><option value="">{t("settings.m_b8dbfafadb8e")}</option>{bundles.filter((item)=>item.status==='published'&&item.componentRevisions[selected.family]).map((item)=><option key={item.revisionId} value={item.revisionId}>{item.bundleId} · {item.version}</option>)}</select></label>{selected.status==='published'&&<button className="secondary" type="button" disabled={saving||!previewBaseRevision} onClick={compileDraftPreview}>{t("settings.rules_compile_preview")}</button>}{selected.status==='published'&&previewBundle&&<><span className={`status ${profileCompilation?.publishable?'completed':'failed'}`}>{profileCompilation?.publishable?t("settings.rules_compile_ready"):t("settings.rules_compile_blocked")} · {previewBundle.version}</span><button className="secondary" type="button" onClick={()=>setDrawer({kind:'bundle-preview',title:t("settings.rules_preview_bundle"),subtitle:previewBundle.version,content:<ConfigBundleDetails bundle={previewBundle} profiles={profiles}/>,audit:previewBundle as unknown as JsonObject})}>{t("settings.m_2ea791312e84")}</button></>}{selected.status==='published'&&profileCompilationError&&<span role="alert">{profileCompilationError}</span>}</div>}
-          {selected.status === 'draft' && <><div className="draft-proof-flow"><button className="secondary" type="button" disabled={saving||changed.length>0} onClick={validateDraft}>{t("settings.rules_validate_draft")}</button><button className="secondary" type="button" disabled={saving||changed.length>0||!profileValidation?.valid} onClick={compileDraftPreview}>{t("settings.rules_compile_preview")}</button><span className={`status ${profileCompilation?.publishable?'completed':profileCompilation||profileCompilationError?'failed':'neutral'}`}>{profileCompilation?.publishable?t("settings.rules_compile_ready"):profileCompilation||profileCompilationError?t("settings.rules_compile_blocked"):profileValidation?.valid?t("settings.rules_validation_ready"):t("settings.rules_proof_pending")}</span>{previewBundle&&<small>{t("settings.rules_preview_bundle")} · {previewBundle.version}</small>}</div>{profileCompilation&&<button className="quiet" type="button" onClick={()=>setDrawer({kind:'draft-compilation',title:t("settings.rules_compile_preview"),subtitle:profileCompilation.publishable?t("settings.rules_compile_ready"):t("settings.rules_compile_blocked"),content:<CompilerCoverageDetails coverage={profileCompilation.coverage}/>,audit:profileCompilation as unknown as JsonObject})}>{t("settings.compiler_coverage_open")}</button>}{profileCompilationError&&<div className="configuration-incompatibility"><b>{t("settings.rules_incompatibility")}</b><span>{profileCompilationError}</span></div>}<FieldLabel label={t("settings.m_a2be30bd7d1c")} help={t("settings.m_3dc485743d27")} example={t("settings.m_3cb10aa6d449")} id="transition-reason" openHelp={openHelp} setOpenHelp={setOpenHelp}><input value={transitionReason} onChange={(event)=>setTransitionReason(event.target.value)} placeholder={t("settings.m_6c54871e618e")} /></FieldLabel><div className="governance-actions"><button className="primary" disabled={saving || changed.length > 0 || !profileValidation?.valid || !profileCompilation?.publishable} onClick={() => transitionProfile('publish')}>{t("settings.m_43b17359752d")}</button><button className="quiet danger" disabled={saving || transitionReason.trim().length < 2} onClick={() => transitionProfile('reject')}>{t("settings.m_2f943c821c00")}</button></div>{!profileCompilation?.publishable&&<small>{t("settings.rules_publish_requires_compile")}</small>}</>}
-          {selected.status==='published'&&previewBundle&&<button className="primary" type="button" disabled={saving||!profileCompilation?.publishable} onClick={()=>publishBundle(previewBundle)}>{t("settings.m_f266e8ad7bb8")} · {previewBundle.version}</button>}
+          {['draft','published'].includes(selected.status)&&<div className="config-compare"><label><span>{t("settings.rules_preview_bundle")} · {t("workflow.research_bundle_label")}</span><select value={previewBaseRevision} disabled={settingsBusy} onChange={(event)=>{setPreviewBaseRevision(event.target.value);setPreviewBundle(null);setProfileCompilation(null);setProfileCompilationError('');}}><option value="">{t("settings.m_b8dbfafadb8e")}</option>{bundles.filter((item)=>item.status==='published'&&item.componentRevisions[selected.family]).map((item)=><option key={item.revisionId} value={item.revisionId}>{item.bundleId} · {item.version}</option>)}</select></label>{selected.status==='published'&&<button className="secondary" type="button" disabled={!canCompilePreview} onClick={compileDraftPreview}>{t("settings.rules_compile_preview")}</button>}{selected.status==='published'&&previewBundle&&<><span className={`status ${profileCompilation?.publishable?'completed':'failed'}`}>{profileCompilation?.publishable?t("settings.rules_compile_ready"):t("settings.rules_compile_blocked")} · {previewBundle.version}</span><button className="secondary" type="button" onClick={()=>setDrawer({kind:'bundle-preview',title:t("settings.rules_preview_bundle"),subtitle:previewBundle.version,content:<ConfigBundleDetails bundle={previewBundle} profiles={profiles}/>,audit:previewBundle as unknown as JsonObject})}>{t("settings.m_2ea791312e84")}</button></>}{selected.status==='published'&&profileCompilationError&&<span role="alert">{profileCompilationError}</span>}</div>}
+          {selected.status === 'draft' && <><div className="draft-proof-flow"><button className="secondary" type="button" disabled={!canValidateDraft} onClick={validateDraft}>{t("settings.rules_validate_draft")}</button><button className="secondary" type="button" disabled={!canCompilePreview} onClick={compileDraftPreview}>{t("settings.rules_compile_preview")}</button><span className={`status ${profileCompilation?.publishable?'completed':profileCompilation||profileCompilationError?'failed':'neutral'}`}>{profileCompilation?.publishable?t("settings.rules_compile_ready"):profileCompilation||profileCompilationError?t("settings.rules_compile_blocked"):profileValidation?.valid?t("settings.rules_validation_ready"):t("settings.rules_proof_pending")}</span>{previewBundle&&<small>{t("settings.rules_preview_bundle")} · {previewBundle.version}</small>}</div>{profileCompilation&&<button className="quiet" type="button" onClick={()=>setDrawer({kind:'draft-compilation',title:t("settings.rules_compile_preview"),subtitle:profileCompilation.publishable?t("settings.rules_compile_ready"):t("settings.rules_compile_blocked"),content:<CompilerCoverageDetails coverage={profileCompilation.coverage}/>,audit:profileCompilation as unknown as JsonObject})}>{t("settings.compiler_coverage_open")}</button>}{profileCompilationError&&<div className="configuration-incompatibility"><b>{t("settings.rules_incompatibility")}</b><span>{profileCompilationError}</span></div>}<FieldLabel label={t("settings.m_a2be30bd7d1c")} help={t("settings.m_3dc485743d27")} example={t("settings.m_3cb10aa6d449")} id="transition-reason" openHelp={openHelp} setOpenHelp={setOpenHelp}><input value={transitionReason} onChange={(event)=>setTransitionReason(event.target.value)} placeholder={t("settings.m_6c54871e618e")} /></FieldLabel><div className="governance-actions"><button className="primary" disabled={!canPublishProfile} onClick={() => transitionProfile('publish')}>{t("settings.m_43b17359752d")}</button><button className="quiet danger" disabled={settingsBusy || transitionReason.trim().length < 2} onClick={() => transitionProfile('reject')}>{t("settings.m_2f943c821c00")}</button></div>{!profileCompilation?.publishable&&<small>{t("settings.rules_publish_requires_compile")}</small>}</>}
+          {selected.status==='published'&&previewBundle&&<button className="primary" type="button" disabled={!canUseSavedConfiguration || !profileCompilation?.publishable} onClick={()=>publishBundle(previewBundle)}>{t("settings.m_f266e8ad7bb8")} · {previewBundle.version}</button>}
           {selected.status==='published'&&profileCompilation&&<button className="quiet" type="button" onClick={()=>setDrawer({kind:'draft-compilation',title:t("settings.rules_compile_preview"),subtitle:profileCompilation.publishable?t("settings.rules_compile_ready"):t("settings.rules_compile_blocked"),content:<CompilerCoverageDetails coverage={profileCompilation.coverage}/>,audit:profileCompilation as unknown as JsonObject})}>{t("settings.compiler_coverage_open")}</button>}
-          {selected.status === 'published' && <><FieldLabel label={t("settings.m_ec37ff02a796")} help={t("settings.m_bdc72ddc8eed")} example={t("settings.m_a91f20a81250")} id="retire-reason" openHelp={openHelp} setOpenHelp={setOpenHelp}><input value={transitionReason} onChange={(event)=>setTransitionReason(event.target.value)} placeholder={t("settings.m_068a30795bb2")} /></FieldLabel><button className="quiet danger" disabled={saving || transitionReason.trim().length < 2} onClick={() => transitionProfile('retire')}>{t("settings.m_9f09d363a73e")}</button></>}
+          {selected.status === 'published' && <><FieldLabel label={t("settings.m_ec37ff02a796")} help={t("settings.m_bdc72ddc8eed")} example={t("settings.m_a91f20a81250")} id="retire-reason" openHelp={openHelp} setOpenHelp={setOpenHelp}><input value={transitionReason} onChange={(event)=>setTransitionReason(event.target.value)} placeholder={t("settings.m_068a30795bb2")} /></FieldLabel><button className="quiet danger" disabled={settingsBusy || transitionReason.trim().length < 2} onClick={() => transitionProfile('retire')}>{t("settings.m_9f09d363a73e")}</button></>}
           </>}
         </div>}
-        <div className="config-actions"><div><b>{editorReady && changed.length ? ("" + number.format(changed.length) + t("settings.m_608ed1b9e8ba")) : t("settings.m_9998d2d0675a")}</b><small>{editorReady && selected?.status==='draft'?(changed.length ? t("settings.m_a6d50f3a8854") : t("settings.m_fa7feb486745")):t("settings.rules_clone_help")}</small></div><button className="primary" onClick={saveDraft} disabled={!editorReady || saving || selected?.status!=='draft' || !changed.length}>{t("settings.m_6d148c6fb480")}</button></div>
-        {editorReady && draft ? <><JsonEditor value={draft} schema={profileSchema} rootSchema={profileSchema} disabled={selected?.status!=='draft'} path={[]} onChange={updateAt} openHelp={openHelp} setOpenHelp={setOpenHelp} /><RawJsonFallback value={draft} disabled={selected?.status!=='draft'} onApply={(value)=>{setDraft(value);setProfileValidation(null);setProfileCompilation(null);setProfileCompilationError('');}} /></> : editorLoading && <Empty title={t("settings.m_8d76bccee86a")} body={t("settings.m_4abffef67dae")} />}
+        <div className="config-actions">
+          <div>
+            <b>{editorReady && changed.length
+              ? ("" + number.format(changed.length) + t("settings.m_608ed1b9e8ba"))
+              : rawChanged ? t("settings.unsaved_changes_title") : t("settings.m_9998d2d0675a")}</b>
+            <small role="status">{savingDraft ? t("settings.unsaved_changes_save_pending")
+              : rawChanged ? t("settings.unsaved_changes_raw_pending")
+              : editorReady && selected?.status==='draft'
+                ? (changed.length ? t("settings.m_a6d50f3a8854") : t("settings.m_fa7feb486745"))
+                : t("settings.rules_clone_help")}</small>
+          </div>
+          <button className="primary" onClick={saveDraft} disabled={!editorReady || saving || !draftEditable || !changed.length}>{t("settings.m_6d148c6fb480")}</button>
+        </div>
+        {editorReady && draft ? <>
+          <JsonEditor value={draft} schema={profileSchema} rootSchema={profileSchema} disabled={!draftEditable} path={[]} onChange={updateAt} openHelp={openHelp} setOpenHelp={setOpenHelp} />
+          <RawJsonFallback text={rawText} disabled={!draftEditable} onChange={(text) => {
+            if (selected && draftEditable) setRawInput(text === draftText ? null : {revisionId:selected.revisionId, text});
+          }} onApply={(value) => {
+            setRawInput(null);
+            updateAt([], value);
+          }} />
+        </> : editorLoading && <Empty title={t("settings.m_8d76bccee86a")} body={t("settings.m_4abffef67dae")} />}
         {editorReady && selected && <details className="audit-details"><summary>{t("settings.m_572e856db09d")}</summary><div className="audit-grid"><span>{t("settings.m_7e5f90820719")}</span><code>{selected.revisionId}</code><span>{t("settings.m_85cc164fdd41")}</span><code>{selected.payloadSha256}</code><span>{t("settings.m_0004b39f98b4")}</span><code>{selected.sequence}</code></div></details>}
       </article>
     </section>
+    {pendingNavigation && <UnsavedSettingsDialog onDecision={(discard) => {
+      setPendingNavigation(null);
+      if (discard) pendingNavigation.navigate();
+      else pendingNavigation.trigger?.focus();
+    }} />}
   </main>;
 }
 
@@ -3213,17 +3376,30 @@ function ConfigField({name, technicalKey, value, schema, disabled, path, onChang
   if (Array.isArray(value)&&value.every((item)=>['string','number'].includes(typeof item))) return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><input disabled={disabled} value={value.join(', ')} onChange={(event)=>{const parts=event.target.value.split(new RegExp('[,\\u060c]')).map((item)=>item.trim()).filter(Boolean);onChange(path,typeof value[0]==='number'?parts.map(Number):parts);}} /></FieldLabel>;
   if (Array.isArray(value)) return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><textarea disabled={disabled} value={JSON.stringify(value, null, 2)} onChange={(event) => {try {const parsed=JSON.parse(event.target.value); if(Array.isArray(parsed)) onChange(path, parsed);} catch {/* keep last valid value */}}} dir="ltr" /></FieldLabel>;
   if (typeof value === 'number' || schema?.type === 'number' || schema?.type === 'integer') return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp} onRemove={onRemove} disabled={disabled}><input id={id} aria-label={name} aria-describedby={`${id}-help-content`} disabled={disabled} type="number" min={schema?.minimum} max={schema?.maximum} step={schema?.type === 'integer' ? 1 : 'any'} value={value == null ? '' : Number(value)} onChange={(event) => onChange(path, event.target.value === '' ? null : event.target.valueAsNumber)} /></FieldLabel>;
-  if (technicalKey === 'assumedBuyer') return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><select value={String(value)} onChange={(event) => onChange(path, event.target.value)}>{Object.entries(seatLabel).map(([seat, label]) => <option key={seat} value={seat}>{label}</option>)}</select></FieldLabel>;
+  if (technicalKey === 'assumedBuyer') return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><select disabled={disabled} value={String(value)} onChange={(event) => onChange(path, event.target.value)}>{Object.entries(seatLabel).map(([seat, label]) => <option key={seat} value={seat}>{label}</option>)}</select></FieldLabel>;
   if (technicalKey === 'backend' && value === 'ortools_cp_sat_v1') return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><select value="ortools_cp_sat_v1" onChange={() => undefined}><option value="ortools_cp_sat_v1">OR-Tools CP-SAT</option></select></FieldLabel>;
-  if (technicalKey === 'renderPolicy') return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><select value={String(value)} onChange={(event) => onChange(path, event.target.value)}><option value="on_demand">{t("workflow.batch_render_policy_on_demand")}</option><option value="automatic">{t("workflow.batch_render_policy_automatic")}</option></select></FieldLabel>;
-  if (technicalKey === 'explanation_voice_mode') return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><select value={String(value)} onChange={(event) => onChange(path, event.target.value)}><option value="exact_transcript_only">{t("evidence.m_774fdbec4e7c")}</option></select></FieldLabel>;
+  if (technicalKey === 'renderPolicy') return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><select disabled={disabled} value={String(value)} onChange={(event) => onChange(path, event.target.value)}><option value="on_demand">{t("workflow.batch_render_policy_on_demand")}</option><option value="automatic">{t("workflow.batch_render_policy_automatic")}</option></select></FieldLabel>;
+  if (technicalKey === 'explanation_voice_mode') return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp}><select disabled={disabled} value={String(value)} onChange={(event) => onChange(path, event.target.value)}><option value="exact_transcript_only">{t("evidence.m_774fdbec4e7c")}</option></select></FieldLabel>;
   return <FieldLabel label={name} help={help} example={example} technical={technicalKey} id={id} openHelp={openHelp} setOpenHelp={setOpenHelp} onRemove={onRemove} disabled={disabled}><input id={id} disabled={disabled||schema?.const!==undefined} dir={templateDirection} value={value == null ? '' : String(value)} onChange={(event) => onChange(path, event.target.value)} /></FieldLabel>;
 }
-function RawJsonFallback({value,disabled,onApply}:{value:JsonObject;disabled:boolean;onApply:(value:JsonObject)=>void}) {
-  const [text,setText]=useState(()=>JSON.stringify(value,null,2)); const [valid,setValid]=useState(true);
-  const id=useId();
-  useEffect(()=>{setText(JSON.stringify(value,null,2));setValid(true);},[value]);
-  return <details className="raw-json-fallback"><summary id={`${id}-title`}>{t("settings.rules_advanced_json")}</summary><p id={`${id}-help`}>{t("settings.rules_advanced_json_help")}</p><textarea dir="ltr" aria-labelledby={`${id}-title`} aria-describedby={`${id}-help ${id}-error`} aria-invalid={!valid} disabled={disabled} value={text} onChange={(event)=>{setText(event.target.value);try{const parsed=JSON.parse(event.target.value);setValid(Boolean(parsed)&&typeof parsed==='object'&&!Array.isArray(parsed));}catch{setValid(false);}}}/><span id={`${id}-error`} role="status">{valid?'':t("workflow.research_scenario_json_invalid")}</span><button className="secondary" type="button" disabled={disabled||!valid} onClick={()=>onApply(JSON.parse(text) as JsonObject)}>{t("settings.rules_advanced_json_apply")}</button></details>;
+function RawJsonFallback({text, disabled, onChange, onApply}: {text:string; disabled:boolean; onChange:(text:string)=>void; onApply:(value:JsonObject)=>void}) {
+  const id = useId();
+  const parsed = useMemo(() => {
+    try {
+      const value: unknown = JSON.parse(text);
+      return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : null;
+    } catch {
+      return null;
+    }
+  }, [text]);
+  return <details className="raw-json-fallback">
+    <summary id={`${id}-title`}>{t("settings.rules_advanced_json")}</summary>
+    <p id={`${id}-help`}>{t("settings.rules_advanced_json_help")}</p>
+    <textarea dir="ltr" aria-labelledby={`${id}-title`} aria-describedby={`${id}-help ${id}-error`}
+      aria-invalid={!parsed} disabled={disabled} value={text} onChange={(event) => onChange(event.target.value)} />
+    <span id={`${id}-error`} role="status">{parsed ? '' : t("workflow.research_scenario_json_invalid")}</span>
+    <button className="secondary" type="button" disabled={disabled || !parsed} onClick={() => parsed && onApply(parsed)}>{t("settings.rules_advanced_json_apply")}</button>
+  </details>;
 }
 function diffPaths(left: JsonValue, right: JsonValue, path = ''): string[] {
   if (JSON.stringify(left) === JSON.stringify(right)) return [];
@@ -3865,12 +4041,32 @@ function JobProgress({title, status, progress, error, onDetails}: {title:string;
 function JsonSummary({value}: {value:JsonObject}) { return <div className="json-summary">{Object.entries(value).slice(0,20).map(([key,item]) => <div key={key}><span>{humanKey(key)}</span><b>{typeof item === 'object' ? t("evidence.m_032f46c959bf") : String(item)}</b></div>)}</div>; }
 function Stat({label, value}: {label:string; value:string}) { return <div><span>{label}</span><b>{value}</b></div>; }
 function Empty({title, body}: {title:string; body:string}) { return <div className="empty-state"><b>{title}</b><span>{body}</span></div>; }
-function Drawer({state, onClose}: {state:NonNullable<DrawerState>; onClose:()=>void}) {
+function useModalDialog() {
   const dialogRef = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = dialogRef.current;
     if (dialog && !dialog.open) dialog.showModal();
   }, []);
+  return dialogRef;
+}
+
+function UnsavedSettingsDialog({onDecision}: {onDecision: (discard: boolean) => void}) {
+  const dialogRef = useModalDialog();
+  const id = useId();
+  return <dialog ref={dialogRef} className="settings-discard-dialog" role="alertdialog" aria-modal="true"
+    aria-labelledby={`${id}-title`} aria-describedby={`${id}-description`}
+    onClose={(event) => onDecision(event.currentTarget.returnValue === 'discard')}>
+    <h2 id={`${id}-title`}>{t("settings.unsaved_changes_title")}</h2>
+    <p id={`${id}-description`}>{t("settings.unsaved_changes_description")}</p>
+    <div className="drawer-actions">
+      <button type="button" className="primary" autoFocus onClick={() => dialogRef.current?.close()}>{t("settings.unsaved_changes_stay")}</button>
+      <button type="button" className="secondary danger" onClick={() => dialogRef.current?.close('discard')}>{t("settings.unsaved_changes_discard")}</button>
+    </div>
+  </dialog>;
+}
+
+function Drawer({state, onClose}: {state:NonNullable<DrawerState>; onClose:()=>void}) {
+  const dialogRef = useModalDialog();
   const close = () => dialogRef.current?.close();
   return <dialog ref={dialogRef} className="drawer-layer" aria-modal="true" aria-labelledby="drawer-title" onClose={onClose} onMouseDown={(event) => event.target === event.currentTarget && close()}><aside className="drawer"><header><div><span>{state.subtitle}</span><h2 id="drawer-title">{state.title}</h2></div><button type="button" autoFocus onClick={close} aria-label={t("evidence.m_45c61be18c6c")}>×</button></header><div className="drawer-body">{state.content}{state.audit && <details className="audit-details"><summary>{t("evidence.m_97b7815c26dc")}</summary><pre dir="ltr">{JSON.stringify(state.audit,null,2)}</pre></details>}</div></aside></dialog>;
 }
