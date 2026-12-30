@@ -37200,6 +37200,56 @@
       "consumers": [
         "foundry_dashboard/src/main.tsx"
       ],
+      "primitiveId": "localization.foundry_copy.groups.settings.unsaved_changes_proof_check_failed",
+      "proofHash": "0b49e71ab4d5ccb5c915340d5d8609b678178d6c701fc6d0eebbaef18e108f9a",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.unsaved_changes_proof_mismatch",
+      "proofHash": "a00ac6a1c32fe327ed9434b06deaf343671b776b628aa9c45d8ccc6fa00b140e",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.unsaved_changes_raw_pending",
+      "proofHash": "cefb5d888e47ac4d9a0fe71faa9bfe93d1b6b0dbd0c0a5f7850e37f16f4f5749",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.unsaved_changes_refresh_failed",
+      "proofHash": "45a36d897bfd33b35b95d9038e5de8485309a4ffb3fc3dca3b52a7584f23316c",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
+      "primitiveId": "localization.foundry_copy.groups.settings.unsaved_changes_save_pending",
+      "proofHash": "55548c1b8b0e4e272f01f4678ebb1b5bde603e561d11464b2182e2d7cc6c1f88",
+      "proofKind": "static_ast_reference",
+      "status": "proven_behavioral",
+      "templateFields": []
+    },
+    {
+      "consumers": [
+        "foundry_dashboard/src/main.tsx"
+      ],
       "primitiveId": "localization.foundry_copy.groups.settings.unsaved_changes_stay",
       "proofHash": "4cddb892d31093a02363197f54306875a03c671fefaacd3ec4faca01da6ddb0c",
       "proofKind": "static_ast_reference",
@@ -37217,12 +37267,9 @@
       "templateFields": []
     }
   ],
-  "sha256": "c3b9fbc576033a9b9300b940d0752e370f9d72d3a6a2a59f1360647e30ab2e82",
+  "sha256": "7604bed31cb126a43ebefd466a49e91714a388756b5f39523d6f43be478aa197",
   "sources": {
-    "configs/product/foundry_settings_copy_v1.yaml": "6458e47c5b4692ba5b336deea4b8afdbd8ad4a25180e33481baadd795d8ee98e",
-  "sha256": "15f071ca42729ca6154019dc0fc89c96e34bf72a7f246127480c25d60b016d11",
-  "sources": {
-    "configs/product/foundry_settings_copy_v1.yaml": "170e9c5b1c41e8dafbebd32238ad60f0bd4b069c55c5034b264122e560969a8e",
+    "configs/product/foundry_settings_copy_v1.yaml": "6d61e703c36a7477f49ae0a2658ddee75f58f3baa1aafd95d333bccaccfffc36",
     "schemas/profiles/challenge.schema.json": "5f1c300a375345eea30be2c7bf239903326b0d39edba030be4a195aebd594b46",
     "src/baloot_platform/guide.py": "0a80e1079d71c55a9606d1094f4f7ac798b7507b12af66a058af3ec2134a603e",
     "src/baloot_platform/research/contracts.py": "38dd7e31fa009249d9e97098f92eee5c4604e35f0c171ed9c3dd0c17b3c08d06",
@@ -37248,8 +37295,7 @@
     "src/baloot_platform/service/foundry_dashboard/src/features/research/scenarioStudio.tsx": "6b4b4f915bb0937ccd27baaff34876f7bce1718c163ddab3b89b284cf34b2c7a",
     "src/baloot_platform/service/foundry_dashboard/src/features/research/workspace.tsx": "2a077787a5964119029b45bbc5c942e9dea92c6ec2b503a4e24bdde9e8090e7c",
     "src/baloot_platform/service/foundry_dashboard/src/features/videos/model.ts": "b00bed40ca5b05ec165115949331d4165579b335b37bbc31c2bcd343de7146db",
-    "src/baloot_platform/service/foundry_dashboard/src/main.tsx": "3959a8a3739eec170654f5a69189a225b4fff71dee85b84c8a4875ae7384ce43",
-    "src/baloot_platform/service/foundry_dashboard/src/main.tsx": "3f82282918183b63b5ef78ca7b08045339ac28e1f840fbd9a85ffec9837b2af2",
+    "src/baloot_platform/service/foundry_dashboard/src/main.tsx": "3349165cb30c9daea8b151425f114c7246f9585b7d65fe675505bae95820a1ca",
     "src/baloot_platform/service/foundry_dashboard/src/shared/format.ts": "4394ffa5e301f38f310ca7fd54bdf8888c6fba15e4c7b74a17e441501e57437f",
     "src/baloot_platform/service/foundry_dashboard/src/shared/json.ts": "dc8e07997a8b1be3a5229247bbe8c7b4dfe29e8e13681b964f893593b9ce3188",
     "src/baloot_platform/service/foundry_dashboard/src/shared/localization.ts": "62575d6ac2cdd3498d03ee8d6063a58217f73a0e4b7b046178608b665da1994c",
