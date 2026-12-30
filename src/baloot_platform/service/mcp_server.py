@@ -23,13 +23,14 @@ import sqlite3
 import sys
 import threading
 import uuid
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 import httpx
+from jsonschema import Draft202012Validator
 from fastapi import FastAPI, Header, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.types import ASGIApp
@@ -804,7 +805,7 @@ V19_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {"name":"publish_configuration_bundle","description":"Publish a fully validated configuration bundle.","inputSchema":_schema({"row_id":{"type":"string"},"expected_etag":{"type":"integer","minimum":1}},["row_id","expected_etag"])},
     {"name":"reject_configuration_bundle","description":"Reject a configuration bundle draft with an auditable reason.","inputSchema":_schema({"row_id":{"type":"string"},"expected_etag":{"type":"integer","minimum":1},"reason":{"type":"string"}},["row_id","expected_etag","reason"])},
     {"name":"retire_configuration_bundle","description":"Retire a published configuration bundle with an auditable reason.","inputSchema":_schema({"row_id":{"type":"string"},"expected_etag":{"type":"integer","minimum":1},"reason":{"type":"string"}},["row_id","expected_etag","reason"])},
-    {"name":"resolve_configuration_bundle","description":"Resolve the active published configuration bundle.","inputSchema":_schema({"bundle_id":{"type":"string"},"expanded":{"type":"boolean","default":False}},["bundle_id"])},
+    {"name":"resolve_configuration_bundle","description":"Resolve the active published configuration bundle.","inputSchema":_schema({"bundle_id":{"type":"string"}},["bundle_id"])},
     {"name":"resolve_effective_runtime_config_v2","description":"Resolve the immutable, content-addressed V2 runtime configuration contract.","inputSchema":_schema({"bundle_id":{"type":"string"}},["bundle_id"])},
     {"name":"rollback_configuration_bundle","description":"Create and publish a new immutable bundle revision from a historical published revision.","inputSchema":_schema({"revision_id":{"type":"string"},"new_version":{"type":"string"}},["revision_id","new_version"])},
     {"name":"get_performance_profile","description":"Read performance budgets and observability policy.","inputSchema":_schema()},
@@ -816,15 +817,77 @@ V19_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {"name":"get_operations_profile","description":"Read SLO and recovery objectives.","inputSchema":_schema()},
 )
 
+_MUTATING_TOOL_NAMES = frozenset({
+    "create_configuration_profile", "publish_configuration_profile", "reject_configuration_profile",
+    "retire_configuration_profile", "create_configuration_bundle", "publish_configuration_bundle",
+    "reject_configuration_bundle", "retire_configuration_bundle", "rollback_configuration_bundle",
+    "create_game", "submit_bid", "play_card", "create_video", "cancel_video_job",
+    "reanalyze_decision", "add_decision_feedback", "reopen_game", "fork_decision",
+    "create_learning_dataset", "train_model", "mine_challenges", "start_challenge_publication_review",
+    "submit_challenge_publication_review", "approve_challenge_publication", "publish_challenge", "retire_challenge",
+    "render_challenge", "create_render_batch", "cancel_render_batch", "create_context_search", "cancel_context_search",
+    "create_natural_sakka_generation", "cancel_natural_sakka_generation", "create_natural_sakka", "create_curated_sakka",
+    "audit_game", "explain_decision", "record_challenge_attempt", "record_decision_attempt", "render_game_replay",
+    "annotate_player_intent", "create_shared_board", "create_shared_room", "join_shared_room", "start_shared_run",
+    "play_shared_action", "review_shared_decision", "share_shared_decision", "create_sakka_board", "create_sakka_room",
+    "join_sakka_room", "start_sakka_run", "play_sakka_action", "audit_sakka_run", "share_sakka_decision",
+    "review_sakka_decision", "create_live_room", "claim_live_seat", "set_live_ready", "start_live_table",
+    "play_live_action", "open_adjudication_case", "create_hitl_case", "assign_hitl_review", "submit_hitl_review",
+    "compute_hitl_consensus", "set_hitl_consent", "create_hitl_training_candidate", "record_hitl_challenger_evaluation",
+    "create_engine_improvement_proposal", "evaluate_engine_improvement", "render_hitl_review_clip",
+    "continue_trusted_game", "run_performance_quick", "verify_certification_candidate",
+    "evaluate_intelligence_benchmark",
+})
+_READ_ONLY_TOOL_NAMES = frozenset({
+    "adaptive_next_challenge", "analyze_position", "compare_configuration_profiles", "compare_decision_versions", "compare_sakka_runs",
+    "compare_shared_runs", "explain_shared_decision", "get_adjudication_case", "get_archived_game", "get_benchmark_profile",
+    "get_certification_profile", "get_challenge_difficulty", "get_challenge_publication_reviews", "get_configuration_capabilities", "get_context_search",
+    "get_current_bundle", "get_current_rules", "get_decision_difficulty", "get_foundry_sakka", "get_game",
+    "get_game_versions", "get_hitl_case", "get_hitl_profile", "get_live_room", "get_natural_sakka_generation",
+    "get_operations_profile", "get_performance_profile", "get_platform_health", "get_render_batch", "get_replay_package",
+    "get_sakka_leaderboard", "get_sakka_room", "get_security_capabilities", "get_shared_decision_reviews", "get_shared_leaderboard",
+    "get_shared_room", "get_shared_run_review", "get_video_audit_map", "get_video_job", "get_video_record",
+    "get_video_timeline", "health_check", "list_adjudication_cases", "list_challenges", "list_configuration_bundles",
+    "list_configuration_profiles", "list_foundry_sakkas", "list_game_decisions", "list_games", "list_hitl_cases",
+    "list_learning_datasets", "list_live_rooms", "list_models", "list_platform_capabilities", "list_plugins",
+    "list_sakka_boards", "list_shared_boards", "recommend_adjudication_ruling", "reopen_sakka_run", "reopen_shared_run",
+    "resolve_configuration_bundle", "resolve_configuration_profile", "resolve_effective_runtime_config_v2", "validate_context", "verify_live_room",
+    "verify_sakka_board", "verify_sakka_run", "verify_shared_board", "verify_shared_run",
+})
+_CONFIG_ADMIN_TOOL_NAMES = frozenset({
+    "create_configuration_profile", "publish_configuration_profile", "reject_configuration_profile",
+    "retire_configuration_profile", "create_configuration_bundle", "publish_configuration_bundle",
+    "reject_configuration_bundle", "retire_configuration_bundle", "rollback_configuration_bundle",
+    "approve_challenge_publication", "publish_challenge", "retire_challenge",
+    "run_performance_quick", "verify_certification_candidate", "evaluate_intelligence_benchmark",
+})
+_DESTRUCTIVE_TOOL_NAMES = frozenset({
+    "cancel_video_job", "cancel_render_batch", "cancel_context_search", "cancel_natural_sakka_generation",
+    "reject_configuration_profile", "retire_configuration_profile", "reject_configuration_bundle",
+    "retire_configuration_bundle", "retire_challenge",
+})
+_OPEN_WORLD_TOOL_NAMES = frozenset({
+    "create_video", "render_challenge", "create_render_batch", "render_game_replay", "run_performance_quick",
+    "render_hitl_review_clip",
+})
+
+
 def _tool_annotations(definition: dict[str, Any]) -> dict[str, Any]:
     value = dict(definition); name = str(value.get("name") or "")
-    mutation_prefixes = ("create_", "submit_", "play_", "set_", "assign_", "record_", "render_", "approve_", "publish_", "retire_", "reject_", "cancel_", "open_", "claim_", "start_")
-    destructive = name.startswith(("delete_", "retire_", "reject_", "cancel_"))
-    read_only = not name.startswith(mutation_prefixes) and not destructive
+    known_names = frozenset(str(item.get("name") or "") for item in (
+        BASE_TOOL_DEFINITIONS + EXTRA_TOOL_DEFINITIONS + SHARED_TOOL_DEFINITIONS + SAKKA_TOOL_DEFINITIONS
+        + V17_TOOL_DEFINITIONS + V18_TOOL_DEFINITIONS + V19_TOOL_DEFINITIONS
+    ))
+    if _MUTATING_TOOL_NAMES | _READ_ONLY_TOOL_NAMES != known_names or _MUTATING_TOOL_NAMES & _READ_ONLY_TOOL_NAMES:
+        raise RuntimeError("MCP tool mutability metadata must be explicit and disjoint")
+    if name not in known_names:
+        raise RuntimeError(f"MCP tool has no explicit mutability metadata: {name}")
+    read_only = name in _READ_ONLY_TOOL_NAMES
+    destructive = name in _DESTRUCTIVE_TOOL_NAMES
     value["annotations"] = {
         "readOnlyHint": read_only, "destructiveHint": destructive,
-        "idempotentHint": read_only or name.startswith(("get_", "list_", "verify_", "resolve_", "compare_")),
-        "openWorldHint": name.startswith(("render_", "run_", "create_")),
+        "idempotentHint": read_only,
+        "openWorldHint": name in _OPEN_WORLD_TOOL_NAMES,
     }
     return value
 
@@ -832,13 +895,55 @@ TOOL_DEFINITIONS = tuple(_tool_annotations(item) for item in (BASE_TOOL_DEFINITI
 
 
 
+_TOOL_DEFINITIONS_BY_NAME = {item["name"]: item for item in TOOL_DEFINITIONS}
+
+
+def _validate_tool_arguments(name: str, arguments: dict[str, Any], *, check_required: bool = True) -> None:
+    definition = _TOOL_DEFINITIONS_BY_NAME.get(name)
+    if definition is None:
+        raise MCPError(-32602, f"unknown tool: {name}")
+    errors = sorted(Draft202012Validator(definition["inputSchema"]).iter_errors(arguments), key=lambda item: list(item.path))
+    required_error = None
+    for error in errors:
+        if error.validator == "required":
+            required_error = error
+            continue
+        path = ".".join(str(item) for item in error.path) or "arguments"
+        raise MCPError(-32602, f"invalid {path}: {error.message}")
+    if required_error is not None and check_required:
+        missing = next((item for item in required_error.validator_value if item not in arguments), "argument")
+        raise MCPError(-32602, f"missing required argument: {missing}")
+
+
+def _require_tool_authorization(name: str) -> None:
+    if name in _CONFIG_ADMIN_TOOL_NAMES:
+        _require_config_admin()
+    elif name in _MUTATING_TOOL_NAMES:
+        _require_mutations()
+
+
 def _require_argument(arguments: dict[str, Any], name: str) -> Any:
-    if name not in arguments:
+    if name not in arguments or arguments[name] is None:
         raise MCPError(-32602, f"missing required argument: {name}")
+    if isinstance(arguments[name], str) and not arguments[name].strip():
+        raise MCPError(-32602, f"argument must not be empty: {name}")
     return arguments[name]
 
 
+def _path_argument(arguments: dict[str, Any], name: str) -> str:
+    return quote(str(_require_argument(arguments, name)), safe="")
+
+
+def _query_path(path: str, **params: Any) -> str:
+    values = {key: value for key, value in params.items() if value is not None}
+    return f"{path}?{urlencode(values, doseq=True)}" if values else path
+
+
 def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    _validate_tool_arguments(name, arguments, check_required=False)
+    if name in _MUTATING_TOOL_NAMES:
+        _require_tool_authorization(name)
+        _validate_tool_arguments(name, arguments)
     if name == "get_platform_health":
         return _api("GET", "/healthz")
     if name == "health_check":
@@ -851,44 +956,43 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         query=[]
         for source,target in (("family","family"),("profile_id","profileId"),("status","status"),("limit","limit")):
             if arguments.get(source) is not None: query.append(f"{target}={arguments[source]}")
-        return _api("GET", "/api/v1/configuration-registry/profiles" + (("?"+"&".join(query)) if query else ""))
+        return _api("GET", "/api/v1/configuration-registry/profiles" + (("?" + urlencode(dict(item.split("=", 1) for item in query))) if query else ""))
     if name == "create_configuration_profile":
         _require_config_admin()
         return _api("POST", "/api/v1/configuration-registry/profiles", {"family":arguments["family"],"payload":arguments["payload"],"scope":arguments.get("scope","global"),"tenantId":arguments.get("tenant_id"),"reason":arguments.get("reason")})
     if name == "publish_configuration_profile":
-        _require_config_admin(); return _api("POST", f"/api/v1/configuration-registry/profiles/{arguments['row_id']}:publish", {"expectedEtag":arguments["expected_etag"],"reason":arguments.get("reason")})
+        _require_config_admin(); return _api("POST", f"/api/v1/configuration-registry/profiles/{quote(str(_require_argument(arguments, 'row_id')), safe='')}:publish", {"expectedEtag":arguments["expected_etag"],"reason":arguments.get("reason")})
     if name == "reject_configuration_profile":
-        _require_config_admin(); return _api("POST", f"/api/v1/configuration-registry/profiles/{arguments['row_id']}:reject", {"expectedEtag":arguments["expected_etag"],"reason":arguments["reason"]})
+        _require_config_admin(); return _api("POST", f"/api/v1/configuration-registry/profiles/{quote(str(_require_argument(arguments, 'row_id')), safe='')}:reject", {"expectedEtag":arguments["expected_etag"],"reason":arguments["reason"]})
     if name == "retire_configuration_profile":
-        _require_config_admin(); return _api("POST", f"/api/v1/configuration-registry/profiles/{arguments['row_id']}:retire", {"expectedEtag":arguments["expected_etag"],"reason":arguments["reason"]})
+        _require_config_admin(); return _api("POST", f"/api/v1/configuration-registry/profiles/{quote(str(_require_argument(arguments, 'row_id')), safe='')}:retire", {"expectedEtag":arguments["expected_etag"],"reason":arguments["reason"]})
     if name == "resolve_configuration_profile":
-        return _api("GET", f"/api/v1/configuration-registry/profiles:resolve?family={arguments['family']}&profileId={arguments['profile_id']}")
+        return _api("GET", _query_path("/api/v1/configuration-registry/profiles:resolve", family=_require_argument(arguments, "family"), profileId=_require_argument(arguments, "profile_id")))
     if name == "compare_configuration_profiles":
-        return _api("GET", f"/api/v1/configuration-registry/profiles:compare?left={arguments['left']}&right={arguments['right']}")
+        return _api("GET", _query_path("/api/v1/configuration-registry/profiles:compare", left=_require_argument(arguments, "left"), right=_require_argument(arguments, "right")))
     if name == "list_configuration_bundles":
         query=[]
         for source,target in (("bundle_id","bundleId"),("status","status"),("limit","limit")):
             if arguments.get(source) is not None: query.append(f"{target}={arguments[source]}")
-        return _api("GET", "/api/v1/configuration-registry/bundles" + (("?"+"&".join(query)) if query else ""))
+        return _api("GET", "/api/v1/configuration-registry/bundles" + (("?" + urlencode(dict(item.split("=", 1) for item in query))) if query else ""))
     if name == "create_configuration_bundle":
         _require_config_admin()
         return _api("POST", "/api/v1/configuration-registry/bundles", {"bundleId":arguments["bundle_id"],"version":arguments["version"],"mode":arguments.get("mode","full"),"componentRevisions":arguments["components"],"scope":arguments.get("scope","global"),"tenantId":arguments.get("tenant_id")})
     if name == "publish_configuration_bundle":
-        _require_config_admin(); return _api("POST", f"/api/v1/configuration-registry/bundles/{arguments['row_id']}:publish", {"expectedEtag":arguments["expected_etag"]})
+        _require_config_admin(); return _api("POST", f"/api/v1/configuration-registry/bundles/{quote(str(_require_argument(arguments, 'row_id')), safe='')}:publish", {"expectedEtag":arguments["expected_etag"]})
     if name == "reject_configuration_bundle":
-        _require_config_admin(); return _api("POST", f"/api/v1/configuration-registry/bundles/{arguments['row_id']}:reject", {"expectedEtag":arguments["expected_etag"],"reason":arguments["reason"]})
+        _require_config_admin(); return _api("POST", f"/api/v1/configuration-registry/bundles/{quote(str(_require_argument(arguments, 'row_id')), safe='')}:reject", {"expectedEtag":arguments["expected_etag"],"reason":arguments["reason"]})
     if name == "retire_configuration_bundle":
-        _require_config_admin(); return _api("POST", f"/api/v1/configuration-registry/bundles/{arguments['row_id']}:retire", {"expectedEtag":arguments["expected_etag"],"reason":arguments["reason"]})
+        _require_config_admin(); return _api("POST", f"/api/v1/configuration-registry/bundles/{quote(str(_require_argument(arguments, 'row_id')), safe='')}:retire", {"expectedEtag":arguments["expected_etag"],"reason":arguments["reason"]})
     if name == "resolve_configuration_bundle":
-        expanded="true" if arguments.get("expanded",False) else "false"
-        return _api("GET", f"/api/v1/configuration-registry/resolve?bundleId={arguments['bundle_id']}")
+        return _api("GET", _query_path("/api/v1/configuration-registry/resolve", bundleId=_require_argument(arguments, "bundle_id")))
     if name == "resolve_effective_runtime_config_v2":
-        return _api("GET", f"/api/v1/configuration-registry/resolve-v2?bundleId={arguments['bundle_id']}")
+        return _api("GET", _query_path("/api/v1/configuration-registry/resolve-v2", bundleId=_require_argument(arguments, "bundle_id")))
     if name == "rollback_configuration_bundle":
         _require_config_admin()
         return _api(
             "POST",
-            f"/api/v1/configuration-registry/bundles/{arguments['revision_id']}:rollback",
+            f"/api/v1/configuration-registry/bundles/{quote(str(_require_argument(arguments, 'revision_id')), safe='')}:rollback",
             {"newVersion": arguments["new_version"]},
         )
     if name == "get_performance_profile":
@@ -912,7 +1016,7 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "list_plugins":
         return _api("GET", "/api/v1/plugins")
     if name == "get_game":
-        return _api("GET", f"/api/v1/games/{_require_argument(arguments, 'game_id')}")
+        return _api("GET", f"/api/v1/games/{_path_argument(arguments, 'game_id')}")
     if name == "validate_context":
         _require_trusted()
         bundle = build_bundle(ROOT, mode=str(arguments.get("rules_profile", "full")))
@@ -953,7 +1057,7 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         _require_mutations()
         return _api(
             "POST",
-            f"/api/v1/games/{_require_argument(arguments, 'game_id')}/bids",
+            f"/api/v1/games/{_path_argument(arguments, 'game_id')}/bids",
             {
                 "seat": _require_argument(arguments, "seat"),
                 "action": _require_argument(arguments, "action"),
@@ -965,7 +1069,7 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         _require_mutations()
         return _api(
             "POST",
-            f"/api/v1/games/{_require_argument(arguments, 'game_id')}/actions",
+            f"/api/v1/games/{_path_argument(arguments, 'game_id')}/actions",
             {
                 "seat": _require_argument(arguments, "seat"),
                 "card": _require_argument(arguments, "card"),
@@ -987,10 +1091,10 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             },
         )
     if name == "get_video_job":
-        return _api("GET", f"/api/v1/video-jobs/{_require_argument(arguments, 'job_id')}")
+        return _api("GET", f"/api/v1/video-jobs/{_path_argument(arguments, 'job_id')}")
     if name == "cancel_video_job":
         _require_mutations()
-        return _api("POST", f"/api/v1/video-jobs/{_require_argument(arguments, 'job_id')}:cancel", {})
+        return _api("POST", f"/api/v1/video-jobs/{_path_argument(arguments, 'job_id')}:cancel", {})
     if name == "continue_trusted_game":
         _require_mutations()
         _require_trusted()
@@ -1000,27 +1104,27 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "list_games":
         query = str(arguments.get("search", ""))
         limit = int(arguments.get("limit", 100))
-        return _api("GET", f"/api/v1/games?search={query}&limit={limit}")
+        return _api("GET", _query_path("/api/v1/games", search=query, limit=limit))
     if name == "get_game_versions":
-        return _api("GET", f"/api/v1/games/{_require_argument(arguments, 'game_id')}/versions")
+        return _api("GET", f"/api/v1/games/{_path_argument(arguments, 'game_id')}/versions")
     if name == "get_archived_game":
-        return _api("GET", f"/api/v1/history/games/{_require_argument(arguments, 'identifier')}")
+        return _api("GET", f"/api/v1/history/games/{_path_argument(arguments, 'identifier')}")
     if name == "get_replay_package":
-        return _api("GET", f"/api/v1/history/games/{_require_argument(arguments, 'identifier')}/replay")
+        return _api("GET", f"/api/v1/history/games/{_path_argument(arguments, 'identifier')}/replay")
     if name == "list_game_decisions":
-        game_id = _require_argument(arguments, "game_id")
-        return _api("GET", f"/api/v1/games/{game_id}/decisions?limit={int(arguments.get('limit', 1000))}")
+        _require_argument(arguments, "game_id")
+        return _api("GET", _query_path(f"/api/v1/games/{_path_argument(arguments, 'game_id')}/decisions", limit=int(arguments.get('limit', 1000))))
     if name == "reanalyze_decision":
         _require_mutations()
         decision_id = _require_argument(arguments, "decision_id")
-        return _api("POST", f"/api/v1/history/decisions/{decision_id}:reanalyze", {
+        return _api("POST", f"/api/v1/history/decisions/{quote(str(decision_id), safe='')}:reanalyze", {
             "samples": int(arguments.get("samples", 96)),
             "exactSearchRemaining": int(arguments.get("exact_search_remaining", 10)),
         })
     if name == "add_decision_feedback":
         _require_mutations()
         decision_id = _require_argument(arguments, "decision_id")
-        return _api("POST", f"/api/v1/history/decisions/{decision_id}/feedback", {
+        return _api("POST", f"/api/v1/history/decisions/{quote(str(decision_id), safe='')}/feedback", {
             "preferredAction": _require_argument(arguments, "preferred_action"),
             "confidence": float(arguments.get("confidence", 0.8)),
             "rationale": str(arguments.get("rationale", "")),
@@ -1030,11 +1134,11 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         _require_mutations()
         identifier = _require_argument(arguments, "identifier")
         branch = "true" if bool(arguments.get("branch", True)) else "false"
-        return _api("POST", f"/api/v1/history/games/{identifier}:reopen?branch={branch}", {})
+        return _api("POST", _query_path(f"/api/v1/history/games/{quote(str(identifier), safe='')}:reopen", branch=branch), {})
     if name == "fork_decision":
         _require_mutations()
         decision_id = _require_argument(arguments, "decision_id")
-        return _api("POST", f"/api/v1/history/decisions/{decision_id}:fork", {
+        return _api("POST", f"/api/v1/history/decisions/{quote(str(decision_id), safe='')}:fork", {
             "action": _require_argument(arguments, "action"),
             "continueToEnd": bool(arguments.get("continue_to_end", True)),
             "maximumActions": int(arguments.get("maximum_actions", 256)),
@@ -1054,18 +1158,17 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return _api("POST", "/api/v1/challenge-jobs", _require_argument(arguments, "request"))
     if name == "list_challenges":
         status = arguments.get("status")
-        path = f"/api/v1/challenges?limit={int(arguments.get('limit', 100))}"
-        if status:
-            path += f"&status={status}"
-        return _api("GET", path)
+        return _api("GET", _query_path(
+            "/api/v1/challenges", limit=int(arguments.get("limit", 100)), status=status
+        ))
     if name == "start_challenge_publication_review":
         _require_mutations()
-        return _api("POST", f"/api/v1/challenges/{_require_argument(arguments, 'challenge_id')}:status", {"status": "review"})
+        return _api("POST", f"/api/v1/challenges/{_path_argument(arguments, 'challenge_id')}:status", {"status": "review"})
     if name == "get_challenge_publication_reviews":
-        return _api("GET", f"/api/v1/challenges/{_require_argument(arguments, 'challenge_id')}/publication-reviews")
+        return _api("GET", f"/api/v1/challenges/{_path_argument(arguments, 'challenge_id')}/publication-reviews")
     if name == "submit_challenge_publication_review":
         _require_mutations()
-        return _api("POST", f"/api/v1/challenges/{_require_argument(arguments, 'challenge_id')}/publication-reviews", {
+        return _api("POST", f"/api/v1/challenges/{_path_argument(arguments, 'challenge_id')}/publication-reviews", {
             "decision": _require_argument(arguments, "decision"),
             "evidenceSha256": _require_argument(arguments, "evidence_sha256"),
             "comment": str(arguments.get("comment", "")),
@@ -1073,13 +1176,13 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name in {"approve_challenge_publication", "publish_challenge", "retire_challenge"}:
         _require_config_admin()
         suffix = {"approve_challenge_publication": "approve", "publish_challenge": "publish", "retire_challenge": "retire"}[name]
-        return _api("POST", f"/api/v1/challenges/{_require_argument(arguments, 'challenge_id')}:{suffix}", {
+        return _api("POST", f"/api/v1/challenges/{_path_argument(arguments, 'challenge_id')}:{suffix}", {
             "evidenceSha256": _require_argument(arguments, "evidence_sha256"),
         })
     if name == "render_challenge":
         _require_mutations()
         challenge_id = _require_argument(arguments, "challenge_id")
-        return _api("POST", f"/api/v1/challenges/{challenge_id}:render", arguments.get("request") or {})
+        return _api("POST", f"/api/v1/challenges/{quote(str(challenge_id), safe='')}:render", arguments.get("request") or {})
     if name == "create_render_batch":
         _require_mutations()
         _require_trusted()
@@ -1091,11 +1194,11 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         )
     if name == "get_render_batch":
         _require_trusted()
-        return _api("GET", f"/api/v2/render-batches/{_require_argument(arguments, 'job_id')}")
+        return _api("GET", f"/api/v2/render-batches/{_path_argument(arguments, 'job_id')}")
     if name == "cancel_render_batch":
         _require_mutations()
         _require_trusted()
-        return _api("POST", f"/api/v2/render-batches/{_require_argument(arguments, 'job_id')}:cancel", {})
+        return _api("POST", f"/api/v2/render-batches/{_path_argument(arguments, 'job_id')}:cancel", {})
     if name == "create_context_search":
         _require_mutations()
         _require_trusted()
@@ -1111,11 +1214,11 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         )
     if name == "get_context_search":
         _require_trusted()
-        return _api("GET", f"/api/v2/context-searches/{_require_argument(arguments, 'job_id')}")
+        return _api("GET", f"/api/v2/context-searches/{_path_argument(arguments, 'job_id')}")
     if name == "cancel_context_search":
         _require_mutations()
         _require_trusted()
-        return _api("POST", f"/api/v2/context-searches/{_require_argument(arguments, 'job_id')}:cancel", {})
+        return _api("POST", f"/api/v2/context-searches/{_path_argument(arguments, 'job_id')}:cancel", {})
     if name == "create_natural_sakka_generation":
         _require_mutations()
         _require_trusted()
@@ -1133,14 +1236,14 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "get_natural_sakka_generation":
         _require_trusted()
         return _api(
-            "GET", f"/api/v2/sakka-generations/{_require_argument(arguments, 'job_id')}"
+            "GET", f"/api/v2/sakka-generations/{_path_argument(arguments, 'job_id')}"
         )
     if name == "cancel_natural_sakka_generation":
         _require_mutations()
         _require_trusted()
         return _api(
             "POST",
-            f"/api/v2/sakka-generations/{_require_argument(arguments, 'job_id')}:cancel",
+            f"/api/v2/sakka-generations/{_path_argument(arguments, 'job_id')}:cancel",
             {},
         )
     if name == "list_foundry_sakkas":
@@ -1167,48 +1270,50 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         })
     if name == "get_foundry_sakka":
         _require_trusted()
-        return _api("GET", f"/api/v2/sakkas/{_require_argument(arguments, 'sakka_hash')}")
+        return _api("GET", f"/api/v2/sakkas/{_path_argument(arguments, 'sakka_hash')}")
     if name == "audit_game":
+        _require_mutations()
         identifier = _require_argument(arguments, "identifier")
-        return _api("POST", f"/api/v1/history/games/{identifier}:audit", {
+        return _api("POST", f"/api/v1/history/games/{quote(str(identifier), safe='')}:audit", {
             "mode": "observer_safe", "rerun": bool(arguments.get("rerun", False)),
             "maximumDecisions": int(arguments.get("maximum_decisions", 12)),
         })
     if name == "explain_decision":
+        _require_mutations()
         decision_id = _require_argument(arguments, "decision_id")
-        return _api("POST", f"/api/v1/history/decisions/{decision_id}:explain", {
+        return _api("POST", f"/api/v1/history/decisions/{quote(str(decision_id), safe='')}:explain", {
             "rerun": bool(arguments.get("rerun", False)), "samples": int(arguments.get("samples", 96)),
         })
     if name == "compare_decision_versions":
-        return _api("GET", f"/api/v1/history/decisions/{_require_argument(arguments, 'decision_id')}/comparison")
+        return _api("GET", f"/api/v1/history/decisions/{_path_argument(arguments, 'decision_id')}/comparison")
     if name == "record_challenge_attempt":
         _require_mutations()
         challenge_id = _require_argument(arguments, "challenge_id")
-        return _api("POST", f"/api/v1/challenges/{challenge_id}/attempts", {
+        return _api("POST", f"/api/v1/challenges/{quote(str(challenge_id), safe='')}/attempts", {
             "playerId": arguments.get("player_id"), "chosenAction": _require_argument(arguments, "chosen_action"),
             "responseSeconds": arguments.get("response_seconds"), "confidence": arguments.get("confidence"),
         })
     if name == "get_challenge_difficulty":
-        return _api("GET", f"/api/v1/challenges/{_require_argument(arguments, 'challenge_id')}/difficulty")
+        return _api("GET", f"/api/v1/challenges/{_path_argument(arguments, 'challenge_id')}/difficulty")
     if name == "record_decision_attempt":
         _require_mutations()
         decision_id = _require_argument(arguments, "decision_id")
-        return _api("POST", f"/api/v1/history/decisions/{decision_id}/attempts", {
+        return _api("POST", f"/api/v1/history/decisions/{quote(str(decision_id), safe='')}/attempts", {
             "playerId": arguments.get("player_id"), "chosenAction": _require_argument(arguments, "chosen_action"),
             "responseSeconds": arguments.get("response_seconds"), "confidence": arguments.get("confidence"),
         })
     if name == "get_decision_difficulty":
-        return _api("GET", f"/api/v1/history/decisions/{_require_argument(arguments, 'decision_id')}/difficulty")
+        return _api("GET", f"/api/v1/history/decisions/{_path_argument(arguments, 'decision_id')}/difficulty")
     if name == "get_video_record":
-        return _api("GET", f"/api/v1/videos/{_require_argument(arguments, 'video_id')}")
+        return _api("GET", f"/api/v1/videos/{_path_argument(arguments, 'video_id')}")
     if name == "get_video_timeline":
-        return _api("GET", f"/api/v1/videos/{_require_argument(arguments, 'video_id')}/timeline")
+        return _api("GET", f"/api/v1/videos/{_path_argument(arguments, 'video_id')}/timeline")
     if name == "get_video_audit_map":
-        return _api("GET", f"/api/v1/videos/{_require_argument(arguments, 'video_id')}/audit-map")
+        return _api("GET", f"/api/v1/videos/{_path_argument(arguments, 'video_id')}/audit-map")
     if name == "render_game_replay":
         _require_mutations()
         identifier = _require_argument(arguments, "identifier")
-        return _api("POST", f"/api/v1/history/games/{identifier}/video-jobs", {
+        return _api("POST", f"/api/v1/history/games/{quote(str(identifier), safe='')}/video-jobs", {
             "decisionId": arguments.get("decision_id"),
             "rendererPlugin": str(arguments.get("renderer_plugin", "premium_video")),
             "theme": str(arguments.get("theme", "emerald")),
@@ -1221,7 +1326,7 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "annotate_player_intent":
         _require_mutations()
         decision_id = _require_argument(arguments, "decision_id")
-        return _api("POST", f"/api/v1/history/decisions/{decision_id}/intent", {
+        return _api("POST", f"/api/v1/history/decisions/{quote(str(decision_id), safe='')}/intent", {
             "preferredAction": _require_argument(arguments, "selected_action"),
             "confidence": float(arguments.get("confidence", 0.8)),
             "rationale": str(_require_argument(arguments, "rationale")),
@@ -1231,14 +1336,13 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "adaptive_next_challenge":
         player_id = arguments.get("player_id")
         recent = ",".join(str(value) for value in arguments.get("recent_ids", []))
-        path = f"/api/v1/adaptive/challenges/next?recent={recent}"
-        if player_id:
-            path += f"&playerId={player_id}"
-        return _api("GET", path)
+        return _api("GET", _query_path(
+            "/api/v1/adaptive/challenges/next", recent=recent, playerId=player_id
+        ))
     if name == "list_shared_boards":
         return _api("GET", f"/api/v1/shared/boards?limit={int(arguments.get('limit', 100))}")
     if name == "verify_shared_board":
-        return _api("GET", f"/api/v1/shared/boards/{_require_argument(arguments, 'identifier')}/verification")
+        return _api("GET", f"/api/v1/shared/boards/{_path_argument(arguments, 'identifier')}/verification")
     if name == "create_shared_board":
         _require_mutations()
         return _api("POST", "/api/v1/shared/boards", _require_argument(arguments, "request"))
@@ -1252,23 +1356,23 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             "settings": dict(arguments.get("settings") or {}),
         })
     if name == "get_shared_room":
-        return _api("GET", f"/api/v1/shared/rooms/{_require_argument(arguments, 'identifier')}")
+        return _api("GET", f"/api/v1/shared/rooms/{_path_argument(arguments, 'identifier')}")
     if name == "join_shared_room":
         _require_mutations()
-        return _api("POST", f"/api/v1/shared/rooms/{_require_argument(arguments, 'identifier')}:join", {})
+        return _api("POST", f"/api/v1/shared/rooms/{_path_argument(arguments, 'identifier')}:join", {})
     if name == "start_shared_run":
         _require_mutations()
-        return _api("POST", f"/api/v1/shared/rooms/{_require_argument(arguments, 'identifier')}/runs", {})
+        return _api("POST", f"/api/v1/shared/rooms/{_path_argument(arguments, 'identifier')}/runs", {})
     if name == "reopen_shared_run":
-        return _api("GET", f"/api/v1/shared/runs/{_require_argument(arguments, 'run_id')}")
+        return _api("GET", f"/api/v1/shared/runs/{_path_argument(arguments, 'run_id')}")
     if name == "verify_shared_run":
-        return _api("GET", f"/api/v1/shared/runs/{_require_argument(arguments, 'run_id')}/verification")
+        return _api("GET", f"/api/v1/shared/runs/{_path_argument(arguments, 'run_id')}/verification")
     if name == "play_shared_action":
         _require_mutations()
-        return _api("POST", f"/api/v1/shared/runs/{_require_argument(arguments, 'run_id')}/actions", _require_argument(arguments, "action"))
+        return _api("POST", f"/api/v1/shared/runs/{_path_argument(arguments, 'run_id')}/actions", _require_argument(arguments, "action"))
     if name == "get_shared_run_review":
         value = "true" if bool(arguments.get("ensure_audit", False)) else "false"
-        return _api("GET", f"/api/v1/shared/runs/{_require_argument(arguments, 'run_id')}/review?ensureAudit={value}")
+        return _api("GET", _query_path(f"/api/v1/shared/runs/{_path_argument(arguments, 'run_id')}/review", ensureAudit=value))
     if name == "explain_shared_decision":
         query = urlencode({
             "level": str(arguments.get("level", "basic")),
@@ -1277,12 +1381,12 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             "ensureAudit": str(bool(arguments.get("ensure_audit", False))).lower(),
             "viewMode": str(arguments.get("view_mode", "observer")),
         })
-        return _api("GET", f"/api/v1/shared/runs/{_require_argument(arguments, 'run_id')}/decisions/{_require_argument(arguments, 'decision_id')}/explanation?{query}")
+        return _api("GET", f"/api/v1/shared/runs/{_path_argument(arguments, 'run_id')}/decisions/{_path_argument(arguments, 'decision_id')}/explanation?{query}")
     if name == "get_shared_decision_reviews":
-        return _api("GET", f"/api/v1/shared/runs/{_require_argument(arguments, 'run_id')}/decisions/{_require_argument(arguments, 'decision_id')}/reviews")
+        return _api("GET", f"/api/v1/shared/runs/{_path_argument(arguments, 'run_id')}/decisions/{_path_argument(arguments, 'decision_id')}/reviews")
     if name == "review_shared_decision":
         _require_mutations()
-        return _api("POST", f"/api/v1/shared/runs/{_require_argument(arguments, 'run_id')}/decisions/{_require_argument(arguments, 'decision_id')}/reviews", {
+        return _api("POST", f"/api/v1/shared/runs/{_path_argument(arguments, 'run_id')}/decisions/{_path_argument(arguments, 'decision_id')}/reviews", {
             "preferredAction": _require_argument(arguments, "preferred_action"),
             "confidence": float(arguments.get("confidence", 0.8)),
             "reasonCodes": list(arguments.get("reason_codes") or ["other"]),
@@ -1293,14 +1397,14 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         })
     if name == "share_shared_decision":
         _require_mutations()
-        return _api("POST", f"/api/v1/shared/runs/{_require_argument(arguments, 'run_id')}/actions/{int(_require_argument(arguments, 'sequence'))}:share", {
+        return _api("POST", f"/api/v1/shared/runs/{_path_argument(arguments, 'run_id')}/actions/{int(_require_argument(arguments, 'sequence'))}:share", {
             "scope": str(arguments.get("scope", "laffa")),
             "maximumRounds": int(arguments.get("maximum_rounds", 16)),
             "label": arguments.get("label"),
             "visibility": "unlisted",
         })
     if name == "get_shared_leaderboard":
-        return _api("GET", f"/api/v1/shared/rooms/{_require_argument(arguments, 'identifier')}/leaderboard")
+        return _api("GET", f"/api/v1/shared/rooms/{_path_argument(arguments, 'identifier')}/leaderboard")
     if name == "compare_shared_runs":
         return _api("POST", "/api/v1/shared/comparisons", {
             "runA": _require_argument(arguments, "run_a"),
@@ -1309,7 +1413,7 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "list_sakka_boards":
         return _api("GET", f"/api/v1/sakka/boards?limit={int(arguments.get('limit', 100))}")
     if name == "verify_sakka_board":
-        return _api("GET", f"/api/v1/sakka/boards/{_require_argument(arguments, 'identifier')}/verification")
+        return _api("GET", f"/api/v1/sakka/boards/{_path_argument(arguments, 'identifier')}/verification")
     if name == "create_sakka_board":
         _require_mutations()
         return _api("POST", "/api/v1/sakka/boards", _require_argument(arguments, "request"))
@@ -1322,22 +1426,22 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             "allowGuests": bool(arguments.get("allow_guests", True)),
         })
     if name == "get_sakka_room":
-        return _api("GET", f"/api/v1/sakka/rooms/{_require_argument(arguments, 'identifier')}")
+        return _api("GET", f"/api/v1/sakka/rooms/{_path_argument(arguments, 'identifier')}")
     if name == "join_sakka_room":
         _require_mutations()
-        return _api("POST", f"/api/v1/sakka/rooms/{_require_argument(arguments, 'identifier')}:join", {})
+        return _api("POST", f"/api/v1/sakka/rooms/{_path_argument(arguments, 'identifier')}:join", {})
     if name == "start_sakka_run":
         _require_mutations()
-        return _api("POST", f"/api/v1/sakka/rooms/{_require_argument(arguments, 'identifier')}/runs", {})
+        return _api("POST", f"/api/v1/sakka/rooms/{_path_argument(arguments, 'identifier')}/runs", {})
     if name == "play_sakka_action":
         _require_mutations()
-        return _api("POST", f"/api/v1/sakka/runs/{_require_argument(arguments, 'run_id')}/actions", _require_argument(arguments, "action"))
+        return _api("POST", f"/api/v1/sakka/runs/{_path_argument(arguments, 'run_id')}/actions", _require_argument(arguments, "action"))
     if name == "reopen_sakka_run":
-        return _api("GET", f"/api/v1/sakka/runs/{_require_argument(arguments, 'run_id')}")
+        return _api("GET", f"/api/v1/sakka/runs/{_path_argument(arguments, 'run_id')}")
     if name == "verify_sakka_run":
-        return _api("GET", f"/api/v1/sakka/runs/{_require_argument(arguments, 'run_id')}/verification")
+        return _api("GET", f"/api/v1/sakka/runs/{_path_argument(arguments, 'run_id')}/verification")
     if name == "get_sakka_leaderboard":
-        return _api("GET", f"/api/v1/sakka/rooms/{_require_argument(arguments, 'identifier')}/leaderboard")
+        return _api("GET", f"/api/v1/sakka/rooms/{_path_argument(arguments, 'identifier')}/leaderboard")
     if name == "compare_sakka_runs":
         return _api("POST", "/api/v1/sakka/comparisons", {
             "runA": _require_argument(arguments, "run_a"),
@@ -1345,19 +1449,19 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         })
     if name == "audit_sakka_run":
         _require_mutations()
-        return _api("POST", f"/api/v1/sakka/runs/{_require_argument(arguments, 'run_id')}:audit", {
+        return _api("POST", f"/api/v1/sakka/runs/{_path_argument(arguments, 'run_id')}:audit", {
             "deep": bool(arguments.get("deep", False)), "force": bool(arguments.get("force", False)),
             "maximumDecisions": int(arguments.get("maximum_decisions", 32)),
         })
     if name == "share_sakka_decision":
         _require_mutations()
-        return _api("POST", f"/api/v1/sakka/runs/{_require_argument(arguments, 'run_id')}/actions/{int(_require_argument(arguments, 'sequence'))}:share", {
+        return _api("POST", f"/api/v1/sakka/runs/{_path_argument(arguments, 'run_id')}/actions/{int(_require_argument(arguments, 'sequence'))}:share", {
             "scope": str(arguments.get("scope", "round")), "maximumRounds": 16,
             "label": arguments.get("label"), "visibility": "unlisted",
         })
     if name == "review_sakka_decision":
         _require_mutations()
-        return _api("POST", f"/api/v1/sakka/runs/{_require_argument(arguments, 'run_id')}/actions/{int(_require_argument(arguments, 'sequence'))}/feedback", {
+        return _api("POST", f"/api/v1/sakka/runs/{_path_argument(arguments, 'run_id')}/actions/{int(_require_argument(arguments, 'sequence'))}/feedback", {
             "preferredAction": _require_argument(arguments, "preferred_action"),
             "confidence": float(arguments.get("confidence", 0.8)),
             "rationale": str(_require_argument(arguments, "rationale")),
@@ -1365,65 +1469,65 @@ def _call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         })
     if name == "list_live_rooms":
         status = arguments.get("status")
-        suffix = f"?limit={int(arguments.get('limit', 100))}" + (f"&status={status}" if status else "")
+        suffix = _query_path("", limit=int(arguments.get("limit", 100)), status=status)
         return _api("GET", "/api/v1/live/rooms" + suffix)
     if name == "create_live_room":
         _require_mutations(); return _api("POST", "/api/v1/live/rooms", _require_argument(arguments, "request"))
     if name == "get_live_room":
         identifier = _require_argument(arguments, "identifier")
-        return _api("GET", f"/api/v1/live/rooms/{identifier}?sinceSequence={int(arguments.get('since_sequence', 0))}")
+        return _api("GET", _query_path(f"/api/v1/live/rooms/{quote(str(identifier), safe='')}", sinceSequence=int(arguments.get("since_sequence", 0))))
     if name == "claim_live_seat":
-        _require_mutations(); return _api("POST", f"/api/v1/live/rooms/{_require_argument(arguments, 'identifier')}/seats", {
+        _require_mutations(); return _api("POST", f"/api/v1/live/rooms/{_path_argument(arguments, 'identifier')}/seats", {
             "seat": _require_argument(arguments, "seat"), "displayName": _require_argument(arguments, "display_name"),
         })
     if name == "set_live_ready":
-        _require_mutations(); return _api("POST", f"/api/v1/live/rooms/{_require_argument(arguments, 'identifier')}/ready", {"ready": bool(arguments.get("ready", True))})
+        _require_mutations(); return _api("POST", f"/api/v1/live/rooms/{_path_argument(arguments, 'identifier')}/ready", {"ready": bool(arguments.get("ready", True))})
     if name == "start_live_table":
-        _require_mutations(); return _api("POST", f"/api/v1/live/rooms/{_require_argument(arguments, 'identifier')}/start", {})
+        _require_mutations(); return _api("POST", f"/api/v1/live/rooms/{_path_argument(arguments, 'identifier')}/start", {})
     if name == "play_live_action":
-        _require_mutations(); return _api("POST", f"/api/v1/live/rooms/{_require_argument(arguments, 'identifier')}/actions", _require_argument(arguments, "action"))
+        _require_mutations(); return _api("POST", f"/api/v1/live/rooms/{_path_argument(arguments, 'identifier')}/actions", _require_argument(arguments, "action"))
     if name == "verify_live_room":
-        return _api("GET", f"/api/v1/live/rooms/{_require_argument(arguments, 'identifier')}/verification")
+        return _api("GET", f"/api/v1/live/rooms/{_path_argument(arguments, 'identifier')}/verification")
     if name == "list_adjudication_cases":
         parts = [f"limit={int(arguments.get('limit', 100))}"]
         if arguments.get("game_id"): parts.append(f"gameId={arguments['game_id']}")
         if arguments.get("status"): parts.append(f"status={arguments['status']}")
-        return _api("GET", "/api/v1/adjudication/cases?" + "&".join(parts))
+        return _api("GET", _query_path("/api/v1/adjudication/cases", **dict(item.split("=", 1) for item in parts)))
     if name == "open_adjudication_case":
         _require_mutations(); return _api("POST", "/api/v1/adjudication/cases", _require_argument(arguments, "request"))
     if name == "get_adjudication_case":
-        return _api("GET", f"/api/v1/adjudication/cases/{_require_argument(arguments, 'case_id')}")
+        return _api("GET", f"/api/v1/adjudication/cases/{_path_argument(arguments, 'case_id')}")
     if name == "recommend_adjudication_ruling":
-        return _api("GET", f"/api/v1/adjudication/cases/{_require_argument(arguments, 'case_id')}/recommendation")
+        return _api("GET", f"/api/v1/adjudication/cases/{_path_argument(arguments, 'case_id')}/recommendation")
     if name == "get_security_capabilities":
         return _api("GET", "/api/v1/security/capabilities")
     if name == "get_hitl_profile":
         return _api("GET", "/api/v1/hitl/profile")
     if name == "list_hitl_cases":
-        return _api("GET", f"/api/v1/hitl/cases?limit={int(arguments.get('limit',100))}")
+        return _api("GET", _query_path("/api/v1/hitl/cases", limit=int(arguments.get("limit", 100))))
     if name == "create_hitl_case":
         _require_mutations(); return _api("POST", "/api/v1/hitl/cases", {"decisionId":_require_argument(arguments,"decision_id"),"correctionType":str(arguments.get("correction_type","analysis_defect")),"highImpact":bool(arguments.get("high_impact",False))})
     if name == "get_hitl_case":
         blind="true" if bool(arguments.get("blind",False)) else "false"
-        return _api("GET", f"/api/v1/hitl/cases/{_require_argument(arguments,'case_id')}?blind={blind}")
+        return _api("GET", _query_path(f"/api/v1/hitl/cases/{_path_argument(arguments, 'case_id')}", blind=blind))
     if name == "assign_hitl_review":
-        _require_mutations(); return _api("POST", f"/api/v1/hitl/cases/{_require_argument(arguments,'case_id')}/assignments", {"deviceId":arguments.get("device_id","mcp"),"networkId":arguments.get("network_id","mcp")})
+        _require_mutations(); return _api("POST", f"/api/v1/hitl/cases/{_path_argument(arguments, 'case_id')}/assignments", {"deviceId":arguments.get("device_id","mcp"),"networkId":arguments.get("network_id","mcp")})
     if name == "submit_hitl_review":
-        _require_mutations(); return _api("POST", f"/api/v1/hitl/cases/{_require_argument(arguments,'case_id')}/submissions", {"assignmentId":_require_argument(arguments,"assignment_id"),"assignmentToken":_require_argument(arguments,"assignment_token"),"preferredAction":_require_argument(arguments,"preferred_action"),"confidence":float(arguments.get("confidence",.8)),"reasonCodes":list(arguments.get("reason_codes") or ["other"]),"rationaleAr":_require_argument(arguments,"rationale_ar"),"claims":list(arguments.get("claims") or []),"evidence":list(arguments.get("evidence") or []),"viewMode":"observer","hiddenCardsSeen":bool(arguments.get("hidden_cards_seen",False)),"finalResultSeen":bool(arguments.get("final_result_seen",False)),"disclosureTiming":"after_reveal" if arguments.get("hidden_cards_seen") or arguments.get("final_result_seen") else "before_reveal"})
+        _require_mutations(); return _api("POST", f"/api/v1/hitl/cases/{_path_argument(arguments, 'case_id')}/submissions", {"assignmentId":_require_argument(arguments,"assignment_id"),"assignmentToken":_require_argument(arguments,"assignment_token"),"preferredAction":_require_argument(arguments,"preferred_action"),"confidence":float(arguments.get("confidence",.8)),"reasonCodes":list(arguments.get("reason_codes") or ["other"]),"rationaleAr":_require_argument(arguments,"rationale_ar"),"claims":list(arguments.get("claims") or []),"evidence":list(arguments.get("evidence") or []),"viewMode":"observer","hiddenCardsSeen":bool(arguments.get("hidden_cards_seen",False)),"finalResultSeen":bool(arguments.get("final_result_seen",False)),"disclosureTiming":"after_reveal" if arguments.get("hidden_cards_seen") or arguments.get("final_result_seen") else "before_reveal"})
     if name == "compute_hitl_consensus":
-        _require_mutations(); return _api("POST", f"/api/v1/hitl/cases/{_require_argument(arguments,'case_id')}/consensus", {})
+        _require_mutations(); return _api("POST", f"/api/v1/hitl/cases/{_path_argument(arguments, 'case_id')}/consensus", {})
     if name == "set_hitl_consent":
         _require_mutations(); return _api("PUT", "/api/v1/hitl/consent", {"allowTraining":bool(arguments.get("allow_training",False)),"allowResearch":bool(arguments.get("allow_research",False)),"allowPublicChallenge":bool(arguments.get("allow_public_challenge",False)),"allowVoice":bool(arguments.get("allow_voice",False)),"allowIdentityAttribution":bool(arguments.get("allow_identity_attribution",False)),"allowPrivateCoaching":bool(arguments.get("allow_private_coaching",True)),"revoke":bool(arguments.get("revoke",False))})
     if name == "create_hitl_training_candidate":
-        _require_mutations(); return _api("POST", f"/api/v1/hitl/cases/{_require_argument(arguments,'case_id')}/training-candidates", {})
+        _require_mutations(); return _api("POST", f"/api/v1/hitl/cases/{_path_argument(arguments, 'case_id')}/training-candidates", {})
     if name == "record_hitl_challenger_evaluation":
-        _require_mutations(); return _api("POST", f"/api/v1/hitl/training-candidates/{_require_argument(arguments,'candidate_id')}/evaluations", {"validatorId":_require_argument(arguments,"validator_id"),"validatorType":arguments.get("validator_type","independent_solver"),"status":_require_argument(arguments,"status"),"metrics":arguments.get("metrics",{}),"independent":bool(arguments.get("independent",True))})
+        _require_mutations(); return _api("POST", f"/api/v1/hitl/training-candidates/{_path_argument(arguments, 'candidate_id')}/evaluations", {"validatorId":_require_argument(arguments,"validator_id"),"validatorType":arguments.get("validator_type","independent_solver"),"status":_require_argument(arguments,"status"),"metrics":arguments.get("metrics",{}),"independent":bool(arguments.get("independent",True))})
     if name == "create_engine_improvement_proposal":
         _require_mutations(); return _api("POST", "/api/v1/hitl/improvements", {"target":_require_argument(arguments,"target"),"titleAr":_require_argument(arguments,"title_ar"),"rationaleAr":_require_argument(arguments,"rationale_ar"),"sourceCaseIds":list(arguments.get("source_case_ids") or []),"requestedChange":arguments.get("requested_change",{})})
     if name == "evaluate_engine_improvement":
-        _require_mutations(); return _api("POST", f"/api/v1/hitl/improvements/{_require_argument(arguments,'proposal_id')}/evaluations", {"validatorId":_require_argument(arguments,"validator_id"),"status":_require_argument(arguments,"status"),"evidence":arguments.get("evidence",{}),"independent":bool(arguments.get("independent",True))})
+        _require_mutations(); return _api("POST", f"/api/v1/hitl/improvements/{_path_argument(arguments, 'proposal_id')}/evaluations", {"validatorId":_require_argument(arguments,"validator_id"),"status":_require_argument(arguments,"status"),"evidence":arguments.get("evidence",{}),"independent":bool(arguments.get("independent",True))})
     if name == "render_hitl_review_clip":
-        _require_mutations(); return _api("POST", f"/api/v1/hitl/cases/{_require_argument(arguments,'case_id')}/review-clip", {"width":arguments.get("width"),"height":arguments.get("height"),"fps":arguments.get("fps")})
+        _require_mutations(); return _api("POST", f"/api/v1/hitl/cases/{_path_argument(arguments, 'case_id')}/review-clip", {"width":arguments.get("width"),"height":arguments.get("height"),"fps":arguments.get("fps")})
     raise MCPError(-32602, f"unknown tool: {name}")
 
 
@@ -1580,12 +1684,23 @@ class MCPProtocol:
             return None if is_notification else self._result(request_id, result)
         if method == "tools/call":
             name = params.get("name")
-            arguments = params.get("arguments") or {}
+            arguments = params.get("arguments", {})
+            if arguments is None:
+                arguments = {}
             if not isinstance(name, str) or not isinstance(arguments, dict):
                 raise MCPError(-32602, "tools/call requires name and object arguments")
             task_requested = bool(params.get("task") or (params.get("_meta") or {}).get("task"))
             task_record = _MCP_TASKS.create({"tool": name, "arguments": arguments}) if task_requested else None
             try:
+                try:
+                    _validate_tool_arguments(name, arguments)
+                except MCPError as exc:
+                    # Mutation policy is evaluated before required payload
+                    # fields so a disabled mutation remains a safe refusal.
+                    if name in _MUTATING_TOOL_NAMES and exc.message.startswith("missing required argument:"):
+                        pass
+                    else:
+                        raise
                 value = _call_tool(name, arguments)
                 if task_record is not None:
                     task_record = _MCP_TASKS.finish(task_record["taskId"], result=value)

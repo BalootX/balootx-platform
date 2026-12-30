@@ -45,6 +45,15 @@ class DeferredExecutor:
         return Future()
 
 
+class PostgresShapedJobStore(JobStore):
+    def get(self, job_id):
+        item = super().get(job_id)
+        if item is not None:
+            item = dict(item)
+            item["request"] = {**item["request"], "idempotencyKey": "batch-1"}
+        return item
+
+
 class FakeRenderer:
     def __init__(self):
         self.calls: list[str] = []
@@ -158,10 +167,11 @@ def _reference(store: LocalContentAddressedArtifactStore, bundle: RenderBundleV1
     }
 
 
+@pytest.mark.parametrize("jobs_type", [JobStore, PostgresShapedJobStore])
 def test_render_batch_service_is_idempotent_and_content_addressed(
-    root: Path, tmp_path: Path
+    root: Path, tmp_path: Path, jobs_type
 ) -> None:
-    jobs = JobStore(tmp_path / "jobs.sqlite3")
+    jobs = jobs_type(tmp_path / "jobs.sqlite3")
     artifacts = LocalContentAddressedArtifactStore(tmp_path / "artifacts")
     renderer = FakeRenderer()
     service = RenderBatchServiceV1(
@@ -197,6 +207,8 @@ def test_render_batch_service_is_idempotent_and_content_addressed(
     assert second["jobId"] == first["jobId"]
     assert renderer.calls == ["decision"]
     assert renderer.playback_flags == [True]
+    with pytest.raises(ValueError, match="different payload"):
+        service.submit(request, idempotency_key="batch-1", playback_evidence=False)
     assert first["request"]["playbackEvidence"] is True
     assert first["request"]["items"][0]["source"]["code"] == "LAF-RENDERTEST01"
     assert [

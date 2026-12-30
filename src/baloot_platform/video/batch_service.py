@@ -381,6 +381,17 @@ class RenderBatchServiceV1:
             max_attempts=self.maximum_attempts,
             idempotency_key=idempotency_key,
         )
+        if actual_id != job_id:
+            existing = self.jobs.get(actual_id)
+            if existing is None:
+                raise RuntimeError("render batch idempotency record was not persisted")
+            existing_request = existing.get("request")
+            if not isinstance(existing_request, Mapping):
+                raise ValueError("render batch idempotency key was reused with a different payload")
+            existing_request = dict(existing_request)
+            existing_request.pop("idempotencyKey", None)
+            if existing_request != request:
+                raise ValueError("render batch idempotency key was reused with a different payload")
         if actual_id == job_id:
             self.background_executor.submit(self._execute, job_id, request)
         result = self.jobs.get(actual_id)

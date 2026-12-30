@@ -281,8 +281,15 @@ def build_live_router(service: LiveTableService, identities: IdentityService, ga
         configured_origin = __import__("os").environ.get("BALOOT_WEBAUTHN_ORIGIN", "").rstrip("/")
         if configured_origin and origin and origin.rstrip("/") != configured_origin:
             await websocket.close(code=4403); return
+        try:
+            sequence = int(websocket.query_params.get("since", "0"))
+        except (TypeError, ValueError):
+            await websocket.close(code=4400); return
+        if sequence < 0:
+            await websocket.close(code=4400); return
+        if service.store.get(identifier) is None:
+            await websocket.close(code=4404); return
         await websocket.accept()
-        sequence = int(websocket.query_params.get("since", "0"))
         try:
             while True:
                 try:

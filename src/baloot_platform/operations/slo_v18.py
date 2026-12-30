@@ -15,6 +15,8 @@ class SloEvaluatorV18:
             observed = metrics.get(name)
             comparator = str(rule.get("comparator", "lte"))
             threshold = float(rule.get("target", 0.0))
+            if comparator not in {"lte", "gte"}:
+                raise ValueError(f"unsupported SLO comparator for {name}: {comparator}")
             if observed is None:
                 passed = False
             elif comparator == "gte":

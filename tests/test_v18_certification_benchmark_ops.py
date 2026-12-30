@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import jsonschema
+import pytest
 import yaml
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -200,6 +201,15 @@ def test_slo_evaluator_is_configurable(root: Path):
     assert passed["status"] == "passed" and passed["automaticProductionChange"] is False
     metrics["action_ack_p95_ms"] = 900
     assert evaluator.evaluate(metrics)["status"] == "failed"
+
+
+def test_slo_rejects_unknown_comparator_and_schema_rejects_it(root: Path):
+    profile = yaml.safe_load((root / "configs/operations/slo_v18.yaml").read_text(encoding="utf-8"))
+    profile["objectives"]["action_ack_p95_ms"]["comparator"] = "between"
+    with pytest.raises(ValueError, match="unsupported SLO comparator"):
+        SloEvaluatorV18(profile).evaluate({"action_ack_p95_ms": 100})
+    schema = json.loads((root / "schemas/profiles/operations.schema.json").read_text(encoding="utf-8"))
+    assert list(jsonschema.Draft202012Validator(schema).iter_errors(profile))
 
 
 def test_standalone_governance_profiles_are_closed(root: Path):

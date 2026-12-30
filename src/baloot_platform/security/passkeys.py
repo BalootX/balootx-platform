@@ -146,8 +146,14 @@ class PasskeyChallengeService:
             payload, expected_challenge=challenge, expected_origin=self.origin,
             expected_rp_id=self.rp_id, credential=item,
         )
+        observed_count = max(0, int(verified.get("sign_count", 0)))
+        # A zero counter means that the authenticator does not provide a
+        # usable monotonic counter. Preserve the valid 0 -> 0 case, while
+        # rejecting rollback or replay once a positive counter is stored.
+        if item.sign_count > 0 and observed_count <= item.sign_count:
+            raise ValueError("passkey sign counter did not advance")
         updated = PasskeyCredential(item.credential_id, item.subject_id, item.public_key_cose,
-                                    max(item.sign_count, int(verified.get("sign_count", 0))),
+                                    max(item.sign_count, observed_count),
                                     item.transports, item.created_at, int(time.time()), item.label)
         self._put(updated)
         return updated
