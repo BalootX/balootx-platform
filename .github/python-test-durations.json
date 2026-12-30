@@ -34,6 +34,8 @@
     "tests/test_outcome_spec.py": "PR15 run 40356050071, head c61700a67ad8901cff85c6fb7c55f4492d2b91b5: maximum completed per-file wall seconds across successful Python 3.12 and 3.13 receipts; used for scheduling weights only, with unchanged test and file deadlines.",
     "tests/test_search_timeout_boundaries.py": "PR17 completed local focused file on merged dev 9b276553 plus head 442ca08b, Python 3.13: 43.013s; scheduling weight only, unchanged test and file deadlines. Evidence: pr17-dev-merge-20261027-t3-63fea615/search-timeouts.log.",
     "tests/test_time_censored_service_boundaries.py": "PR17 completed local focused file on merged dev 9b276553 plus head 442ca08b, Python 3.13: 21.176s; scheduling weight only, unchanged test and file deadlines. Evidence: pr17-dev-merge-20261027-t3-63fea615/service-boundaries.log.",
+    "tests/test_rules_runtime_authority.py": "Theo Prompt #9 focused local run after removing one duplicate mode-acceptance test: 4.42s wall, 12 cases passed. The prior catalog weight was 6.406s.",
+    "tests/test_v18_system_quality.py": "Theo Prompt #9 focused local run after removing one duplicate release-script existence test: 15.74s wall, 3 cases passed. The existing 6.093s catalog weight was retained because the local measurement was slower.",
     "tests/test_server_budget_boundaries.py": "Scheduling weight: focused local pytest receipt on the PR branch pending a completed hosted file receipt.",
     "tests/test_interesting_play_mining_v1.py": "Scheduling weight: focused local pytest receipt on the PR branch, 5 tests in 3.21s with a 2.36s slowest call, pending a completed hosted file receipt."
   },
@@ -486,7 +488,7 @@
     "tests/test_rule_leaf_mutation_gate.py": 52.282,
     "tests/test_rules_authority_corpus_v2.py": 3.721,
     "tests/test_rules_candidate.py": 10.878,
-    "tests/test_rules_runtime_authority.py": 6.406,
+    "tests/test_rules_runtime_authority.py": 4.42,
     "tests/test_runtime_compatibility.py": 3.528,
     "tests/test_sakka_generation_service.py": 1.179,
     "tests/test_saudi_federation_2023_rules.py": 21.224,
