@@ -772,7 +772,7 @@ def _require_trimmed_idempotency_key(
 
 
 @contextmanager
-def _heavy_compute_slot(request: Request):
+def _heavy_compute_slot():
     if not _HEAVY_COMPUTE_ADMISSION.acquire(blocking=False):
         raise HTTPException(
             status_code=503,
@@ -786,31 +786,18 @@ def _heavy_compute_slot(request: Request):
 
 
 def _admit_heavy_compute(endpoint):
-    def find_request(args, kwargs):
-        request = kwargs.get("request") or kwargs.get("http_request")
-        if request is None:
-            request = next(
-                (value for value in (*args, *kwargs.values()) if isinstance(value, Request)),
-                None,
-            )
-        if request is None:
-            raise RuntimeError("heavy compute endpoint is missing its Request")
-        return request
-
     if inspect.iscoroutinefunction(endpoint):
 
         @wraps(endpoint)
         async def guarded(*args, **kwargs):
-            request = find_request(args, kwargs)
-            with _heavy_compute_slot(request):
+            with _heavy_compute_slot():
                 return await endpoint(*args, **kwargs)
 
     else:
 
         @wraps(endpoint)
         def guarded(*args, **kwargs):
-            request = find_request(args, kwargs)
-            with _heavy_compute_slot(request):
+            with _heavy_compute_slot():
                 return endpoint(*args, **kwargs)
 
     return guarded

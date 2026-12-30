@@ -4,8 +4,11 @@ import asyncio
 import sqlite3
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
+from service_test_client import OperatorClient
 
 from baloot_platform.service import api
 from baloot_platform.storage.jobs import JobStore
@@ -115,6 +118,97 @@ def test_heavy_compute_admission_releases_on_exception_and_cancellation(monkeypa
         admission.release()
 
     asyncio.run(cancel_and_check())
+
+
+def test_heavy_compute_direct_calls_work_without_fastapi_request(monkeypatch) -> None:
+    admission = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(api, "_HEAVY_COMPUTE_ADMISSION", admission)
+    monkeypatch.setattr(
+        api,
+        "LEARNING_STORE",
+        SimpleNamespace(get_game=lambda _identifier: None, get_decision=lambda _decision_id: None),
+    )
+
+    fake_request = SimpleNamespace(state=SimpleNamespace(role="anonymous", access_claims=None))
+    cases = [
+        (lambda: api.audit_history_game("MISSING-GAME", api.ReplayAuditRequest()), 404),
+        (
+            lambda: api.reanalyze_history_decision(
+                "MISSING-DEC", api.ReanalysisRequest(), fake_request
+            ),
+            404,
+        ),
+        (
+            lambda: api.explain_history_decision(
+                "MISSING-DEC", api.DecisionAuditRequest(), fake_request
+            ),
+            404,
+        ),
+        (
+            lambda: api.run_analysis(api.AnalysisRequest(state={}), fake_request),
+            403,
+        ),
+    ]
+
+    for call, expected_status in cases:
+        with pytest.raises(HTTPException) as error:
+            call()
+        assert error.value.status_code == expected_status
+        assert admission.acquire(blocking=False)
+        admission.release()
+
+    admission.acquire()
+    try:
+        for call, _expected_status in cases:
+            with pytest.raises(HTTPException) as exhausted:
+                call()
+            assert exhausted.value.status_code == 503
+            assert exhausted.value.headers == {"Retry-After": "1"}
+    finally:
+        admission.release()
+
+    @api._admit_heavy_compute
+    async def async_without_request(value: str, request=None) -> str:
+        assert request is None
+        return value
+
+    assert asyncio.run(async_without_request("ok")) == "ok"
+    assert admission.acquire(blocking=False)
+    admission.release()
+
+
+def test_heavy_compute_http_endpoints_enforce_503_and_release_on_error(monkeypatch) -> None:
+    admission = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(api, "_HEAVY_COMPUTE_ADMISSION", admission)
+    monkeypatch.setattr(
+        api,
+        "LEARNING_STORE",
+        SimpleNamespace(get_game=lambda _identifier: None, get_decision=lambda _decision_id: None),
+    )
+    monkeypatch.setattr(api, "_trusted_authorized", lambda _request: False)
+
+    client = OperatorClient(api.app)
+    endpoints = [
+        ("/api/v1/history/games/MISSING-GAME:audit", {}, 404),
+        ("/api/v1/history/decisions/MISSING-DEC:reanalyze", {}, 404),
+        ("/api/v1/history/decisions/MISSING-DEC:explain", {}, 404),
+        ("/api/v1/analyses", {"state": {}}, 403),
+    ]
+
+    admission.acquire()
+    try:
+        for path, payload, _expected_status in endpoints:
+            response = client.post(path, json=payload)
+            assert response.status_code == 503
+            assert response.headers["retry-after"] == "1"
+    finally:
+        admission.release()
+
+    for path, payload, expected_status in endpoints:
+        response = client.post(path, json=payload)
+        assert response.status_code == expected_status
+        assert admission.acquire(blocking=False)
+        admission.release()
 
 
 def test_sqlite_api_load_indexes_use_id_on_fresh_and_upgraded_databases(
