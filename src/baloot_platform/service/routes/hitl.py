@@ -155,7 +155,7 @@ def build_hitl_router(service: ReviewGovernanceServiceV18, identities: IdentityS
     @router.get("/profile")
     def get_profile(request: Request):
         require_identity(request, identities)
-        return {"profile": profile, "reasonTaxonomy": list(service.REASON_TAXONOMY),
+        return {"profile": dict(profile), "reasonTaxonomy": list(service.REASON_TAXONOMY),
                 "correctionTaxonomy": list(service.CORRECTION_TAXONOMY),
                 "automaticProductionApply": False, "automaticModelPromotion": False}
 

@@ -284,8 +284,8 @@ def build_configuration_router(service: VersionedConfigurationService, identitie
     def registry_profile(request: Request):
         require_identity(request, identities)
         return {
-            "profile": profile,
-            "performanceProfile": performance_profile,
+            "profile": dict(profile),
+            "performanceProfile": dict(performance_profile),
             "automaticProductionApply": False,
             "authoritativeRuntimeRequiresPublishedBundle": True,
         }

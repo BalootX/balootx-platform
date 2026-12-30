@@ -51,11 +51,10 @@ def build_platform_v19_router(*, identities: IdentityService, policy: Authorizat
                               benchmark_profile: dict[str, Any],
                               operations_profile: dict[str, Any]) -> APIRouter:
     router = APIRouter(prefix="/api/v1", tags=["platform-v20"])
-    benchmark = IntelligenceBenchmarkV18(benchmark_profile)
 
     @router.get("/platform/capabilities")
     def capabilities(request: Request):
-        return capability_matrix
+        return dict(capability_matrix)
 
     @router.get("/plugins")
     def plugins(request: Request, kind: str | None = None):
@@ -80,42 +79,44 @@ def build_platform_v19_router(*, identities: IdentityService, policy: Authorizat
 
     @router.get("/certification/profile")
     def certification(request: Request):
-        return {"profile": certification_profile, "automaticRuleActivation": False}
+        return {"profile": dict(certification_profile), "automaticRuleActivation": False}
 
     @router.post("/certification/candidates:verify")
     def certification_verify(body: CertificationVerifyRequest, request: Request):
         require_identity(request, identities)
         _admin(request, policy)
+        profile = dict(certification_profile)
         return verify_certification_candidate(
             body.candidate,
-            trusted_signers=certification_profile.get("trusted_signers", ()),
-            required_signer_roles=certification_profile["required_signer_roles"],
-            minimum_external_signatures=certification_profile[
+            trusted_signers=profile.get("trusted_signers", ()),
+            required_signer_roles=profile["required_signer_roles"],
+            minimum_external_signatures=profile[
                 "minimum_external_signatures"
             ],
-            expected_profile_identity=certification_profile.get(
+            expected_profile_identity=profile.get(
                 "candidate_profile_identity"
             ),
-            expected_source_catalog_identity=certification_profile.get(
+            expected_source_catalog_identity=profile.get(
                 "rule_source_catalog"
             ),
             expected_adjudication_profile_hash=(
-                certification_profile.get("adjudication_authority_identity")
+                profile.get("adjudication_authority_identity")
                 or {}
             ).get("profile_sha256"),
             certification_eligible=bool(
-                certification_profile.get("certification_eligible", True)
+                profile.get("certification_eligible", True)
             ),
         )
 
     @router.get("/benchmark/profile")
     def benchmark_profile_route(request: Request):
-        return {"profile": benchmark_profile, "automaticPromotion": False}
+        return {"profile": dict(benchmark_profile), "automaticPromotion": False}
 
     @router.post("/benchmark/evaluations")
     def benchmark_evaluate(body: BenchmarkEvaluateRequest, request: Request):
         require_identity(request, identities)
         _admin(request, policy)
+        benchmark = IntelligenceBenchmarkV18(dict(benchmark_profile))
         try:
             return benchmark.evaluate(body.modelId, body.examples).to_dict()
         except ValueError as exc:
@@ -123,6 +124,6 @@ def build_platform_v19_router(*, identities: IdentityService, policy: Authorizat
 
     @router.get("/operations/profile")
     def operations(request: Request):
-        return {"profile": operations_profile, "automaticProductionChange": False}
+        return {"profile": dict(operations_profile), "automaticProductionChange": False}
 
     return router

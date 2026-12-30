@@ -17,10 +17,12 @@ from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime
 import uuid
+import yaml
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from typing import Annotated, Any, Literal, Mapping
+from collections.abc import Callable, Iterator
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Mapping
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import (
@@ -45,7 +47,7 @@ from pydantic import (
 )
 from pydantic.json_schema import SkipJsonSchema
 
-from baloot_platform.config import build_bundle
+from baloot_platform.config import build_bundle, data_root, platform_root
 from baloot_platform.service.foundry_copy import load_foundry_settings_copy
 from baloot_platform.configuration.schedule import (
     ConfigurationIntegrityError,
@@ -112,7 +114,8 @@ from baloot_platform.service.routes import (
     build_platform_v19_router,
     build_foundry_admin_v2_router,
 )
-from baloot_platform.service.container import PlatformContainer, build_container
+if TYPE_CHECKING:
+    from baloot_platform.service.container import PlatformContainer
 from baloot_platform.identity.ownership import SERVICE_SUBJECT_OWNER
 from baloot_platform.security import Scope
 from baloot_platform.service.authorization import (
@@ -181,7 +184,121 @@ from baloot_platform.research.result_authority import (
     RuntimeCompatibilityV1 as RuntimeCompatibilityContractV1,
 )
 
-CONTAINER: PlatformContainer = build_container(allow_unavailable_configuration=True)
+class _LazyContainer:
+    """Resolve the service graph on first use instead of during module import.
+
+    Importing this module is also the path used by OpenAPI tooling and by code
+    that only needs request models.  Building every research adapter at import
+    time creates CP-SAT models and bootstraps SQLite configuration before an
+    application has started.  The lifespan and the first request both resolve
+    the same singleton container, so runtime behavior remains unchanged.
+    """
+
+    def __init__(self) -> None:
+        self._value: PlatformContainer | None = None
+        self._lock = threading.Lock()
+
+    def resolve(self) -> PlatformContainer:
+        value = self._value
+        if value is None:
+            # Keep construction single-shot.  Route assembly may touch a
+            # service proxy for metadata, which is safe but should be visible
+            # during debugging if it regresses import laziness.
+            with self._lock:
+                value = self._value
+                if value is None:
+                    from baloot_platform.service.container import build_container
+
+                    value = build_container(allow_unavailable_configuration=True)
+                    self._value = value
+        return value
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.resolve(), name)
+
+    def shutdown(self) -> None:
+        value = self._value
+        if value is not None:
+            value.shutdown()
+
+
+class _LazyAttribute:
+    def __init__(self, container: _LazyContainer, name: str) -> None:
+        self._container = container
+        self._name = name
+
+    def _resolve(self) -> Any:
+        return getattr(self._container.resolve(), self._name)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._resolve(), name)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._resolve()(*args, **kwargs)
+
+    def __iter__(self):
+        return iter(self._resolve())
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._resolve()[key]
+
+    def __len__(self) -> int:
+        return len(self._resolve())
+
+    def __bool__(self) -> bool:
+        return bool(self._resolve())
+
+
+class _LazyValue:
+    """Expose a governed value without resolving the service graph at import."""
+
+    def __init__(self, resolver: Callable[[], Any]) -> None:
+        self._resolver = resolver
+
+    def resolve(self) -> Any:
+        return self._resolver()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.resolve(), name)
+
+    def __getitem__(self, key: Any) -> Any:
+        return self.resolve()[key]
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self.resolve())
+
+    def __contains__(self, item: Any) -> bool:
+        return item in self.resolve()
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self.resolve()(*args, **kwargs)
+
+
+class _LazyMapping(_LazyValue, Mapping[str, Any]):
+    def __getitem__(self, key: str) -> Any:
+        return self.resolve()[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.resolve())
+
+    def __len__(self) -> int:
+        return len(self.resolve())
+
+
+class _LazyBundle(_LazyValue):
+    def component(self, family: str) -> Any:
+        return self.resolve().component(family)
+
+    @property
+    def components(self) -> Any:
+        return self.resolve().components
+
+
+CONTAINER = _LazyContainer()
+
+
+def _container_attr(name: str) -> _LazyAttribute:
+    return _LazyAttribute(CONTAINER, name)
 
 
 def require_verified_configuration() -> None:
@@ -190,55 +307,65 @@ def require_verified_configuration() -> None:
         raise error
 
 
-ROOT = CONTAINER.root
-DATA_ROOT = CONTAINER.data_root
-OUTPUTS = CONTAINER.outputs
-RUNTIME = CONTAINER.runtime
-DATABASE_URL = CONTAINER.database_url
-STORE = CONTAINER.jobs
-EXECUTOR = CONTAINER.executor
-REGISTRY = CONTAINER.registry
-GAME_STORE = CONTAINER.game_store
-LEARNING_STORE = CONTAINER.learning_store
-AGENT_REGISTRY = CONTAINER.agent_registry
-GAMES = CONTAINER.games
-LEARNING = CONTAINER.learning
-IDENTITY_PROFILE = CONTAINER.identity_profile
-IDENTITY = CONTAINER.identity
-SAKKA = CONTAINER.sakka
-AUDIT = CONTAINER.audit
-DIFFICULTY = CONTAINER.difficulty
-CHALLENGE_MINER = CONTAINER.challenge_miner
-FOUNDRY_CAMPAIGNS = CONTAINER.campaign_control
-CHALLENGE_LOCATORS = CONTAINER.challenge_locators
-CHALLENGE_PUBLICATION = CONTAINER.challenge_publication
-FOUNDRY_CATALOGS = CONTAINER.foundry_catalogs
-FOUNDRY_DEEP_ANALYSIS = CONTAINER.deep_analysis
-FOUNDRY_ANALYSIS_CANDIDATES = CONTAINER.analysis_candidates
-FOUNDRY_FINALIST_VALIDATIONS = CONTAINER.finalist_validations
-FOUNDRY_CAMPAIGN_PROOFS = CONTAINER.campaign_proofs
-FOUNDRY_PROFILE = CONTAINER.foundry_profile
-RENDER_BATCHES = CONTAINER.render_batches
-CONTEXT_SEARCHES = CONTAINER.context_searches
-SAKKA_GENERATIONS = CONTAINER.sakka_generations
-RESEARCH = CONTAINER.research
-RESEARCH_RENDERS = CONTAINER.research_renders
+ROOT = platform_root()
+_PACKAGED_BUNDLE = build_bundle(ROOT)
+DATA_ROOT = data_root()
+OUTPUTS = Path(os.environ.get("BALOOT_OUTPUTS", DATA_ROOT / "outputs")).expanduser().resolve()
+RUNTIME = Path(os.environ.get("BALOOT_RUNTIME", DATA_ROOT / "runtime")).expanduser().resolve()
+DATABASE_URL = os.environ.get("BALOOT_DATABASE_URL", "").strip()
+OUTPUTS.mkdir(parents=True, exist_ok=True)
+RUNTIME.mkdir(parents=True, exist_ok=True)
+STORE = _container_attr("jobs")
+EXECUTOR = _container_attr("executor")
+REGISTRY = _container_attr("registry")
+GAME_STORE = _container_attr("game_store")
+LEARNING_STORE = _container_attr("learning_store")
+AGENT_REGISTRY = _container_attr("agent_registry")
+GAMES = _container_attr("games")
+LEARNING = _container_attr("learning")
+IDENTITY_PROFILE = _LazyMapping(lambda: CONTAINER.resolve().identity_profile)
+IDENTITY = _container_attr("identity")
+SAKKA = _container_attr("sakka")
+AUDIT = _container_attr("audit")
+DIFFICULTY = _container_attr("difficulty")
+CHALLENGE_MINER = _container_attr("challenge_miner")
+FOUNDRY_CAMPAIGNS = _container_attr("campaign_control")
+CHALLENGE_LOCATORS = _container_attr("challenge_locators")
+CHALLENGE_PUBLICATION = _container_attr("challenge_publication")
+FOUNDRY_CATALOGS = _container_attr("foundry_catalogs")
+FOUNDRY_DEEP_ANALYSIS = _container_attr("deep_analysis")
+FOUNDRY_ANALYSIS_CANDIDATES = _container_attr("analysis_candidates")
+FOUNDRY_FINALIST_VALIDATIONS = _container_attr("finalist_validations")
+FOUNDRY_CAMPAIGN_PROOFS = _container_attr("campaign_proofs")
+FOUNDRY_PROFILE = _LazyMapping(lambda: CONTAINER.resolve().foundry_profile)
+RENDER_BATCHES = _container_attr("render_batches")
+CONTEXT_SEARCHES = _container_attr("context_searches")
+SAKKA_GENERATIONS = _container_attr("sakka_generations")
+RESEARCH = _container_attr("research")
+RESEARCH_RENDERS = _container_attr("research_renders")
 _LOCAL_FOUNDRY_LOCK = threading.Lock()
 _LOCAL_FOUNDRY_CAMPAIGNS: set[str] = set()
 _LOCAL_ANALYSIS_WORKER_ACTIVE = False
-ACTIVE_BUNDLE = CONTAINER.runtime_bundle
+# The packaged bundle supplies request-model defaults without constructing the
+# runtime service graph.  Runtime handlers resolve the governed container via
+# their service proxies, while the API contract stays sourced from config.
+ACTIVE_BUNDLE = _LazyBundle(lambda: CONTAINER.resolve().runtime_bundle)
+_IMPORT_BUNDLE = _PACKAGED_BUNDLE
 LAFFA_LIBRARY = LaffaLibraryServiceV1(
     learning_store=LEARNING_STORE,
     research=RESEARCH,
     foundry_catalogs=FOUNDRY_CATALOGS,
     render_batches=RENDER_BATCHES,
-    active_bundle_hash=ACTIVE_BUNDLE.sha256,
+    active_bundle_hash=lambda: ACTIVE_BUNDLE.sha256,
 )
-ENGINE_GUIDE = build_engine_guide(ACTIVE_BUNDLE)
-_VIDEO_LOCALIZATIONS = dict(ACTIVE_BUNDLE.video["localizations"])
-_VIDEO_JOB_TITLE_DEFAULT = str(_VIDEO_LOCALIZATIONS["video.decision.challenge_title"])
+ENGINE_GUIDE = _LazyMapping(lambda: build_engine_guide(ACTIVE_BUNDLE.resolve()))
+_VIDEO_LOCALIZATIONS = _LazyMapping(lambda: ACTIVE_BUNDLE.video["localizations"])
+_IMPORT_VIDEO_LOCALIZATIONS = dict(_IMPORT_BUNDLE.video["localizations"])
+_VIDEO_JOB_TITLE_DEFAULT = str(
+    _IMPORT_VIDEO_LOCALIZATIONS["video.decision.challenge_title"]
+)
 _VIDEO_JOB_QUESTION_DEFAULT = str(
-    _VIDEO_LOCALIZATIONS["video.decision.challenge_question"]
+    _IMPORT_VIDEO_LOCALIZATIONS["video.decision.challenge_question"]
 )
 
 
@@ -331,39 +458,55 @@ def _require_completed_shared_analysis_decisions(value: Mapping[str, Any]) -> No
             raise HTTPException(403, str(exc)) from exc
         if access is not None and not access.completed:
             raise HTTPException(403, "aggregate game analysis is unavailable during an active shared run")
-BELIEF_POLICY = BeliefPolicy.from_profile(
-    ACTIVE_BUNDLE.component("belief"),
-    root=ROOT,
+BELIEF_POLICY = _LazyValue(
+    lambda: BeliefPolicy.from_profile(ACTIVE_BUNDLE.component("belief"), root=ROOT)
 )
-_FOUNDRY_JOB_POLICY = dict(ACTIVE_BUNDLE.component("database")["jobs"])
-_CHALLENGE_REQUEST_DEFAULTS = dict(CHALLENGE_MINER.profile["request_defaults"])
-_CHALLENGE_CONTENT_CONTRACTS = {
-    "auto",
-    "any",
-    *CHALLENGE_MINER.contract_profile.raw["contracts"],
-}
-_CHALLENGE_PUBLICATION_POLICY = dict(CHALLENGE_MINER.profile["publication"])
-EXPLANATIONS = CONTAINER.explanations
-REVIEWS = CONTAINER.reviews
-CANONICAL_HISTORY = CONTAINER.canonical_history
-ADJUDICATION = CONTAINER.adjudication
-LIVE = CONTAINER.live
-AUTHORIZATION_POLICY = CONTAINER.authorization_policy
-ACCESS_TOKENS = CONTAINER.access_tokens
-SECURITY_STATE = CONTAINER.security_state
-PASSKEYS = CONTAINER.passkeys
-WEBSOCKET_TICKETS = CONTAINER.websocket_tickets
-HITL = CONTAINER.hitl
-HITL_REVIEW_RENDERER = CONTAINER.hitl_review_renderer
-HITL_PROFILE = CONTAINER.hitl_profile
-CERTIFICATION_PROFILE = CONTAINER.certification_profile
-BENCHMARK_PROFILE = CONTAINER.benchmark_profile
-OPERATIONS_PROFILE = CONTAINER.operations_profile
-CONFIGURATION = CONTAINER.configuration
-CONFIGURATION_PROFILE = CONTAINER.configuration_profile
-PERFORMANCE_PROFILE = CONTAINER.performance_profile
-PERFORMANCE = CONTAINER.performance
-CAPABILITY_MATRIX = CONTAINER.capability_matrix
+_IMPORT_BELIEF_POLICY = BeliefPolicy.from_profile(
+    _IMPORT_BUNDLE.component("belief"), root=ROOT
+)
+_FOUNDRY_JOB_POLICY = _LazyMapping(
+    lambda: ACTIVE_BUNDLE.component("database")["jobs"]
+)
+_IMPORT_FOUNDRY_JOB_POLICY = dict(_IMPORT_BUNDLE.component("database")["jobs"])
+_CHALLENGE_REQUEST_DEFAULTS = _LazyMapping(
+    lambda: ACTIVE_BUNDLE.component("challenge")["request_defaults"]
+)
+_IMPORT_CHALLENGE_REQUEST_DEFAULTS = dict(
+    _IMPORT_BUNDLE.component("challenge")["request_defaults"]
+)
+_CHALLENGE_CONTENT_CONTRACTS = _LazyValue(
+    lambda: {
+        "auto",
+        "any",
+        *ACTIVE_BUNDLE.component("challenge_contracts")["contracts"],
+    }
+)
+_CHALLENGE_PUBLICATION_POLICY = _LazyMapping(
+    lambda: ACTIVE_BUNDLE.component("challenge")["publication"]
+)
+EXPLANATIONS = _container_attr("explanations")
+REVIEWS = _container_attr("reviews")
+CANONICAL_HISTORY = _container_attr("canonical_history")
+ADJUDICATION = _container_attr("adjudication")
+LIVE = _container_attr("live")
+AUTHORIZATION_POLICY = _container_attr("authorization_policy")
+ACCESS_TOKENS = _container_attr("access_tokens")
+SECURITY_STATE = _container_attr("security_state")
+PASSKEYS = _container_attr("passkeys")
+WEBSOCKET_TICKETS = _container_attr("websocket_tickets")
+HITL = _container_attr("hitl")
+HITL_REVIEW_RENDERER = _container_attr("hitl_review_renderer")
+HITL_PROFILE = _LazyMapping(lambda: ACTIVE_BUNDLE.component("hitl"))
+CERTIFICATION_PROFILE = _LazyMapping(lambda: ACTIVE_BUNDLE.component("certification"))
+BENCHMARK_PROFILE = _LazyMapping(lambda: ACTIVE_BUNDLE.component("benchmark"))
+OPERATIONS_PROFILE = _LazyMapping(lambda: ACTIVE_BUNDLE.component("operations"))
+CONFIGURATION = _container_attr("configuration")
+CONFIGURATION_PROFILE = _LazyMapping(lambda: ACTIVE_BUNDLE.component("configuration"))
+PERFORMANCE_PROFILE = _LazyMapping(lambda: ACTIVE_BUNDLE.component("performance"))
+PERFORMANCE = _container_attr("performance")
+CAPABILITY_MATRIX = yaml.safe_load(
+    (ROOT / "configs/capabilities/platform_v20.yaml").read_text(encoding="utf-8")
+)
 CARD_PACKS = CardPackRegistry.from_yaml("configs/assets/card_packs.yaml", root=ROOT)
 
 _RATE_LOCK = threading.RLock()
@@ -375,7 +518,7 @@ _METRICS: dict[tuple[str, str, int], int] = defaultdict(int)
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     try:
-        if CONTAINER.configuration_error is not None:
+        if CONTAINER.resolve().configuration_error is not None:
             yield
             return
         initialize_service_subject_ownership()
@@ -586,7 +729,7 @@ def unified_app():
     )
 
 
-app.include_router(build_auth_router(IDENTITY, pagination=CONTAINER.identity_pagination, policy=AUTHORIZATION_POLICY))
+app.include_router(build_auth_router(IDENTITY, pagination=_container_attr("identity_pagination"), policy=AUTHORIZATION_POLICY))
 app.include_router(build_sakka_router(SAKKA, IDENTITY))
 app.include_router(build_shared_router(SAKKA, IDENTITY, EXPLANATIONS, REVIEWS))
 app.include_router(build_live_router(LIVE, IDENTITY, GAMES, WEBSOCKET_TICKETS))
@@ -781,7 +924,7 @@ app.include_router(
         publication_policy=_CHALLENGE_PUBLICATION_POLICY,
         research=RESEARCH,
         render_batches=RENDER_BATCHES,
-        active_bundle_hash=ACTIVE_BUNDLE.sha256,
+        active_bundle_hash=lambda: ACTIVE_BUNDLE.sha256,
         laffa_library=LAFFA_LIBRARY,
     )
 )
@@ -958,17 +1101,20 @@ async def platform_security(request: Request, call_next):
     return response
 
 
-if CONTAINER.configuration_error is not None:
-    def unavailable_configuration(app):
-        async def guarded(scope, receive, send):
-            if scope["type"] == "websocket":
-                await send({"type": "websocket.close", "code": 1013})
-                return
-            await app(scope, receive, send)
+def unavailable_configuration(app):
+    async def guarded(scope, receive, send):
+        if (
+            scope["type"] == "websocket"
+            and CONTAINER.resolve().configuration_error is not None
+        ):
+            await send({"type": "websocket.close", "code": 1013})
+            return
+        await app(scope, receive, send)
 
-        return guarded
+    return guarded
 
-    app.add_middleware(unavailable_configuration)
+
+app.add_middleware(unavailable_configuration)
 
 
 app.add_middleware(RequestLoggingMiddleware)
@@ -1041,6 +1187,16 @@ class VideoJobRequest(BaseModel):
     audio: bool = True
     titleAr: str = Field(_VIDEO_JOB_TITLE_DEFAULT, min_length=2, max_length=80)
     questionAr: str = Field(_VIDEO_JOB_QUESTION_DEFAULT, min_length=2, max_length=100)
+
+    @model_validator(mode="before")
+    @classmethod
+    def apply_governed_copy_defaults(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping):
+            return value
+        data = dict(value)
+        data.setdefault("titleAr", str(_VIDEO_LOCALIZATIONS["video.decision.challenge_title"]))
+        data.setdefault("questionAr", str(_VIDEO_LOCALIZATIONS["video.decision.challenge_question"]))
+        return data
 
     @model_validator(mode="after")
     def validate_cross_fields(self) -> "VideoJobRequest":
@@ -1121,18 +1277,18 @@ class AnalysisRequest(BaseModel):
     searchMethod: Literal[
         "paired_hidden_deals", "information_set_mcts", "hybrid_team_public"
     ] = "hybrid_team_public"
-    samples: int = Field(80, ge=2, le=BELIEF_POLICY.maximum_particles)
+    samples: int = Field(80, ge=2, le=_IMPORT_BELIEF_POLICY.maximum_particles)
     exactAllocationLimit: int = Field(
         20000,
         ge=1,
-        le=BELIEF_POLICY.maximum_exact_allocation_limit,
+        le=_IMPORT_BELIEF_POLICY.maximum_exact_allocation_limit,
     )
     exactSearchRemaining: int = Field(12, ge=0, le=24)
     ismctsIterations: int = Field(2000, ge=16, le=1000000)
     ismctsParticles: int = Field(
         256,
         ge=4,
-        le=BELIEF_POLICY.maximum_particles,
+        le=_IMPORT_BELIEF_POLICY.maximum_particles,
     )
     ismctsExploration: float = Field(1.15, ge=0.0, le=10.0)
     useExperimentalConventions: bool = False
@@ -1140,11 +1296,11 @@ class AnalysisRequest(BaseModel):
 
 
 class ReanalysisRequest(BaseModel):
-    samples: int = Field(96, ge=2, le=BELIEF_POLICY.maximum_particles)
+    samples: int = Field(96, ge=2, le=_IMPORT_BELIEF_POLICY.maximum_particles)
     exactAllocationLimit: int = Field(
         20000,
         ge=1,
-        le=BELIEF_POLICY.maximum_exact_allocation_limit,
+        le=_IMPORT_BELIEF_POLICY.maximum_exact_allocation_limit,
     )
     exactSearchRemaining: int = Field(10, ge=0, le=24)
     useExperimentalConventions: bool = False
@@ -1155,11 +1311,11 @@ class ReplayAuditRequest(BaseModel):
     mode: Literal["observer_safe", "trusted_omniscient", "consensus"] = "observer_safe"
     rerun: bool = False
     maximumDecisions: int = Field(12, ge=1, le=1000)
-    samples: int = Field(96, ge=2, le=BELIEF_POLICY.maximum_particles)
+    samples: int = Field(96, ge=2, le=_IMPORT_BELIEF_POLICY.maximum_particles)
     exactAllocationLimit: int = Field(
         20000,
         ge=1,
-        le=BELIEF_POLICY.maximum_exact_allocation_limit,
+        le=_IMPORT_BELIEF_POLICY.maximum_exact_allocation_limit,
     )
     exactSearchRemaining: int = Field(10, ge=0, le=24)
     useExperimentalConventions: bool = False
@@ -1169,11 +1325,11 @@ class ReplayAuditRequest(BaseModel):
 class DecisionAuditRequest(BaseModel):
     analysisId: str | None = None
     rerun: bool = False
-    samples: int = Field(96, ge=2, le=BELIEF_POLICY.maximum_particles)
+    samples: int = Field(96, ge=2, le=_IMPORT_BELIEF_POLICY.maximum_particles)
     exactAllocationLimit: int = Field(
         20000,
         ge=1,
-        le=BELIEF_POLICY.maximum_exact_allocation_limit,
+        le=_IMPORT_BELIEF_POLICY.maximum_exact_allocation_limit,
     )
     exactSearchRemaining: int = Field(10, ge=0, le=24)
     useExperimentalConventions: bool = False
@@ -1238,80 +1394,110 @@ class ModelPromotionRequest(BaseModel):
 
 class ChallengeMiningRequest(BaseModel):
     source: Literal["simulation", "history", "both"] = str(
-        _CHALLENGE_REQUEST_DEFAULTS["source"]
+        _IMPORT_CHALLENGE_REQUEST_DEFAULTS["source"]
     )
     decisionKind: Literal["play", "bid", "any"] = str(
-        _CHALLENGE_REQUEST_DEFAULTS["decision_kind"]
+        _IMPORT_CHALLENGE_REQUEST_DEFAULTS["decision_kind"]
     )
-    seedStart: int = int(_CHALLENGE_REQUEST_DEFAULTS["seed_start"])
+    seedStart: int = int(_IMPORT_CHALLENGE_REQUEST_DEFAULTS["seed_start"])
     seeds: int = Field(
-        int(_CHALLENGE_REQUEST_DEFAULTS["seeds"]),
+        int(_IMPORT_CHALLENGE_REQUEST_DEFAULTS["seeds"]),
         ge=1,
         le=1000000,
     )
     contract: Literal["any", "sun", "hokum", "ashkal"] = str(
-        _CHALLENGE_REQUEST_DEFAULTS["contract"]
+        _IMPORT_CHALLENGE_REQUEST_DEFAULTS["contract"]
     )
     buyerRelationship: Literal["any", "self", "partner", "opponent"] = str(
-        _CHALLENGE_REQUEST_DEFAULTS["buyer_relationship"]
+        _IMPORT_CHALLENGE_REQUEST_DEFAULTS["buyer_relationship"]
     )
-    archetype: str = str(_CHALLENGE_REQUEST_DEFAULTS["archetype"])
+    archetype: str = str(_IMPORT_CHALLENGE_REQUEST_DEFAULTS["archetype"])
     difficultyMin: int = Field(
-        int(_CHALLENGE_REQUEST_DEFAULTS["difficulty_min"]),
+        int(_IMPORT_CHALLENGE_REQUEST_DEFAULTS["difficulty_min"]),
         ge=0,
         le=100,
     )
     difficultyMax: int = Field(
-        int(_CHALLENGE_REQUEST_DEFAULTS["difficulty_max"]),
+        int(_IMPORT_CHALLENGE_REQUEST_DEFAULTS["difficulty_max"]),
         ge=0,
         le=100,
     )
     minimumPublishability: float = Field(
-        float(_CHALLENGE_REQUEST_DEFAULTS["minimum_publishability"]),
+        float(_IMPORT_CHALLENGE_REQUEST_DEFAULTS["minimum_publishability"]),
         ge=0.0,
         le=1.0,
     )
     maximumResults: int = Field(
-        int(_CHALLENGE_REQUEST_DEFAULTS["maximum_results"]),
+        int(_IMPORT_CHALLENGE_REQUEST_DEFAULTS["maximum_results"]),
         ge=1,
         le=500,
     )
-    requireProject: bool = bool(_CHALLENGE_REQUEST_DEFAULTS["require_project"])
+    requireProject: bool = bool(_IMPORT_CHALLENGE_REQUEST_DEFAULTS["require_project"])
     pauseTrickMin: int = Field(
-        int(_CHALLENGE_REQUEST_DEFAULTS["pause_trick_min"]),
+        int(_IMPORT_CHALLENGE_REQUEST_DEFAULTS["pause_trick_min"]),
         ge=0,
         le=7,
     )
     pauseTrickMax: int = Field(
-        int(_CHALLENGE_REQUEST_DEFAULTS["pause_trick_max"]),
+        int(_IMPORT_CHALLENGE_REQUEST_DEFAULTS["pause_trick_max"]),
         ge=0,
         le=7,
     )
     maximumSeconds: float = Field(
-        float(_CHALLENGE_REQUEST_DEFAULTS["maximum_seconds"]),
+        float(_IMPORT_CHALLENGE_REQUEST_DEFAULTS["maximum_seconds"]),
         gt=0.0,
         le=86400.0,
     )
     shallowSamples: int | None = Field(
         None,
         ge=2,
-        le=BELIEF_POLICY.maximum_particles,
+        le=_IMPORT_BELIEF_POLICY.maximum_particles,
     )
     deepSamples: int | None = Field(
         None,
         ge=2,
-        le=BELIEF_POLICY.maximum_particles,
+        le=_IMPORT_BELIEF_POLICY.maximum_particles,
     )
     exactAllocationLimit: int | None = Field(
         None,
         ge=1,
-        le=BELIEF_POLICY.maximum_exact_allocation_limit,
+        le=_IMPORT_BELIEF_POLICY.maximum_exact_allocation_limit,
     )
     exactSearchRemaining: int | None = Field(None, ge=0, le=24)
     playerProfiles: dict[str, str] = Field(
-        default=dict(_CHALLENGE_REQUEST_DEFAULTS["player_profiles"])
+        default=dict(_IMPORT_CHALLENGE_REQUEST_DEFAULTS["player_profiles"])
     )
-    contentContract: str = str(_CHALLENGE_REQUEST_DEFAULTS["content_contract"])
+    contentContract: str = str(_IMPORT_CHALLENGE_REQUEST_DEFAULTS["content_contract"])
+
+    @model_validator(mode="before")
+    @classmethod
+    def apply_governed_defaults(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping):
+            return value
+        data = dict(value)
+        defaults = _CHALLENGE_REQUEST_DEFAULTS
+        fields = {
+            "source": "source",
+            "decisionKind": "decision_kind",
+            "seedStart": "seed_start",
+            "seeds": "seeds",
+            "contract": "contract",
+            "buyerRelationship": "buyer_relationship",
+            "archetype": "archetype",
+            "difficultyMin": "difficulty_min",
+            "difficultyMax": "difficulty_max",
+            "minimumPublishability": "minimum_publishability",
+            "maximumResults": "maximum_results",
+            "requireProject": "require_project",
+            "pauseTrickMin": "pause_trick_min",
+            "pauseTrickMax": "pause_trick_max",
+            "maximumSeconds": "maximum_seconds",
+            "playerProfiles": "player_profiles",
+            "contentContract": "content_contract",
+        }
+        for field, key in fields.items():
+            data.setdefault(field, defaults[key])
+        return data
 
     @model_validator(mode="after")
     def validate_ranges(self):
@@ -5765,13 +5951,31 @@ class FoundryShardClaimRequest(BaseModel):
     supportedLanes: list[
         Literal["organic", "guided", "disagreement", "historical", "expert"]
     ] = Field(default_factory=lambda: ["organic"], min_length=1)
-    leaseSeconds: int = Field(int(_FOUNDRY_JOB_POLICY["lease_seconds"]), ge=3, le=3600)
+    leaseSeconds: int = Field(int(_IMPORT_FOUNDRY_JOB_POLICY["lease_seconds"]), ge=3, le=3600)
+
+    @model_validator(mode="before")
+    @classmethod
+    def apply_governed_lease_default(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping):
+            return value
+        data = dict(value)
+        data.setdefault("leaseSeconds", _FOUNDRY_JOB_POLICY["lease_seconds"])
+        return data
 
 
 class FoundryShardHeartbeatRequest(BaseModel):
     workerId: str = Field(min_length=1, max_length=200)
     fencingToken: int = Field(ge=1)
-    leaseSeconds: int = Field(int(_FOUNDRY_JOB_POLICY["lease_seconds"]), ge=3, le=3600)
+    leaseSeconds: int = Field(int(_IMPORT_FOUNDRY_JOB_POLICY["lease_seconds"]), ge=3, le=3600)
+
+    @model_validator(mode="before")
+    @classmethod
+    def apply_governed_lease_default(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping):
+            return value
+        data = dict(value)
+        data.setdefault("leaseSeconds", _FOUNDRY_JOB_POLICY["lease_seconds"])
+        return data
 
 
 class FoundryArtifactReference(BaseModel):
@@ -6354,7 +6558,7 @@ def _resolved_hash(value: Any) -> str:
 
 
 def _bundle_for_mode(mode: str):
-    return ACTIVE_BUNDLE if mode == "full" else build_bundle(ROOT, mode=mode)
+    return ACTIVE_BUNDLE.resolve() if mode == "full" else build_bundle(ROOT, mode=mode)
 
 
 def _rules_for(req: VideoJobRequest) -> tuple[RuleBook, dict, dict, str]:
@@ -6696,7 +6900,7 @@ def _legacy_video_v4_recipe(request: VideoJobRequest) -> dict[str, Any]:
     )
     return {
         "schemaVersion": 4,
-        "titleAr": _VIDEO_JOB_TITLE_DEFAULT,
+        "titleAr": str(_VIDEO_LOCALIZATIONS["video.decision.challenge_title"]),
         "configuration": {
             "schemaVersion": 1,
             "bundleRevisionId": request.bundleRevisionId,
@@ -7464,9 +7668,10 @@ def engine_guide_page():
     if not _GUIDE_STATIC.exists():
         raise HTTPException(503, "Engine guide assets are unavailable")
     template = (_GUIDE_STATIC / "index.html").read_text(encoding="utf-8")
+    guide = ENGINE_GUIDE.resolve()
     serialized = (
         json.dumps(
-            ENGINE_GUIDE,
+            guide,
             ensure_ascii=False,
             separators=(",", ":"),
             sort_keys=True,
@@ -7478,9 +7683,9 @@ def engine_guide_page():
         template.replace("{{engine_guide_json}}", serialized)
         .replace(
             "{{guide_page_title}}",
-            html.escape(str(ENGINE_GUIDE["pageTitle"]), quote=True),
+            html.escape(str(guide["pageTitle"]), quote=True),
         )
-        .replace("{{guide_asset_version}}", str(ENGINE_GUIDE["guideHash"]))
+        .replace("{{guide_asset_version}}", str(guide["guideHash"]))
     )
     if (
         "{{engine_guide_json}}" in rendered
@@ -7493,7 +7698,7 @@ def engine_guide_page():
 
 @app.get("/api/v1/engine-guide", response_model=EngineGuideResponse)
 def engine_guide():
-    return ENGINE_GUIDE
+    return ENGINE_GUIDE.resolve()
 
 
 @app.get("/learn", include_in_schema=False)
@@ -7579,7 +7784,7 @@ def ready(request: Request):
                 for environment, error in CONTAINER.research_configuration_errors.items()
             },
         )
-    bundle = ACTIVE_BUNDLE
+    bundle = ACTIVE_BUNDLE.resolve()
     return {
         "status": "ready",
         "bundleHash": bundle.sha256,
@@ -7613,7 +7818,7 @@ def metrics():
 
 @app.get("/api/v1/options")
 def options():
-    bundle = ACTIVE_BUNDLE
+    bundle = ACTIVE_BUNDLE.resolve()
     return {
         "bundle": bundle.to_dict(),
         "plugins": REGISTRY.list(),
@@ -8955,24 +9160,39 @@ def _schedule_local_analysis_worker() -> None:
         raise
 
 
-_VIDEO_PRODUCTION_EXECUTOR = ThreadPoolExecutor(
-    max_workers=1,
-    thread_name_prefix="baloot-video-production",
-)
-FOUNDRY_VIDEO_PRODUCTION = FoundryVideoBatchServiceV1(
-    jobs=STORE,
-    background_executor=_VIDEO_PRODUCTION_EXECUTOR,
-    campaign_store=FOUNDRY_CAMPAIGNS,
-    deep_analysis=FOUNDRY_DEEP_ANALYSIS,
-    candidates=FOUNDRY_ANALYSIS_CANDIDATES,
-    finalist_validations=FOUNDRY_FINALIST_VALIDATIONS,
-    render_batches=RENDER_BATCHES,
-    runtime_profile=FOUNDRY_PROFILE,
-    schedule_campaign=_schedule_local_foundry_batch_campaign,
-    schedule_analysis=_schedule_local_analysis_worker,
-    qualified_library=FOUNDRY_CATALOGS,
-    maximum_attempts=int(_FOUNDRY_JOB_POLICY["maximum_attempts"]),
-)
+class _LazyFoundryVideoProduction:
+    def __init__(self) -> None:
+        self._value: FoundryVideoBatchServiceV1 | None = None
+        self._lock = threading.Lock()
+
+    def _resolve(self) -> FoundryVideoBatchServiceV1:
+        if self._value is None:
+            with self._lock:
+                if self._value is None:
+                    self._value = FoundryVideoBatchServiceV1(
+                        jobs=STORE,
+                        background_executor=ThreadPoolExecutor(
+                            max_workers=1,
+                            thread_name_prefix="baloot-video-production",
+                        ),
+                        campaign_store=FOUNDRY_CAMPAIGNS,
+                        deep_analysis=FOUNDRY_DEEP_ANALYSIS,
+                        candidates=FOUNDRY_ANALYSIS_CANDIDATES,
+                        finalist_validations=FOUNDRY_FINALIST_VALIDATIONS,
+                        render_batches=RENDER_BATCHES,
+                        runtime_profile=FOUNDRY_PROFILE.resolve(),
+                        schedule_campaign=_schedule_local_foundry_batch_campaign,
+                        schedule_analysis=_schedule_local_analysis_worker,
+                        qualified_library=FOUNDRY_CATALOGS,
+                        maximum_attempts=int(_FOUNDRY_JOB_POLICY["maximum_attempts"]),
+                    )
+        return self._value
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._resolve(), name)
+
+
+FOUNDRY_VIDEO_PRODUCTION = _LazyFoundryVideoProduction()
 
 
 def _recover_local_foundry_work() -> None:
@@ -9048,7 +9268,7 @@ def create_foundry_video_production_batch(
                 "requirePlayDecision": profile["requirePlayDecision"],
                 "requireCritical": profile["requireCritical"],
                 "runtimeSnapshot": FoundryVideoBatchServiceV1.runtime_snapshot(
-                    FOUNDRY_PROFILE
+                    FOUNDRY_PROFILE.resolve()
                 ),
             },
             idempotency_key=idempotency_key,
@@ -10236,7 +10456,7 @@ def execute_foundry_campaign(campaign_hash: str, request: Request):
 @app.get("/api/v2/foundry-profile", response_model=FoundryRuntimeProfileResponse)
 def get_foundry_runtime_profile(request: Request):
     _require_trusted(request)
-    return FOUNDRY_PROFILE
+    return FOUNDRY_PROFILE.resolve()
 
 
 @app.get("/api/v2/campaigns", response_model=FoundryCampaignListResponse)

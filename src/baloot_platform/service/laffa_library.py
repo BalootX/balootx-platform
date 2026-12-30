@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from typing import Any, Mapping
 
 from baloot_platform.challenge.trace import CompleteGameTraceV1
@@ -77,17 +78,21 @@ class LaffaLibraryServiceV1:
         research: Any | None,
         foundry_catalogs: Any | None,
         render_batches: Any | None,
-        active_bundle_hash: str | None = None,
+        active_bundle_hash: str | Callable[[], str] | None = None,
     ) -> None:
         self.learning_store = learning_store
         self.research = research
         self.foundry_catalogs = foundry_catalogs
         self.render_batches = render_batches
-        self.active_bundle_hash = str(active_bundle_hash or "")
+        self._active_bundle_hash = active_bundle_hash
         self._sakka_cache_key: tuple[str, ...] = ()
         self._sakka_cache: dict[str, list[dict[str, Any]]] = {}
         self._research_cache_key: tuple[Any, ...] = ()
         self._research_cache: list[dict[str, Any]] = []
+
+    def _bundle_hash(self) -> str:
+        value = self._active_bundle_hash
+        return str(value() if callable(value) else value or "")
 
     def _research_results(self) -> list[dict[str, Any]]:
         if self.research is None:
@@ -462,8 +467,8 @@ class LaffaLibraryServiceV1:
             if not game_hash:
                 continue
             if (
-                self.active_bundle_hash
-                and str(game.get("bundleHash") or "") != self.active_bundle_hash
+                self._bundle_hash()
+                and str(game.get("bundleHash") or "") != self._bundle_hash()
             ):
                 continue
             complete = self.learning_store.get_game(game_hash) or {}
