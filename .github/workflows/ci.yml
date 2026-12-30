@@ -618,10 +618,13 @@ jobs:
         with: &native-cache
           path: build/native-release
           key: ${{ runner.os }}-${{ runner.arch }}-native-release-${{ steps.toolchain.outputs.identity }}-${{ hashFiles('native/**') }}
-      - run: |
+      - name: Configure and build native release
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
           cmake -S native -B build/native-release -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build/native-release
-          ctest --test-dir build/native-release --output-on-failure
+      - name: Run native release tests
+        run: ctest --test-dir build/native-release --output-on-failure
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with: *native-cache

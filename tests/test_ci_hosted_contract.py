@@ -1847,6 +1847,31 @@ def test_address_sanitizer_requires_both_verifier_nodes_against_its_build(root):
     assert all(node not in ordinary_nodes and node not in skips for node in nodes)
 
 
+def test_native_build_skips_configure_and_compile_on_an_exact_cache_hit(root):
+    jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
+    steps = jobs["native-build"]["steps"]
+    restore = next(step for step in steps if step.get("id") == "cache")
+    configure = next(step for step in steps if step.get("name") == "Configure and build native release")
+    ctest = next(step for step in steps if step.get("name") == "Run native release tests")
+
+    assert restore["uses"].startswith("actions/cache/restore@")
+    assert restore["with"] == {
+        "path": "build/native-release",
+        "key": (
+            "${{ runner.os }}-${{ runner.arch }}-native-release-"
+            "${{ steps.toolchain.outputs.identity }}-${{ hashFiles('native/**') }}"
+        ),
+    }
+    assert configure["if"] == "steps.cache.outputs.cache-hit != 'true'"
+    assert configure["run"].splitlines() == [
+        "cmake -S native -B build/native-release -G Ninja -DCMAKE_BUILD_TYPE=Release",
+        "cmake --build build/native-release",
+    ]
+    assert steps.index(configure) < steps.index(ctest)
+    assert ctest["run"] == "ctest --test-dir build/native-release --output-on-failure"
+    assert "if" not in ctest
+
+
 def test_configured_asan_build_rejects_missing_artifacts(tmp_path, monkeypatch):
     monkeypatch.setenv("BALOOT_ASAN_BUILD_DIR", str(tmp_path))
     for filename in ("CTestTestfile.cmake", "baloot_native_tests"):
