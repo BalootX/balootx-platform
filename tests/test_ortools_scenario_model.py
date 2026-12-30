@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-import pytest
 import copy
-from dataclasses import replace
 import math
+from dataclasses import replace
+from functools import cache
+
+import pytest
 from ortools.sat.python import cp_model
 
 from baloot_platform.core.auction_ir import AuctionDomainIRV1
@@ -63,10 +65,10 @@ def test_deal_solve_cancelled_before_start_has_no_response_or_stale_statistics(r
     assert (result.branches, result.conflicts) == ((0, 0) if cancelled else (7, 3))
 
 
-def _native_suit_monopoly_bid(root):
+@cache
+def _native_suit_monopoly_bid_base(root):
     from baloot_platform.config import build_bundle
     from baloot_platform.research.ortools_exact_state import OrToolsExactStateNormalizerV1
-    from baloot_platform.research.ortools_information_set_compiler import OrToolsActorInformationSetCompilerV1
     from baloot_platform.research.scenario_contracts import ExactTracePrefixV1
 
     bundle = build_bundle(root, bundle_path="configs/bundle_intelligent_research.yaml")
@@ -84,8 +86,32 @@ def _native_suit_monopoly_bid(root):
     exact = OrToolsExactStateNormalizerV1(rules, native_cp_sat=True).normalize(
         prefix, decision_point={"kind": "bid"}, maximum_seconds=15)
     assert Seat.parse(exact.next_actor) == buyer
+    return rules, exact, prefix, tuple(
+        (seat, frozenset(cards)) for seat, cards in hands.items()
+    )
+
+
+def _native_suit_monopoly_bid(root):
+    from baloot_platform.research.ortools_information_set_compiler import (
+        OrToolsActorInformationSetCompilerV1,
+    )
+
+    rules, exact, prefix, frozen_hands = _native_suit_monopoly_bid_base(root)
     compiler = OrToolsActorInformationSetCompilerV1(rules, native_cp_sat=True)
+    hands = {seat: set(cards) for seat, cards in frozen_hands}
     return compiler, exact, prefix, hands
+
+
+def test_native_suit_monopoly_bid_returns_fresh_compiler_and_hands(root):
+    first, _, _, first_hands = _native_suit_monopoly_bid(root)
+    second, _, _, second_hands = _native_suit_monopoly_bid(root)
+
+    assert first is not second
+    assert first.graph_compiler is not second.graph_compiler
+    first._native_bid_models = object()
+    first_hands[Seat.NORTH].clear()
+    assert second._native_bid_models is None
+    assert second_hands[Seat.NORTH]
 
 
 @pytest.mark.real_clock
