@@ -712,6 +712,13 @@
             ],
             "title": "Source",
             "type": "string"
+          },
+          "workers": {
+            "default": 1,
+            "maximum": 64.0,
+            "minimum": 1.0,
+            "title": "Workers",
+            "type": "integer"
           }
         },
         "title": "ChallengeMiningRequest",

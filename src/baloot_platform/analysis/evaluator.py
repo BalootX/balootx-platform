@@ -451,6 +451,7 @@ def analyze(
                         engine,
                         info.observer.team,
                         seed + deal_index * 97 + card.id,
+                        state_isolated=True,
                     )
             if outcome.completion_status == "cancelled":
                 raise InterruptedError("analysis cancelled")

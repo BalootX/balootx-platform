@@ -80,8 +80,21 @@ def terminal_margin(state: RoundState, team: Team) -> float:
     return terminal_outcome(state, team)[0]
 
 
-def heuristic_rollout_result(state: RoundState, engine: BalootEngine, team: Team, seed: int) -> SearchResult:
-    clone = state.clone()
+def heuristic_rollout_result(
+    state: RoundState,
+    engine: BalootEngine,
+    team: Team,
+    seed: int,
+    *,
+    state_isolated: bool = False,
+) -> SearchResult:
+    """Complete a deterministic heuristic rollout.
+
+    Callers that already own an isolated branch can set ``state_isolated`` to
+    avoid cloning that branch a second time.  The default remains defensive so
+    every public/reference call preserves its input exactly.
+    """
+    clone = state if state_isolated else state.clone()
     clone.events = []
     bot = HeuristicBot(engine, BotProfile(seed))
     line: list[str] = []

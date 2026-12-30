@@ -3,6 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import multiprocessing
+import os
+from collections import deque
+from concurrent.futures import Future, ProcessPoolExecutor, TimeoutError as FutureTimeout
 from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -12,6 +16,7 @@ from typing import Any, Callable, Mapping
 from baloot_platform.agents.profiles import AdaptivePlayStrategy, AgentProfileRegistry
 from baloot_platform.analysis.evaluator import analyze
 from baloot_platform.analysis.models import InformationState
+from baloot_platform.analysis.search_errors import SearchTimeBudgetExceeded
 from baloot_platform.challenge.contracts_v7 import (
     ChallengeContract,
     ContractProfile,
@@ -46,6 +51,122 @@ from baloot_platform.tactics import (
 )
 
 
+# Workers keep their immutable bundle and agent registry alive for the whole
+# batch. Rebuilding YAML/configuration for every seed erased most of the value
+# of parallel mining and made worker count affect timing-sensitive selection.
+_MINING_WORKER_BUNDLE: ProfileBundle | None = None
+_MINING_WORKER_REGISTRY: AgentProfileRegistry | None = None
+_MINING_WORKER_BACKEND: Any | None = None
+_MINING_WORKER_CANCEL: Any | None = None
+
+
+def _native_backend(rules: Any) -> Any | None:
+    """Load the optional native backend once, retaining Python as authority."""
+    try:
+        from baloot_platform.analysis.search_backend import NativeExactSearchBackendV3
+        from baloot_platform.native.accelerator import NativeAccelerator, NativeUnavailable
+
+        return NativeExactSearchBackendV3(NativeAccelerator(rules))
+    except (NativeUnavailable, OSError):
+        return None
+
+
+def _search_backend_for_bundle(bundle: ProfileBundle) -> Any | None:
+    """Resolve the configured search backend in the process that uses it."""
+    from baloot_platform.analysis.search_backend import PythonReferenceSearchBackend
+    from baloot_platform.native.accelerator import NativeUnavailable
+
+    search = dict(bundle.component("performance").get("search") or {})
+    preferred = str(search.get("preferred_backend") or "").strip()
+    required = bool(search.get("require_preferred", False))
+    python_id = PythonReferenceSearchBackend.descriptor.id
+    native_id = "native_exact_v3_python_fallback_v1"
+    if preferred == python_id:
+        return PythonReferenceSearchBackend()
+    if preferred not in {"", native_id}:
+        raise ValueError(f"unsupported configured search backend: {preferred}")
+    backend = _native_backend(bundle.rules)
+    if backend is None and required:
+        raise NativeUnavailable("configured native exact-search backend is unavailable")
+    return backend
+
+
+def _init_mining_worker(
+    bundle: ProfileBundle,
+    registry: AgentProfileRegistry,
+    cancel_event: Any,
+) -> None:
+    global _MINING_WORKER_BUNDLE, _MINING_WORKER_REGISTRY, _MINING_WORKER_BACKEND, _MINING_WORKER_CANCEL
+    # These are the caller's validated immutable snapshots. Rebuilding from a
+    # filesystem path here silently discarded injected bundles and registries.
+    _MINING_WORKER_BUNDLE = bundle
+    _MINING_WORKER_REGISTRY = registry
+    _MINING_WORKER_BACKEND = _search_backend_for_bundle(bundle)
+    _MINING_WORKER_CANCEL = cancel_event
+
+
+def _generate_episode_worker(
+    payload: tuple[int, ScenarioRequest, float],
+) -> tuple[int, EpisodeSpec | None, tuple[str, str] | None]:
+    seed, request, deadline = payload
+    bundle = _MINING_WORKER_BUNDLE
+    registry = _MINING_WORKER_REGISTRY
+    if bundle is None or registry is None or _MINING_WORKER_CANCEL is None:
+        raise RuntimeError("mining worker was not initialized")
+
+    def cancel_check() -> bool:
+        return _MINING_WORKER_CANCEL.is_set() or monotonic() >= deadline
+
+    try:
+        episode = generate_episode(
+            bundle.rules,
+            bundle.convention,
+            bundle_hash=bundle.sha256,
+            copy=bundle.video["localizations"],
+            request=request,
+            agent_registry=registry,
+            exact_search_backend=_MINING_WORKER_BACKEND,
+            cancel_check=cancel_check,
+        )
+    except (InterruptedError, SearchTimeBudgetExceeded):
+        raise
+    except Exception as exc:  # preserve per-seed rejection semantics
+        return seed, None, (type(exc).__name__, str(exc))
+    return seed, episode, None
+
+
+def _abort_mining_executor(
+    executor: ProcessPoolExecutor,
+    pending: tuple[Future[Any], ...],
+    *,
+    wait_seconds: float = 0.25,
+) -> None:
+    """Cancel and reap only this miner's process pool, including stragglers."""
+    for future in pending:
+        future.cancel()
+    processes = tuple(getattr(executor, "_processes", {}).values())
+    manager = getattr(executor, "_executor_manager_thread", None)
+    executor.shutdown(wait=False, cancel_futures=True)
+    deadline = monotonic() + max(0.01, float(wait_seconds))
+    for process in processes:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        process.join(timeout=remaining)
+    survivors = [process for process in processes if process.is_alive()]
+    for process in survivors:
+        process.terminate()
+    for process in survivors:
+        process.join(timeout=0.05)
+    survivors = [process for process in survivors if process.is_alive()]
+    for process in survivors:
+        process.kill()
+    for process in survivors:
+        process.join(timeout=0.05)
+    if manager is not None:
+        manager.join(timeout=0.05)
+
+
 def _canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -77,6 +198,7 @@ class MiningRequest:
     exact_allocation_limit: int | None
     exact_search_remaining: int | None
     content_contract: str
+    workers: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +315,7 @@ class ProgressiveChallengeMiner:
         self.contract_profile = ContractProfile.from_mapping(
             self.bundle.component("challenge_contracts")
         )
+        self._search_backend = _search_backend_for_bundle(self.bundle)
         self.last_run: dict[str, Any] = {}
 
     def _pin_publication_policy(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -490,6 +613,7 @@ class ProgressiveChallengeMiner:
             exact_search_max_nodes=int(confirmation.get("exact_search_max_nodes", 40_000)),
             exact_search_max_seconds=float(confirmation.get("exact_search_max_seconds", 0.15)),
             seed=seed,
+            exact_search_backend=self._search_backend,
             cancel_check=cancel_check,
         )
         final = episode.state_before_pause.clone()
@@ -590,6 +714,7 @@ class ProgressiveChallengeMiner:
                 policy["exact_search_max_seconds"]
             ),
             seed=seed + int(policy["seed_offset"]),
+            exact_search_backend=self._search_backend,
             cancel_check=cancel_check,
         )
         result = self._stability_metrics(
@@ -808,49 +933,156 @@ class ProgressiveChallengeMiner:
         stats: Counter[str] = Counter()
         stability_rejections: list[dict[str, Any]] = []
 
-        for offset in range(requested_seeds):
-            if monotonic() - start > maximum_seconds:
-                stats["deadlineStopped"] = 1
-                break
-            stats["seedsAttempted"] += 1
-            seed = request.seed_start + offset
-            try:
-                episode = generate_episode(
-                    self.bundle.rules,
-                    self.bundle.convention,
-                    bundle_hash=self.bundle.sha256,
-                    copy=self.bundle.video["localizations"],
-                    request=ScenarioRequest.governed(
-                        seed=seed,
-                        contract=contract,
-                        require_project=request.require_project,
-                        pause_trick_min=request.pause_trick_min,
-                        pause_trick_max=request.pause_trick_max,
-                        requested_samples=int(request.shallow_samples if request.shallow_samples is not None else screening.get("shallow_samples", 12)),
-                        exact_allocation_limit=int(request.exact_allocation_limit if request.exact_allocation_limit is not None else screening.get("shallow_exact_allocation_limit", 800)),
-                        exact_search_max_remaining=int(request.exact_search_remaining if request.exact_search_remaining is not None else screening.get("shallow_exact_search_remaining", 5)),
-                        maximum_sampling_attempts=int(screening.get("maximum_sampling_attempts", 8_000)),
-                        exact_search_max_nodes=int(screening.get("exact_search_max_nodes", 10_000)),
-                        exact_search_max_seconds=float(screening.get("exact_search_max_seconds", 0.03)),
-                        max_seed_attempts=1,
-                        max_candidates_per_seed=int(screening.get("maximum_candidates_per_seed", 4)),
-                        minimum_hidden_deals=1,
-                        minimum_expected_margin_gap=0.0,
-                        minimum_win_probability_gap=0.0,
-                        target_debate_score=65,
-                        agent_profiles=request.player_profiles,
-                    ),
-                    agent_registry=self.agent_registry,
-                    cancel_check=cancel_check,
+        scenario_template = ScenarioRequest.governed(
+            seed=0,
+                contract=contract,
+                require_project=request.require_project,
+                pause_trick_min=request.pause_trick_min,
+                pause_trick_max=request.pause_trick_max,
+                requested_samples=int(request.shallow_samples if request.shallow_samples is not None else screening.get("shallow_samples", 12)),
+                exact_allocation_limit=int(request.exact_allocation_limit if request.exact_allocation_limit is not None else screening.get("shallow_exact_allocation_limit", 800)),
+                exact_search_max_remaining=int(request.exact_search_remaining if request.exact_search_remaining is not None else screening.get("shallow_exact_search_remaining", 5)),
+                maximum_sampling_attempts=int(screening.get("maximum_sampling_attempts", 8_000)),
+                exact_search_max_nodes=int(screening.get("exact_search_max_nodes", 10_000)),
+                exact_search_max_seconds=float(screening.get("exact_search_max_seconds", 0.03)),
+                max_seed_attempts=1,
+                max_candidates_per_seed=int(screening.get("maximum_candidates_per_seed", 4)),
+                minimum_hidden_deals=1,
+                minimum_expected_margin_gap=0.0,
+                minimum_win_probability_gap=0.0,
+                target_debate_score=65,
+                agent_profiles=request.player_profiles,
+            )
+
+        def scenario_request(seed: int) -> ScenarioRequest:
+            # ScenarioRequest.governed validates and parses YAML defaults. Do
+            # that once per mining batch, then vary only the deterministic seed.
+            # Reusing the immutable template removes repeated config parsing
+            # from the per-seed hot path without changing any request values.
+            return replace(scenario_template, seed=seed)
+
+        maximum_workers_limit = min(
+            int(limits.get("maximum_workers", 16)),
+            max(1, os.cpu_count() or 1),
+            64,
+        )
+        if maximum_workers_limit < 1:
+            raise ValueError("configured maximum_workers must be positive")
+        if request.workers is None:
+            worker_count = 1
+        else:
+            worker_count = int(request.workers)
+            if worker_count < 1 or worker_count > maximum_workers_limit:
+                raise ValueError(
+                    f"workers must be between 1 and {maximum_workers_limit}"
                 )
-            except InterruptedError:
-                stats["deadlineStopped"] = 1
-                break
-            except TimeoutError:
-                raise
-            except Exception:
-                stats["generationRejected"] += 1
-                continue
+        if worker_count > 1 and requested_seeds > 1:
+            episodes = []
+            context = multiprocessing.get_context("spawn")
+            cancel_event = context.Event()
+            pool = ProcessPoolExecutor(
+                max_workers=min(worker_count, requested_seeds),
+                mp_context=context,
+                initializer=_init_mining_worker,
+                initargs=(self.bundle, self.agent_registry, cancel_event),
+            )
+            seed_cursor = iter(
+                request.seed_start + offset for offset in range(requested_seeds)
+            )
+            pending: deque[tuple[int, Future[Any]]] = deque()
+            clean_shutdown = False
+
+            def submit_next() -> bool:
+                seed = next(seed_cursor, None)
+                if seed is None:
+                    return False
+                future = pool.submit(
+                    _generate_episode_worker,
+                    (seed, scenario_request(seed), deadline),
+                )
+                pending.append((seed, future))
+                return True
+
+            try:
+                for _ in range(min(worker_count, requested_seeds)):
+                    submit_next()
+                while pending:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        stats["deadlineStopped"] = 1
+                        break
+                    seed, future = pending[0]
+                    try:
+                        result_seed, episode, error = future.result(
+                            timeout=min(0.05, remaining)
+                        )
+                    except SearchTimeBudgetExceeded:
+                        stats["seedsAttempted"] += 1
+                        raise
+                    except InterruptedError:
+                        stats["seedsAttempted"] += 1
+                        stats["deadlineStopped"] = 1
+                        break
+                    except FutureTimeout:
+                        # ``concurrent.futures.TimeoutError`` aliases the
+                        # built-in type, so inspect completed futures to
+                        # distinguish a worker's TimeoutError from polling.
+                        if future.done():
+                            worker_error = future.exception()
+                            if worker_error is not None:
+                                raise worker_error
+                        continue
+                    pending.popleft()
+                    stats["seedsAttempted"] += 1
+                    if result_seed != seed:
+                        raise RuntimeError("parallel mining returned an unexpected seed")
+                    if episode is None:
+                        if error is not None and error[0] == "TimeoutError":
+                            raise TimeoutError(error[1] or f"scenario generation timed out for seed {seed}")
+                        stats["generationRejected"] += 1
+                    else:
+                        episodes.append((result_seed, episode))
+                    submit_next()
+                else:
+                    clean_shutdown = True
+            finally:
+                if clean_shutdown:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                else:
+                    cancel_event.set()
+                    _abort_mining_executor(
+                        pool, tuple(future for _seed, future in pending)
+                    )
+        else:
+            episodes = []
+            for offset in range(requested_seeds):
+                if monotonic() - start > maximum_seconds:
+                    stats["deadlineStopped"] = 1
+                    break
+                stats["seedsAttempted"] += 1
+                seed = request.seed_start + offset
+                try:
+                    episode = generate_episode(
+                        self.bundle.rules,
+                        self.bundle.convention,
+                        bundle_hash=self.bundle.sha256,
+                        copy=self.bundle.video["localizations"],
+                        request=scenario_request(seed),
+                        agent_registry=self.agent_registry,
+                        exact_search_backend=self._search_backend,
+                        cancel_check=cancel_check,
+                    )
+                except InterruptedError:
+                    stats["deadlineStopped"] = 1
+                    break
+                except TimeoutError:
+                    raise
+                except Exception:
+                    stats["generationRejected"] += 1
+                    continue
+                episodes.append((seed, episode))
+
+        for seed, episode in episodes:
             stats["generated"] += 1
             if len(episode.analysis.actions) < int(screening.get("minimum_legal_actions", 2)):
                 stats["legalActionCountRejected"] += 1

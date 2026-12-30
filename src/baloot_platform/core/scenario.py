@@ -341,6 +341,7 @@ def generate_episode(
     request: ScenarioRequest,
     copy: Mapping[str, Any] | None = None,
     agent_registry: Any | None = None,
+    exact_search_backend: Any | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> EpisodeSpec:
     engine = BalootEngine(rules)
@@ -420,6 +421,7 @@ def generate_episode(
                         request.exact_search_max_cache_entries
                     ),
                     seed=seed * 1009 + candidate_index,
+                    exact_search_backend=exact_search_backend,
                     cancel_check=cancel_check,
                 )
                 passes, quality = _analysis_quality(pause, result, request)

@@ -9,6 +9,28 @@ from .enums import Contract, GamePhase, Seat, Suit, Team
 from .shuffle import ShuffleRecord
 
 
+def _clone_mutable_value(value: Any) -> Any:
+    """Clone the JSON-like mutable values stored in state metadata.
+
+    Event payloads and visibility policies are validated mappings containing
+    primitive values and nested containers.  Recursing over those containers
+    avoids invoking ``deepcopy`` for the common path while still preserving
+    isolation for nested lists, dictionaries, sets, and tuples.
+    """
+    if isinstance(value, dict):
+        return {
+            _clone_mutable_value(key): _clone_mutable_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_clone_mutable_value(item) for item in value]
+    if isinstance(value, set):
+        return {_clone_mutable_value(item) for item in value}
+    if isinstance(value, tuple):
+        return tuple(_clone_mutable_value(item) for item in value)
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class Event:
     sequence: int
@@ -298,7 +320,104 @@ class RoundState:
         self.events.append(Event(len(self.events), event_type, copy.deepcopy(data)))
 
     def clone(self) -> "RoundState":
-        return copy.deepcopy(self)
+        """Return an isolated state snapshot without traversing immutable data.
+
+        ``RoundState`` is cloned on nearly every search branch.  The previous
+        ``deepcopy`` walked every card, enum, and frozen record on each branch,
+        even though those values cannot be mutated.  Keep the copy contract
+        explicit here so mutable rule state remains isolated while immutable
+        records are shared safely.
+        """
+        current_trick = self.current_trick
+        cloned_current_trick = (
+            Trick(
+                current_trick.index,
+                current_trick.leader,
+                list(current_trick.plays),
+                current_trick.winner,
+                current_trick.raw_points,
+            )
+            if current_trick is not None
+            else None
+        )
+        cloned_score = self.round_score
+        cloned_round_score = (
+            RoundScore(
+                list(cloned_score.raw_card_points),
+                list(cloned_score.card_game_points),
+                list(cloned_score.project_points),
+                list(cloned_score.baloot_points),
+                list(cloned_score.total_before_award),
+                cloned_score.winner,
+                list(cloned_score.awarded_points),
+                cloned_score.counting_team,
+                cloned_score.multiplier,
+                cloned_score.kabout,
+                cloned_score.gahwa,
+                cloned_score.match_winner,
+                list(cloned_score.explanation),
+            )
+            if cloned_score is not None
+            else None
+        )
+        return RoundState(
+            rules_hash=self.rules_hash,
+            seed=self.seed,
+            round_number=self.round_number,
+            dealer=self.dealer,
+            phase=self.phase,
+            match_score=list(self.match_score),
+            shuffle=self.shuffle,
+            deal_trace=list(self.deal_trace),
+            purchase_card=self.purchase_card,
+            undealt=self.undealt,
+            initial_five=list(self.initial_five),
+            initial_hands=list(self.initial_hands),
+            hands=list(self.hands),
+            bid_history=list(self.bid_history),
+            contract=self.contract,
+            buyer=self.buyer,
+            card_taker=self.card_taker,
+            declarer=self.declarer,
+            trump_suit=self.trump_suit,
+            escalation=self.escalation,
+            escalation_history=[
+                _clone_mutable_value(record) for record in self.escalation_history
+            ],
+            double_seat=self.double_seat,
+            locked=self.locked,
+            first_leader=self.first_leader,
+            current_player=self.current_player,
+            current_trick=cloned_current_trick,
+            completed_tricks=[
+                Trick(
+                    trick.index,
+                    trick.leader,
+                    list(trick.plays),
+                    trick.winner,
+                    trick.raw_points,
+                )
+                for trick in self.completed_tricks
+            ],
+            projects=list(self.projects),
+            project_rank_visibility=(
+                _clone_mutable_value(self.project_rank_visibility)
+                if self.project_rank_visibility is not None
+                else None
+            ),
+            _project_declaration_state=self._project_declaration_state,
+            project_winning_team=self.project_winning_team,
+            baloot_teams=set(self.baloot_teams),
+            trump_broken=self.trump_broken,
+            round_score=cloned_round_score,
+            match_winner=self.match_winner,
+            annulled_by=self.annulled_by,
+            annul_reason=self.annul_reason,
+            events=[
+                Event(event.sequence, event.type, _clone_mutable_value(event.data))
+                for event in self.events
+            ],
+        )
 
     def hand(self, seat: Seat) -> tuple[Card, ...]:
         return mask_to_cards(self.hands[int(seat)])

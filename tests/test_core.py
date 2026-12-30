@@ -1,3 +1,4 @@
+import copy
 import json
 
 import pytest
@@ -9,7 +10,7 @@ from baloot_platform.core.bots import BotProfile, HeuristicBot
 from baloot_platform.core.cards import Card, FULL_DECK, cards_to_mask
 from baloot_platform.core.engine import BalootEngine
 from baloot_platform.core.enums import Contract, GamePhase, Rank, Seat, Suit, Team
-from baloot_platform.core.models import Project, RoundState, Trick
+from baloot_platform.core.models import Event, Project, RoundScore, RoundState, Trick
 from baloot_platform.core.project_ir import ProjectDomainIRV1
 from baloot_platform.core.projects import detect_projects, score_project_team
 from baloot_platform.core.scoring import score_round
@@ -284,3 +285,70 @@ def test_many_complete_rounds(rules):
         s=e.create_round(seed=seed);e.shuffle_and_initial_deal(s);e.bid_and_complete_deal(s,forced_contract=Contract.SUN,forced_buyer=Seat.NORTH);e.prepare_projects(s);bot=HeuristicBot(e,BotProfile(s.seed))
         while s.current_player is not None: e.play_card(s,bot.choose(s))
         assert not validate_completed_round(s)
+
+
+def test_round_state_clone_isolates_every_mutable_field(rules):
+    state = RoundState(rules.sha256, 7, 1, Seat.EAST)
+    state.match_score = [3, 4]
+    state.initial_five = [1, 2, 3, 4]
+    state.initial_hands = [5, 6, 7, 8]
+    state.hands = [9, 10, 11, 12]
+    state.deal_trace = []
+    state.bid_history = []
+    state.escalation_history = [{"team": Team.NORTH_SOUTH, "details": [1]}]
+    state.current_trick = Trick(0, Seat.NORTH)
+    state.completed_tricks = [Trick(1, Seat.WEST)]
+    state.project_rank_visibility = {"north": {"visible": True}}
+    state.baloot_teams = {Team.NORTH_SOUTH}
+    state.round_score = RoundScore(
+        [1], [2], [3], [4], [5], Team.NORTH_SOUTH, [6], Team.NORTH_SOUTH, 1,
+        explanation=["score"],
+    )
+    state.events = [Event(0, "test", {"values": [1]})]
+
+    cloned = state.clone()
+    cloned.match_score.append(8)
+    cloned.initial_five[0] = 99
+    cloned.initial_hands[0] = 99
+    cloned.hands[0] = 99
+    cloned.escalation_history[0]["details"].append(2)
+    cloned.current_trick.plays.append(copy.deepcopy(state.current_trick.plays))
+    cloned.completed_tricks.append(Trick(2, Seat.SOUTH))
+    cloned.project_rank_visibility["north"]["visible"] = False
+    cloned.baloot_teams.add(Team.WEST_EAST)
+    cloned.round_score.raw_card_points.append(7)
+    cloned.round_score.explanation.append("changed")
+    cloned.events[0].data["values"].append(2)
+
+    assert state.match_score == [3, 4]
+    assert state.initial_five == [1, 2, 3, 4]
+    assert state.initial_hands == [5, 6, 7, 8]
+    assert state.hands == [9, 10, 11, 12]
+    assert state.escalation_history == [{"team": Team.NORTH_SOUTH, "details": [1]}]
+    assert state.current_trick.plays == []
+    assert len(state.completed_tricks) == 1
+    assert state.project_rank_visibility == {"north": {"visible": True}}
+    assert state.baloot_teams == {Team.NORTH_SOUTH}
+    assert state.round_score.raw_card_points == [1]
+    assert state.round_score.explanation == ["score"]
+    assert state.events[0].data == {"values": [1]}
+
+
+def test_round_state_clone_matches_deepcopy_for_legal_states(rules):
+    engine = BalootEngine(rules)
+    for seed in range(20):
+        state = engine.create_round(seed=seed, dealer=Seat(seed % 4))
+        engine.shuffle_and_initial_deal(state)
+        engine.bid_and_complete_deal(
+            state,
+            forced_contract=Contract.HOKUM,
+            forced_buyer=Seat.SOUTH,
+            forced_trump=Suit.HEARTS,
+        )
+        engine.prepare_projects(state)
+        bot = HeuristicBot(engine, BotProfile(seed))
+        for _ in range(seed % 9):
+            if state.current_player is None:
+                break
+            engine.play_card(state, bot.choose(state))
+        assert state.clone() == copy.deepcopy(state)
