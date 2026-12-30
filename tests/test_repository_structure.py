@@ -635,13 +635,17 @@ def test_verifier_container_uses_current_responsibility_entrypoint(root: Path) -
     ) == ["premium.yaml"]
 
 
-def test_ci_shards_receive_builds_and_required_node_dependencies(root: Path) -> None:
+def test_python_ci_shards_keep_frontend_dependencies_out_of_python_jobs(root: Path) -> None:
     jobs = yaml.safe_load((root / ".github/workflows/ci.yml").read_bytes())["jobs"]
     steps = jobs["python-fast-run"]["steps"]
     installs = {step.get("working-directory") for step in steps
                 if step.get("run", "").startswith("npm ci ")}
-    assert installs == {"src/baloot_platform/service/foundry_dashboard",
-                        "src/baloot_platform/video/remotion"}
+    assert not installs
+    assert not any(step.get("uses", "").startswith("actions/setup-node@") for step in steps)
+    assert not any("npm" in step.get("run", "") for step in steps)
+    affected_steps = jobs["python-affected"]["steps"]
+    assert not any(step.get("uses", "").startswith("actions/setup-node@") for step in affected_steps)
+    assert not any("npm" in step.get("run", "") for step in affected_steps)
     assert jobs["python-backend-run"]["steps"] == steps == jobs["python-heavy"]["steps"]
     for name in ("python-backend-run", "python-fast-run", "python-heavy"):
         assert {"plan", "python-wheelhouse", "native-build", "ffmpeg-packages"} <= set(jobs[name]["needs"])
@@ -666,8 +670,10 @@ def test_ci_shards_receive_builds_and_required_node_dependencies(root: Path) -> 
     assert diagnostics["with"]["if-no-files-found"] == "ignore"
     assert diagnostics["with"]["retention-days"] == 7
     assert diagnostics["if"] == f"${{{{ !cancelled() && steps.{e2e['id']}.outcome == 'failure' }}}}"
-    assert installs <= {step.get("working-directory") for step in foundry
+    foundry_installs = {step.get("working-directory") for step in foundry
                         if step.get("run", "").startswith("npm ci ")}
+    assert foundry_installs == {"src/baloot_platform/service/foundry_dashboard",
+                               "src/baloot_platform/video/remotion"}
     assert jobs["media-render"]["strategy"]["matrix"]["shard"] == ["flagship", "decision", "companion", "parity"]
     assert jobs["media-release-smoke"]["needs"] == ["plan", "media-render"]
     assert any(step.get("name") == "Verify governed font hashes" for step in jobs["media-inputs"]["steps"])
