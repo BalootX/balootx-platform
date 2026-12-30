@@ -309,21 +309,3 @@ def build_particle_belief(
         policy.profile_id,
         policy.profile_version,
     )
-
-
-def calibration_brier(
-    forecasts: list[dict[str, dict[str, float]]],
-    truths: list[dict[str, str]],
-) -> float:
-    """Multiclass Brier score for held-out card-location forecasts."""
-    if len(forecasts) != len(truths) or not forecasts:
-        raise ValueError("matching non-empty forecasts and truths are required")
-    total = 0.0
-    count = 0
-    for forecast, truth in zip(forecasts, truths):
-        for card, actual_seat in truth.items():
-            probs = forecast[card]
-            for seat in ("north", "west", "south", "east"):
-                total += (float(probs.get(seat, 0.0)) - float(seat == actual_seat)) ** 2
-                count += 1
-    return total / max(1, count)

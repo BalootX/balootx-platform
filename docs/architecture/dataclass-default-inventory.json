@@ -237,14 +237,6 @@
       "rationale": "Neutral serialized state, result, or absence value; it does not select product tuning."
     },
     {
-      "key": "src/baloot_platform/analysis/public_belief_v7.py:PublicBeliefResult.method",
-      "default": "'shared_particle_team_public_search_v1'",
-      "classification": "protocol_or_mathematical_invariant",
-      "status": "compliant",
-      "owner": "src/baloot_platform/analysis/public_belief_v7.py:PublicBeliefResult",
-      "rationale": "Neutral serialized state, result, or absence value; it does not select product tuning."
-    },
-    {
       "key": "src/baloot_platform/analysis/search.py:SearchResult.completion_status",
       "default": "'failed'",
       "classification": "protocol_or_mathematical_invariant",
@@ -1710,7 +1702,7 @@
     }
   ],
   "summary": {
-    "total": 212,
+    "total": 211,
     "migrationRequired": 0
   }
 }

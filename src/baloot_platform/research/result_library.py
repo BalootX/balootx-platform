@@ -648,50 +648,6 @@ def result_library_projection(
     }
 
 
-def validate_stored_result_library_projection_v1(
-    projection: Mapping[str, Any],
-    payload: Mapping[str, Any],
-    *,
-    result_code: Any,
-    result_hash: Any,
-    run_code: Any,
-    payload_hash: Any,
-    created_at: Any,
-) -> dict[str, Any]:
-    """Bind a compact projection to the immutable payload it summarizes."""
-
-    stored = validate_stored_result_record_v1(
-        payload,
-        result_code=result_code,
-        result_hash=result_hash,
-        run_code=run_code,
-        payload_hash=payload_hash,
-    )
-    projected = validate_stored_result_identity_v1(
-        projection,
-        result_code=result_code,
-        result_hash=result_hash,
-        run_code=run_code,
-    )
-    try:
-        fallback_created_at = normalize_timestamp(created_at) or str(created_at)
-    except ValueError:
-        fallback_created_at = str(created_at)
-    try:
-        normalized_created_at = normalize_timestamp(
-            stored.get("createdAt"), fallback=fallback_created_at
-        )
-    except ValueError:
-        normalized_created_at = fallback_created_at
-    expected = result_library_projection(
-        result_library_safe_payload(stored),
-        created_at=str(normalized_created_at),
-    )
-    if projected != expected:
-        raise RuntimeError("stored research result library projection mismatch")
-    return projected
-
-
 def validate_result_lesson_tags_v1(document: Any) -> TagQueryV1:
     """Validate stored editorial tags without duplicating their proof authority."""
     required = {

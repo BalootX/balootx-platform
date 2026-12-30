@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -74,18 +73,6 @@ class NumpyMultiTaskLinearModel:
         return MultiTaskOutput(logits,belief,float(values[0]),float(np.tanh(values[1])),float(values[2]),intent,uncertainty)
 
 
-def binary_probability(logit:float)->float:
-    if logit>=0:return float(1.0/(1.0+np.exp(-logit)))
-    z=np.exp(logit);return float(z/(1.0+z))
-
-
 def model_manifest(*,model_id:str,version:str,artifact:Path,training_dataset_id:str,metrics:dict[str,Any],heads:tuple[str,...]=( "policy","belief","contract_success","round_value","match_value","intentions","uncertainty"))->dict[str,Any]:
     body=artifact.read_bytes()
     return {"schemaVersion":MODEL_SCHEMA_VERSION,"id":model_id,"version":version,"sha256":hashlib.sha256(body).hexdigest(),"featureSchemaVersion":FEATURE_SCHEMA_VERSION,"actionSchemaVersion":ACTION_SCHEMA_VERSION,"featureCount":FEATURE_COUNT,"actionCount":ACTION_COUNT,"beliefSize":BELIEF_SIZE,"intentionSize":INTENTION_SIZE,"heads":list(heads),"trainingDatasetId":training_dataset_id,"metrics":dict(metrics)}
-
-
-def validate_manifest(manifest:dict[str,Any])->None:
-    required={"policy","belief","contract_success","round_value","match_value","intentions","uncertainty"}
-    if manifest.get('featureSchemaVersion')!=FEATURE_SCHEMA_VERSION:raise ValueError('incompatible feature schema')
-    if manifest.get('actionSchemaVersion')!=ACTION_SCHEMA_VERSION:raise ValueError('incompatible action schema')
-    if not required.issubset(set(manifest.get('heads',()))):raise ValueError('required V7 model heads are missing')

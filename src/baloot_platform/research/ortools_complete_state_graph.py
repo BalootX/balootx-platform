@@ -2568,50 +2568,6 @@ class OrToolsCompleteStateGraphCompilerV1:
             raise ValueError("unresolved project points require pending declarations")
         return start
 
-    def _derive_path(
-        self,
-        start: _StartState,
-        path: tuple[TailPrefixActionV1, ...],
-        *,
-        maximum_seconds: float,
-        cancelled: Callable[[], bool] | None,
-    ) -> tuple[_DerivedPlayState, tuple[TailPrefixActionV1, ...]]:
-        """Solve one graph path through the native CP-SAT play transition stage."""
-
-        prefix = (*start.base_prefix, *path)
-        result = self.play_stage.solve(
-            cards=start.cards,
-            ownership=start.ownership,
-            contract=start.contract,
-            trump=start.trump,
-            first_leader=start.first_leader,
-            play_domain=self.play_domain,
-            structural_domain=self.structural_domain,
-            scoring_domain=(
-                self.scoring_domain if len(start.cards) == 32 else None
-            ),
-            prefix=prefix,
-            locked=start.locked,
-            decision_prefix_length=len(prefix),
-            maximum_time_seconds=max(0.001, maximum_seconds),
-            cancel_check=cancelled,
-        )
-        if result.plays[: len(prefix)] != prefix:
-            raise ValueError("native play transition changed the fixed graph path")
-        completed_tricks = len(prefix) // 4
-
-        return (
-            _DerivedPlayState(
-                result.remaining_hands,
-                result.current_trick,
-                result.next_actor,
-                result.legal_play_actions,
-                result.trick_winners[:completed_tricks],
-                result.trick_raw_points[:completed_tricks],
-            ),
-            prefix,
-        )
-
     def _path_oracle(
         self,
         start: _StartState,

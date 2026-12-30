@@ -10,7 +10,6 @@ import hashlib
 import json
 import sqlite3
 import threading
-import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -244,65 +243,3 @@ class SQLiteEventStore:
                 return {"valid": False, "gameId": game_id, "failedSequence": index}
             previous = event.event_hash
         return {"valid": True, "gameId": game_id, "eventCount": len(records), "headHash": previous}
-
-
-class PostgresEventStore:
-    """PostgreSQL append-only event store with transaction/advisory locking."""
-
-    def __init__(self, dsn: str):
-        try:
-            from psycopg_pool import ConnectionPool
-        except ImportError as exc:  # pragma: no cover
-            raise RuntimeError('Install with: pip install "baloot-platform[postgres]"') from exc
-        self.pool = ConnectionPool(dsn, min_size=1, max_size=16, open=True)
-
-    def append_core_events(self, *, game_id: str, events: Iterable[Event], profile_bundle_hash: str, engine_version: str) -> tuple[EventEnvelope, ...]:
-        appended: list[EventEnvelope] = []
-        with self.pool.connection() as conn, conn.transaction():
-            # Stable per-game transaction lock; snapshots and events may be
-            # written by different API nodes without interleaving sequences.
-            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (game_id,))
-            head = conn.execute(
-                "SELECT event_count,head_hash FROM game_event_heads_v7 WHERE game_id=%s FOR UPDATE", (game_id,)
-            ).fetchone()
-            count = int(head[0]) if head else 0
-            previous = str(head[1]) if head and head[1] is not None else None
-            for event in sorted(events, key=lambda item: item.sequence):
-                existing = conn.execute(
-                    "SELECT event_hash,previous_event_hash,occurred_at,actor_seat,actor_subject_id FROM game_events_v7 WHERE game_id=%s AND sequence=%s",
-                    (game_id,int(event.sequence)),
-                ).fetchone()
-                if existing:
-                    expected = EventEnvelope.create(
-                        game_id=game_id,sequence=event.sequence,event_type=event.type,payload=event.data,
-                        profile_bundle_hash=profile_bundle_hash,engine_version=engine_version,
-                        previous_event_hash=existing[1],occurred_at=existing[2].isoformat(),
-                        actor_seat=existing[3],actor_subject_id=existing[4],
-                    )
-                    if str(existing[0]) != expected.event_hash:
-                        raise RuntimeError(f"immutable event conflict at {game_id}:{event.sequence}")
-                    previous = str(existing[0]); count=max(count,event.sequence+1); continue
-                if event.sequence != count:
-                    raise RuntimeError(f"event sequence gap for {game_id}: expected {count}, got {event.sequence}")
-                envelope = EventEnvelope.create(
-                    game_id=game_id,sequence=event.sequence,event_type=event.type,payload=event.data,
-                    profile_bundle_hash=profile_bundle_hash,engine_version=engine_version,previous_event_hash=previous,
-                    actor_seat=str(event.data.get("seat")) if event.data.get("seat") is not None else None,
-                )
-                conn.execute(
-                    """INSERT INTO game_events_v7(event_id,game_id,sequence,event_type,schema_version,payload_json,
-                           profile_bundle_hash,engine_version,previous_event_hash,event_hash,occurred_at,actor_seat,actor_subject_id)
-                       VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s::timestamptz,%s,%s)""",
-                    (envelope.event_id,game_id,envelope.sequence,envelope.event_type,envelope.schema_version,
-                     json.dumps(envelope.payload,ensure_ascii=False,sort_keys=True,separators=(",",":")),
-                     profile_bundle_hash,engine_version,previous,envelope.event_hash,envelope.occurred_at,
-                     envelope.actor_seat,envelope.actor_subject_id),
-                )
-                appended.append(envelope); previous=envelope.event_hash; count+=1
-            conn.execute(
-                """INSERT INTO game_event_heads_v7(game_id,event_count,head_hash,updated_at)
-                   VALUES(%s,%s,%s,now()) ON CONFLICT(game_id) DO UPDATE SET
-                   event_count=excluded.event_count,head_hash=excluded.head_hash,updated_at=excluded.updated_at""",
-                (game_id,count,previous),
-            )
-        return tuple(appended)

@@ -93,10 +93,6 @@ def heuristic_rollout_result(state: RoundState, engine: BalootEngine, team: Team
     return _terminal_result(clone, team, exact=False, nodes=len(line), line=tuple(line))
 
 
-def heuristic_rollout(state: RoundState, engine: BalootEngine, team: Team, seed: int) -> float:
-    return heuristic_rollout_result(state, engine, team, seed).value
-
-
 def exact_team_value(
     state: RoundState,
     engine: BalootEngine,
