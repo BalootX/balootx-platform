@@ -1384,45 +1384,35 @@
 
 /* The viewer's callouts flank the hand below the decision controls. */
 .south-callouts {
-  --south-callouts-hand-offset: 132px;
   position: absolute;
   z-index: 41;
-  top: calc(var(--hand-top) + var(--south-callouts-hand-offset));
   right: var(--safe-right);
   bottom: var(--safe-bottom);
   left: var(--safe-left);
+  display: grid;
+  grid-template-columns: var(--side-row-width) minmax(0, 1fr) var(--side-row-width);
+  align-items: end;
+  pointer-events: none;
 }
 
 .replay-calls-south {
-  inset: 0 auto auto 0;
-  width: var(--side-row-width);
+  position: relative;
+  inset: auto;
+  grid-column: 1;
+  width: 100%;
+  min-width: 0;
   flex-direction: column;
   gap: var(--call-tail-gap);
   padding-bottom: var(--call-tail-size);
-}
-
-.replay-calls-south:has(> .call + .call) {
-  /* Budget the first tail before fitting the column and its last tail to the inset. */
-  --south-callouts-tail-reserve: var(--call-tail-size);
-  top: calc(-1 * var(--south-callouts-tail-reserve));
 }
 
 .replay-calls-south > .call {
   max-width: 100%;
 }
 
-.south-callouts .replay-project-stack {
-  position: absolute;
-  top: 0;
-  right: 0;
-  width: var(--side-row-width);
-}
-
-.replay-calls-south,
-.south-callouts .replay-project-stack {
-  /* Keep each stack's own bottom inside the inset, including the last bubble's tail. */
-  transform: translateY(min(0px, calc(var(--hand-depth) - var(--south-callouts-hand-offset)
-    + var(--south-callouts-tail-reserve, 0px) - 100%)));
+.south-callouts > .replay-project-stack {
+  grid-column: 3;
+  min-width: 0;
 }
 
 .canvas:has(.south-callouts, :is(.row-west, .row-east) .ptray) {

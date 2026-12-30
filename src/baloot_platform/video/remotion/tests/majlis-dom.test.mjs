@@ -459,6 +459,21 @@ test("north tray meets the pill-row bottom", () => {
   assert.ok(Math.abs(rowHeight - trayHeight + 54) <= 5, "tray top stays near its designed offset from the north row");
 });
 
+test("south callouts use structural grid alignment without translateY or negative top hacks", () => {
+  const container = rule(".south-callouts");
+  const calls = rule(".replay-calls-south");
+  const projects = rule(".south-callouts > .replay-project-stack");
+  assert.match(container, /display:\s*grid/);
+  assert.match(container, /bottom:\s*var\(--safe-bottom\)/);
+  assert.match(container, /align-items:\s*end/);
+  assert.match(calls, /position:\s*relative/);
+  assert.match(calls, /grid-column:\s*1/);
+  assert.match(projects, /grid-column:\s*3/);
+  assert.doesNotMatch(calls, /translateY|top:\s*calc\(-/);
+  assert.doesNotMatch(projects, /translateY|position:\s*absolute/);
+  assert.doesNotMatch(css, /translateY/);
+});
+
 async function isolateLayoutGate(t) {
   const directory = mkdtempSync(new URL("layout-gate-", out));
   t.after(() => rmSync(directory, {recursive: true, force: true}));
