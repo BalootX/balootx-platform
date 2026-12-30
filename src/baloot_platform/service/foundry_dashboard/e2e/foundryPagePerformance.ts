@@ -63,7 +63,7 @@ function summarize(samples: number[], budgetMilliseconds: number) {
   };
 }
 
-export async function measureFoundryPage(browser: Browser, baseURL: string, locale: string) {
+export async function measureFoundryPage(browser: Browser, baseURL: string, locale: string, watchApiFixtures: (page: Page) => void) {
   const design = await readFile(new URL('../../../../../DESIGN.md', import.meta.url), 'utf8');
   const budgets = /^- The page budgets are p75 Largest Contentful Paint under (\d+(?:\.\d+)?) seconds and p75 Interaction to Next Paint under (\d+(?:\.\d+)?) ms\.$/m.exec(design);
   const lcpBudget = Number(budgets?.[1]) * 1000;
@@ -75,6 +75,7 @@ export async function measureFoundryPage(browser: Browser, baseURL: string, loca
   const samples = [];
   for (let index = 0; index < sampleCount; index += 1) {
     const page = await browser.newPage({baseURL, locale, viewport});
+    watchApiFixtures(page);
     try {
       samples.push(await samplePage(page));
     } finally {
