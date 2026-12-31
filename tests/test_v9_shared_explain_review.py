@@ -203,6 +203,82 @@ def test_aggregate_history_access_uses_shared_run_completion(monkeypatch):
     assert api.get_replay_audit("AUD-AGG", request) == report
 
 
+def test_completed_history_game_reuses_loaded_decisions_and_fails_closed(monkeypatch):
+    from fastapi import HTTPException
+    from baloot_platform.service import api
+
+    decisions = [
+        {"decisionId": "DEC-1", "gameId": "GAME-1", "actor": "east"},
+        {"decisionId": " DEC-2 ", "gameId": "GAME-1", "actor": "south"},
+    ]
+    game = {
+        "gameId": "GAME-1",
+        "gameHash": "HASH-1",
+        "status": "completed",
+        "decisions": decisions,
+    }
+    get_decision_calls: list[str] = []
+    learning_store = SimpleNamespace(
+        get_game=lambda _identifier: game,
+        get_decision=lambda decision_id: get_decision_calls.append(decision_id) or None,
+    )
+    monkeypatch.setattr(api, "LEARNING_STORE", learning_store)
+    monkeypatch.setattr(
+        api,
+        "SAKKA",
+        SimpleNamespace(
+            store=SimpleNamespace(
+                get_run_for_game=lambda _game_id: None,
+                get_run_for_decision=lambda _decision_id: None,
+            )
+        ),
+    )
+
+    assert api._require_private_history_game("HASH-1") == game
+    assert get_decision_calls == []
+    monkeypatch.setattr(api, "_archive_reader", lambda _request: None)
+    with TestClient(api.app) as client:
+        guest = client.post("/api/v1/auth/guest", json={"displayName": "History reader"})
+        assert guest.status_code in {200, 201}, guest.text
+        response = client.get("/api/v1/history/games/HASH-1")
+    assert response.status_code == 200, response.text
+    assert response.json() == game
+    assert get_decision_calls == []
+
+    malformed = {**game, "decisions": [{"decisionId": "DEC-1", "actor": "east"}]}
+    learning_store.get_game = lambda _identifier: malformed
+    with pytest.raises(HTTPException) as malformed_error:
+        api._require_private_history_game("HASH-1")
+    assert malformed_error.value.status_code == 403
+    assert get_decision_calls == ["DEC-1"]
+
+    missing = {**game, "decisions": [{"decisionId": "DEC-MISSING"}]}
+    learning_store.get_game = lambda _identifier: missing
+    with pytest.raises(HTTPException) as missing_error:
+        api._require_private_history_game("HASH-1")
+    assert missing_error.value.status_code == 403
+    assert get_decision_calls == ["DEC-1", "DEC-MISSING"]
+
+    active_run = SimpleNamespace(
+        run_id="RUN-1", status="active", subject_id="USR-A", board_id="BOARD-1"
+    )
+    monkeypatch.setattr(
+        api,
+        "SAKKA",
+        SimpleNamespace(
+            store=SimpleNamespace(
+                get_run_for_game=lambda _game_id: (active_run, b""),
+                get_board=lambda _board_id: (SimpleNamespace(observer_seat=Seat.SOUTH), b""),
+            )
+        ),
+    )
+    learning_store.get_game = lambda _identifier: game
+    with pytest.raises(HTTPException, match="active shared run") as active_error:
+        api._require_private_history_game("HASH-1")
+    assert active_error.value.status_code == 403
+    assert get_decision_calls == ["DEC-1", "DEC-MISSING"]
+
+
 def test_aggregate_shared_game_access_fails_closed_for_broken_links():
     run = SimpleNamespace(run_id="RUN-1", status="active", subject_id="USR-A", board_id="BOARD-1")
     store = SimpleNamespace(get_run_for_game=lambda _: (run, b""), get_board=lambda _: None)

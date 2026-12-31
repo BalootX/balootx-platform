@@ -320,9 +320,28 @@ def _require_private_history_game(identifier: str, subject_id: str | None = None
 
 
 def _require_completed_shared_analysis_decisions(value: Mapping[str, Any]) -> None:
+    game_id = str(value.get("gameId") or "").strip()
+    loaded_by_id: dict[str, Mapping[str, Any]] = {}
+    loaded_decisions = value.get("decisions")
+    if isinstance(loaded_decisions, (list, tuple)):
+        for item in loaded_decisions:
+            if not isinstance(item, Mapping):
+                continue
+            decision_id = str(item.get("decisionId") or "").strip()
+            if (
+                decision_id
+                and str(item.get("gameId") or "").strip() == game_id
+                and str(item.get("actor") or "").strip()
+            ):
+                loaded_by_id.setdefault(decision_id, item)
     for item in value.get("decisions") or []:
+        if not isinstance(item, Mapping):
+            raise HTTPException(403, "aggregate decision identity is unavailable")
         decision_id = str(item.get("decisionId") or "")
-        decision = LEARNING_STORE.get_decision(decision_id)
+        normalized_id = decision_id.strip()
+        decision = loaded_by_id.get(normalized_id)
+        if decision is None:
+            decision = LEARNING_STORE.get_decision(decision_id)
         if decision is None:
             raise HTTPException(403, "aggregate decision identity is unavailable")
         try:
